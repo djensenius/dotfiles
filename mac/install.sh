@@ -66,7 +66,8 @@ Options:
   --check               Read-only check; exits 2 when drift is found
   --only a,b            Run only the named sections
   --skip a,b            Skip the named sections
-  --apps                Include mac/Brewfile.apps casks in the brew section
+  --categories a,b      Install only the named Homebrew categories
+  --apps                Include all mac/Brewfile.apps categories
   --drift               Read-only Homebrew drift report and exit
   --adopt-gitconfig     Move an existing ~/.gitconfig to ~/.gitconfig.local,
                         backing up any existing local file, then link repo config
@@ -142,17 +143,27 @@ brew_category_table() {
 }
 
 validate_category_list() {
-    local list="$1" item old_ifs known
+    local list="$1" item known
+    local -a items
+    case "$list" in
+        ''|,*|*,|*,,*) usage_error "empty category name in '$list'" ;;
+    esac
+    [[ "$list" != *$'\n'* ]] || usage_error "--categories needs a comma-separated list on one line"
     known="$(brew_category_table | cut -f1)"
-    old_ifs=$IFS
-    IFS=,
-    # shellcheck disable=SC2086 # intentional word splitting on comma-separated categories
-    set -- $list
-    IFS=$old_ifs
-    for item in "$@"; do
-        [ -n "$item" ] || usage_error "empty category name in '$list'"
+    IFS=, read -r -a items <<<"$list"
+    for item in "${items[@]}"; do
         grep -Fx -q -- "$item" <<<"$known" || usage_error "unknown Homebrew category '$item' (see --help)"
     done
+}
+
+include_app_categories() {
+    local id
+    while IFS= read -r id; do
+        case ",$BREW_CATEGORIES," in
+            *",$id,"*) ;;
+            *) BREW_CATEGORIES="${BREW_CATEGORIES:+$BREW_CATEGORIES,}$id" ;;
+        esac
+    done < <(awk '/^# category: / { print $3 }' "$MAC_DIR/Brewfile.apps")
 }
 
 # INSTALL_MAC_ASSUME_TTY=1 lets tests drive prompts and the menu through a pipe.
@@ -232,7 +243,7 @@ parse_args() {
                 CHECK_MODE=true
                 ;;
             --only)
-                [ "$#" -gt 1 ] && [ -n "$2" ] || usage_error "--only needs a comma-separated list"
+                [ -n "${2:-}" ] || usage_error "--only needs a comma-separated list"
                 ONLY_SECTIONS="$2"
                 shift
                 ;;
@@ -241,7 +252,7 @@ parse_args() {
                 [ -n "$ONLY_SECTIONS" ] || usage_error "--only needs a comma-separated list"
                 ;;
             --skip)
-                [ "$#" -gt 1 ] && [ -n "$2" ] || usage_error "--skip needs a comma-separated list"
+                [ -n "${2:-}" ] || usage_error "--skip needs a comma-separated list"
                 SKIP_SECTIONS="$2"
                 shift
                 ;;
@@ -250,7 +261,7 @@ parse_args() {
                 [ -n "$SKIP_SECTIONS" ] || usage_error "--skip needs a comma-separated list"
                 ;;
             --categories)
-                [ "$#" -gt 1 ] && [ -n "$2" ] || usage_error "--categories needs a comma-separated list"
+                [ -n "${2:-}" ] || usage_error "--categories needs a comma-separated list"
                 BREW_CATEGORIES="$2"
                 BREW_CATEGORIES_SET=true
                 shift
@@ -296,7 +307,7 @@ parse_args() {
     if $BREW_CATEGORIES_SET; then
         validate_category_list "$BREW_CATEGORIES"
         if $INSTALL_APPS; then
-            BREW_CATEGORIES="$BREW_CATEGORIES,$(brew_category_table | awk -F '\t' '$2 == "optional" { print $1 }' | paste -sd, -)"
+            include_app_categories
         fi
     fi
 
@@ -883,7 +894,7 @@ brew_bundle() {
         return 0
     fi
     if $DRY_RUN; then
-        change "would run brew bundle install --file=$file --no-upgrade"
+        change "would run brew bundle install --file=$file --no-upgrade ($label)"
         return 0
     fi
 
@@ -1054,34 +1065,17 @@ cleanup_mise_owned_homebrew_formulae() {
     return "$status"
 }
 
-# Prints a Brewfile with only the selected categories' entries, plus the taps
-# their fully qualified (owner/tap/name) entries need.
+# Taps live in the category that needs them, so copy whole blocks verbatim.
 filtered_brewfile() {
     awk -v selected=",$1," '
-        FNR == 1 { category = "" }
-        /^# category: / { category = $3; next }
-        /^[[:space:]]*(tap|brew|cask)[[:space:]]+"/ {
-            if (category == "") {
-                printf "uncategorized entry in %s: %s\n", FILENAME, $0 > "/dev/stderr"
-                bad = 1
-                next
-            }
-            if (!index(selected, "," category ",")) next
-            name = $0
-            sub(/^[[:space:]]*(tap|brew|cask)[[:space:]]+"/, "", name)
-            sub(/".*/, "", name)
-            if ($1 == "tap") {
-                if (!(name in tapped)) { tapped[name] = 1; print }
-                next
-            }
-            if (split(name, parts, "/") == 3) {
-                tap = parts[1] "/" parts[2]
-                if (!(tap in tapped)) { tapped[tap] = 1; print "tap \"" tap "\"" }
-            }
-            print
+        FNR == 1 { category = ""; keep = 0 }
+        /^# category: / {
+            category = $3
+            keep = (category != "" && index(selected, "," category ","))
         }
-        !/^[[:space:]]*(#|$)/ && !/^[[:space:]]*(tap|brew|cask)[[:space:]]+"/ {
-            printf "unsupported Brewfile line in %s: %s\n", FILENAME, $0 > "/dev/stderr"
+        keep { print }
+        category == "" && !/^[[:space:]]*(#|$)/ {
+            printf "uncategorized entry in %s: %s\n", FILENAME, $0 > "/dev/stderr"
             bad = 1
         }
         END { exit bad }
@@ -1113,7 +1107,7 @@ install_brew() {
             fail "Homebrew category markers in mac/Brewfile or mac/Brewfile.apps are invalid"
             status=1
         fi
-        rm -rf "$tmp"
+        rm -rf -- "$tmp" || { fail "could not remove temporary Brewfile directory: $tmp"; return 1; }
         return "$status"
     fi
     brew_bundle "$MAC_DIR/Brewfile" "mac/Brewfile" || status=1
