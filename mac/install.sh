@@ -899,6 +899,16 @@ ensure_homebrew() {
         fail "Homebrew installation declined; install it from https://brew.sh/, then rerun ./install-mac"
         return 1
     fi
+    if $ASSUME_YES; then
+        # NONINTERACTIVE=1 makes the Homebrew installer use `sudo -n`, so unlock sudo first.
+        if can_prompt; then
+            printf 'Homebrew needs administrator access; enter your password to unlock sudo.\n'
+            sudo -v || { fail "sudo authentication is required to install Homebrew"; return 1; }
+        elif ! sudo -n true 2>/dev/null; then
+            fail "Homebrew needs administrator access; run ./install-mac in a terminal, or unlock sudo first (e.g. sudo -v) before a non-interactive --yes run"
+            return 1
+        fi
+    fi
     if ! installer="$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)" || [ -z "$installer" ]; then
         fail "failed to download the official Homebrew installer"
         return 1

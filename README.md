@@ -122,6 +122,8 @@ your consent (or `--yes`), starts Apple's installer or runs the official
 Homebrew installer from <https://brew.sh/>. If Apple's Command Line Tools
 dialog is still running, finish it and rerun the same command; it resumes
 safely. `--check`, `--dry-run` and `--drift` never install either prerequisite.
+Without a terminal, `--yes` can install Homebrew only if sudo is already
+unlocked (for example with `sudo -v`).
 
 The thin `install-mac` entry point runs `mac/install.sh`. It checks the machine,
 installs the selected Homebrew categories, links the repo-owned dotfiles from

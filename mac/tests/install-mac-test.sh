@@ -685,6 +685,7 @@ EOF
 #!/usr/bin/env bash
 set -euo pipefail
 printf 'sudo %s\n' "$*" >>"$FAKE_LOG"
+[ "${1:-}" = -n ] && [ "${FAKE_SUDO_N_FAIL:-0}" = 1 ] && exit 1
 cat >/dev/null
 exit 0
 EOF
@@ -969,16 +970,33 @@ test_missing_homebrew_bootstrap() (
 )
 
 test_homebrew_bootstrap_with_yes() (
-    local mac_repo mac_path out
+    local mac_repo mac_path out sudo_line installer_line
     setup_bootstrap_fixture homebrew-with-yes
     hide_fixture_brew
     out="$(FAKE_BREW_CHECK=satisfied NONINTERACTIVE=0 run_bootstrap_fixture --yes --only brew 2>&1)" || fail_test "consented Homebrew bootstrap failed: $out"
     assert_file_contains "$FAKE_LOG" 'curl '
     assert_file_contains "$FAKE_LOG" 'brew installer NONINTERACTIVE=1'
+    sudo_line="$(grep -Fxn 'sudo -n true' "$FAKE_LOG" | head -n 1 | cut -d: -f1 || true)"
+    installer_line="$(grep -Fn 'brew installer ' "$FAKE_LOG" | head -n 1 | cut -d: -f1 || true)"
+    [ -n "$sudo_line" ] && [ "$sudo_line" -lt "$installer_line" ] ||
+        fail_test "sudo -n true was not checked before the Homebrew installer: $(cat "$FAKE_LOG")"
     assert_file_contains "$FAKE_LOG" 'brew shellenv bash'
     assert_file_contains "$FAKE_LOG" 'brew bundle check --no-upgrade'
     grep -Fq "installed Homebrew: $INSTALL_MAC_HOMEBREW_PREFIXES/bin/brew" <<<"$out" ||
         fail_test "installed Homebrew was not activated from the fixture prefix: $out"
+)
+
+test_homebrew_bootstrap_with_yes_requires_sudo() (
+    local mac_repo mac_path out status=0
+    setup_bootstrap_fixture homebrew-with-yes-no-sudo
+    hide_fixture_brew
+    out="$(FAKE_SUDO_N_FAIL=1 run_bootstrap_fixture --yes --only brew 2>&1)" || status=$?
+    [ "$status" -eq 1 ] || fail_test "--yes without unlocked sudo should exit 1, got $status: $out"
+    grep -Fq 'fail Homebrew needs administrator access; run ./install-mac in a terminal, or unlock sudo first' <<<"$out" ||
+        fail_test "missing sudo guidance: $out"
+    assert_file_contains "$FAKE_LOG" 'sudo -n true'
+    ! grep -Eq '^(curl |brew installer )' "$FAKE_LOG" || fail_test "Homebrew installer ran without sudo: $(cat "$FAKE_LOG")"
+    assert_not_exists "$INSTALL_MAC_HOMEBREW_PREFIXES/bin/brew"
 )
 
 test_brew_satisfied_rerun() (
@@ -1600,6 +1618,7 @@ main() {
     test_missing_clt_bootstrap
     test_missing_homebrew_bootstrap
     test_homebrew_bootstrap_with_yes
+    test_homebrew_bootstrap_with_yes_requires_sudo
     test_brew_satisfied_rerun
     test_mise_cleanup_uninstalls_requested_actionlint_formula
     test_mise_cleanup_unavailable_jactionlint_replacement_does_not_uninstall
