@@ -18,7 +18,7 @@ ONLY_SECTIONS=""
 SKIP_SECTIONS=""
 BREW_CATEGORIES=""
 BREW_CATEGORIES_SET=false
-CATEGORY_MENU_ALLOWED=true
+MENU_SELECTION=""
 BOOTSTRAP_STATE=""
 HOMEBREW_PREFIXES="${INSTALL_MAC_HOMEBREW_PREFIXES:-/opt/homebrew /usr/local}"
 FAILED=0
@@ -51,7 +51,7 @@ Usage: ./install-mac [OPTIONS]
 
 Runs, in order:
   preflight       Darwin, Xcode Command Line Tools and Homebrew
-  brew            Homebrew bundle from mac/Brewfile (and apps with --apps)
+  brew            Install the selected Homebrew categories (mac/Brewfile by default)
   links           Dotfile links from mac/links.txt plus gh/herdr/herdr-app/gitconfig rules
   mise            mise trust, then mise install (never upgrade); --check probes missing tools
   herdr-plugins   Install only missing Herdr plugins from herdr/plugins.txt
@@ -61,22 +61,31 @@ Runs, in order:
   shell           Only with --fish-shell, add brew fish to /etc/shells and chsh
 
 Options:
-  With no options on a terminal, choose Homebrew categories and setup sections.
   --dry-run             Print planned changes without changing anything
   --check               Read-only check; exits 2 when drift is found
   --only a,b            Run only the named sections
   --skip a,b            Skip the named sections
   --categories a,b      Install only the named Homebrew categories
-  --apps                Include all mac/Brewfile.apps categories
-  --drift               Read-only Homebrew drift report and exit
+  --apps                Add all mac/Brewfile.apps categories to the selection
+  --drift               Compare installed Homebrew items against both full Brewfiles
   --adopt-gitconfig     Move an existing ~/.gitconfig to ~/.gitconfig.local,
                         backing up any existing local file, then link repo config
   --fish-shell          Offer to make Homebrew fish the login shell
   --yes, -y             Accept confirmations, including Homebrew installation
   --help, -h            Show this help
 
-Exit codes: 0 ok, 1 a section failed, 2 drift under --check, 64 usage.
+With stdin and stdout on a terminal, choose setup sections and Homebrew
+categories unless --only, --skip, --categories, --check, --dry-run, --drift,
+or --yes is given. Otherwise mac/Brewfile is used unless --categories selects
+specific blocks; mac/Brewfile.apps is opt-in via --apps or --categories.
+
+Homebrew categories ([x] = interactive default):
 EOF
+    local id state desc
+    while IFS=$'\t' read -r id state desc; do
+        printf '  [%s] %-18s %s\n' "$state" "$id" "$desc"
+    done < <(brew_category_table)
+    printf '\nExit codes: 0 ok, 1 a section failed, 2 drift under --check, 64 usage.\n'
 }
 
 valid_section() {
@@ -127,16 +136,16 @@ selected_section() {
 }
 
 # Homebrew categories come from "# category: <id>" markers in the Brewfiles; the
-# comment line after a marker describes it. mac/Brewfile categories are selected
-# by default, mac/Brewfile.apps (GUI app) categories are not.
+# comment line after a marker describes it.
 brew_category_table() {
     awk '
-        FNR == 1 { default_state = (FILENAME ~ /Brewfile\.apps$/) ? "optional" : "default"; pending = "" }
+        FNR == 1 { apps = (FILENAME ~ /Brewfile\.apps$/); pending = "" }
         /^# category: / { pending = $3; next }
         pending != "" {
             desc = ""
             if ($0 ~ /^# /) { desc = $0; sub(/^# /, "", desc) }
-            print pending "\t" default_state "\t" desc
+            mark = (!apps || pending == "productivity-apps") ? "x" : " "
+            print pending "\t" mark "\t" desc
             pending = ""
         }
     ' "$MAC_DIR/Brewfile" "$MAC_DIR/Brewfile.apps"
@@ -166,25 +175,30 @@ include_app_categories() {
     done < <(awk '/^# category: / { print $3 }' "$MAC_DIR/Brewfile.apps")
 }
 
-# INSTALL_MAC_ASSUME_TTY=1 lets tests drive prompts and the menu through a pipe.
-can_prompt() { [ "${INSTALL_MAC_ASSUME_TTY:-0}" = 1 ] || { [ -t 0 ] && [ -t 1 ]; }; }
+can_prompt() { [ -t 0 ] && [ -t 1 ]; }
 
-choose_brew_categories() {
-    local id state desc input token count i selected
+should_show_menu() {
+    can_prompt && ! $BREW_CATEGORIES_SET && ! $CHECK_MODE && ! $DRY_RUN &&
+        ! $DRIFT_MODE && ! $ASSUME_YES && [ -z "$ONLY_SECTIONS$SKIP_SECTIONS" ]
+}
+
+# Rows are tab-separated ID, check mark and optional description. Read menu
+# input from the terminal (not the stream used to build the rows).
+checkbox_menu() {
+    local title="$1" row id mark desc input token count i
     local -a ids descs marks tokens
-    ids=()
-    descs=()
-    marks=()
-    while IFS=$'\t' read -r id state desc; do
+    shift
+    count=$#
+    [ "$count" -gt 0 ] || { fail "no choices found for $title"; return 1; }
+    for row in "$@"; do
+        IFS=$'\t' read -r id mark desc <<<"$row"
         ids+=("$id")
+        marks+=("$mark")
         descs+=("$desc")
-        if [ "$state" = default ]; then marks+=(x); else marks+=(' '); fi
-    done < <(brew_category_table)
-    count=${#ids[@]}
-    [ "$count" -gt 0 ] || { fail "no Homebrew categories found in mac/Brewfile or mac/Brewfile.apps"; return 1; }
+    done
 
     while :; do
-        printf '\nHomebrew categories to install ([x] = selected):\n'
+        printf '\n%s ([x] = selected):\n' "$title"
         i=0
         while [ "$i" -lt "$count" ]; do
             printf '  %2d. [%s] %-18s %s\n' "$((i + 1))" "${marks[$i]}" "${ids[$i]}" "${descs[$i]}"
@@ -193,12 +207,12 @@ choose_brew_categories() {
         printf 'Toggle numbers (e.g. "3 10"), a = all, n = none, Enter = continue, q = quit: '
         if ! IFS= read -r input; then
             printf '\n'
-            fail "Homebrew category selection cancelled (input closed)"
+            fail "selection cancelled (input closed)"
             return 1
         fi
         case "$input" in
             '') break ;;
-            q|Q) fail "Homebrew category selection cancelled"; return 1 ;;
+            q|Q) fail "selection cancelled"; return 1 ;;
             a|A|n|N)
                 i=0
                 while [ "$i" -lt "$count" ]; do
@@ -208,8 +222,8 @@ choose_brew_categories() {
                 continue
                 ;;
         esac
+        [[ "$input" =~ [^[:space:],] ]] || continue
         read -r -a tokens <<<"${input//,/ }"
-        [ "${#tokens[@]}" -gt 0 ] || continue
         for token in "${tokens[@]}"; do
             case "$token" in
                 *[!0-9]*) printf 'ignored "%s": choose a listed number\n' "$token"; continue ;;
@@ -223,16 +237,45 @@ choose_brew_categories() {
         done
     done
 
-    selected=""
+    MENU_SELECTION=""
     i=0
     while [ "$i" -lt "$count" ]; do
-        [ "${marks[$i]}" = x ] && selected="${selected:+$selected,}${ids[$i]}"
+        if [ "${marks[$i]}" = x ]; then
+            MENU_SELECTION="${MENU_SELECTION:+$MENU_SELECTION,}${ids[$i]}"
+        fi
         i=$((i + 1))
     done
-    BREW_CATEGORIES="$selected"
-    BREW_CATEGORIES_SET=true
-    ok "Homebrew categories selected: ${selected:-none}"
 }
+
+select_interactive_options() {
+    local name row
+    local -a rows
+    for name in "${ALL_SECTIONS[@]}"; do
+        if [ "$name" = shell ] && ! $SET_FISH_SHELL; then
+            continue
+        fi
+        rows+=("$name"$'\tx')
+    done
+    checkbox_menu "Setup sections to run" "${rows[@]}" || return 1
+    ONLY_SECTIONS="$MENU_SELECTION"
+    if [ -z "$ONLY_SECTIONS" ]; then
+        SKIP_SECTIONS="$(join_by_comma "${ALL_SECTIONS[@]}")"
+    fi
+    if selected_section brew; then
+        rows=()
+        while IFS= read -r row; do
+            rows+=("$row")
+        done < <(brew_category_table)
+        checkbox_menu "Homebrew categories to install" ${rows[@]+"${rows[@]}"} || return 1
+        BREW_CATEGORIES="$MENU_SELECTION"
+        BREW_CATEGORIES_SET=true
+        if $INSTALL_APPS; then
+            include_app_categories
+        fi
+        ok "Homebrew categories selected: ${BREW_CATEGORIES:-none}"
+    fi
+}
+
 parse_args() {
     while [ "$#" -gt 0 ]; do
         case "$1" in
@@ -309,13 +352,6 @@ parse_args() {
         if $INSTALL_APPS; then
             include_app_categories
         fi
-    fi
-
-    # The menu only replaces the default Homebrew selection; any flag that already
-    # chooses what to install, restricts sections, or forbids prompts skips it.
-    if $BREW_CATEGORIES_SET || $INSTALL_APPS || $CHECK_MODE || $DRIFT_MODE || $ASSUME_YES ||
-        [ -n "$ONLY_SECTIONS" ] || [ -n "$SKIP_SECTIONS" ]; then
-        CATEGORY_MENU_ALLOWED=false
     fi
 }
 
@@ -1471,8 +1507,8 @@ main() {
     local section_name section_status
     parse_args "$@"
     activate_homebrew || true
-    if $CATEGORY_MENU_ALLOWED && can_prompt && selected_section brew; then
-        choose_brew_categories || summary_and_exit
+    if should_show_menu; then
+        select_interactive_options || summary_and_exit
     fi
 
     if $DRIFT_MODE; then
