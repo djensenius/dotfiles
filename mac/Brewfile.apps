@@ -1,6 +1,7 @@
 # Optional personal casks from this laptop.
-# install-mac only applies this file when --apps is passed.
+# install-mac applies this file with --apps or an interactive category choice.
 
+# category: productivity-apps
 # Browsers, communication and productivity.
 cask "1password"
 cask "atuin-desktop"
@@ -26,6 +27,7 @@ cask "visual-studio-code"
 cask "zen"
 cask "zoom"
 
+# category: utility-apps
 # System utilities, input devices, networking and virtualization.
 cask "afterglow"
 cask "balenaetcher"
@@ -48,6 +50,7 @@ cask "virtualbuddy"
 cask "wifiman"
 cask "wireshark-app"
 
+# category: creative-apps
 # Media, creative, hardware and gaming apps.
 cask "8bitdo-ultimate-software"
 cask "android-file-transfer"
