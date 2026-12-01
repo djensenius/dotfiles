@@ -78,6 +78,7 @@ With stdin and stdout on a terminal, choose setup sections and Homebrew
 categories unless --only, --skip, --categories, --check, --dry-run, --drift,
 or --yes is given. Otherwise mac/Brewfile is used unless --categories selects
 specific blocks; mac/Brewfile.apps is opt-in via --apps or --categories.
+In the menu, --apps checks all app categories initially; you can uncheck them.
 
 Missing Command Line Tools and Homebrew are installed only with consent.
 If Apple's installer opens a dialog, finish it and rerun the same command.
@@ -142,13 +143,13 @@ selected_section() {
 # Homebrew categories come from "# category: <id>" markers in the Brewfiles; the
 # comment line after a marker describes it.
 brew_category_table() {
-    awk '
+    awk -v all_apps="${1:-false}" '
         FNR == 1 { apps = (FILENAME ~ /Brewfile\.apps$/); pending = "" }
         /^# category: / { pending = $3; next }
         pending != "" {
             desc = ""
             if ($0 ~ /^# /) { desc = $0; sub(/^# /, "", desc) }
-            mark = (!apps || pending == "productivity-apps") ? "x" : " "
+            mark = (!apps || all_apps == "true" || pending == "productivity-apps") ? "x" : " "
             print pending "\t" mark "\t" desc
             pending = ""
         }
@@ -269,13 +270,10 @@ select_interactive_options() {
         rows=()
         while IFS= read -r row; do
             rows+=("$row")
-        done < <(brew_category_table)
+        done < <(brew_category_table "$INSTALL_APPS")
         checkbox_menu "Homebrew categories to install" ${rows[@]+"${rows[@]}"} || return 1
         BREW_CATEGORIES="$MENU_SELECTION"
         BREW_CATEGORIES_SET=true
-        if $INSTALL_APPS; then
-            include_app_categories
-        fi
         ok "Homebrew categories selected: ${BREW_CATEGORIES:-none}"
     fi
 }
