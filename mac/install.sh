@@ -79,6 +79,10 @@ categories unless --only, --skip, --categories, --check, --dry-run, --drift,
 or --yes is given. Otherwise mac/Brewfile is used unless --categories selects
 specific blocks; mac/Brewfile.apps is opt-in via --apps or --categories.
 
+Missing Command Line Tools and Homebrew are installed only with consent.
+If Apple's installer opens a dialog, finish it and rerun the same command.
+--check, --dry-run, and --drift do not install either prerequisite.
+
 Homebrew categories ([x] = interactive default):
 EOF
     local id state desc
@@ -796,11 +800,6 @@ install_links() {
 
 preflight() {
     section "preflight"
-    if [ "$(uname -s)" != "Darwin" ]; then
-        fail "install-mac runs only on macOS (Darwin)"
-        return 1
-    fi
-    ok "Darwin host"
     ensure_bootstrap_tools
 }
 
@@ -810,6 +809,12 @@ ensure_bootstrap_tools() {
         ok) return 0 ;;
         failed) return 1 ;;
     esac
+    if [ "$(uname -s)" != Darwin ]; then
+        fail "install-mac runs only on macOS (Darwin)"
+        BOOTSTRAP_STATE=failed
+        return 1
+    fi
+    ok "Darwin host"
     if ensure_clt && ensure_homebrew; then
         BOOTSTRAP_STATE=ok
         return 0
@@ -840,7 +845,7 @@ ensure_clt() {
         return 1
     fi
     if ! xcode-select --install; then
-        fail "could not start the Xcode Command Line Tools installer; run xcode-select --install manually, then rerun ./install-mac"
+        fail "could not start Apple's installer; finish any open Command Line Tools dialog or run xcode-select --install, then rerun the same install-mac command"
         return 1
     fi
     if xcode-select -p >/dev/null 2>&1; then
@@ -848,14 +853,16 @@ ensure_clt() {
         return 0
     fi
     # xcode-select --install only opens Apple's dialog; it finishes asynchronously.
-    fail "started Apple's Xcode Command Line Tools installer; finish it in the dialog, then rerun ./install-mac (completed steps are skipped)"
+    fail "started Apple's Xcode Command Line Tools installer; finish it in the dialog, then rerun the same install-mac command"
     return 1
 }
 
 activate_homebrew() {
     local prefix env
+    local -a prefixes
     have brew && return 0
-    for prefix in $HOMEBREW_PREFIXES; do
+    read -r -a prefixes <<<"$HOMEBREW_PREFIXES"
+    for prefix in ${prefixes[@]+"${prefixes[@]}"}; do
         [ -x "$prefix/bin/brew" ] || continue
         # Same environment as `eval "$(brew shellenv)"` in a login shell.
         if env="$("$prefix/bin/brew" shellenv bash 2>/dev/null)" && [ -n "$env" ]; then
@@ -901,7 +908,7 @@ ensure_homebrew() {
     if $ASSUME_YES; then
         NONINTERACTIVE=1 /bin/bash -c "$installer" || { fail "Homebrew installation failed"; return 1; }
     else
-        /bin/bash -c "$installer" || { fail "Homebrew installation failed"; return 1; }
+        ( unset NONINTERACTIVE; /bin/bash -c "$installer" ) || { fail "Homebrew installation failed"; return 1; }
     fi
     hash -r
     if ! activate_homebrew; then
@@ -1119,23 +1126,31 @@ filtered_brewfile() {
 }
 
 install_brew() {
-    local status=0 tmp
+    local status=0 tmp label
     section "brew"
-    ensure_bootstrap_tools || return 1
+    if $BREW_CATEGORIES_SET && [ -z "$BREW_CATEGORIES" ]; then
+        ok "no Homebrew categories selected; skipping brew bundle"
+        return 0
+    fi
+    if ! have brew; then
+        ensure_bootstrap_tools || return 1
+    fi
     if ! have brew; then
         # Only reachable under --dry-run or --check, which never install Homebrew.
         if $DRY_RUN; then
-            change "would run brew bundle after Homebrew is installed"
+            label="mac/Brewfile"
+            if $BREW_CATEGORIES_SET; then
+                label="categories $BREW_CATEGORIES"
+            elif $INSTALL_APPS; then
+                label="mac/Brewfile and mac/Brewfile.apps"
+            fi
+            change "would run brew bundle for $label after Homebrew is installed"
         else
             ok "brew bundle not checked until Homebrew is installed"
         fi
         return 0
     fi
     if $BREW_CATEGORIES_SET; then
-        if [ -z "$BREW_CATEGORIES" ]; then
-            ok "no Homebrew categories selected; skipping brew bundle"
-            return 0
-        fi
         tmp="$(mktemp -d)" || { fail "could not create a temporary Brewfile"; return 1; }
         if filtered_brewfile "$BREW_CATEGORIES" >"$tmp/Brewfile"; then
             brew_bundle "$tmp/Brewfile" "categories $BREW_CATEGORIES" || status=1
@@ -1218,12 +1233,19 @@ add_mise_shims_to_path() {
 install_mise_tools() {
     local status=0
     section "mise"
-    have mise || { fail "mise not found on PATH after Homebrew section"; return 1; }
     if $DRY_RUN; then
         change "would run mise trust $DOTFILES_DIR/mise/config.toml"
         change "would run mise install -C $HOME"
         cleanup_mise_owned_homebrew_formulae || status=1
         return "$status"
+    fi
+    if ! have mise; then
+        if $CHECK_MODE; then
+            change "mise missing; tools cannot be checked until mise is installed"
+            return 0
+        fi
+        fail "mise not found on PATH after Homebrew section (select foundations or install mise first)"
+        return 1
     fi
     if $CHECK_MODE; then
         local missing
@@ -1446,9 +1468,15 @@ configure_fish_shell() {
         ok "fish shell change skipped (pass --fish-shell to opt in)"
         return 0
     fi
-    have brew || { fail "brew not found on PATH"; return 1; }
-    fish_path="$(brew --prefix fish 2>/dev/null)/bin/fish"
-    [ -x "$fish_path" ] || { fail "Homebrew fish not found at $fish_path"; return 1; }
+    if ! fish_path="$(brew --prefix fish 2>/dev/null)" || [ ! -x "$fish_path/bin/fish" ]; then
+        if $DRY_RUN || $CHECK_MODE; then
+            change "Homebrew fish missing; shell setup requires an installed Homebrew fish"
+            return 0
+        fi
+        fail "Homebrew fish not found (select foundations or install fish first)"
+        return 1
+    fi
+    fish_path="$fish_path/bin/fish"
 
     if ! grep -qxF "$fish_path" /etc/shells 2>/dev/null; then
         if $DRY_RUN || $CHECK_MODE; then
@@ -1526,7 +1554,7 @@ main() {
         section_status=$?
         set -e
         [ "$section_status" -eq 0 ] || FAILED=1
-        if [ "$section_name" = preflight ] && selected_section preflight && [ "$FAILED" -ne 0 ]; then
+        if [ "$BOOTSTRAP_STATE" = failed ]; then
             summary_and_exit
         fi
     done

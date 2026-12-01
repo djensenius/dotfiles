@@ -1,5 +1,5 @@
 # Optional personal casks from this laptop.
-# install-mac applies this file with --apps or an interactive category choice.
+# install-mac includes these casks via --apps or category selection.
 
 # category: productivity-apps
 # Browsers, communication and productivity.
