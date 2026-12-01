@@ -4,11 +4,18 @@ on: pull_request  # yamllint disable-line rule:truthy
 jobs:
   selene:
     runs-on: ubuntu-latest
+    env:
+      SELENE_VERSION: 0.30.1
     steps:
       - uses: actions/checkout@v4
+      - name: Install selene
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "$SELENE_VERSION" -R Kampfkarren/selene \
+            -p "selene-$SELENE_VERSION-linux.zip" -D "$RUNNER_TEMP"
+          unzip -o "$RUNNER_TEMP/selene-$SELENE_VERSION-linux.zip" \
+            -d "$RUNNER_TEMP"
+          chmod +x "$RUNNER_TEMP/selene"
       - name: Run selene
-        uses: NTBBloodbath/selene-action@v1.0.0
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-          args: nvim/
-          version: 0.30.1
+        run: '"$RUNNER_TEMP/selene" nvim/'
