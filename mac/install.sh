@@ -16,6 +16,11 @@ SET_FISH_SHELL=false
 ASSUME_YES=false
 ONLY_SECTIONS=""
 SKIP_SECTIONS=""
+BREW_CATEGORIES=""
+BREW_CATEGORIES_SET=false
+MENU_SELECTION=""
+BOOTSTRAP_STATE=""
+HOMEBREW_PREFIXES="${INSTALL_MAC_HOMEBREW_PREFIXES:-/opt/homebrew /usr/local}"
 FAILED=0
 DRIFT=0
 CHANGES=0
@@ -45,8 +50,8 @@ install-mac — provision a macOS workstation with these dotfiles and tools
 Usage: ./install-mac [OPTIONS]
 
 Runs, in order:
-  preflight       Darwin, Xcode Command Line Tools, Homebrew present
-  brew            Homebrew bundle from mac/Brewfile (and apps with --apps)
+  preflight       Darwin, Xcode Command Line Tools and Homebrew
+  brew            Install the selected Homebrew categories (mac/Brewfile by default)
   links           Dotfile links from mac/links.txt plus gh/herdr/herdr-app/gitconfig rules
   mise            mise trust, then mise install (never upgrade); --check probes missing tools
   herdr-plugins   Install only missing Herdr plugins from herdr/plugins.txt
@@ -60,16 +65,32 @@ Options:
   --check               Read-only check; exits 2 when drift is found
   --only a,b            Run only the named sections
   --skip a,b            Skip the named sections
-  --apps                Include mac/Brewfile.apps casks in the brew section
-  --drift               Read-only Homebrew drift report and exit
+  --categories a,b      Install only the named Homebrew categories
+  --apps                Add all mac/Brewfile.apps categories to the selection
+  --drift               Compare installed Homebrew items against both full Brewfiles
   --adopt-gitconfig     Move an existing ~/.gitconfig to ~/.gitconfig.local,
                         backing up any existing local file, then link repo config
   --fish-shell          Offer to make Homebrew fish the login shell
-  --yes, -y             Do not prompt for confirmation
+  --yes, -y             Accept confirmations, including Homebrew installation
   --help, -h            Show this help
 
-Exit codes: 0 ok, 1 a section failed, 2 drift under --check, 64 usage.
+With stdin and stdout on a terminal, choose setup sections and Homebrew
+categories unless --only, --skip, --categories, --check, --dry-run, --drift,
+or --yes is given. Otherwise mac/Brewfile is used unless --categories selects
+specific blocks; mac/Brewfile.apps is opt-in via --apps or --categories.
+In the menu, --apps checks all app categories initially; you can uncheck them.
+
+Missing Command Line Tools and Homebrew are installed only with consent.
+If Apple's installer opens a dialog, finish it and rerun the same command.
+--check, --dry-run, and --drift do not install either prerequisite.
+
+Homebrew categories ([x] = interactive default):
 EOF
+    local id state desc
+    while IFS=$'\t' read -r id state desc; do
+        printf '  [%s] %-18s %s\n' "$state" "$id" "$desc"
+    done < <(brew_category_table)
+    printf '\nExit codes: 0 ok, 1 a section failed, 2 drift under --check, 64 usage.\n'
 }
 
 valid_section() {
@@ -119,6 +140,144 @@ selected_section() {
     return 0
 }
 
+# Homebrew categories come from "# category: <id>" markers in the Brewfiles; the
+# comment line after a marker describes it.
+brew_category_table() {
+    awk -v all_apps="${1:-false}" '
+        FNR == 1 { apps = (FILENAME ~ /Brewfile\.apps$/); pending = "" }
+        /^# category: / { pending = $3; next }
+        pending != "" {
+            desc = ""
+            if ($0 ~ /^# /) { desc = $0; sub(/^# /, "", desc) }
+            mark = (!apps || all_apps == "true" || pending == "productivity-apps") ? "x" : " "
+            print pending "\t" mark "\t" desc
+            pending = ""
+        }
+    ' "$MAC_DIR/Brewfile" "$MAC_DIR/Brewfile.apps"
+}
+
+validate_category_list() {
+    local list="$1" item known
+    local -a items
+    case "$list" in
+        ''|,*|*,|*,,*) usage_error "empty category name in '$list'" ;;
+    esac
+    [[ "$list" != *$'\n'* ]] || usage_error "--categories needs a comma-separated list on one line"
+    known="$(brew_category_table | cut -f1)"
+    IFS=, read -r -a items <<<"$list"
+    for item in "${items[@]}"; do
+        grep -Fx -q -- "$item" <<<"$known" || usage_error "unknown Homebrew category '$item' (see --help)"
+    done
+}
+
+include_app_categories() {
+    local id
+    while IFS= read -r id; do
+        case ",$BREW_CATEGORIES," in
+            *",$id,"*) ;;
+            *) BREW_CATEGORIES="${BREW_CATEGORIES:+$BREW_CATEGORIES,}$id" ;;
+        esac
+    done < <(awk '/^# category: / { print $3 }' "$MAC_DIR/Brewfile.apps")
+}
+
+can_prompt() { [ -t 0 ] && [ -t 1 ]; }
+
+should_show_menu() {
+    can_prompt && ! $BREW_CATEGORIES_SET && ! $CHECK_MODE && ! $DRY_RUN &&
+        ! $DRIFT_MODE && ! $ASSUME_YES && [ -z "$ONLY_SECTIONS$SKIP_SECTIONS" ]
+}
+
+# Rows are tab-separated ID, check mark and optional description. Read menu
+# input from the terminal (not the stream used to build the rows).
+checkbox_menu() {
+    local title="$1" row id mark desc input token count i
+    local -a ids descs marks tokens
+    shift
+    count=$#
+    [ "$count" -gt 0 ] || { fail "no choices found for $title"; return 1; }
+    for row in "$@"; do
+        IFS=$'\t' read -r id mark desc <<<"$row"
+        ids+=("$id")
+        marks+=("$mark")
+        descs+=("$desc")
+    done
+
+    while :; do
+        printf '\n%s ([x] = selected):\n' "$title"
+        i=0
+        while [ "$i" -lt "$count" ]; do
+            printf '  %2d. [%s] %-18s %s\n' "$((i + 1))" "${marks[$i]}" "${ids[$i]}" "${descs[$i]}"
+            i=$((i + 1))
+        done
+        printf 'Toggle numbers (e.g. "3 10"), a = all, n = none, Enter = continue, q = quit: '
+        if ! IFS= read -r input; then
+            printf '\n'
+            fail "selection cancelled (input closed)"
+            return 1
+        fi
+        case "$input" in
+            '') break ;;
+            q|Q) fail "selection cancelled"; return 1 ;;
+            a|A|n|N)
+                i=0
+                while [ "$i" -lt "$count" ]; do
+                    case "$input" in a|A) marks[i]=x ;; *) marks[i]=' ' ;; esac
+                    i=$((i + 1))
+                done
+                continue
+                ;;
+        esac
+        [[ "$input" =~ [^[:space:],] ]] || continue
+        read -r -a tokens <<<"${input//,/ }"
+        for token in "${tokens[@]}"; do
+            case "$token" in
+                *[!0-9]*) printf 'ignored "%s": choose a listed number\n' "$token"; continue ;;
+            esac
+            if [ "${#token}" -gt 3 ] || [ "$((10#$token))" -lt 1 ] || [ "$((10#$token))" -gt "$count" ]; then
+                printf 'ignored "%s": choose a listed number\n' "$token"
+                continue
+            fi
+            i=$((10#$token - 1))
+            if [ "${marks[$i]}" = x ]; then marks[i]=' '; else marks[i]=x; fi
+        done
+    done
+
+    MENU_SELECTION=""
+    i=0
+    while [ "$i" -lt "$count" ]; do
+        if [ "${marks[$i]}" = x ]; then
+            MENU_SELECTION="${MENU_SELECTION:+$MENU_SELECTION,}${ids[$i]}"
+        fi
+        i=$((i + 1))
+    done
+}
+
+select_interactive_options() {
+    local name row
+    local -a rows
+    for name in "${ALL_SECTIONS[@]}"; do
+        if [ "$name" = shell ] && ! $SET_FISH_SHELL; then
+            continue
+        fi
+        rows+=("$name"$'\tx')
+    done
+    checkbox_menu "Setup sections to run" "${rows[@]}" || return 1
+    ONLY_SECTIONS="$MENU_SELECTION"
+    if [ -z "$ONLY_SECTIONS" ]; then
+        SKIP_SECTIONS="$(join_by_comma "${ALL_SECTIONS[@]}")"
+    fi
+    if selected_section brew; then
+        rows=()
+        while IFS= read -r row; do
+            rows+=("$row")
+        done < <(brew_category_table "$INSTALL_APPS")
+        checkbox_menu "Homebrew categories to install" ${rows[@]+"${rows[@]}"} || return 1
+        BREW_CATEGORIES="$MENU_SELECTION"
+        BREW_CATEGORIES_SET=true
+        ok "Homebrew categories selected: ${BREW_CATEGORIES:-none}"
+    fi
+}
+
 parse_args() {
     while [ "$#" -gt 0 ]; do
         case "$1" in
@@ -129,7 +288,7 @@ parse_args() {
                 CHECK_MODE=true
                 ;;
             --only)
-                [ "$#" -gt 1 ] && [ -n "$2" ] || usage_error "--only needs a comma-separated list"
+                [ -n "${2:-}" ] || usage_error "--only needs a comma-separated list"
                 ONLY_SECTIONS="$2"
                 shift
                 ;;
@@ -138,13 +297,24 @@ parse_args() {
                 [ -n "$ONLY_SECTIONS" ] || usage_error "--only needs a comma-separated list"
                 ;;
             --skip)
-                [ "$#" -gt 1 ] && [ -n "$2" ] || usage_error "--skip needs a comma-separated list"
+                [ -n "${2:-}" ] || usage_error "--skip needs a comma-separated list"
                 SKIP_SECTIONS="$2"
                 shift
                 ;;
             --skip=*)
                 SKIP_SECTIONS="${1#--skip=}"
                 [ -n "$SKIP_SECTIONS" ] || usage_error "--skip needs a comma-separated list"
+                ;;
+            --categories)
+                [ -n "${2:-}" ] || usage_error "--categories needs a comma-separated list"
+                BREW_CATEGORIES="$2"
+                BREW_CATEGORIES_SET=true
+                shift
+                ;;
+            --categories=*)
+                BREW_CATEGORIES="${1#--categories=}"
+                [ -n "$BREW_CATEGORIES" ] || usage_error "--categories needs a comma-separated list"
+                BREW_CATEGORIES_SET=true
                 ;;
             --apps)
                 INSTALL_APPS=true
@@ -177,6 +347,13 @@ parse_args() {
 
     if $DRY_RUN && $CHECK_MODE; then
         usage_error "--dry-run and --check are mutually exclusive"
+    fi
+
+    if $BREW_CATEGORIES_SET; then
+        validate_category_list "$BREW_CATEGORIES"
+        if $INSTALL_APPS; then
+            include_app_categories
+        fi
     fi
 }
 
@@ -621,23 +798,132 @@ install_links() {
 
 preflight() {
     section "preflight"
-    if [ "$(uname -s)" != "Darwin" ]; then
+    ensure_bootstrap_tools
+}
+
+# Runs once per invocation; preflight and the brew section share the result.
+ensure_bootstrap_tools() {
+    case "$BOOTSTRAP_STATE" in
+        ok) return 0 ;;
+        failed) return 1 ;;
+    esac
+    if [ "$(uname -s)" != Darwin ]; then
         fail "install-mac runs only on macOS (Darwin)"
+        BOOTSTRAP_STATE=failed
         return 1
     fi
     ok "Darwin host"
+    if ensure_clt && ensure_homebrew; then
+        BOOTSTRAP_STATE=ok
+        return 0
+    fi
+    BOOTSTRAP_STATE=failed
+    return 1
+}
 
-    if ! xcode-select -p >/dev/null 2>&1; then
-        fail "Xcode Command Line Tools are missing; run: xcode-select --install"
+ensure_clt() {
+    if xcode-select -p >/dev/null 2>&1; then
+        ok "Xcode Command Line Tools present"
+        return 0
+    fi
+    if $CHECK_MODE; then
+        change "Xcode Command Line Tools missing (./install-mac offers to start Apple's installer)"
+        return 0
+    fi
+    if $DRY_RUN; then
+        change "would start Apple's Xcode Command Line Tools installer (xcode-select --install), then stop until it finishes"
+        return 0
+    fi
+    if ! $ASSUME_YES && ! can_prompt; then
+        fail "Xcode Command Line Tools missing; rerun in a terminal, pass --yes, or run xcode-select --install first"
         return 1
     fi
-    ok "Xcode Command Line Tools present"
-
-    if ! have brew; then
-        fail "Homebrew is missing; install it from https://brew.sh/ and re-run (this script will not curl-install it)"
+    if ! confirm "Xcode Command Line Tools are missing. Start Apple's installer (xcode-select --install)?"; then
+        fail "Xcode Command Line Tools installation declined; run xcode-select --install, then rerun ./install-mac"
         return 1
     fi
-    ok "Homebrew present: $(command -v brew)"
+    if ! xcode-select --install; then
+        fail "could not start Apple's installer; finish any open Command Line Tools dialog or run xcode-select --install, then rerun the same install-mac command"
+        return 1
+    fi
+    if xcode-select -p >/dev/null 2>&1; then
+        change "installed Xcode Command Line Tools"
+        return 0
+    fi
+    # xcode-select --install only opens Apple's dialog; it finishes asynchronously.
+    fail "started Apple's Xcode Command Line Tools installer; finish it in the dialog, then rerun the same install-mac command"
+    return 1
+}
+
+activate_homebrew() {
+    local prefix env
+    local -a prefixes
+    have brew && return 0
+    read -r -a prefixes <<<"$HOMEBREW_PREFIXES"
+    for prefix in ${prefixes[@]+"${prefixes[@]}"}; do
+        [ -x "$prefix/bin/brew" ] || continue
+        # Same environment as `eval "$(brew shellenv)"` in a login shell.
+        if env="$("$prefix/bin/brew" shellenv bash 2>/dev/null)" && [ -n "$env" ]; then
+            eval "$env"
+        fi
+        case ":$PATH:" in
+            *":$prefix/bin:"*) ;;
+            *) PATH="$prefix/bin:$prefix/sbin:$PATH" ;;
+        esac
+        export PATH
+        hash -r
+        have brew && return 0
+    done
+    return 1
+}
+
+ensure_homebrew() {
+    local installer
+    if activate_homebrew; then
+        ok "Homebrew present: $(command -v brew)"
+        return 0
+    fi
+    if $CHECK_MODE; then
+        change "Homebrew missing (./install-mac offers to run the official installer from https://brew.sh/)"
+        return 0
+    fi
+    if $DRY_RUN; then
+        change "would install Homebrew with the official installer from https://brew.sh/ after confirmation"
+        return 0
+    fi
+    if ! $ASSUME_YES && ! can_prompt; then
+        fail "Homebrew missing; rerun in a terminal or pass --yes to consent to the official installer from https://brew.sh/"
+        return 1
+    fi
+    if ! confirm "Homebrew is missing. Install it with the official installer from https://brew.sh/?"; then
+        fail "Homebrew installation declined; install it from https://brew.sh/, then rerun ./install-mac"
+        return 1
+    fi
+    if $ASSUME_YES; then
+        # NONINTERACTIVE=1 makes the Homebrew installer use `sudo -n`, so unlock sudo first.
+        if can_prompt; then
+            printf 'Homebrew needs administrator access; enter your password to unlock sudo.\n'
+            sudo -v || { fail "sudo authentication is required to install Homebrew"; return 1; }
+        elif ! sudo -n true 2>/dev/null; then
+            fail "Homebrew needs administrator access; run ./install-mac in a terminal, or unlock sudo first (e.g. sudo -v) before a non-interactive --yes run"
+            return 1
+        fi
+    fi
+    if ! installer="$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)" || [ -z "$installer" ]; then
+        fail "failed to download the official Homebrew installer"
+        return 1
+    fi
+    if $ASSUME_YES; then
+        NONINTERACTIVE=1 /bin/bash -c "$installer" || { fail "Homebrew installation failed"; return 1; }
+    else
+        ( unset NONINTERACTIVE; /bin/bash -c "$installer" ) || { fail "Homebrew installation failed"; return 1; }
+    fi
+    hash -r
+    if ! activate_homebrew; then
+        fail "Homebrew installer finished but brew was not found in: $HOMEBREW_PREFIXES"
+        return 1
+    fi
+    change "installed Homebrew: $(command -v brew)"
 }
 
 brew_bundle_env() {
@@ -659,7 +945,7 @@ brew_bundle() {
         return 0
     fi
     if $DRY_RUN; then
-        change "would run brew bundle install --file=$file --no-upgrade"
+        change "would run brew bundle install --file=$file --no-upgrade ($label)"
         return 0
     fi
 
@@ -830,15 +1116,64 @@ cleanup_mise_owned_homebrew_formulae() {
     return "$status"
 }
 
+# Taps live in the category that needs them, so copy whole blocks verbatim.
+filtered_brewfile() {
+    awk -v selected=",$1," '
+        FNR == 1 { category = ""; keep = 0 }
+        /^# category: / {
+            category = $3
+            keep = (category != "" && index(selected, "," category ","))
+        }
+        keep { print }
+        category == "" && !/^[[:space:]]*(#|$)/ {
+            printf "uncategorized entry in %s: %s\n", FILENAME, $0 > "/dev/stderr"
+            bad = 1
+        }
+        END { exit bad }
+    ' "$MAC_DIR/Brewfile" "$MAC_DIR/Brewfile.apps"
+}
+
 install_brew() {
-    local status=0
+    local status=0 tmp label
     section "brew"
-    have brew || { fail "brew not found on PATH"; return 1; }
+    if $BREW_CATEGORIES_SET && [ -z "$BREW_CATEGORIES" ]; then
+        ok "no Homebrew categories selected; skipping brew bundle"
+        return 0
+    fi
+    if ! have brew; then
+        ensure_bootstrap_tools || return 1
+    fi
+    if ! have brew; then
+        # Only reachable under --dry-run or --check, which never install Homebrew.
+        if $DRY_RUN; then
+            label="mac/Brewfile"
+            if $BREW_CATEGORIES_SET; then
+                label="categories $BREW_CATEGORIES"
+            elif $INSTALL_APPS; then
+                label="mac/Brewfile and mac/Brewfile.apps"
+            fi
+            change "would run brew bundle for $label after Homebrew is installed"
+        else
+            ok "brew bundle not checked until Homebrew is installed"
+        fi
+        return 0
+    fi
+    if $BREW_CATEGORIES_SET; then
+        tmp="$(mktemp -d)" || { fail "could not create a temporary Brewfile"; return 1; }
+        if filtered_brewfile "$BREW_CATEGORIES" >"$tmp/Brewfile"; then
+            brew_bundle "$tmp/Brewfile" "categories $BREW_CATEGORIES" || status=1
+        else
+            fail "Homebrew category markers in mac/Brewfile or mac/Brewfile.apps are invalid"
+            status=1
+        fi
+        rm -rf -- "$tmp" || { fail "could not remove temporary Brewfile directory: $tmp"; return 1; }
+        return "$status"
+    fi
     brew_bundle "$MAC_DIR/Brewfile" "mac/Brewfile" || status=1
     if $INSTALL_APPS; then
         brew_bundle "$MAC_DIR/Brewfile.apps" "mac/Brewfile.apps" || status=1
     else
-        ok "app casks skipped (pass --apps to include mac/Brewfile.apps)"
+        ok "app casks skipped (pass --apps or --categories to include mac/Brewfile.apps)"
     fi
     return "$status"
 }
@@ -906,12 +1241,19 @@ add_mise_shims_to_path() {
 install_mise_tools() {
     local status=0
     section "mise"
-    have mise || { fail "mise not found on PATH after Homebrew section"; return 1; }
     if $DRY_RUN; then
         change "would run mise trust $DOTFILES_DIR/mise/config.toml"
         change "would run mise install -C $HOME"
         cleanup_mise_owned_homebrew_formulae || status=1
         return "$status"
+    fi
+    if ! have mise; then
+        if $CHECK_MODE; then
+            change "mise missing; tools cannot be checked until mise is installed"
+            return 0
+        fi
+        fail "mise not found on PATH after Homebrew section (select foundations or install mise first)"
+        return 1
     fi
     if $CHECK_MODE; then
         local missing
@@ -1134,9 +1476,15 @@ configure_fish_shell() {
         ok "fish shell change skipped (pass --fish-shell to opt in)"
         return 0
     fi
-    have brew || { fail "brew not found on PATH"; return 1; }
-    fish_path="$(brew --prefix fish 2>/dev/null)/bin/fish"
-    [ -x "$fish_path" ] || { fail "Homebrew fish not found at $fish_path"; return 1; }
+    if ! fish_path="$(brew --prefix fish 2>/dev/null)" || [ ! -x "$fish_path/bin/fish" ]; then
+        if $DRY_RUN || $CHECK_MODE; then
+            change "Homebrew fish missing; shell setup requires an installed Homebrew fish"
+            return 0
+        fi
+        fail "Homebrew fish not found (select foundations or install fish first)"
+        return 1
+    fi
+    fish_path="$fish_path/bin/fish"
 
     if ! grep -qxF "$fish_path" /etc/shells 2>/dev/null; then
         if $DRY_RUN || $CHECK_MODE; then
@@ -1194,6 +1542,10 @@ run_section() {
 main() {
     local section_name section_status
     parse_args "$@"
+    activate_homebrew || true
+    if should_show_menu; then
+        select_interactive_options || summary_and_exit
+    fi
 
     if $DRIFT_MODE; then
         set +e
@@ -1210,7 +1562,7 @@ main() {
         section_status=$?
         set -e
         [ "$section_status" -eq 0 ] || FAILED=1
-        if [ "$section_name" = preflight ] && selected_section preflight && [ "$FAILED" -ne 0 ]; then
+        if [ "$BOOTSTRAP_STATE" = failed ]; then
             summary_and_exit
         fi
     done

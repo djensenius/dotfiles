@@ -540,6 +540,19 @@ if [ "${1:-}" = bundle ] && [ "${2:-}" = check ]; then
     exit 1
 fi
 if [ "${1:-}" = bundle ] && [ "${2:-}" = install ]; then
+    if [ -n "${FAKE_BREWFILE_CAPTURE:-}" ]; then
+        for arg in "$@"; do
+            case "$arg" in
+                --file=*)
+                    printf '%s\n' "${arg#--file=}" >"$FAKE_BREWFILE_CAPTURE.path"
+                    cp "${arg#--file=}" "$FAKE_BREWFILE_CAPTURE"
+                    exit 0
+                    ;;
+            esac
+        done
+        printf 'brew bundle install missing --file\n' >&2
+        exit 9
+    fi
     exit 0
 fi
 if [ "${1:-}" = bundle ] && [ "${2:-}" = dump ]; then
@@ -647,14 +660,32 @@ EOF
     chmod +x "$bin/uname"
     cat >"$bin/xcode-select" <<'EOF'
 #!/usr/bin/env bash
-[ "${1:-}" = -p ] && { printf '/Library/Developer/CommandLineTools\n'; exit 0; }
+printf 'xcode-select %s\n' "$*" >>"$FAKE_LOG"
+if [ "${1:-}" = -p ] && [ "${FAKE_CLT_MISSING:-0}" != 1 ]; then
+    printf '/Library/Developer/CommandLineTools\n'
+    exit 0
+fi
 exit 1
 EOF
     chmod +x "$bin/xcode-select"
+    cat >"$bin/curl" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'curl %s\n' "$*" >>"$FAKE_LOG"
+[ -n "${FAKE_BREW_TEMPLATE:-}" ] || exit 1
+cat <<'INSTALLER'
+set -euo pipefail
+printf 'brew installer NONINTERACTIVE=%s\n' "${NONINTERACTIVE:-unset}" >>"$FAKE_LOG"
+mkdir -p "$INSTALL_MAC_HOMEBREW_PREFIXES/bin"
+cp "$FAKE_BREW_TEMPLATE" "$INSTALL_MAC_HOMEBREW_PREFIXES/bin/brew"
+INSTALLER
+EOF
+    chmod +x "$bin/curl"
     cat >"$bin/sudo" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 printf 'sudo %s\n' "$*" >>"$FAKE_LOG"
+[ "${1:-}" = -n ] && [ "${FAKE_SUDO_N_FAIL:-0}" = 1 ] && exit 1
 cat >/dev/null
 exit 0
 EOF
@@ -780,7 +811,6 @@ test_brewfile_declares_formula_trust_and_omits_deprecated_services_tap() {
         'brew "dlvhdr/formulae/diffnav", trusted: true' \
         'brew "influxdata/tap/influxctl", trusted: true' \
         'brew "morantron/tmux-fingers/tmux-fingers", trusted: true' \
-        'brew "timescam/tap/tuios", trusted: true' \
         'brew "djensenius/tap/telephone-booth-operator-cli", trusted: true' \
         'brew "djensenius/tap/worldcup26", trusted: true'; do
         grep -Fx -q "$trusted_formula" "$ROOT/mac/Brewfile" || \
@@ -817,6 +847,170 @@ test_brew_check_uses_no_upgrade_and_noop() {
     ! printf '%s\n' "$out" | grep -q '^change installed missing Homebrew items' || fail_test "satisfied brew run reported install change: $out"
     rm -rf "$tmp"
 }
+
+setup_bootstrap_fixture() {
+    local tmp="$HARNESS_HOME/$1"
+    mac_repo="$(setup_repo "$tmp")"
+    mac_path="$tmp/bin:$PATH"
+    export HOME="$tmp/home" FAKE_LOG="$tmp/fake.log"
+    export INSTALL_MAC_LINKS_FILE="$tmp/empty-links.txt"
+    export INSTALL_MAC_HOMEBREW_PREFIXES="$tmp/homebrew"
+    mkdir -p "$HOME"
+    : >"$FAKE_LOG"
+    : >"$INSTALL_MAC_LINKS_FILE"
+    write_fake_bin "$tmp/bin"
+}
+
+run_bootstrap_fixture() {
+    PATH="$mac_path" "$mac_repo/install-mac" "$@" </dev/null
+}
+
+assert_filtered_brewfile_contains() {
+    local capture="$1" entry path
+    shift
+    assert_exists "$capture.path"
+    IFS= read -r path <"$capture.path"
+    assert_not_exists "$path"
+    for entry in "$@"; do
+        grep -Fxq -- "$entry" "$capture" || fail_test "filtered Brewfile omitted $entry"
+    done
+}
+
+test_brew_category_filter() (
+    local mac_repo mac_path out entry capture
+    setup_bootstrap_fixture categories
+    capture="$HOME/bundle"
+
+    out="$(FAKE_BREWFILE_CAPTURE="$capture" FAKE_BREW_CHECK=missing \
+        run_bootstrap_fixture --categories terminal,terminal-apps,productivity-apps --only brew 2>&1)" ||
+        fail_test "category selection failed: $out"
+    assert_filtered_brewfile_contains "$capture" 'brew "git-delta"' 'cask "kitty"' 'cask "firefox"' 'cask "raycast"' \
+        'tap "arl/arl"' 'tap "dlvhdr/formulae"' 'tap "morantron/tmux-fingers"'
+    for entry in 'brew "cmake"' 'cask "steam"' 'cask "font-monaspace"' 'tap "timescam/tap"'; do
+        ! grep -Fxq -- "$entry" "$capture" || fail_test "filtered Brewfile included $entry"
+    done
+)
+
+test_unknown_brew_category() (
+    local mac_repo mac_path out status=0
+    setup_bootstrap_fixture unknown-category
+
+    out="$(run_bootstrap_fixture --categories terminal,not-a-category --only brew 2>&1)" || status=$?
+    [ "$status" -eq 64 ] || fail_test "unknown category should exit 64, got $status: $out"
+    grep -Fq "unknown Homebrew category 'not-a-category'" <<<"$out" || fail_test "missing unknown category diagnostic: $out"
+    [ ! -s "$FAKE_LOG" ] || fail_test 'unknown category reached the installer sections'
+)
+
+test_interactive_brew_categories() (
+    local mac_repo mac_path out entry capture status=0
+    if ! script -qec 'test -t 0 && test -t 1' /dev/null </dev/null >/dev/null 2>&1; then
+        printf 'skip interactive Brewfile selection: util-linux script with a working PTY required\n'
+        return 0
+    fi
+    setup_bootstrap_fixture interactive
+    capture="$HOME/bundle"
+
+    # Select only the brew section; toggle off fonts while keeping the other defaults.
+    out="$(cd "$mac_repo" && printf 'n\n2\n\n8\n\n' | FAKE_BREWFILE_CAPTURE="$capture" FAKE_BREW_CHECK=missing \
+        PATH="$mac_path" SHELL=/bin/bash script -qec './install-mac' /dev/null 2>&1)" || status=$?
+    grep -Fq 'Homebrew categories to install' <<<"$out" || fail_test 'interactive category menu did not appear'
+    [ "$status" -eq 0 ] || fail_test "interactive category selection failed: $out"
+    assert_filtered_brewfile_contains "$capture" 'brew "git-delta"' 'cask "firefox"' 'cask "raycast"'
+    for entry in 'cask "afterglow"' 'cask "steam"' 'cask "font-monaspace"'; do
+        ! grep -Fxq -- "$entry" "$capture" || fail_test "interactive Brewfile included $entry"
+    done
+)
+
+assert_missing_bootstrap_tool() {
+    local tool="$1" dry_run_message="$2" out status=0
+    out="$(run_bootstrap_fixture --check --only preflight 2>&1)" || status=$?
+    [ "$status" -eq 2 ] || fail_test "missing $tool --check should exit 2, got $status: $out"
+    grep -Fq "change $tool missing" <<<"$out" || fail_test "--check did not report missing $tool: $out"
+
+    out="$(run_bootstrap_fixture --dry-run --only preflight 2>&1)" ||
+        fail_test "missing $tool --dry-run should succeed: $out"
+    grep -Fq "$dry_run_message" <<<"$out" || fail_test "--dry-run did not preview $tool bootstrap: $out"
+
+    status=0
+    out="$(run_bootstrap_fixture --only preflight 2>&1)" || status=$?
+    [ "$status" -eq 1 ] || fail_test "missing $tool without consent should exit 1, got $status: $out"
+    grep -Eq "^fail $tool missing; .*pass --yes" <<<"$out" || fail_test "missing consent guidance: $out"
+    ! grep -Eq '^(xcode-select --install|curl |brew installer )' "$FAKE_LOG" ||
+        fail_test "installer invoked without consent for $tool"
+}
+
+test_missing_clt_bootstrap() (
+    local mac_repo mac_path
+    setup_bootstrap_fixture missing-clt
+    export FAKE_CLT_MISSING=1
+
+    assert_missing_bootstrap_tool 'Xcode Command Line Tools' 'would start Apple'
+    assert_file_contains "$FAKE_LOG" 'xcode-select -p'
+)
+
+hide_fixture_brew() {
+    local bin="${mac_path%%:*}" cmd
+    export FAKE_BREW_TEMPLATE="$HOME/brew-template"
+    mv "$bin/brew" "$FAKE_BREW_TEMPLATE"
+    # Exclude host Homebrew and allow only commands needed by the fake bootstrap.
+    for cmd in bash dirname cat mkdir cp; do
+        ln -s "$(type -P "$cmd")" "$bin/$cmd"
+    done
+    mac_path="$bin"
+}
+
+test_missing_homebrew_bootstrap() (
+    local mac_repo mac_path
+    setup_bootstrap_fixture missing-homebrew
+    hide_fixture_brew
+
+    assert_missing_bootstrap_tool Homebrew 'would install Homebrew'
+    assert_file_contains "$FAKE_LOG" 'xcode-select -p'
+    assert_not_exists "$INSTALL_MAC_HOMEBREW_PREFIXES/bin/brew"
+)
+
+test_homebrew_bootstrap_with_yes() (
+    local mac_repo mac_path out sudo_line installer_line
+    setup_bootstrap_fixture homebrew-with-yes
+    hide_fixture_brew
+    out="$(FAKE_BREW_CHECK=satisfied NONINTERACTIVE=0 run_bootstrap_fixture --yes --only brew 2>&1)" || fail_test "consented Homebrew bootstrap failed: $out"
+    assert_file_contains "$FAKE_LOG" 'curl '
+    assert_file_contains "$FAKE_LOG" 'brew installer NONINTERACTIVE=1'
+    sudo_line="$(grep -Fxn 'sudo -n true' "$FAKE_LOG" | head -n 1 | cut -d: -f1 || true)"
+    installer_line="$(grep -Fn 'brew installer ' "$FAKE_LOG" | head -n 1 | cut -d: -f1 || true)"
+    [ -n "$sudo_line" ] && [ "$sudo_line" -lt "$installer_line" ] ||
+        fail_test "sudo -n true was not checked before the Homebrew installer: $(cat "$FAKE_LOG")"
+    assert_file_contains "$FAKE_LOG" 'brew shellenv bash'
+    assert_file_contains "$FAKE_LOG" 'brew bundle check --no-upgrade'
+    grep -Fq "installed Homebrew: $INSTALL_MAC_HOMEBREW_PREFIXES/bin/brew" <<<"$out" ||
+        fail_test "installed Homebrew was not activated from the fixture prefix: $out"
+)
+
+test_homebrew_bootstrap_with_yes_requires_sudo() (
+    local mac_repo mac_path out status=0
+    setup_bootstrap_fixture homebrew-with-yes-no-sudo
+    hide_fixture_brew
+    out="$(FAKE_SUDO_N_FAIL=1 run_bootstrap_fixture --yes --only brew 2>&1)" || status=$?
+    [ "$status" -eq 1 ] || fail_test "--yes without unlocked sudo should exit 1, got $status: $out"
+    grep -Fq 'fail Homebrew needs administrator access; run ./install-mac in a terminal, or unlock sudo first' <<<"$out" ||
+        fail_test "missing sudo guidance: $out"
+    assert_file_contains "$FAKE_LOG" 'sudo -n true'
+    ! grep -Eq '^(curl |brew installer )' "$FAKE_LOG" || fail_test "Homebrew installer ran without sudo: $(cat "$FAKE_LOG")"
+    assert_not_exists "$INSTALL_MAC_HOMEBREW_PREFIXES/bin/brew"
+)
+
+test_brew_satisfied_rerun() (
+    local mac_repo mac_path attempt out
+    setup_bootstrap_fixture brew-rerun
+
+    for attempt in 1 2; do
+        : >"$FAKE_LOG"
+        out="$(FAKE_BREW_CHECK=satisfied run_bootstrap_fixture --only brew 2>&1)" || fail_test "satisfied brew run $attempt failed: $out"
+        assert_file_contains "$FAKE_LOG" 'brew bundle check --no-upgrade'
+        ! grep -Fq 'brew bundle install' "$FAKE_LOG" || fail_test "satisfied brew run $attempt installed items"
+        grep -Fq 'summary changes=0 ' <<<"$out" || fail_test "satisfied brew run $attempt reported changes: $out"
+    done
+)
 
 test_mise_cleanup_uninstalls_requested_actionlint_formula() {
     local tmp repo home manifest bin log out formulae_file
@@ -1418,6 +1612,14 @@ main() {
     test_brewfile_mise_lint_backend_prefixed_overlap
     test_brewfile_declares_formula_trust_and_omits_deprecated_services_tap
     test_brew_check_uses_no_upgrade_and_noop
+    test_brew_category_filter
+    test_unknown_brew_category
+    test_interactive_brew_categories
+    test_missing_clt_bootstrap
+    test_missing_homebrew_bootstrap
+    test_homebrew_bootstrap_with_yes
+    test_homebrew_bootstrap_with_yes_requires_sudo
+    test_brew_satisfied_rerun
     test_mise_cleanup_uninstalls_requested_actionlint_formula
     test_mise_cleanup_unavailable_jactionlint_replacement_does_not_uninstall
     test_mise_cleanup_dependency_only_actionlint_no_drift

@@ -1,6 +1,7 @@
 # Optional personal casks from this laptop.
-# install-mac only applies this file when --apps is passed.
+# install-mac includes these casks via --apps or category selection.
 
+# category: productivity-apps
 # Browsers, communication and productivity.
 cask "1password"
 cask "atuin-desktop"
@@ -26,6 +27,7 @@ cask "visual-studio-code"
 cask "zen"
 cask "zoom"
 
+# category: utility-apps
 # System utilities, input devices, networking and virtualization.
 cask "afterglow"
 cask "balenaetcher"
@@ -48,7 +50,9 @@ cask "virtualbuddy"
 cask "wifiman"
 cask "wireshark-app"
 
+# category: creative-apps
 # Media, creative, hardware and gaming apps.
+tap "timescam/tap"
 cask "8bitdo-ultimate-software"
 cask "android-file-transfer"
 cask "ares-emulator"
@@ -59,7 +63,7 @@ cask "comfy"
 cask "conductor"
 cask "ea"
 cask "es-de"
-cask "evangelion-clock-screensaver"
+cask "timescam/tap/evangelion-clock-screensaver", trusted: true
 cask "jdownloader"
 cask "kicad"
 cask "lm-studio"

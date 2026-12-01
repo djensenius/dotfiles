@@ -2,14 +2,7 @@
 # This is intentionally curated from this laptop, not a raw `brew bundle dump`.
 # Tools owned by mise/config.toml stay out of this file, except mise itself.
 
-# Taps for formulae used below.
-tap "arl/arl"
-tap "djensenius/tap"
-tap "dlvhdr/formulae"
-tap "influxdata/tap"
-tap "morantron/tmux-fingers"
-tap "timescam/tap"
-
+# category: foundations
 # Bootstrap, shell and Git foundations.
 brew "bash"
 brew "coreutils"
@@ -23,7 +16,11 @@ brew "mise"
 brew "starship"
 brew "wget"
 
+# category: terminal
 # Terminal workflow: multiplexers, editors, VCS UI and search/navigation.
+tap "arl/arl"
+tap "dlvhdr/formulae"
+tap "morantron/tmux-fingers"
 brew "arl/arl/gitmux", trusted: true
 brew "atuin"
 brew "bat"
@@ -53,6 +50,7 @@ brew "yazi"
 brew "zellij"
 brew "zoxide"
 
+# category: development
 # Language-adjacent CLIs, build tools, linters and formatters not owned by mise.
 brew "clang-format"
 brew "cmake"
@@ -69,6 +67,7 @@ brew "xcbeautify"
 brew "xcodegen"
 brew "yamllint"
 
+# category: media
 # Documents, media and terminal rendering helpers.
 brew "chafa"
 brew "exiftool"
@@ -76,15 +75,16 @@ brew "ghostscript"
 brew "hyfetch"
 brew "lcdf-typetools"
 brew "most"
-brew "neofetch"
 brew "tectonic"
 brew "typst"
 brew "unar"
 brew "vips"
 brew "yt-dlp"
 
+# category: network
 # Network, database and service clients.
-brew "azure-cli"
+tap "influxdata/tap"
+cask "azure-cli"
 brew "influxdata/tap/influxctl", trusted: true
 brew "influxdb-cli"
 brew "lynx"
@@ -97,6 +97,7 @@ brew "rclone"
 brew "redis"
 brew "telnet"
 
+# category: embedded
 # Embedded, mobile and game-development utilities.
 brew "binutils"
 brew "cc65"
@@ -107,14 +108,17 @@ brew "fastlane"
 brew "jadx"
 brew "mupen64plus"
 brew "rgbds"
-brew "timescam/tap/tuios", trusted: true
+brew "tuios"
 
+# category: personal
 # Personal/owner CLIs from this laptop.
+tap "djensenius/tap"
 brew "djensenius/tap/telephone-booth-operator-cli", trusted: true
 brew "djensenius/tap/worldcup26", trusted: true
 brew "eget"
 brew "opencode"
 
+# category: fonts
 # Fonts shared by the terminal configs.
 cask "font-fira-code"
 cask "font-hack-nerd-font"
@@ -125,6 +129,7 @@ cask "font-monaspace-nf"
 cask "font-monaspace-var"
 cask "font-symbols-only-nerd-font"
 
+# category: terminal-apps
 # Terminal applications whose configs live in this repository.
 cask "ghostty@tip"
 cask "kitty"

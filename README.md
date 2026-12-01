@@ -105,23 +105,61 @@ requires system Git 2.45.0 or newer.
 
 ### macOS Installation
 
-A Mac uses the Homebrew-aware bootstrapper:
+A Mac uses the Homebrew-aware bootstrapper. On a fresh Mac (with an SSH key
+already added to GitHub), `git` is only an Xcode Command Line Tools shim, so
+install the Command Line Tools first (or let the first `git` command trigger
+Apple's prompt) and finish Apple's dialog:
 
 ```bash
-git clone https://github.com/djensenius/dotfiles.git ~/.dotfiles
+xcode-select --install
+git clone git@github.com:djensenius/dotfiles.git ~/.dotfiles
 cd ~/.dotfiles
 ./install-mac
 ```
 
+The installer also checks for the Command Line Tools and Homebrew and, with
+your consent (or `--yes`), starts Apple's installer or runs the official
+Homebrew installer from <https://brew.sh/>. If Apple's Command Line Tools
+dialog is still running, finish it and rerun the same command; it resumes
+safely. `--check`, `--dry-run` and `--drift` never install either prerequisite.
+Without a terminal, `--yes` can install Homebrew only if sudo is already
+unlocked (for example with `sudo -v`).
+
 The thin `install-mac` entry point runs `mac/install.sh`. It checks the machine,
-uses `mac/Brewfile` for curated Homebrew taps/formulae/fonts/terminal casks,
-links the repo-owned dotfiles from `mac/links.txt`, trusts and installs the
-`mise` tools, installs only missing Herdr plugins from `herdr/plugins.txt`, syncs
-TPM and Neovim plugins, and then runs the AI/coding-agent tooling installer
-at `./ai-tools/install.sh` directly. Personal GUI apps live in
-`mac/Brewfile.apps` and are installed only when you pass `--apps`.
+installs the selected Homebrew categories, links the repo-owned dotfiles from
+`mac/links.txt`, trusts and installs the `mise` tools, installs only missing
+Herdr plugins from `herdr/plugins.txt`, syncs TPM and Neovim plugins, and then
+runs the AI/coding-agent tooling installer at `./ai-tools/install.sh` directly.
 The Brewfiles are curated from this laptop; `brew bundle dump` is useful for
 read-only drift discovery but raw dumps should not be committed.
+
+When stdin and stdout are a terminal and none of `--only`, `--skip`,
+`--categories`, `--check`, `--dry-run`, `--drift` or `--yes` is given, it shows
+two checkbox menus: first the setup sections (all checked; `shell` appears only
+with `--fish-shell`), then, if `brew` is selected, the Homebrew categories below.
+Toggle items by number, `a` selects all, `n` none, Enter continues and `q`
+quits. Categories are the `# category:` blocks in `mac/Brewfile` and
+`mac/Brewfile.apps`:
+
+| Category | File | Contents | Menu default |
+| --- | --- | --- | --- |
+| `foundations` | `Brewfile` | Bootstrap, shell and Git foundations | checked |
+| `terminal` | `Brewfile` | Multiplexers, editors, VCS UI (including `git-delta`) and search/navigation | checked |
+| `development` | `Brewfile` | Build tools, linters and formatters not owned by mise | checked |
+| `media` | `Brewfile` | Documents, media and terminal rendering helpers | checked |
+| `network` | `Brewfile` | Network, database and service clients | checked |
+| `embedded` | `Brewfile` | Embedded, mobile and game-development utilities | checked |
+| `personal` | `Brewfile` | Personal/owner CLIs | checked |
+| `fonts` | `Brewfile` | Fonts shared by the terminal configs | checked |
+| `terminal-apps` | `Brewfile` | Terminal apps configured here, including Kitty | checked |
+| `productivity-apps` | `Brewfile.apps` | Browsers, communication and productivity, including Firefox and Raycast | checked |
+| `utility-apps` | `Brewfile.apps` | System utilities, input devices, networking and virtualization | unchecked |
+| `creative-apps` | `Brewfile.apps` | Media, creative, hardware and gaming apps | unchecked |
+
+Without the menu, every `mac/Brewfile` category is installed and
+`mac/Brewfile.apps` is skipped unless `--apps` (all app categories) or
+`--categories` selects it. In the menu, `--apps` checks all app categories
+initially and you can still uncheck them.
 
 Useful flags:
 
@@ -130,14 +168,16 @@ Useful flags:
 ./install-mac --check            # read-only drift check; exits 2 on drift
 ./install-mac --only links,mise  # run a subset of sections
 ./install-mac --skip agent-stack # skip a section
-./install-mac --apps             # include personal GUI casks
+./install-mac --categories foundations,terminal,fonts # only these Homebrew categories
+./install-mac --apps             # add all mac/Brewfile.apps categories
 ./install-mac --drift            # diff current Homebrew state against Brewfiles
 ./install-mac --adopt-gitconfig  # move ~/.gitconfig to ~/.gitconfig.local first
 ./install-mac --fish-shell --yes # opt in to chsh for Homebrew fish
+./install-mac --yes              # accept confirmations, including Homebrew install
 ```
 
-The macOS bootstrap never installs Homebrew for you, upgrades packages, broadly
-uninstalls packages or Herdr plugins, applies macOS defaults, creates secrets or
+Apart from the consent-based Command Line Tools and Homebrew installs above, the
+macOS bootstrap never upgrades packages, broadly uninstalls packages or Herdr plugins, applies macOS defaults, creates secrets or
 SSH/GPG keys, logs in to services such as `gh`, 1Password or the App Store, or
 loads launchd agents. The narrow uninstall exception is after `mise` succeeds:
 `jactionlint` (the maintained GitHub Actions linter fork) is now owned by
