@@ -6,6 +6,7 @@
 # Env:
 #   SKIP_HERDR_SKILL=1          Skip Herdr skill installation and migration.
 #   PI_CODING_AGENT_DIR=path    Override Pi's agent directory.
+#   COPILOT_HOME=path           Override Copilot's personal directory (~/.copilot).
 #   BIN_DIR=path                Override the wrapper installation directory.
 set -euo pipefail
 
@@ -122,48 +123,6 @@ node_ok() {
   ' "$MIN_NODE"
 }
 
-install_backlog_cli() {
-  if ! is_mac || ! has brew; then
-    return 0
-  fi
-
-  if has backlog; then
-    ok "backlog CLI is already installed"
-    return 0
-  fi
-
-  log "Installing Backlog.md CLI"
-  if HOMEBREW_NO_AUTO_UPDATE=1 \
-    HOMEBREW_NO_INSTALL_CLEANUP=1 \
-    HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 \
-    brew install backlog-md; then
-    ok "installed backlog-md"
-  else
-    warn "failed to install backlog-md; continuing without the backlog CLI"
-  fi
-}
-
-install_backlog_sync() {
-  if ! is_mac || ! has brew; then
-    return 0
-  fi
-
-  if has backlog-sync; then
-    ok "backlog-sync is already installed"
-    return 0
-  fi
-
-  log "Installing backlog-sync"
-  if HOMEBREW_NO_AUTO_UPDATE=1 \
-    HOMEBREW_NO_INSTALL_CLEANUP=1 \
-    HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 \
-    brew install djensenius/tap/backlog-sync; then
-    ok "installed backlog-sync"
-  else
-    warn "failed to install backlog-sync; continuing without backlog-sync"
-  fi
-}
-
 sync_file() {
   local src="$1" dst="$2" mode="${3:-644}"
   if [ -f "$dst" ] && [ ! -L "$dst" ] && cmp -s "$src" "$dst"; then
@@ -192,7 +151,9 @@ backup_path_for() {
 link_file() {
   local src="$1" dst="$2" backup_path
 
-  if [ -L "$dst" ] && [ "$dst" -ef "$src" ]; then
+  # A symlinked parent can make even a regular destination the source itself.
+  # Check identity before removing or backing up anything.
+  if [ "$dst" -ef "$src" ]; then
     ok "$(basename "$dst") is linked"
     return
   fi
@@ -213,6 +174,47 @@ link_file() {
     die "failed to link $(basename "$dst")"
   fi
   ok "linked $(basename "$dst") -> $dst"
+}
+
+validate_copilot_settings() {
+  local home="${COPILOT_HOME:-$HOME/.copilot}"
+
+  # The atomic helper replaces its destination, so do not pass it a symlink
+  # (including a dangling one) or another non-regular settings path.
+  if [ -L "$home/settings.json" ] ||
+    { [ -e "$home/settings.json" ] && [ ! -f "$home/settings.json" ]; }; then
+    die "Copilot settings.json must be a regular file; existing path left unchanged"
+  fi
+  if [ -f "$home/settings.json" ]; then
+    # Read-only preflight: integration tools must never see invalid personal
+    # JSON, and parser diagnostics must not expose personal input.
+    mise_exec node -e "
+      const fs = require('node:fs');
+      const value = JSON.parse(fs.readFileSync(process.argv[1], 'utf8'));
+      if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+        process.exit(1);
+      }
+    " "$home/settings.json" 2>/dev/null ||
+      die "invalid Copilot settings.json; existing settings left unchanged"
+  fi
+}
+
+# Merge personal settings and link additive instructions from the stable
+# canonical checkout; never replace unrelated personal values or instructions.
+install_copilot_defaults() {
+  local home="${COPILOT_HOME:-$HOME/.copilot}"
+
+  validate_copilot_settings
+  # JSON parser diagnostics can contain personal input. Report only the label.
+  (merge_json_file "$DIR/copilot/settings.json" "$home/settings.json" \
+    "Copilot settings.json") 2>/dev/null ||
+    die "failed to merge Copilot settings.json; existing settings left unchanged"
+
+  mkdir -p "$home/instructions" "$home/prompts"
+  link_file "$DIR/copilot/instructions/dotfiles-coordinator.instructions.md" \
+    "$home/instructions/dotfiles-coordinator.instructions.md"
+  link_file "$DIR/copilot/prompts/coordinator-tick.md" \
+    "$home/prompts/coordinator-tick.md"
 }
 
 # Links the whole repository agents directory so new profiles are picked up
@@ -447,6 +449,9 @@ main() {
   node_version="$(mise_exec node -p 'process.versions.node')" ||
     die "mise-managed node is unavailable after installation"
   node_ok || die "mise-managed node >= $MIN_NODE is required (current: $node_version)"
+  # Preflight before any agent settings writer, including Herdr integration.
+  # Standalone defaults activation repeats this check.
+  validate_copilot_settings
   mise_exec npx --version >/dev/null || die "mise-managed npx is unavailable after installation"
   pi_version="$(mise_exec pi --version | head -n1)" ||
     die "mise-managed pi is unavailable after installation"
@@ -580,6 +585,8 @@ main() {
 
   log "Installing Copilot CLI custom agents"
   install_copilot_agents
+  log "Installing Copilot CLI personal defaults (schedule remains opt-in)"
+  install_copilot_defaults
 
   log "Installing repository-owned Pi extensions"
   mkdir -p "$PI_AGENT_DIR/extensions"
@@ -620,6 +627,9 @@ main() {
   done
   rmdir "$LEGACY_PROFILE_DIR" "$PI_AGENT_DIR/herdr-subagents" 2>/dev/null || true
 
+  mkdir -p "$BIN_DIR"
+  link_file "$DIR/bin/jev-route" "$BIN_DIR/jev-route"
+
   if is_mac; then
     log "Installing xbuild"
     mkdir -p "$BIN_DIR"
@@ -631,9 +641,6 @@ main() {
     has xcodebuild || warn "xcodebuild is unavailable; install Xcode before using xbuild"
   fi
 
-  install_backlog_cli
-  install_backlog_sync
-
   cat <<EOF
 
 AI/coding-agent tools installed.
@@ -641,21 +648,29 @@ AI/coding-agent tools installed.
 Subagents extension (latest):
   $SUBAGENTS_SOURCE
 
+Copilot personal defaults are symlinked under:
+  ${COPILOT_HOME:-$HOME/.copilot}/instructions/dotfiles-coordinator.instructions.md
+  ${COPILOT_HOME:-$HOME/.copilot}/prompts/coordinator-tick.md
+Existing copilot-instructions.md and unrelated personal instructions are preserved.
+Copilot settings.json is merged, not symlinked: new interactive sessions default to allow-all.
+Organization policy and deny/ask rules still apply; outside-sandbox operations prompt.
+Install from your stable canonical dotfiles checkout, never a temporary worktree.
+Verify automatic discovery with: copilot instruction list --json
+Scheduling is opt-in: enable --experimental or /settings experimental on, then:
+  /every 10m Read ${COPILOT_HOME:-$HOME/.copilot}/prompts/coordinator-tick.md and execute one tick for the authorized repositories and objective recorded in this session.
+The tick file is explicitly read prompt text, not a native prompt command.
+No schedule was started.
+
 Enable the coordinator workflow in a repository (land this setup through a PR,
 because Copilot reads instructions from the base branch):
-  # On non-Homebrew systems, install the Backlog.md CLI and backlog-sync first:
-  # npm i -g backlog.md
-  # Install backlog-sync from https://github.com/djensenius/backlog-sync
   cp "$DIR/templates/AGENTS.md" ./AGENTS.md
-  backlog init --backlog-dir .backlog
-  backlog config set autoCommit true
-  backlog config set checkActiveBranches true
-  backlog agents --update-instructions
-  mkdir -p .github/instructions
-  cp "$DIR/templates/backlog.instructions.md" .github/instructions/
-  # Add this two-line Backlog section to the repo's .github/copilot-instructions.md:
-  # ## Backlog.md files
-  # Copilot code review must not review or comment on Backlog.md task files; \`.github/instructions/backlog.instructions.md\` owns the path rule.
+  # GitHub Issues are the only authoritative work-tracking source.
+  # Search existing open issues before creating work; reuse issues without duplicates.
+  # Record why, testable acceptance criteria, a researched plan and explicit dependencies.
+  # Use sub-issues and fully qualified links for cross-repository dependencies.
+  # Comment progress, actual check results and blockers; keep issues open until delivery.
+  # Use issue-N branches and PR bodies with Closes #N; the coordinator owns finalization.
+  # Do not maintain a parallel local task file/database or mirrored task store.
   # Then enable automatic Copilot code review and a ruleset requiring CI before merge.
 
 Smoke test from Pi (ideally in a Herdr pane):

@@ -177,8 +177,8 @@ so machines that already link `~/.gitconfig` continue to commit after a pull.
 
 Repo-managed dotfiles are intended to keep working after a normal `git pull`.
 If a machine already has the repo links installed, linked files such as Fish,
-Neovim, tmux, Herdr scripts/config, GitHub CLI config, and `~/.gitconfig` update
-as soon as the clone updates. Machine-local state stays outside those links:
+Neovim, tmux, Herdr scripts/config, desktop Herdr App settings, GitHub CLI config,
+and `~/.gitconfig` update as soon as the clone updates. Machine-local state stays outside those links:
 Herdr and `gh` keep real config directories, secrets and credentials stay in
 local files such as `~/.gitconfig.local`, and installers back up drift before
 replacing repo-owned paths.
@@ -261,6 +261,8 @@ For local installation, most configurations can be symlinked to your `~/.config`
    ln -sfn ~/.dotfiles/herdr/scripts ~/.config/herdr/scripts
    ```
    Then install the plugins listed in the [herdr](#herdr) section below.
+   The separate desktop app uses only a
+   [settings.json file link](#herdr-app); do not link its whole directory.
 
 5. **Install required tools** (see [Applications](#applications) section for details)
 
@@ -375,6 +377,54 @@ Herdr is a terminal workspace manager for AI coding agents. Its config is a deli
 - **Directory**: `herdr/`
 - **Files**: `herdr/config.toml`, status/popup helpers, and the Kitty graphics diagnostic in `herdr/scripts/`
 - **Linking**: Herdr keeps live sockets, logs and session state in `~/.config/herdr`, and owns `~/.config/herdr/plugins` for its own managed checkouts, so the directory is *not* symlinked wholesale. The installers link `config.toml` and `scripts/` individually.
+
+#### Herdr App
+
+The [desktop Herdr App](https://github.com/herdrdev/herdr-app) is separate from
+the TUI above: its default home is `~/.config/herdr-app`, not `herdr/config.toml`.
+All four installers (macOS, Linux, Raspberry Pi and Codespaces) link only
+[`herdr-app/settings.json`](herdr-app/settings.json) inside a **real directory**.
+`keys.json`, generated `AGENTS.md`/`.d.ts` files, shipped layouts/mods and runtime
+state stay app-owned and unmanaged. An existing directory symlink or non-directory
+config home is refused unchanged; make it a real directory before retrying.
+Like the app, installers use nonempty `HERDR_APP_HOME` first, otherwise
+`$XDG_CONFIG_HOME/herdr-app` when `XDG_CONFIG_HOME` is nonempty, otherwise
+`~/.config/herdr-app`. Empty overrides fall through. Override paths must be
+absolute, without parent-directory (`..`) components; use a direct path instead.
+
+The settings retain zoom `1.0`, enabled sounds and minimum contrast `1.0`, and
+select **Monaspace Neon Var** with `font_ligatures: true`. Monaspace is already
+in the macOS Brewfile; on other hosts the font must be installed separately.
+For installed v0.1.15, only the primary family and ligature toggle are mapped:
+separate bold/italic families, Light weight, explicit fallback chains, line-height
+and custom OpenType feature keys are unsupported. `font_size` is omitted to
+preserve the installed **14px** default (terminal 15-point settings are not pixel
+sizes), and `ui_font` is left unset. A layout's own font settings override personal
+defaults; the `main` layout honors these defaults.
+
+Run installers from the persistent dotfiles clone so links target that clone,
+not a temporary worktree. macOS and Pi back up replaced settings under
+`~/.dotfiles-backup/<timestamp>/`; Linux and Codespaces use adjacent
+`settings.json.backup`, `.backup.1`, etc. Backups preserve the old bytes even
+when settings were a relative symlink. Linux leaves an existing settings file
+alone unless `--force` is given; Pi **always backs up desktop settings even with
+`--force`**, without changing that flag for unrelated configs. macOS
+`--dry-run`/`--check` and Linux/Pi `--dry-run` are read-only; skipping the links
+section (`--skip links` on macOS, `--skip-links` on Linux/Pi) skips desktop links.
+
+To adopt **only** desktop settings without running a bootstrap or repairing
+unrelated configs, from the persistent clone:
+
+```bash
+(
+  . ./scripts/lib/herdr-app-settings.sh
+  link_herdr_app_settings "$(pwd -P)"
+)
+```
+
+This helper also backs up existing settings (adjacent `.backup` files).
+App settings writes follow the file symlink and can dirty the tracked target;
+review `git diff -- herdr-app/settings.json` before pulling or committing.
 
 #### tmux → herdr keymap
 
@@ -575,9 +625,9 @@ when Copilot runs them as subagents:
 `bash -n`, and `shellcheck`. Their prompts forbid changes, but the `execute`
 tool alias grants the full shell, so that restriction is instruction-only. Invoke an agent with
 `/agent <name>`, `copilot --agent <name>`, or by asking Copilot to "use the
-planner agent to …". A sequence such as scout → planner → worker → reviewer is
-driven by asking for each step; this setup adds no chained agent workflow
-because Copilot CLI does not document one.
+planner agent to …". The personal defaults below let the primary session choose
+research → plan → worker → review proportionally without repeating that request.
+This is instruction-driven orchestration, not a new native chained workflow.
 Copilot already ships built-in subagents that need no configuration: `explore`
 (fast read-only codebase questions), `task` (runs tests/builds, terse output),
 `research`, `code-review` (review of staged/branch changes), `rubber-duck`
@@ -586,6 +636,134 @@ ask for one by name to force it. `/fleet <goal>` runs independent subtasks in
 parallel through those subagents and needs no setup. Add more profiles by
 dropping `<name>.agent.md` (frontmatter: `name`, required `description`, `tools`,
 optional `model` and `include-custom-instructions`) into `ai-tools/copilot/agents/`.
+
+#### Persistent Copilot defaults
+
+Run `./ai-tools/install.sh` from the **stable canonical dotfiles checkout**
+after merging changes, never from a temporary task worktree. Instruction,
+prompt, and agent assets are symlinked, not copied:
+
+| Repository source | Personal destination under `${COPILOT_HOME:-$HOME/.copilot}` |
+| --- | --- |
+| `ai-tools/copilot/agents/` | `agents` |
+| `ai-tools/copilot/instructions/dotfiles-coordinator.instructions.md` | `instructions/dotfiles-coordinator.instructions.md` |
+| `ai-tools/copilot/prompts/coordinator-tick.md` | `prompts/coordinator-tick.md` |
+
+Copilot uses `~/.copilot` by default, **not** `~/.config/copilot`; set
+`COPILOT_HOME` consistently for both installation and CLI use to override it.
+The CLI automatically loads both `$COPILOT_HOME/copilot-instructions.md` and
+`$COPILOT_HOME/instructions/*.instructions.md`. This additive named file leaves
+the top-level file and unrelated personal instructions untouched. Conflicting
+named destinations are backed up (`.backup`, then numbered backups); repeat
+installation keeps correct symlinks. Verify actual loaded sources with:
+
+```bash
+copilot instruction list --json
+```
+
+The nonsecret [Copilot settings defaults](ai-tools/copilot/settings.json) are
+deep-merged into `$COPILOT_HOME/settings.json` (default `~/.copilot/settings.json`),
+**not symlinked**. The validated atomic merge preserves unrelated personal keys,
+nested settings, hooks, and permission rules, and intentionally reapplies
+`defaultPermissionMode: "allow-all"`, `model: "auto"`, and `fusionTier: "high"`
+on every install. The model and tier select **Fusion High** for **new sessions**,
+not the currently running session. New files are regular files with mode
+`0600`; existing file permission bits are preserved. Invalid/nonobject JSON
+fails without changing settings. Existing settings symlinks or other non-regular
+paths are refused and left unchanged; resolve them to a personal regular file
+before retrying. Personal values and secrets must not be committed to dotfiles.
+
+Copilot CLI 1.0.109 supports `defaultPermissionMode` values `manual`, `assisted`,
+and `allow-all`. This default applies to **new interactive sessions**, not the
+current session. Organization policy such as `disableBypass` and explicit
+deny/ask rules still apply; outside-sandbox operations always prompt.
+Noninteractive `-p`/autopilot execution may still require documented permission
+flags. This does not change organization permissions, trust directories, or set
+`COPILOT_ALLOW_ALL=true` (which would automatically trust the working directory).
+Permission mode does not authorize broader objectives or replace owner decisions,
+repository safeguards, or explicit 1Password approvals.
+
+The [personal defaults](ai-tools/copilot/instructions/dotfiles-coordinator.instructions.md)
+cover bounded planning/research, appropriate fleets, persistent worktree sessions
+(`/new worktree` or `/fork worktree`), and coordinator-owned PR delivery. Delegated
+roles do not recursively coordinate or merge. Routine execution is autonomous
+within explicitly authorized repositories/objectives; product/scope decisions
+remain yours. The coordinator reviews locally and requests Copilot review after
+**every push**, addresses/responds to and resolves all feedback, and repeats
+until satisfied. Normal merge requires a completed Copilot review on the exact
+current head, no unresolved feedback, all relevant checks successful on that
+head, and `gh pr merge --merge --match-head-commit <full-head-SHA>`.
+Missing/pending/skipped checks or stale reviews block merge; permissions are
+never bypassed. No Copilot models or budgets are pinned.
+
+#### Optional Jev delegation advice
+
+The installer links the source-owned [`jev-route` launcher](ai-tools/bin/jev-route) into
+`${BIN_DIR:-$HOME/.local/bin}` on supported platforms. It runs the
+[Node 20+ helper](ai-tools/bin/jev-route.mjs) with this checkout's mise-managed
+runtime, not caller-PATH Node, even outside the checkout. Mise must be on PATH or
+in a standard bootstrap location (`~/.local/bin`, `/opt/homebrew/bin`, or
+`/usr/local/bin`); the launcher does not install or trust tools.
+It resolves only already-installed Node offline, with mise auto-install disabled,
+then directly executes that binary. Missing managed Node fails closed with
+`runtime_unavailable`; unrelated configured tools are not prepared or installed.
+It has no package dependencies and never executes agents. Use only when ambiguous
+delegation warrants a narrow semantic judgment, not for trivial/deterministic
+cases or cheap writing/planning/chat. Copilot remains the full LLM;
+[Jev is not a native Copilot `/model` replacement](https://docs.typesafe.ai/introduction/coding-agents.md).
+
+Default invocation (or `--dry-run`) makes no network request:
+
+```sh
+jev-route --summary 'Review an existing synthetic change'
+```
+
+`--send` explicitly declares this exact short summary owner-approved and
+non-sensitive. Never send code, credentials, passphrases, issues, transcripts or
+session history; nothing is automatically ingested. Supply `TYPESAFE_API_KEY`
+out-of-band through an approved environment, for example with separately approved
+1Password access (the installer does not install `op` or retrieve secrets):
+
+```sh
+op run --environment <approved-id> -- jev-route --send --summary 'Review an existing synthetic change'
+```
+
+Stdin is supported when `--summary` is omitted. Explicit `--summary` is
+authoritative and ignores stdin without waiting for EOF. Missing/blank
+keys or unresolved `op://` references defer without a request. The helper sends
+one batched [Choice and companion Noul](https://docs.typesafe.ai/patterns/companion-noul.md)
+to pinned `jev-1.14.0`: suggest scout/planner/worker/reviewer only when both chosen
+option probability and delegation applicability are at least 0.9. These initial
+advisory thresholds are **unvalidated policy**, not guaranteed accuracy;
+[Choice confidence](https://docs.typesafe.ai/confidence.md) is not independent
+corroboration. JSON advice includes validated probabilities and token usage for
+future calibration, with no payload log/cache. Invalid, uncertain, error or
+deadline results defer to Copilot; never auto-run every turn/tick. Input is limited
+to 16 KiB UTF-8, response to 64 KiB, and fetch plus body to 10 seconds, with no
+redirects or retries. Resource/dependency math, permissions, owner authorization,
+and exact-current-head CI/review/merge gates remain deterministic and unchanged.
+Offline tests prove the contract and fallback, not model quality or savings;
+no local live API measurement has been made.
+
+The [coordinator tick](ai-tools/copilot/prompts/coordinator-tick.md) is reusable
+**opt-in text**, not native prompt discovery or a custom slash command. First
+explicitly authorize the repositories/objective and record its task dependencies,
+owned roots/optional objective lock paths and an initialized returned-ID registry.
+Enable experimental mode (`copilot --experimental` or `/settings` experimental
+on), then type an ordinary prompt using the actual absolute personal path:
+
+```text
+/every 10m Read <absolute COPILOT_HOME>/prompts/coordinator-tick.md and execute one tick for the authorized repositories and objective recorded in this session.
+```
+
+`/every [interval] [prompt]` reconciles known IDs/completed outputs once per tick,
+launches only dependency-ready work with about five safe independent agents max,
+targets >=15 GiB free disk and pauses new heavy jobs below 5 GiB. It serializes
+heavy builds, inspects only configured objective locks, cleans only owned
+inactive generated artifacts/clean merged worktrees, and stops its known schedule
+when done or genuinely blocked. It never kills others' builds, discards dirty
+work, rewrites history, weakens checks or broadens scope. No schedule is installed
+or started by this setup; `/tasks` can inspect running work.
 
 The stack also keeps a small shared Pi coding-agent config under `ai-tools/` and
 merges it into the user files instead of replacing them or symlinking them, so
@@ -707,41 +885,43 @@ To enable the coordinator workflow in a repository, copy or merge the template:
 cp ~/.dotfiles/ai-tools/templates/AGENTS.md ./AGENTS.md
 ```
 
-The template is deliberately opt-in because it requires a scout before
+The repository template is deliberately opt-in, separate from automatically
+loaded personal defaults. It requires research before
 implementation, worktree workers, reviewer approval before opening a PR, PR-only
-source changes, task tracking in [Backlog.md](https://github.com/MrLesk/Backlog.md),
-and pushed task branches. Set up Backlog.md with:
+source changes, GitHub Issues-only tracking,
+and pushed issue branches. Its coordinator rules support Copilot and Pi, keep
+delegated roles scoped, and use the same per-push review and exact-head merge
+gates as the personal defaults.
 
-```bash
-brew install backlog-md
-backlog init --backlog-dir .backlog
-backlog config set autoCommit true
-backlog config set checkActiveBranches true
-backlog agents --update-instructions
-mkdir -p .github/instructions
-cp ~/.dotfiles/ai-tools/templates/backlog.instructions.md .github/instructions/
-```
+GitHub Issues are the only authoritative work-tracking source; no parallel local
+task files/databases or mirrored task stores. Search existing open issues before
+creating work (`gh issue list --state open --search "words"`) and reuse them,
+including `inbox` issues. Describe why, testable acceptance criteria and a plan
+after research; record explicit dependencies, sub-issues and fully qualified
+cross-repository issue links. Comment In Progress updates, decisions, results
+and blockers. No required labels, Projects or invented assignees are needed.
 
-Also include this two-line section in the repository's
-`.github/copilot-instructions.md`:
-
-```markdown
-## Backlog.md files
-Copilot code review must not review or comment on Backlog.md task files; `.github/instructions/backlog.instructions.md` owns the path rule.
-```
+Use persistent `issue-N-short-slug` branches/worktrees and PR titles such as
+`issue508: Short title`, with `Closes #508` in the body. Workers report evidence;
+the coordinator owns finalization after merged delivery and canonical checks,
+leaving unsupported criteria unchecked. Follow-up work needs owner approval,
+except unchanged-code Copilot findings, which become linked GitHub Issues.
 
 Land these setup files through a PR before relying on the workflow; Copilot reads
 instructions from the base branch. Enable automatic Copilot code review and a
 ruleset or branch protection that requires CI before merge.
 
-Optionally mirror `.backlog/` into a GitHub Project with
-[backlog-sync](https://github.com/djensenius/backlog-sync). The template's
-workflow section describes the PR, backlog board, and `inbox` triage rules.
+Scheduling remains opt-in: explicitly read the installed
+`$COPILOT_HOME/prompts/coordinator-tick.md` in an authorized experimental
+`/every [interval] [prompt]` session. It reconciles Issues/dependencies and an
+ephemeral running-agent registry; copying the template starts no schedule.
 
 On macOS, `xbuild` is a drop-in `xcodebuild` wrapper that serializes builds
 with the native `lockf` utility. Test runs default to two parallel workers and
 shut down simulators afterward. Set `XBUILD_KEEP_SIMS=1` to keep them running,
 or `XBUILD_DERIVED_DATA_ROOT` to put per-checkout DerivedData elsewhere.
+On shared hosts, use `XBUILD_KEEP_SIMS=1`: cleanup otherwise shuts down **all**
+simulators, not just those owned by the coordinator.
 
 To explicitly inspect abandoned DerivedData (never run automatically on install
 or build):
@@ -937,6 +1117,7 @@ The `install.sh` script is designed to set up and configure a development enviro
   - `kitty`
   - `rio`
   - `herdr/config.toml`, `herdr/scripts`
+  - `herdr-app/settings.json` only (desktop app; its directory/state are not linked)
 
 - If running within a GitHub Codespace, it links executables (e.g., `rubocop`, `srb`, `bundle`, `solargraph`, `safe-ruby`) to `/usr/local/bin` and updates locale settings.
 
