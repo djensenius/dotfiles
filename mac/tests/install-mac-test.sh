@@ -780,7 +780,6 @@ test_brewfile_declares_formula_trust_and_omits_deprecated_services_tap() {
         'brew "dlvhdr/formulae/diffnav", trusted: true' \
         'brew "influxdata/tap/influxctl", trusted: true' \
         'brew "morantron/tmux-fingers/tmux-fingers", trusted: true' \
-        'brew "timescam/tap/tuios", trusted: true' \
         'brew "djensenius/tap/telephone-booth-operator-cli", trusted: true' \
         'brew "djensenius/tap/worldcup26", trusted: true'; do
         grep -Fx -q "$trusted_formula" "$ROOT/mac/Brewfile" || \

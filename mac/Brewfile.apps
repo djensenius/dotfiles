@@ -52,6 +52,7 @@ cask "wireshark-app"
 
 # category: creative-apps
 # Media, creative, hardware and gaming apps.
+tap "timescam/tap"
 cask "8bitdo-ultimate-software"
 cask "android-file-transfer"
 cask "ares-emulator"
@@ -62,7 +63,7 @@ cask "comfy"
 cask "conductor"
 cask "ea"
 cask "es-de"
-cask "evangelion-clock-screensaver"
+cask "timescam/tap/evangelion-clock-screensaver", trusted: true
 cask "jdownloader"
 cask "kicad"
 cask "lm-studio"

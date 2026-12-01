@@ -75,7 +75,6 @@ brew "ghostscript"
 brew "hyfetch"
 brew "lcdf-typetools"
 brew "most"
-brew "neofetch"
 brew "tectonic"
 brew "typst"
 brew "unar"
@@ -85,7 +84,7 @@ brew "yt-dlp"
 # category: network
 # Network, database and service clients.
 tap "influxdata/tap"
-brew "azure-cli"
+cask "azure-cli"
 brew "influxdata/tap/influxctl", trusted: true
 brew "influxdb-cli"
 brew "lynx"
@@ -100,7 +99,6 @@ brew "telnet"
 
 # category: embedded
 # Embedded, mobile and game-development utilities.
-tap "timescam/tap"
 brew "binutils"
 brew "cc65"
 brew "dex2jar"
@@ -110,7 +108,7 @@ brew "fastlane"
 brew "jadx"
 brew "mupen64plus"
 brew "rgbds"
-brew "timescam/tap/tuios", trusted: true
+brew "tuios"
 
 # category: personal
 # Personal/owner CLIs from this laptop.
