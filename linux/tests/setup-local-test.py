@@ -90,6 +90,7 @@ class LocalSetupTest(unittest.TestCase):
         self.mock("id", 'if [ "$1" = -u ]; then echo 1000; else exec /usr/bin/id "$@"; fi')
         self.mock("copilot", 'echo 999.0.0')
         self.mock("codex", 'echo codex 1.0')
+        self.mock("opencode", 'echo 1.0')
         self.mock("mise", f'if [ "$1" = --version ]; then echo "mise 2026"; exit; fi\n'
                           f'env | sort >>"{self.log}"\nprintf "%s\\n" "$*" >>"{self.log}"')
         self.mock("rustup", 'echo "stable (default)"')

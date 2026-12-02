@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 import json
 import importlib.util
+import hashlib
+import io
 import os
 from pathlib import Path
 import pwd
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from unittest import mock
@@ -48,6 +51,7 @@ class SandboxTest(unittest.TestCase):
         self.mock("pacman", 'echo "pacman:$* HOME=$HOME" >>"$LOG"')
         self.mock("mise", 'echo "mise:$*" >>"$LOG"; exit 1')
         self.mock("codex", 'echo "codex 1.0"')
+        self.mock("opencode", 'echo "1.0"')
         self.mock("curl", """echo "curl:$* HOME=$HOME" >>"$LOG"
 cat <<'EOF'
 echo "installer:VERSION=$VERSION PREFIX=$PREFIX HOME=$HOME" >>"$LOG"
@@ -94,6 +98,142 @@ EOF""")
                                 text=True, capture_output=True)
         self.assertEqual(result.returncode == 0, success, result.stdout + result.stderr)
         return result.stdout + result.stderr
+
+    def test_opencode_install_offline_and_rerun(self):
+        spec = importlib.util.spec_from_file_location("sandbox_config_opencode", CONFIG)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        fixture = self.case / "release.tar.gz"
+        script = b'#!/bin/sh\nprintf "1.19.6\\n"\n'
+        with tarfile.open(fixture, "w:gz") as archive:
+            member = tarfile.TarInfo("opencode")
+            member.size = len(script)
+            archive.addfile(member, io.BytesIO(script))
+        digest = hashlib.sha256(fixture.read_bytes()).hexdigest()
+        machine = os.uname().machine
+        real_run = module.subprocess.run
+
+        def download(command, **kwargs):
+            if command[0] == "curl":
+                shutil.copyfile(fixture, command[command.index("--output") + 1])
+                return subprocess.CompletedProcess(command, 0)
+            return real_run(command, **kwargs)
+
+        shell_rc = self.home / ".bashrc"
+        shell_rc.write_text("unchanged\n")
+        with mock.patch.dict(module.OPENCODE_ASSETS, {machine: ("fixture.tar.gz", digest)}), \
+             mock.patch.object(module.subprocess, "run", side_effect=download):
+            module.install_opencode(self.home)
+        target = self.home / ".local/bin/opencode"
+        self.assertEqual(subprocess.check_output([target, "--version"], text=True).strip(), "1.19.6")
+        self.assertEqual(shell_rc.read_text(), "unchanged\n")
+        self.assertEqual(list(target.parent.glob(".opencode-install-*")), [])
+        (self.bin / "opencode").unlink()
+        self.install("--ai-sandbox", "--skip-packages")
+        self.assertEqual(target.read_bytes(), script)
+
+    def test_setup_local_installs_fixture_opencode(self):
+        (self.bin / "opencode").unlink()
+        self.mock("copilot", "echo 1")
+        fixture = self.case / "opencode.tar.gz"
+        script = b'#!/bin/sh\nprintf "1.19.6\\n"\n'
+        with tarfile.open(fixture, "w:gz") as archive:
+            member = tarfile.TarInfo("opencode")
+            member.size = len(script)
+            archive.addfile(member, io.BytesIO(script))
+        digest = hashlib.sha256(fixture.read_bytes()).hexdigest()
+        wrapper = self.bin / "python3"
+        wrapper.write_text(f"""#!/usr/bin/python3
+import os, runpy, sys
+if len(sys.argv) > 2 and sys.argv[2] == "--install-opencode":
+    module = runpy.run_path(sys.argv[1])
+    machine = os.uname().machine
+    module["OPENCODE_ASSETS"][machine] = ("fixture.tar.gz", "{digest}")
+    sys.argv = sys.argv[1:]
+    module["main"]()
+else:
+    os.execv("/usr/bin/python3", ["/usr/bin/python3", *sys.argv[1:]])
+""")
+        wrapper.chmod(0o755)
+        self.mock("curl", f'echo download >>"$LOG"\ncp "{fixture}" "$3"')
+        (self.home / ".bashrc").write_text("keep\n")
+        args = [str(ROOT / "setup-local"), "--skip-packages", "--skip-mise", "--yes"]
+        for _ in range(2):
+            result = subprocess.run(args, env=self.env, text=True, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        target = self.home / ".local/bin/opencode"
+        self.assertEqual(target.read_bytes(), script)
+        self.assertEqual(self.log.read_text().count("download"), 1)
+        self.assertEqual((self.home / ".bashrc").read_text(), "keep\n")
+
+    def test_opencode_failures_preserve_files(self):
+        (self.bin / "opencode").unlink()
+        self.mock("copilot", "echo 1")
+        self.mock("opencode", "exit 1")
+        output = self.install("--ai-sandbox", success=False)
+        self.assertIn("Existing OpenCode on PATH is not usable", output)
+        self.assertFalse(self.log.exists())
+        (self.bin / "opencode").unlink()
+        local = self.home / ".local"
+        local.symlink_to(self.case / "outside", target_is_directory=True)
+        self.install("--ai-sandbox", success=False)
+        self.assertFalse(self.log.exists())
+        local.unlink()
+        local_bin = local / "bin"
+        local_bin.mkdir(parents=True)
+        target = local_bin / "opencode"
+        target.write_text("preserve")
+        self.install("--ai-sandbox", success=False)
+        self.assertEqual(target.read_text(), "preserve")
+        self.assertFalse(self.log.exists())
+
+    def test_opencode_checksum_download_failure_and_dry_run(self):
+        (self.bin / "opencode").unlink()
+        self.mock("copilot", "echo 1")
+        output = self.install("--ai-sandbox", "--skip-packages", "--dry-run")
+        self.assertIn("[dry-run] Download and verify the pinned OpenCode release", output)
+        self.assertEqual(list(self.home.iterdir()), [])
+        spec = importlib.util.spec_from_file_location("sandbox_config_failure", CONFIG)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+
+        def invalid_download(command, **kwargs):
+            Path(command[command.index("--output") + 1]).write_bytes(b"bad")
+            return subprocess.CompletedProcess(command, 0)
+
+        with mock.patch.object(module.subprocess, "run", side_effect=invalid_download):
+            with self.assertRaisesRegex(ValueError, "checksum mismatch"):
+                module.install_opencode(self.home)
+        with mock.patch.object(module.subprocess, "run", side_effect=subprocess.CalledProcessError(22, "curl")):
+            with self.assertRaises(subprocess.CalledProcessError):
+                module.install_opencode(self.home)
+        self.assertFalse((self.home / ".local/bin/opencode").exists())
+        self.assertEqual(list((self.home / ".local/bin").iterdir()), [])
+
+    def test_opencode_rejects_bad_archive_and_unusable_binary(self):
+        spec = importlib.util.spec_from_file_location("sandbox_config_bad_archive", CONFIG)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        fixture = self.case / "release.tar.gz"
+        for name, script in (("../opencode", b"bad"), ("opencode", b"#!/bin/sh\nexit 1\n")):
+            with self.subTest(name=name):
+                with tarfile.open(fixture, "w:gz") as archive:
+                    member = tarfile.TarInfo(name)
+                    member.size = len(script)
+                    archive.addfile(member, io.BytesIO(script))
+                digest = hashlib.sha256(fixture.read_bytes()).hexdigest()
+                def download(command, **kwargs):
+                    if command[0] == "curl":
+                        shutil.copyfile(fixture, command[command.index("--output") + 1])
+                        return subprocess.CompletedProcess(command, 0)
+                    return real_run(command, **kwargs)
+                real_run = module.subprocess.run
+                with mock.patch.dict(module.OPENCODE_ASSETS, {
+                        os.uname().machine: ("fixture.tar.gz", digest)}), \
+                     mock.patch.object(module.subprocess, "run", side_effect=download):
+                    with self.assertRaises((ValueError, subprocess.CalledProcessError)):
+                        module.install_opencode(self.home)
+                self.assertEqual(list((self.home / ".local/bin").iterdir()), [])
 
     def test_sandbox_opt_out_and_sudo_home(self):
         self.install("--ai-sandbox")

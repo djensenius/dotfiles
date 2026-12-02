@@ -163,7 +163,7 @@ The local setup installs CA certificates, curl, Fish, Python 3, Git and build
 tools through apt or pacman, then sets up Go and Rust through a dedicated mise
 configuration at `~/.local/share/dotfiles-sandbox/mise.toml`. These are the
 only general-purpose toolchains selected; Ruby, Zig, Kubernetes tools and the
-full workstation tool list are not installed. Existing usable mise, Copilot and Codex
+full workstation tool list are not installed. Existing usable mise, Copilot, Codex and OpenCode
 executables are reused. Otherwise mise is installed user-locally and the
 [official Copilot CLI installer](https://docs.github.com/en/copilot/how-tos/copilot-cli/set-up-copilot-cli/install-copilot-cli)
 installs `v1.0.119` to `~/.local/bin`; an existing usable Copilot version is
@@ -175,8 +175,13 @@ so it cannot rewrite the user's shell profiles or clean unrelated files in
 `~/.local/bin`. Setup publishes `~/.local/bin/codex` as a symlink without
 replacing an existing path. New installer directories use private permissions,
 including under restrictive umasks; existing directory modes are unchanged.
-Neither CLI installation requires Node. An unusable
-existing `~/.local/bin/copilot`, `~/.local/bin/codex` or mise executable is
+OpenCode uses the official Linux release archives pinned to `v1.19.6`, with
+SHA-256 verification before extraction. It installs to `~/.local/bin/opencode`
+without modifying shell files or replacing an existing path; x86_64 uses the
+baseline binary, and aarch64 is also supported. No OpenCode provider settings
+are installed yet, including when `--aperture` is selected.
+None of these CLI installations requires Node. An unusable
+existing `~/.local/bin/copilot`, `~/.local/bin/codex`, `~/.local/bin/opencode` or mise executable is
 preserved and reported as a conflict.
 When no usable Codex is already installed, an existing standalone directory,
 including an incomplete prior installation, is a conflict; inspect and resolve
@@ -261,7 +266,7 @@ Start a new Fish shell (`fish`) to load the profiles, or source the installed
 `dotfiles-ai-sandbox.fish`, `dotfiles-sandbox-mise.fish` (if installed), and
 `dotfiles-aperture.fish` (if opted in) from the Fish `conf.d` directory in an
 existing shell. Fish startup files can override the resulting PATH or provider
-settings. In that shell, check `command -s copilot`, `command -s codex`, `command -s go`,
+settings. In that shell, check `command -s copilot`, `command -s codex`, `command -s opencode`, `command -s go`,
 `command -s rustup`, `command -s cargo` and `command -s rustc` resolve to the
 intended executables. Run `go version`, `rustc --version` and
 `rustup show active-toolchain` in the relevant project to verify the tools and
@@ -278,9 +283,9 @@ monitoring; a CLI response alone does not prove which gateway served it.
 Similarly run `codex` and verify the Codex request in gateway monitoring.
 **Live remote and Aperture end-to-end verification is pending**; it requires
 access to a suitable SSH target and the private Tailscale/gateway network.
-Claude Code, OpenCode, Kilo Code, Hermes and Pi installation and provider
-configuration await separate owner instructions; this is not yet the complete
-seven-agent sandbox.
+OpenCode provider integration is pending. Claude Code, Kilo Code, Hermes and Pi
+installation and provider configuration await separate owner instructions; this
+is not yet the complete seven-agent sandbox.
 
 ### macOS Installation
 

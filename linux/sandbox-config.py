@@ -4,12 +4,17 @@
 import argparse
 from contextlib import contextmanager, nullcontext
 import fcntl
+import hashlib
 import json
 import math
 import os
 from pathlib import Path
+import shutil
 import stat
+import subprocess
 import sys
+import tarfile
+import tempfile
 
 
 OLD_PATH_PROFILE = """# Linux AI sandbox: make the user-local Copilot CLI available.
@@ -33,6 +38,13 @@ CODEX_PROVIDER = {
 }
 CODEX_SERVER = {"url": "https://ai.corp.ts.net/v1/mcp"}
 CODEX_INCOMPATIBLE_MCP_FIELDS = ("command", "args", "env", "env_vars", "cwd", "bearer_token")
+OPENCODE_VERSION = "1.19.6"
+OPENCODE_ASSETS = {
+    "x86_64": ("opencode-linux-x64-baseline.tar.gz",
+               "8443113b3f3dfebf8b0fa91c4377e5519a62b9231732d9344a5df001e4a852b3"),
+    "aarch64": ("opencode-linux-arm64.tar.gz",
+                "5b68c1f4c5e75b4134e664cc8f36d634d64208d4fcfe5bcf3b48bab699c2dbac"),
+}
 
 
 def fail(message):
@@ -101,6 +113,53 @@ def publish_codex_install(home):
         fail(f"Installed Codex executable escapes its standalone directory: {executable}")
     ensure_private_directory(local_bin)
     os.symlink(executable, target)
+
+
+def check_opencode_install(home):
+    local_bin = safe_path(home / ".local/bin")
+    target = safe_path(local_bin / "opencode")
+    for path in (local_bin, *local_bin.parents):
+        if path.exists() and not path.is_dir():
+            fail(f"Expected a directory: {path}")
+    if target.exists():
+        fail(f"Existing OpenCode executable: {target}")
+    if os.uname().machine not in OPENCODE_ASSETS:
+        fail("OpenCode requires Linux x86_64 or aarch64")
+    return local_bin, target
+
+
+def install_opencode(home):
+    local_bin, target = check_opencode_install(home)
+    asset, expected = OPENCODE_ASSETS[os.uname().machine]
+    ensure_private_directory(local_bin)
+    with private_creation_umask():
+        temporary = tempfile.TemporaryDirectory(prefix=".opencode-install-", dir=local_bin)
+    with temporary as staging:
+        stage = Path(staging)
+        archive = stage / "release.tar.gz"
+        url = f"https://github.com/anomalyco/opencode/releases/download/v{OPENCODE_VERSION}/{asset}"
+        subprocess.run(["curl", "-fsSL", "--output", str(archive), url], check=True)
+        digest = hashlib.sha256()
+        with archive.open("rb") as source:
+            for block in iter(lambda: source.read(1024 * 1024), b""):
+                digest.update(block)
+        if digest.hexdigest() != expected:
+            fail("OpenCode release checksum mismatch; refusing to install")
+        binary = stage / "opencode"
+        with tarfile.open(archive, "r:gz") as release:
+            members = release.getmembers()
+            if len(members) != 1 or members[0].name != "opencode" or not members[0].isfile():
+                fail("Unexpected OpenCode release archive contents")
+            with release.extractfile(members[0]) as source, binary.open("xb") as destination:
+                shutil.copyfileobj(source, destination)
+        binary.chmod(0o755)
+        result = subprocess.run([str(binary), "--version"], check=True, capture_output=True,
+                                text=True, env={"HOME": staging, "TMPDIR": staging, "PATH": os.defpath})
+        if result.stdout.strip() != OPENCODE_VERSION:
+            fail("Installed OpenCode reports an unexpected version")
+        check_opencode_install(home)
+        os.link(binary, target)
+    print(f"Installed OpenCode {OPENCODE_VERSION} to {target}")
 
 
 def unique_object(pairs):
@@ -273,11 +332,21 @@ def main():
     action.add_argument("--check-codex-install", action="store_true")
     action.add_argument("--reserve-codex-install", action="store_true")
     action.add_argument("--publish-codex-install", action="store_true")
+    action.add_argument("--check-opencode-install", action="store_true")
+    action.add_argument("--install-opencode", action="store_true")
     args = parser.parse_args()
     if args.defer_codex_check and (not args.check or not args.aperture):
         parser.error("--defer-codex-check requires --check --aperture")
 
     home = safe_path(Path(os.environ["HOME"]))
+    if args.check_opencode_install or args.install_opencode:
+        if args.aperture:
+            parser.error("OpenCode installation actions cannot be combined with --aperture")
+        if args.check_opencode_install:
+            check_opencode_install(home)
+        else:
+            install_opencode(home)
+        return
     if args.check_codex_install or args.reserve_codex_install or args.publish_codex_install:
         if args.aperture:
             parser.error("Codex installation actions cannot be combined with --aperture")
@@ -354,6 +423,6 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (ValueError, OSError, UnicodeError, KeyError) as error:
+    except (ValueError, OSError, UnicodeError, KeyError, subprocess.SubprocessError, tarfile.TarError) as error:
         print(f"Sandbox configuration error: {error}", file=sys.stderr)
         sys.exit(1)

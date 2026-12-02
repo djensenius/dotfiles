@@ -113,7 +113,7 @@ setup-local — opt in to a minimal non-Codespaces Linux AI sandbox
 Usage: ./setup-local [--aperture] [--skip-packages] [--skip-mise]
                      [--skip-mise-tools] [--dry-run] [--yes]
 
-Installs Copilot and Codex CLIs and an isolated mise profile with Go and Rust.
+Installs Copilot, Codex and OpenCode CLIs and an isolated mise profile with Go and Rust.
 --aperture explicitly enables the private providers and MCP servers.
 --skip-mise-tools installs mise without installing Go and Rust.
 --help shows this help.
@@ -478,6 +478,37 @@ check_codex_preflight() {
     fi
 }
 
+check_opencode_preflight() {
+    if [ -e "$HOME/.local/bin/opencode" ] || [ -L "$HOME/.local/bin/opencode" ]; then
+        if [ ! -x "$HOME/.local/bin/opencode" ] ||
+            ! "$HOME/.local/bin/opencode" --version >/dev/null 2>&1; then
+            die "Existing ~/.local/bin/opencode is not usable; preserving it. Resolve the conflict before installing."
+        fi
+    elif have opencode; then
+        opencode --version >/dev/null 2>&1 ||
+            die "Existing OpenCode on PATH is not usable; preserving it. Resolve the conflict before installing."
+    else
+        case "$(uname -m)" in
+            x86_64|aarch64) ;;
+            *) die "OpenCode requires Linux x86_64 or aarch64" ;;
+        esac
+        if [ -n "$SANDBOX_PYTHON" ]; then
+            "$SANDBOX_PYTHON" "$LINUX_DIR/sandbox-config.py" --check-opencode-install
+        else
+            case "$HOME" in /*) ;; *) die "HOME must be absolute";; esac
+            case "/$HOME/" in */../*) die "HOME cannot contain parent-directory components";; esac
+            local path="$HOME/.local/bin"
+            while [ -n "$path" ]; do
+                [ ! -L "$path" ] || die "Refusing symlink in OpenCode installation path: $path"
+                if [ -e "$path" ] && [ ! -d "$path" ]; then
+                    die "Expected a directory: $path"
+                fi
+                path="${path%/*}"
+            done
+        fi
+    fi
+}
+
 install_sandbox() {
     step "Installing Copilot CLI ($COPILOT_VERSION)"
     if [ -e "$HOME/.local/bin/copilot" ] || [ -L "$HOME/.local/bin/copilot" ]; then
@@ -537,6 +568,18 @@ install_sandbox() {
             "$private_bin/codex" --version >/dev/null 2>&1 || die "Installed Codex CLI is not usable"
             "$SANDBOX_PYTHON" "$LINUX_DIR/sandbox-config.py" --publish-codex-install
         fi
+    fi
+    step "Installing OpenCode CLI"
+    check_opencode_preflight
+    if [ -e "$HOME/.local/bin/opencode" ] || [ -L "$HOME/.local/bin/opencode" ]; then
+        skip "Using existing OpenCode CLI in ~/.local/bin"
+    elif have opencode; then
+        skip "Using OpenCode CLI from PATH ($(command -v opencode))"
+    elif $DRY_RUN; then
+        log "[dry-run] Download and verify the pinned OpenCode release"
+    else
+        have curl || die "curl is required for the OpenCode CLI"
+        "$SANDBOX_PYTHON" "$LINUX_DIR/sandbox-config.py" --install-opencode
     fi
     local -a config_args=(--apply)
     $APERTURE && config_args+=(--aperture)
@@ -932,6 +975,7 @@ main() {
             "$SANDBOX_PYTHON" "$LINUX_DIR/sandbox-config.py" "${config_args[@]}"
         fi
         check_codex_preflight
+        check_opencode_preflight
         if $SANDBOX_MISE && $DO_MISE; then
             check_sandbox_mise
         fi
@@ -957,6 +1001,7 @@ main() {
         else
             die "python3 is required for sandbox configuration"
         fi
+        check_opencode_preflight
         install_sandbox
         if $SANDBOX_MISE; then
             install_sandbox_mise
