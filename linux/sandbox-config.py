@@ -126,7 +126,9 @@ def merge_codex(existing, path):
             parent[key] = (tomlkit.inline_table() if isinstance(parent, tomlkit.items.InlineTable)
                            else tomlkit.table())
         table = parent[key]
-        if not isinstance(table, (tomlkit.items.Table, tomlkit.items.InlineTable)):
+        if not isinstance(table, (
+            tomlkit.items.Table, tomlkit.items.InlineTable, tomlkit.container.OutOfOrderTableProxy,
+        )):
             fail(f"Conflicting Codex table {key} in {path}")
         for name, value in values.items():
             if name in table and table[name] != value:
@@ -192,10 +194,22 @@ def configuration_lock(home):
 def write_file(path, content, expected=None):
     path.parent.mkdir(parents=True, exist_ok=True)
     safe_path(path)
+
+    def file_identity():
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            return None
+        if not stat.S_ISREG(info.st_mode):
+            fail(f"Expected a regular file: {path}")
+        return (info.st_dev, info.st_ino, info.st_mode, info.st_size,
+                info.st_mtime_ns, info.st_ctime_ns)
+
+    identity = file_identity()
     current = read_file(path)
-    if current != expected:
+    if current != expected or file_identity() != identity:
         fail(f"Configuration changed during setup; refusing to overwrite {path}")
-    mode = stat.S_IMODE(path.stat().st_mode) if path.exists() else 0o600
+    mode = stat.S_IMODE(identity[2]) if identity is not None else 0o600
     # Create an exclusive sibling before replacement; never follow a destination link.
     candidate = path.with_name(f".{path.name}.{os.getpid()}.new")
     created = False
@@ -205,6 +219,9 @@ def write_file(path, content, expected=None):
         with os.fdopen(fd, "w", encoding="utf-8") as output:
             output.write(content)
         safe_path(path)
+        if (file_identity() != identity or read_file(path) != expected
+                or file_identity() != identity):
+            fail(f"Configuration changed during setup; refusing to overwrite {path}")
         os.replace(candidate, path)
         created = False
     finally:

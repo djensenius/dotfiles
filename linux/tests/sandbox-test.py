@@ -377,6 +377,43 @@ EOF""")
                 self.assertEqual(parsed["model_providers"]["aperture"]["wire_api"], "responses")
                 self.assertIn("# keep", result)
 
+    def test_codex_split_tables_merge_and_rerun(self):
+        path = self.home / ".codex/config.toml"
+        path.parent.mkdir()
+        original = ('# preserve root\n[model_providers.aperture]\n'
+                    'name = "Aperture Proxy" # keep provider\n'
+                    '[model_providers.other]\nname = "Other"\n'
+                    '[model_providers.aperture.http_headers]\nX-Provider = "value"\n'
+                    '[mcp_servers.aperture]\nenabled = true # keep enabled\n'
+                    '[mcp_servers.other]\ncommand = "other"\n'
+                    '[mcp_servers.aperture.http_headers]\nX-Server = "value" # keep header\n')
+        path.write_text(original)
+        self.configure("--check", "--aperture")
+        self.assertEqual(path.read_text(), original)
+        self.configure("--apply", "--aperture")
+        result = path.read_text()
+        data = tomlkit.parse(result).unwrap()
+        self.assertEqual(data["model_provider"], "aperture")
+        self.assertEqual(data["model_providers"]["aperture"]["wire_api"], "responses")
+        self.assertEqual(data["model_providers"]["aperture"]["http_headers"]["X-Provider"], "value")
+        self.assertEqual(data["mcp_servers"]["aperture"]["url"], "https://ai.corp.ts.net/v1/mcp")
+        self.assertEqual(data["mcp_servers"]["aperture"]["http_headers"]["X-Server"], "value")
+        self.assertEqual(data["mcp_servers"]["other"]["command"], "other")
+        for comment in ("# preserve root", "# keep provider", "# keep enabled", "# keep header"):
+            self.assertIn(comment, result)
+        self.configure("--apply", "--aperture")
+        self.assertEqual(path.read_text(), result)
+
+    def test_codex_split_table_still_rejects_transport_conflict(self):
+        path = self.home / ".codex/config.toml"
+        path.parent.mkdir()
+        text = ('[mcp_servers.aperture]\ncommand = "my-server"\n'
+                '[mcp_servers.other]\ncommand = "other"\n'
+                '[mcp_servers.aperture.http_headers]\nX = "value"\n')
+        path.write_text(text)
+        self.configure("--apply", "--aperture", success=False)
+        self.assertEqual(path.read_text(), text)
+
     def test_codex_write_failure_does_not_enable_profile(self):
         sys.dont_write_bytecode = True
         spec = importlib.util.spec_from_file_location("sandbox_config", CONFIG)
@@ -631,6 +668,37 @@ if [ "$1" = install ]; then rm "$BLOCKED/tomlkit.py"; fi''')
         with self.assertRaisesRegex(ValueError, "changed during setup"):
             module.write_file(target, "new", "original")
         self.assertEqual(target.read_text(), "changed")
+
+    def test_write_rechecks_after_candidate_creation(self):
+        sys.dont_write_bytecode = True
+        spec = importlib.util.spec_from_file_location("sandbox_config", CONFIG)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        original_open = os.open
+        for change in ("content", "replacement", "creation"):
+            with self.subTest(change=change):
+                target = self.case / f"target-{change}"
+                expected = None if change == "creation" else "original"
+                if expected is not None:
+                    target.write_text(expected)
+                replacement = self.case / "other-file"
+                if change == "replacement":
+                    replacement.write_text("original")
+
+                def edit_after_check(*args, **kwargs):
+                    fd = original_open(*args, **kwargs)
+                    if change == "replacement":
+                        os.replace(replacement, target)
+                    else:
+                        target.write_text("concurrent edit")
+                    return fd
+
+                with mock.patch.object(module.os, "open", side_effect=edit_after_check):
+                    with self.assertRaisesRegex(ValueError, "changed during setup"):
+                        module.write_file(target, "new", expected)
+                self.assertEqual(target.read_text(),
+                                 "original" if change == "replacement" else "concurrent edit")
+                self.assertFalse(target.with_name(f".{target.name}.{os.getpid()}.new").exists())
 
     def test_check_does_not_create_lock(self):
         output = self.install("--ai-sandbox", "--dry-run")

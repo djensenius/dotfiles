@@ -243,6 +243,13 @@ conflicts explicitly and rerun; identical configuration is retained. Omitting
 `dotfiles-aperture.fish`, the Copilot `aperture` MCP entry, and the managed
 Codex provider, MCP and `model_provider` settings manually to disable it.
 
+Stop Codex, other editors and configuration tools before running setup. The
+sandbox lock coordinates only other sandbox runs using the same `HOME`.
+Setup rechecks file contents and identity immediately before an atomic replace,
+but a non-cooperating writer can still change a file between that check and
+the replace, and its changes can be lost. Atomic replacement is not a
+conditional compare-and-swap.
+
 Start a new Fish shell (`fish`) to load the profiles, or source the installed
 `dotfiles-ai-sandbox.fish`, `dotfiles-sandbox-mise.fish` (if installed), and
 `dotfiles-aperture.fish` (if opted in) from the Fish `conf.d` directory in an
