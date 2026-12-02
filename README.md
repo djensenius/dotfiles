@@ -84,8 +84,9 @@ See [pi/README.md](pi/README.md) for the full step list and options.
 
 ### Linux Installation
 
-For a non-Raspberry-Pi Linux machine, use the generalized Linux bootstrapper for
-Arch, Ubuntu, and Debian families:
+For a normal Ubuntu installation (rather than a GitHub Codespace), or another
+non-Raspberry-Pi Linux machine in the Arch or Debian families, use the
+generalized Linux bootstrapper instead of the Codespaces `install.sh`:
 
 ```bash
 git clone https://github.com/djensenius/dotfiles.git ~/.dotfiles
@@ -102,6 +103,19 @@ fail before package-manager changes with a clear message (use `./install-pi` on
 Raspberry Pi OS). Add `--ai-tools` when this Linux machine should also get the
 AI/coding-agent tooling stack from [`ai-tools/`](ai-tools/); that optional stack
 requires system Git 2.45.0 or newer.
+
+If you connect to a remote Linux host from Ghostty and `infocmp xterm-ghostty`
+fails on that host, install the terminfo from your **local Ghostty client**
+to the remote host. The remote host needs `tic` installed; run this locally,
+substituting your SSH destination:
+
+```bash
+infocmp -x xterm-ghostty | ssh YOUR-SERVER -- tic -x -
+```
+
+This copies the definition from the current client, rather than installing
+Ghostty's GUI on the remote host. See the [Ghostty terminfo documentation](https://ghostty.org/docs/help/terminfo)
+for details and alternatives.
 
 #### Minimal Linux AI sandbox
 
@@ -276,12 +290,10 @@ quits. Categories are the `# category:` blocks in `mac/Brewfile` and
 | `media` | `Brewfile` | Documents, media and terminal rendering helpers | checked |
 | `network` | `Brewfile` | Network, database and service clients | checked |
 | `embedded` | `Brewfile` | Embedded, mobile and game-development utilities | checked |
-| `personal` | `Brewfile` | Personal/owner CLIs | checked |
 | `fonts` | `Brewfile` | Fonts shared by the terminal configs | checked |
 | `terminal-apps` | `Brewfile` | Terminal apps configured here, including Kitty | checked |
 | `productivity-apps` | `Brewfile.apps` | Browsers, communication and productivity, including Firefox and Raycast | checked |
-| `utility-apps` | `Brewfile.apps` | System utilities, input devices, networking and virtualization | unchecked |
-| `creative-apps` | `Brewfile.apps` | Media, creative, hardware and gaming apps | unchecked |
+| `utility-apps` | `Brewfile.apps` | Developer tools, networking and virtualization | unchecked |
 
 Without the menu, every `mac/Brewfile` category is installed and
 `mac/Brewfile.apps` is skipped unless `--apps` (all app categories) or
@@ -533,7 +545,7 @@ Gitmux is a Tmux status line for Git.
 
 ### [Ghostty](https://ghostty.org/) ([repo](https://github.com/ghostty-org/ghostty))
 Ghostty is a fast, feature-rich terminal emulator built for performance and customization.
-- **Directory**: `ghostty/`
+- **Archived configuration**: `no-longer-used/ghostty/` (not installed by this repository).
 
 ### [gopod](https://github.com/djensenius/gopod)
 Gopod is a tool for making radio programs that are streaming online into podcasts.
