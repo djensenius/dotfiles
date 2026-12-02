@@ -20,13 +20,11 @@ brew "wget"
 # Terminal workflow: multiplexers, editors, VCS UI and search/navigation.
 tap "arl/arl"
 tap "dlvhdr/formulae"
-tap "morantron/tmux-fingers"
 brew "arl/arl/gitmux", trusted: true
 brew "atuin"
 brew "bat"
 brew "bat-extras"
 brew "bottom"
-brew "btop"
 brew "dlvhdr/formulae/diffnav", trusted: true
 brew "dust"
 brew "eza"
@@ -38,9 +36,7 @@ brew "glow"
 brew "gping"
 brew "lazygit"
 brew "lazyjj"
-brew "morantron/tmux-fingers/tmux-fingers", trusted: true
 brew "neovim"
-brew "onefetch"
 brew "ripgrep"
 brew "television"
 brew "tlrc" # official tldr client; Homebrew disabled the old tldr formula
@@ -83,15 +79,8 @@ brew "yt-dlp"
 
 # category: network
 # Network, database and service clients.
-tap "influxdata/tap"
 cask "azure-cli"
-brew "influxdata/tap/influxctl", trusted: true
-brew "influxdb-cli"
-brew "lynx"
-brew "minidlna"
 brew "mosh"
-brew "postgis"
-brew "postgresql@15"
 brew "postgresql@18", link: true # provides psql etc.; keep linked as on the source laptop
 brew "rclone"
 brew "redis"
@@ -101,22 +90,12 @@ brew "telnet"
 # Embedded, mobile and game-development utilities.
 brew "binutils"
 brew "cc65"
-brew "dex2jar"
 brew "dtc"
-brew "esphome"
 brew "fastlane"
 brew "jadx"
 brew "mupen64plus"
 brew "rgbds"
 brew "tuios"
-
-# category: personal
-# Personal/owner CLIs from this laptop.
-tap "djensenius/tap"
-brew "djensenius/tap/telephone-booth-operator-cli", trusted: true
-brew "djensenius/tap/worldcup26", trusted: true
-brew "eget"
-brew "opencode"
 
 # category: fonts
 # Fonts shared by the terminal configs.
@@ -131,7 +110,4 @@ cask "font-symbols-only-nerd-font"
 
 # category: terminal-apps
 # Terminal applications whose configs live in this repository.
-cask "ghostty@tip"
 cask "kitty"
-cask "rio"
-cask "wezterm@nightly"
