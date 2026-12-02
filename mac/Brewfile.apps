@@ -22,9 +22,8 @@ cask "telegram"
 cask "zoom"
 
 # category: utility-apps
-# System utilities, input devices, networking and virtualization.
+# Developer tools, networking and virtualization.
 cask "copilot-cli"
 cask "orbstack"
 cask "sf-symbols"
 cask "tailscale-app"
-

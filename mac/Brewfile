@@ -25,6 +25,7 @@ brew "atuin"
 brew "bat"
 brew "bat-extras"
 brew "bottom"
+brew "btop"
 brew "dlvhdr/formulae/diffnav", trusted: true
 brew "dust"
 brew "eza"

@@ -149,12 +149,10 @@ quits. Categories are the `# category:` blocks in `mac/Brewfile` and
 | `media` | `Brewfile` | Documents, media and terminal rendering helpers | checked |
 | `network` | `Brewfile` | Network, database and service clients | checked |
 | `embedded` | `Brewfile` | Embedded, mobile and game-development utilities | checked |
-| `personal` | `Brewfile` | Personal/owner CLIs | checked |
 | `fonts` | `Brewfile` | Fonts shared by the terminal configs | checked |
 | `terminal-apps` | `Brewfile` | Terminal apps configured here, including Kitty | checked |
 | `productivity-apps` | `Brewfile.apps` | Browsers, communication and productivity, including Firefox and Raycast | checked |
-| `utility-apps` | `Brewfile.apps` | System utilities, input devices, networking and virtualization | unchecked |
-| `creative-apps` | `Brewfile.apps` | Media, creative, hardware and gaming apps | unchecked |
+| `utility-apps` | `Brewfile.apps` | Developer tools, networking and virtualization | unchecked |
 
 Without the menu, every `mac/Brewfile` category is installed and
 `mac/Brewfile.apps` is skipped unless `--apps` (all app categories) or
