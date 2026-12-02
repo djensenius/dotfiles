@@ -22,6 +22,8 @@ SANDBOX_MISE=false
 APERTURE=false
 SANDBOX_PYTHON=""
 COPILOT_VERSION="v1.0.119"
+CODEX_INSTALLER_URL="https://github.com/openai/codex/releases/download/rust-v0.173.0/install.sh"
+CODEX_INSTALLER_SHA256="58a00f6540fe1abc76766e329ae799172836af75c1766e30e9dcc6c22f20ba99"
 DISTRO_FAMILY=""
 DISTRO_PRETTY=""
 SUDO=""
@@ -458,6 +460,22 @@ install_ai_tools() {
     as_user "$installer"
 }
 
+check_codex_preflight() {
+    if [ -e "$HOME/.local/bin/codex" ] || [ -L "$HOME/.local/bin/codex" ]; then
+        [ -x "$HOME/.local/bin/codex" ] && "$HOME/.local/bin/codex" --version >/dev/null 2>&1 ||
+            die "Existing ~/.local/bin/codex is not usable; preserving it. Resolve the conflict before installing."
+    elif have codex; then
+        codex --version >/dev/null 2>&1 ||
+            die "Existing Codex on PATH is not usable; preserving it. Resolve the conflict before installing."
+    elif [ -n "$SANDBOX_PYTHON" ]; then
+        "$SANDBOX_PYTHON" "$LINUX_DIR/sandbox-config.py" --check-codex-install
+    elif $DRY_RUN; then
+        warn "python3 is not installed; Codex installation path checks cannot run in this dry run."
+    else
+        warn "python3 is not installed; Codex installation paths will be checked after package installation."
+    fi
+}
+
 install_sandbox() {
     step "Installing Copilot CLI ($COPILOT_VERSION)"
     if [ -e "$HOME/.local/bin/copilot" ] || [ -L "$HOME/.local/bin/copilot" ]; then
@@ -493,15 +511,28 @@ install_sandbox() {
     elif have codex && codex --version >/dev/null 2>&1; then
         skip "Using Codex CLI from PATH ($(command -v codex))"
     else
-        if ! $DRY_RUN; then
+        check_codex_preflight
+        if $DRY_RUN; then
+            log "[dry-run] Download and verify the pinned Codex installer; install in an isolated directory"
+        else
             have curl || die "curl is required for the Codex CLI installer"
-        fi
-        # shellcheck disable=SC2016
-        as_user bash -o pipefail -c 'curl -fsSL https://chatgpt.com/codex/install.sh | CODEX_INSTALL_DIR="$HOME/.local/bin" CODEX_NON_INTERACTIVE=1 CODEX_INSTALL_DAEMON_ONLY=0 CODEX_INSTALL_DEFER_SELECTION=0 sh'
-        if ! $DRY_RUN; then
-            [ -x "$HOME/.local/bin/codex" ] || die "Codex CLI installer did not create ~/.local/bin/codex"
-            "$HOME/.local/bin/codex" --version >/dev/null 2>&1 ||
-                die "Installed Codex CLI is not usable"
+            have sha256sum || die "sha256sum is required to verify the Codex CLI installer"
+            local installer digest codex_home standalone private_bin
+            installer="$(curl -fsSL "$CODEX_INSTALLER_URL")"
+            digest="$(printf '%s\n' "$installer" | sha256sum)"
+            [ "${digest%% *}" = "$CODEX_INSTALLER_SHA256" ] ||
+                die "Codex CLI installer checksum mismatch; refusing to execute it"
+            "$SANDBOX_PYTHON" "$LINUX_DIR/sandbox-config.py" --reserve-codex-install
+            codex_home="${CODEX_HOME:-$HOME/.codex}"
+            standalone="$codex_home/packages/standalone"
+            private_bin="$standalone/dotfiles-bin"
+            printf '%s\n' "$installer" |
+                HOME="$standalone/dotfiles-home" CODEX_HOME="$codex_home" \
+                CODEX_INSTALL_DIR="$private_bin" PATH="$private_bin:$PATH" \
+                CODEX_NON_INTERACTIVE=1 CODEX_INSTALL_DAEMON_ONLY=0 CODEX_INSTALL_DEFER_SELECTION=0 sh
+            [ -x "$private_bin/codex" ] || die "Codex CLI installer did not create its executable"
+            "$private_bin/codex" --version >/dev/null 2>&1 || die "Installed Codex CLI is not usable"
+            "$SANDBOX_PYTHON" "$LINUX_DIR/sandbox-config.py" --publish-codex-install
         fi
     fi
     local -a config_args=(--apply)
@@ -896,6 +927,7 @@ main() {
             fi
             "$SANDBOX_PYTHON" "$LINUX_DIR/sandbox-config.py" "${config_args[@]}"
         fi
+        check_codex_preflight
         if $SANDBOX_MISE && $DO_MISE; then
             check_sandbox_mise
         fi

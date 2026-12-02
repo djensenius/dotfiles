@@ -168,10 +168,17 @@ executables are reused. Otherwise mise is installed user-locally and the
 [official Copilot CLI installer](https://docs.github.com/en/copilot/how-tos/copilot-cli/set-up-copilot-cli/install-copilot-cli)
 installs `v1.0.119` to `~/.local/bin`; an existing usable Copilot version is
 not replaced. The [official Codex standalone installer](https://github.com/openai/codex#installing-and-running-codex-cli)
-installs its current release to `~/.local/bin`, with packages under
-`${CODEX_HOME:-~/.codex}`. Neither CLI installation requires Node. An unusable
+is pinned to its `rust-v0.173.0` installer script and verified by SHA-256 before
+execution; it selects the current release by default. It runs with a private
+home and binary directory under `${CODEX_HOME:-~/.codex}/packages/standalone`
+so it cannot rewrite the user's shell profiles or clean unrelated files in
+`~/.local/bin`. Setup publishes `~/.local/bin/codex` as a symlink without
+replacing an existing path. Neither CLI installation requires Node. An unusable
 existing `~/.local/bin/copilot`, `~/.local/bin/codex` or mise executable is
 preserved and reported as a conflict.
+When no usable Codex is already installed, an existing standalone directory,
+including an incomplete prior installation, is a conflict; inspect and resolve
+it explicitly before retrying. Do not run another Codex installer concurrently.
 
 The sandbox uses an isolated mise configuration and disables automatic installs
 for its own install and Fish path lookup, avoiding inherited global, system

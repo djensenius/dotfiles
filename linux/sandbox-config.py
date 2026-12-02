@@ -57,6 +57,50 @@ def read_file(path):
     return path.read_text(encoding="utf-8")
 
 
+def codex_install_paths(home):
+    codex = safe_path(Path(os.environ.get("CODEX_HOME") or home / ".codex"))
+    if ":" in str(home) or ":" in str(codex):
+        fail("Codex installation does not support ':' in HOME or CODEX_HOME")
+    standalone = safe_path(codex / "packages/standalone")
+    local_bin = safe_path(home / ".local/bin")
+    target = safe_path(local_bin / "codex")
+    return standalone, local_bin, target
+
+
+def check_codex_install(home):
+    standalone, local_bin, target = codex_install_paths(home)
+    if standalone.exists():
+        fail(f"Existing Codex standalone installation or partial state: {standalone}")
+    if local_bin.exists() and not local_bin.is_dir():
+        fail(f"Expected a directory: {local_bin}")
+    if target.exists():
+        fail(f"Existing Codex executable: {target}")
+    return standalone, local_bin, target
+
+
+def reserve_codex_install(home):
+    standalone, _, _ = check_codex_install(home)
+    standalone.parent.mkdir(parents=True, exist_ok=True)
+    safe_path(standalone)
+    standalone.mkdir(mode=0o700)
+    (standalone / "dotfiles-bin").mkdir(mode=0o700)
+    (standalone / "dotfiles-home").mkdir(mode=0o700)
+
+
+def publish_codex_install(home):
+    standalone, local_bin, target = codex_install_paths(home)
+    executable = safe_path(standalone / "dotfiles-bin") / "codex"
+    if not executable.is_file() or not os.access(executable, os.X_OK):
+        fail(f"Installed Codex executable is unavailable: {executable}")
+    try:
+        executable.resolve(strict=True).relative_to(standalone)
+    except ValueError:
+        fail(f"Installed Codex executable escapes its standalone directory: {executable}")
+    local_bin.mkdir(parents=True, exist_ok=True)
+    safe_path(local_bin)
+    os.symlink(executable, target)
+
+
 def unique_object(pairs):
     result = {}
     for key, value in pairs:
@@ -175,11 +219,24 @@ def main():
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument("--check", action="store_true")
     action.add_argument("--apply", action="store_true")
+    action.add_argument("--check-codex-install", action="store_true")
+    action.add_argument("--reserve-codex-install", action="store_true")
+    action.add_argument("--publish-codex-install", action="store_true")
     args = parser.parse_args()
     if args.defer_codex_check and (not args.check or not args.aperture):
         parser.error("--defer-codex-check requires --check --aperture")
 
     home = safe_path(Path(os.environ["HOME"]))
+    if args.check_codex_install or args.reserve_codex_install or args.publish_codex_install:
+        if args.aperture:
+            parser.error("Codex installation actions cannot be combined with --aperture")
+        if args.check_codex_install:
+            check_codex_install(home)
+        elif args.reserve_codex_install:
+            reserve_codex_install(home)
+        else:
+            publish_codex_install(home)
+        return
     config = safe_path(Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config"))
     profiles = [(safe_path(config / "fish/conf.d/dotfiles-ai-sandbox.fish"), PATH_PROFILE)]
     if args.aperture:

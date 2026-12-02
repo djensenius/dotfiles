@@ -60,6 +60,27 @@ EOF""")
         path.write_text("#!/bin/sh\nset -eu\n" + body + "\n")
         path.chmod(0o755)
 
+    def mock_codex_installer(self):
+        self.mock("sha256sum", '''cat >/dev/null
+echo "58a00f6540fe1abc76766e329ae799172836af75c1766e30e9dcc6c22f20ba99  -"''')
+        self.mock("curl", """echo "curl:$* HOME=$HOME" >>"$LOG"
+cat <<'EOF'
+echo "codex-installer:$CODEX_INSTALL_DIR:$CODEX_NON_INTERACTIVE:$HOME" >>"$LOG"
+rm -rf "$CODEX_HOME/packages/standalone/releases/incomplete"
+for path in "$CODEX_INSTALL_DIR"/.codex.*; do
+    [ ! -e "$path" ] && [ ! -L "$path" ] || rm -f "$path"
+done
+printf 'rewritten by upstream\\n' >"$HOME/.bashrc"
+case ":$PATH:" in *":$CODEX_INSTALL_DIR:"*) ;; *) exit 20;; esac
+mkdir -p "$CODEX_INSTALL_DIR"
+release="$CODEX_HOME/packages/standalone/releases/test-release"
+mkdir -p "$release/bin"
+printf '#!/bin/sh\\necho codex 1.0\\n' >"$release/bin/codex"
+chmod +x "$release/bin/codex"
+ln -s "$release" "$CODEX_HOME/packages/standalone/current"
+ln -s "$CODEX_HOME/packages/standalone/current/bin/codex" "$CODEX_INSTALL_DIR/codex"
+EOF""")
+
     def install(self, *args, success=True):
         result = subprocess.run([str(INSTALLER), *args, "--yes"], env=self.env,
                                 text=True, capture_output=True)
@@ -378,25 +399,102 @@ EOF""")
     def test_codex_install_rerun_and_failure(self):
         (self.bin / "codex").unlink()
         self.mock("copilot", 'echo "copilot 1.0"')
-        self.mock("curl", """echo "curl:$* HOME=$HOME" >>"$LOG"
-cat <<'EOF'
-echo "codex-installer:$CODEX_INSTALL_DIR:$CODEX_NON_INTERACTIVE:$HOME" >>"$LOG"
-mkdir -p "$CODEX_INSTALL_DIR"
-printf '#!/bin/sh\\necho codex 1.0\\n' >"$CODEX_INSTALL_DIR/codex"
-chmod +x "$CODEX_INSTALL_DIR/codex"
-EOF""")
+        self.mock_codex_installer()
+        self.env["CODEX_HOME"] = str(self.home / "custom-codex")
+        standalone = self.home / "custom-codex/packages/standalone"
+        profile = self.home / ".bashrc"
+        profile.write_text("# >>> Codex installer >>>\nuser settings\n# <<< Codex installer <<<\n")
+        local_bin = self.home / ".local/bin"
+        local_bin.mkdir(parents=True)
+        (local_bin / ".codex.user").write_text("keep")
+        (local_bin / "codex-code-mode-host").write_text("keep host")
         self.install("--ai-sandbox", "--skip-packages", "--aperture")
-        self.assertIn(f"codex-installer:{self.home}/.local/bin:1:{self.home}", self.log.read_text())
+        self.assertIn(f"codex-installer:{standalone}/dotfiles-bin:1:{standalone}/dotfiles-home",
+                      self.log.read_text())
+        self.assertIn("user settings", profile.read_text())
+        self.assertEqual((local_bin / ".codex.user").read_text(), "keep")
+        self.assertEqual((local_bin / "codex-code-mode-host").read_text(), "keep host")
+        self.assertTrue((local_bin / "codex").is_symlink())
+        self.assertEqual((local_bin / "codex").resolve(),
+                         standalone / "releases/test-release/bin/codex")
         self.install("--ai-sandbox", "--skip-packages", "--aperture")
         self.assertEqual(self.log.read_text().count("codex-installer:"), 1)
         target = self.home / ".local/bin/codex"
+        target.unlink()
         target.write_text("bad")
         target.chmod(0o644)
         self.install("--ai-sandbox", "--skip-packages", success=False)
         self.assertEqual(target.read_text(), "bad")
         target.unlink()
-        self.mock("curl", "exit 22")
         self.install("--ai-sandbox", "--skip-packages", success=False)
+
+    def test_codex_partial_installs_are_preserved_before_packages(self):
+        (self.bin / "codex").unlink()
+        self.mock("copilot", 'echo "copilot 1.0"')
+        self.mock_codex_installer()
+        self.env["CODEX_HOME"] = str(self.home / "custom-codex")
+        standalone = self.home / "custom-codex/packages/standalone"
+        for item in ("current", "releases/incomplete/data", "releases/.staging.user/data",
+                     ".current.user", "install.lock", "selection-history"):
+            with self.subTest(item=item):
+                path = standalone / item
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("user data")
+                output = self.install("--ai-sandbox", success=False)
+                self.assertIn("partial state", output)
+                self.assertEqual(path.read_text(), "user data")
+                self.assertFalse(self.log.exists())
+                shutil.rmtree(standalone)
+
+    def test_codex_installer_checksum_and_partial_failure(self):
+        (self.bin / "codex").unlink()
+        self.mock("copilot", 'echo "copilot 1.0"')
+        self.mock_codex_installer()
+        self.mock("sha256sum", 'cat >/dev/null; echo "bad  -"')
+        output = self.install("--ai-sandbox", "--skip-packages", success=False)
+        self.assertIn("checksum mismatch", output)
+        self.assertFalse((self.home / ".codex").exists())
+        self.assertNotIn("codex-installer:", self.log.read_text())
+        self.mock_codex_installer()
+        self.mock("curl", """cat <<'EOF'
+mkdir -p "$CODEX_HOME/packages/standalone/releases/incomplete"
+echo keep >"$CODEX_HOME/packages/standalone/releases/incomplete/user"
+exit 9
+EOF""")
+        self.install("--ai-sandbox", "--skip-packages", success=False)
+        partial = self.home / ".codex/packages/standalone/releases/incomplete/user"
+        self.assertEqual(partial.read_text(), "keep\n")
+        self.install("--ai-sandbox", "--skip-packages", success=False)
+        self.assertEqual(partial.read_text(), "keep\n")
+
+    def test_codex_unusable_path_and_symlinked_paths_fail_closed(self):
+        self.mock("codex", "exit 1")
+        output = self.install("--ai-sandbox", "--skip-packages", success=False)
+        self.assertIn("Codex on PATH is not usable", output)
+        (self.bin / "codex").unlink()
+        self.env["CODEX_HOME"] = str(self.home / "custom-codex")
+        (self.home / "custom-codex").symlink_to(self.case / "elsewhere", target_is_directory=True)
+        self.install("--ai-sandbox", "--skip-packages", success=False)
+        self.assertFalse(self.log.exists())
+
+    def test_codex_publish_never_replaces_target_or_links_outside(self):
+        private_bin = self.home / ".codex/packages/standalone/dotfiles-bin"
+        private_bin.mkdir(parents=True)
+        outside = self.case / "other-codex"
+        outside.write_text("#!/bin/sh\nexit 0\n")
+        outside.chmod(0o755)
+        executable = private_bin / "codex"
+        executable.symlink_to(outside)
+        self.configure("--publish-codex-install", success=False)
+        self.assertFalse((self.home / ".local/bin/codex").exists())
+        executable.unlink()
+        executable.write_text("#!/bin/sh\nexit 0\n")
+        executable.chmod(0o755)
+        target = self.home / ".local/bin/codex"
+        target.parent.mkdir(parents=True)
+        target.write_text("user executable")
+        self.configure("--publish-codex-install", success=False)
+        self.assertEqual(target.read_text(), "user executable")
 
     def test_codex_opt_out_and_symlink(self):
         self.env["CODEX_HOME"] = "relative"
