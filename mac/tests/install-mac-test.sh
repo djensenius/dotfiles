@@ -808,16 +808,14 @@ test_brewfile_declares_formula_trust_and_omits_deprecated_services_tap() {
     local trusted_formula
     for trusted_formula in \
         'brew "arl/arl/gitmux", trusted: true' \
-        'brew "dlvhdr/formulae/diffnav", trusted: true' \
-        'brew "influxdata/tap/influxctl", trusted: true' \
-        'brew "morantron/tmux-fingers/tmux-fingers", trusted: true' \
-        'brew "djensenius/tap/telephone-booth-operator-cli", trusted: true' \
-        'brew "djensenius/tap/worldcup26", trusted: true'; do
+        'brew "dlvhdr/formulae/diffnav", trusted: true'; do
         grep -Fx -q "$trusted_formula" "$ROOT/mac/Brewfile" || \
             fail_test "mac/Brewfile does not declare trusted formula: $trusted_formula"
     done
     ! grep -Fx -q 'tap "homebrew/services"' "$ROOT/mac/Brewfile" || \
         fail_test 'mac/Brewfile still taps deprecated homebrew/services'
+    grep -Fx -q 'brew "btop"' "$ROOT/mac/Brewfile" || \
+        fail_test 'mac/Brewfile must install btop for the Herdr system monitor'
 }
 
 test_brew_check_uses_no_upgrade_and_noop() {
@@ -884,9 +882,9 @@ test_brew_category_filter() (
     out="$(FAKE_BREWFILE_CAPTURE="$capture" FAKE_BREW_CHECK=missing \
         run_bootstrap_fixture --categories terminal,terminal-apps,productivity-apps --only brew 2>&1)" ||
         fail_test "category selection failed: $out"
-    assert_filtered_brewfile_contains "$capture" 'brew "git-delta"' 'cask "kitty"' 'cask "firefox"' 'cask "raycast"' \
-        'tap "arl/arl"' 'tap "dlvhdr/formulae"' 'tap "morantron/tmux-fingers"'
-    for entry in 'brew "cmake"' 'cask "steam"' 'cask "font-monaspace"' 'tap "timescam/tap"'; do
+    assert_filtered_brewfile_contains "$capture" 'brew "git-delta"' 'brew "btop"' 'brew "bottom"' \
+        'cask "kitty"' 'cask "firefox"' 'cask "raycast"' 'tap "arl/arl"' 'tap "dlvhdr/formulae"'
+    for entry in 'brew "cmake"' 'cask "orbstack"' 'cask "font-monaspace"'; do
         ! grep -Fxq -- "$entry" "$capture" || fail_test "filtered Brewfile included $entry"
     done
 )
@@ -911,12 +909,12 @@ test_interactive_brew_categories() (
     capture="$HOME/bundle"
 
     # Select only the brew section; toggle off fonts while keeping the other defaults.
-    out="$(cd "$mac_repo" && printf 'n\n2\n\n8\n\n' | FAKE_BREWFILE_CAPTURE="$capture" FAKE_BREW_CHECK=missing \
+    out="$(cd "$mac_repo" && printf 'n\n2\n\n7\n\n' | FAKE_BREWFILE_CAPTURE="$capture" FAKE_BREW_CHECK=missing \
         PATH="$mac_path" SHELL=/bin/bash script -qec './install-mac' /dev/null 2>&1)" || status=$?
     grep -Fq 'Homebrew categories to install' <<<"$out" || fail_test 'interactive category menu did not appear'
     [ "$status" -eq 0 ] || fail_test "interactive category selection failed: $out"
     assert_filtered_brewfile_contains "$capture" 'brew "git-delta"' 'cask "firefox"' 'cask "raycast"'
-    for entry in 'cask "afterglow"' 'cask "steam"' 'cask "font-monaspace"'; do
+    for entry in 'cask "orbstack"' 'cask "font-monaspace"'; do
         ! grep -Fxq -- "$entry" "$capture" || fail_test "interactive Brewfile included $entry"
     done
 )
