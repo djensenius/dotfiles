@@ -20,7 +20,10 @@ FORCE=false
 AI_SANDBOX=false
 SANDBOX_MISE=false
 APERTURE=false
+SANDBOX_PYTHON=""
 COPILOT_VERSION="v1.0.119"
+CODEX_INSTALLER_URL="https://github.com/openai/codex/releases/download/rust-v0.173.0/install.sh"
+CODEX_INSTALLER_SHA256="58a00f6540fe1abc76766e329ae799172836af75c1766e30e9dcc6c22f20ba99"
 DISTRO_FAMILY=""
 DISTRO_PRETTY=""
 SUDO=""
@@ -90,6 +93,18 @@ die()  { log "${C_RED}✗${C_RESET} $*"; exit 1; }
 
 have() { command -v "$1" >/dev/null 2>&1; }
 
+select_sandbox_python() {
+    SANDBOX_PYTHON="$(command -v python3)" || return 1
+    if [ "${1:-}" != tomlkit ] || "$SANDBOX_PYTHON" -c 'import tomlkit' >/dev/null 2>&1; then
+        return 0
+    fi
+    if [ -x /usr/bin/python3 ] && /usr/bin/python3 -c 'import tomlkit' >/dev/null 2>&1; then
+        SANDBOX_PYTHON=/usr/bin/python3
+        return 0
+    fi
+    return 1
+}
+
 show_help() {
     if $SANDBOX_MISE; then
         cat <<'EOF'
@@ -98,8 +113,8 @@ setup-local — opt in to a minimal non-Codespaces Linux AI sandbox
 Usage: ./setup-local [--aperture] [--skip-packages] [--skip-mise]
                      [--skip-mise-tools] [--dry-run] [--yes]
 
-Installs Copilot CLI and an isolated mise profile with Go and Rust.
---aperture explicitly enables the private Copilot provider and MCP server.
+Installs Copilot and Codex CLIs and an isolated mise profile with Go and Rust.
+--aperture explicitly enables the private providers and MCP servers.
 --skip-mise-tools installs mise without installing Go and Rust.
 --help shows this help.
 EOF
@@ -126,8 +141,8 @@ Options:
   --skip-mise        Do not install mise or run mise install
   --skip-mise-tools  Install/link mise, but do not run mise install
   --ai-tools         Install ./ai-tools/install.sh after Linux setup (needs Git >= 2.45)
-  --ai-sandbox       Minimal non-Codespaces sandbox: fish, Python, curl and Copilot CLI
-  --aperture         Opt in to the Aperture Fish profile and Copilot MCP (requires --ai-sandbox)
+  --ai-sandbox       Minimal non-Codespaces sandbox: fish, Python, curl and AI CLIs
+  --aperture         Opt in to Aperture providers and MCP (requires --ai-sandbox)
   --force            Replace existing config paths instead of leaving them alone
   --dry-run          Print what would run without changing anything
   --yes, -y          Do not prompt for confirmation
@@ -246,15 +261,22 @@ install_packages() {
     step "Installing baseline packages"
     setup_sudo
 
+    local -a toml_package=()
+    if $AI_SANDBOX && $APERTURE; then
+        case "$DISTRO_FAMILY" in
+            debian) toml_package=(python3-tomlkit) ;;
+            arch) toml_package=(python-tomlkit) ;;
+        esac
+    fi
     case "$DISTRO_FAMILY" in
         debian)
             have apt-get || die "apt-get not found for Debian/Ubuntu family install"
             as_root env DEBIAN_FRONTEND=noninteractive apt-get update
             if $AI_SANDBOX; then
                 if $SANDBOX_MISE; then
-                    as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl fish python3 git build-essential
+                    as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl fish python3 git build-essential "${toml_package[@]}"
                 else
-                    as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl fish python3
+                    as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl fish python3 "${toml_package[@]}"
                 fi
             else
                 as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${DEBIAN_PACKAGES[@]}"
@@ -265,9 +287,9 @@ install_packages() {
             have pacman || die "pacman not found for Arch family install"
             if $AI_SANDBOX; then
                 if $SANDBOX_MISE; then
-                    as_root pacman -Syu --needed --noconfirm ca-certificates curl fish python git base-devel
+                    as_root pacman -Syu --needed --noconfirm ca-certificates curl fish python git base-devel "${toml_package[@]}"
                 else
-                    as_root pacman -Syu --needed --noconfirm ca-certificates curl fish python
+                    as_root pacman -Syu --needed --noconfirm ca-certificates curl fish python "${toml_package[@]}"
                 fi
             else
                 as_root pacman -Syu --needed --noconfirm "${ARCH_PACKAGES[@]}"
@@ -438,6 +460,24 @@ install_ai_tools() {
     as_user "$installer"
 }
 
+check_codex_preflight() {
+    if [ -e "$HOME/.local/bin/codex" ] || [ -L "$HOME/.local/bin/codex" ]; then
+        if [ ! -x "$HOME/.local/bin/codex" ] ||
+            ! "$HOME/.local/bin/codex" --version >/dev/null 2>&1; then
+            die "Existing ~/.local/bin/codex is not usable; preserving it. Resolve the conflict before installing."
+        fi
+    elif have codex; then
+        codex --version >/dev/null 2>&1 ||
+            die "Existing Codex on PATH is not usable; preserving it. Resolve the conflict before installing."
+    elif [ -n "$SANDBOX_PYTHON" ]; then
+        "$SANDBOX_PYTHON" "$LINUX_DIR/sandbox-config.py" --check-codex-install
+    elif $DRY_RUN; then
+        warn "python3 is not installed; Codex installation path checks cannot run in this dry run."
+    else
+        warn "python3 is not installed; Codex installation paths will be checked after package installation."
+    fi
+}
+
 install_sandbox() {
     step "Installing Copilot CLI ($COPILOT_VERSION)"
     if [ -e "$HOME/.local/bin/copilot" ] || [ -L "$HOME/.local/bin/copilot" ]; then
@@ -462,12 +502,48 @@ install_sandbox() {
                 die "Installed Copilot CLI is not usable"
         fi
     fi
+    step "Installing Codex CLI"
+    if [ -e "$HOME/.local/bin/codex" ] || [ -L "$HOME/.local/bin/codex" ]; then
+        if [ -x "$HOME/.local/bin/codex" ] &&
+            "$HOME/.local/bin/codex" --version >/dev/null 2>&1; then
+            skip "Using existing Codex CLI in ~/.local/bin"
+        else
+            die "Existing ~/.local/bin/codex is not usable; preserving it. Resolve the conflict before installing."
+        fi
+    elif have codex && codex --version >/dev/null 2>&1; then
+        skip "Using Codex CLI from PATH ($(command -v codex))"
+    else
+        check_codex_preflight
+        if $DRY_RUN; then
+            log "[dry-run] Download and verify the pinned Codex installer; install in an isolated directory"
+        else
+            have curl || die "curl is required for the Codex CLI installer"
+            have sha256sum || die "sha256sum is required to verify the Codex CLI installer"
+            local installer digest codex_home standalone private_bin
+            installer="$(curl -fsSL "$CODEX_INSTALLER_URL")"
+            digest="$(printf '%s\n' "$installer" | sha256sum)"
+            [ "${digest%% *}" = "$CODEX_INSTALLER_SHA256" ] ||
+                die "Codex CLI installer checksum mismatch; refusing to execute it"
+            "$SANDBOX_PYTHON" "$LINUX_DIR/sandbox-config.py" --reserve-codex-install
+            codex_home="${CODEX_HOME:-$HOME/.codex}"
+            standalone="$codex_home/packages/standalone"
+            private_bin="$standalone/dotfiles-bin"
+            printf '%s\n' "$installer" |
+                HOME="$standalone/dotfiles-home" CODEX_HOME="$codex_home" \
+                CODEX_INSTALL_DIR="$private_bin" PATH="$private_bin:$PATH" \
+                CODEX_NON_INTERACTIVE=1 CODEX_INSTALL_DAEMON_ONLY=0 CODEX_INSTALL_DEFER_SELECTION=0 \
+                sh -c 'umask 077; exec sh'
+            [ -x "$private_bin/codex" ] || die "Codex CLI installer did not create its executable"
+            "$private_bin/codex" --version >/dev/null 2>&1 || die "Installed Codex CLI is not usable"
+            "$SANDBOX_PYTHON" "$LINUX_DIR/sandbox-config.py" --publish-codex-install
+        fi
+    fi
     local -a config_args=(--apply)
     $APERTURE && config_args+=(--aperture)
     if $DRY_RUN; then
         log "[dry-run] Configure sandbox Fish profile"
     else
-        python3 "$LINUX_DIR/sandbox-config.py" "${config_args[@]}"
+        "$SANDBOX_PYTHON" "$LINUX_DIR/sandbox-config.py" "${config_args[@]}"
     fi
 }
 
@@ -626,8 +702,9 @@ check_sandbox_rust_proxies() {
             die "Conflicting or unavailable sandbox Rust proxy: $path"
         fi
     done
-    [ "$dir/rustup" -ef "$dir/cargo" ] && [ "$dir/rustup" -ef "$dir/rustc" ] ||
+    if [ ! "$dir/rustup" -ef "$dir/cargo" ] || [ ! "$dir/rustup" -ef "$dir/rustc" ]; then
         die "Sandbox Rust proxies do not refer to rustup: $dir"
+    fi
     for path in "$dir"/* "$dir"/.[!.]* "$dir"/..?*; do
         [ -e "$path" ] || [ -L "$path" ] || continue
         case "${path##*/}" in rustup|cargo|rustc) ;; *) die "Unexpected sandbox Rust proxy entry: $path" ;; esac
@@ -840,10 +917,21 @@ main() {
         # Validate existing configuration before package or CLI installation.
         have python3 || { $DO_PACKAGES || die "python3 is required when using --skip-packages"; }
         if have python3; then
+            select_sandbox_python
             config_args=(--check)
-            $APERTURE && config_args+=(--aperture)
-            python3 "$LINUX_DIR/sandbox-config.py" "${config_args[@]}"
+            if $APERTURE; then
+                if select_sandbox_python tomlkit; then
+                    config_args+=(--aperture)
+                elif $DO_PACKAGES; then
+                    warn "tomlkit is not installed; Codex conflict checks require the package installation."
+                    config_args+=(--aperture --defer-codex-check)
+                else
+                    die "python3 tomlkit is required for --aperture: neither PATH python3 nor /usr/bin/python3 can import it"
+                fi
+            fi
+            "$SANDBOX_PYTHON" "$LINUX_DIR/sandbox-config.py" "${config_args[@]}"
         fi
+        check_codex_preflight
         if $SANDBOX_MISE && $DO_MISE; then
             check_sandbox_mise
         fi
@@ -851,9 +939,19 @@ main() {
     install_packages
     if $AI_SANDBOX; then
         if have python3; then
+            select_sandbox_python
             config_args=(--check)
-            $APERTURE && config_args+=(--aperture)
-            python3 "$LINUX_DIR/sandbox-config.py" "${config_args[@]}"
+            if $APERTURE; then
+                if select_sandbox_python tomlkit; then
+                    config_args+=(--aperture)
+                elif $DRY_RUN && $DO_PACKAGES; then
+                    warn "tomlkit is not installed; Codex conflict checks cannot run in this dry run."
+                    config_args+=(--aperture --defer-codex-check)
+                else
+                    die "python3 tomlkit is required for Aperture: neither PATH python3 nor /usr/bin/python3 can import it; resolve the interpreter or package installation before installing agents"
+                fi
+            fi
+            "$SANDBOX_PYTHON" "$LINUX_DIR/sandbox-config.py" "${config_args[@]}"
         elif $DRY_RUN && $DO_PACKAGES; then
             warn "python3 is not installed; configuration conflict checks will run after package installation."
         else

@@ -163,13 +163,24 @@ The local setup installs CA certificates, curl, Fish, Python 3, Git and build
 tools through apt or pacman, then sets up Go and Rust through a dedicated mise
 configuration at `~/.local/share/dotfiles-sandbox/mise.toml`. These are the
 only general-purpose toolchains selected; Ruby, Zig, Kubernetes tools and the
-full workstation tool list are not installed. Existing usable mise and Copilot
+full workstation tool list are not installed. Existing usable mise, Copilot and Codex
 executables are reused. Otherwise mise is installed user-locally and the
 [official Copilot CLI installer](https://docs.github.com/en/copilot/how-tos/copilot-cli/set-up-copilot-cli/install-copilot-cli)
 installs `v1.0.119` to `~/.local/bin`; an existing usable Copilot version is
-not replaced. This native Copilot installation does not require Node. An
-unusable existing `~/.local/bin/copilot` or mise executable is preserved and
-reported as a conflict.
+not replaced. The [official Codex standalone installer](https://github.com/openai/codex#installing-and-running-codex-cli)
+is pinned to its `rust-v0.173.0` installer script and verified by SHA-256 before
+execution; it selects the current release by default. It runs with a private
+home and binary directory under `${CODEX_HOME:-~/.codex}/packages/standalone`
+so it cannot rewrite the user's shell profiles or clean unrelated files in
+`~/.local/bin`. Setup publishes `~/.local/bin/codex` as a symlink without
+replacing an existing path. New installer directories use private permissions,
+including under restrictive umasks; existing directory modes are unchanged.
+Neither CLI installation requires Node. An unusable
+existing `~/.local/bin/copilot`, `~/.local/bin/codex` or mise executable is
+preserved and reported as a conflict.
+When no usable Codex is already installed, an existing standalone directory,
+including an incomplete prior installation, is a conflict; inspect and resolve
+it explicitly before retrying. Do not run another Codex installer concurrently.
 
 The sandbox uses an isolated mise configuration and disables automatic installs
 for its own install and Fish path lookup, avoiding inherited global, system
@@ -207,24 +218,50 @@ previews changes, and `--yes` skips the installer confirmation. Sudo may still
 prompt. See `./setup-local --help`.
 
 The setup writes Fish profiles under `${XDG_CONFIG_HOME:-~/.config}/fish/conf.d`.
-`--aperture` additionally selects the private provider in Fish and merges an
-unauthenticated HTTP MCP server into `${COPILOT_HOME:-~/.copilot}/mcp-config.json`.
+`--aperture` additionally selects the private provider in Fish, merges an
+unauthenticated HTTP MCP server into `${COPILOT_HOME:-~/.copilot}/mcp-config.json`,
+and merges the Aperture provider and MCP server into
+`${CODEX_HOME:-~/.codex}/config.toml`. The Codex provider uses the Responses API
+at `https://ai.corp.ts.net/v1` and the MCP URL is `https://ai.corp.ts.net/v1/mcp`.
+No Codex model or authentication settings are supplied.
+The comment-preserving `tomlkit` Python package is installed through the OS
+package manager only for `--aperture`; with `--skip-packages`, install
+`python3-tomlkit` (Debian/Ubuntu) or `python-tomlkit` (Arch) first. If it is
+not importable by the PATH-selected Python, setup tries `/usr/bin/python3`;
+if neither can import it after package installation, setup stops before
+installing the CLIs. If it is missing during a package-installing run, Codex
+conflict checks happen after the package installation and before CLI
+installation; a dry run warns that those checks could not be performed.
+New configuration files and the sandbox lock are created with mode `0600`,
+and newly created configuration directories with mode `0700`, even under a
+restrictive umask. Existing file and lock modes are preserved.
 Other servers and settings are preserved. Malformed JSON, duplicate keys, a
-different `aperture` server, conflicting managed profiles or sandbox mise
-configuration, and symlinked configuration paths are rejected, not silently
-overwritten. The exact immediately previous managed sandbox mise Fish profile
-is migrated on rerun; custom profiles remain conflicts. For example, a Fish
+malformed TOML, different managed Aperture values, incompatible stdio MCP
+settings or a disabled Aperture MCP server, conflicting managed profiles or
+sandbox mise configuration, and symlinked configuration paths are rejected,
+not silently overwritten. Configuration roots (`HOME`, `XDG_CONFIG_HOME`,
+`COPILOT_HOME` and `CODEX_HOME`) must be absolute and cannot contain `..`
+components; use a direct path instead. The exact immediately previous managed
+sandbox mise Fish profile is migrated on rerun; custom profiles remain conflicts. For example, a Fish
 configuration symlinked to this repository
 must be replaced with a real user-owned directory before setup. Resolve
 conflicts explicitly and rerun; identical configuration is retained. Omitting
 `--aperture` on a later run does not undo an earlier opt-in: remove
-`dotfiles-aperture.fish` and the `aperture` MCP entry manually to disable it.
+`dotfiles-aperture.fish`, the Copilot `aperture` MCP entry, and the managed
+Codex provider, MCP and `model_provider` settings manually to disable it.
+
+Stop Codex, other editors and configuration tools before running setup. The
+sandbox lock coordinates only other sandbox runs using the same `HOME`.
+Setup rechecks file contents and identity immediately before an atomic replace,
+but a non-cooperating writer can still change a file between that check and
+the replace, and its changes can be lost. Atomic replacement is not a
+conditional compare-and-swap.
 
 Start a new Fish shell (`fish`) to load the profiles, or source the installed
 `dotfiles-ai-sandbox.fish`, `dotfiles-sandbox-mise.fish` (if installed), and
 `dotfiles-aperture.fish` (if opted in) from the Fish `conf.d` directory in an
 existing shell. Fish startup files can override the resulting PATH or provider
-settings. In that shell, check `command -s copilot`, `command -s go`,
+settings. In that shell, check `command -s copilot`, `command -s codex`, `command -s go`,
 `command -s rustup`, `command -s cargo` and `command -s rustc` resolve to the
 intended executables. Run `go version`, `rustc --version` and
 `rustup show active-toolchain` in the relevant project to verify the tools and
@@ -238,9 +275,10 @@ proceeding. The placeholder `not-needed` is not a credential.
 With Aperture enabled and the private network/gateway reachable, run `copilot`,
 send `Hi Aperture`, and verify the request in Aperture's gateway logs or
 monitoring; a CLI response alone does not prove which gateway served it.
+Similarly run `codex` and verify the Codex request in gateway monitoring.
 **Live remote and Aperture end-to-end verification is pending**; it requires
 access to a suitable SSH target and the private Tailscale/gateway network.
-Claude Code, Codex, OpenCode, Kilo Code, Hermes and Pi installation and provider
+Claude Code, OpenCode, Kilo Code, Hermes and Pi installation and provider
 configuration await separate owner instructions; this is not yet the complete
 seven-agent sandbox.
 

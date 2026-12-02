@@ -77,7 +77,7 @@ class LocalSetupTest(unittest.TestCase):
         self.release = self.case / "release"
         self.release.write_text('ID=ubuntu\nPRETTY_NAME="Ubuntu"\n')
         self.env = os.environ.copy()
-        for key in ("XDG_CONFIG_HOME", "COPILOT_HOME", "CODESPACES"):
+        for key in ("XDG_CONFIG_HOME", "COPILOT_HOME", "CODEX_HOME", "CODESPACES"):
             self.env.pop(key, None)
         self.env.update(HOME=str(self.home), PATH=f"{self.bin}:/usr/bin:/bin",
                         INSTALL_LINUX_OS_RELEASE=str(self.release),
@@ -89,6 +89,7 @@ class LocalSetupTest(unittest.TestCase):
                         CARGO_HOME=str(self.case / "cargo"))
         self.mock("id", 'if [ "$1" = -u ]; then echo 1000; else exec /usr/bin/id "$@"; fi')
         self.mock("copilot", 'echo 999.0.0')
+        self.mock("codex", 'echo codex 1.0')
         self.mock("mise", f'if [ "$1" = --version ]; then echo "mise 2026"; exit; fi\n'
                           f'env | sort >>"{self.log}"\nprintf "%s\\n" "$*" >>"{self.log}"')
         self.mock("rustup", 'echo "stable (default)"')
@@ -118,6 +119,7 @@ class LocalSetupTest(unittest.TestCase):
                 self.run_setup("--aperture")
         package_cmd = (self.case / "packages").read_text()
         self.assertIn("ca-certificates curl fish python3 git build-essential", package_cmd)
+        self.assertIn("python3-tomlkit", package_cmd)
         self.assertNotIn("node", package_cmd)
         env = self.log.read_text()
         sandbox = self.home / ".local/share/dotfiles-sandbox"

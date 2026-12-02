@@ -3,12 +3,14 @@ import json
 import importlib.util
 import os
 from pathlib import Path
+import pwd
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
 from unittest import mock
+import tomlkit
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -34,7 +36,7 @@ class SandboxTest(unittest.TestCase):
         self.release = self.case / "os-release"
         self.release.write_text('ID=ubuntu\nID_LIKE=debian\nPRETTY_NAME="Ubuntu"\n')
         self.env = os.environ.copy()
-        for key in ("XDG_CONFIG_HOME", "COPILOT_HOME", "CODESPACES", "COPILOT_PROVIDER_TYPE",
+        for key in ("XDG_CONFIG_HOME", "COPILOT_HOME", "CODEX_HOME", "CODESPACES", "COPILOT_PROVIDER_TYPE",
                     "COPILOT_PROVIDER_BASE_URL", "COPILOT_PROVIDER_API_KEY", "COPILOT_OFFLINE",
                     "COPILOT_MODEL"):
             self.env.pop(key, None)
@@ -45,6 +47,7 @@ class SandboxTest(unittest.TestCase):
         self.mock("apt-get", 'echo "apt:$* HOME=$HOME" >>"$LOG"')
         self.mock("pacman", 'echo "pacman:$* HOME=$HOME" >>"$LOG"')
         self.mock("mise", 'echo "mise:$*" >>"$LOG"; exit 1')
+        self.mock("codex", 'echo "codex 1.0"')
         self.mock("curl", """echo "curl:$* HOME=$HOME" >>"$LOG"
 cat <<'EOF'
 echo "installer:VERSION=$VERSION PREFIX=$PREFIX HOME=$HOME" >>"$LOG"
@@ -57,6 +60,28 @@ EOF""")
         path = self.bin / name
         path.write_text("#!/bin/sh\nset -eu\n" + body + "\n")
         path.chmod(0o755)
+
+    def mock_codex_installer(self):
+        self.mock("sha256sum", '''cat >/dev/null
+echo "58a00f6540fe1abc76766e329ae799172836af75c1766e30e9dcc6c22f20ba99  -"''')
+        self.mock("curl", """echo "curl:$* HOME=$HOME" >>"$LOG"
+cat <<'EOF'
+set -eu
+echo "codex-installer:$CODEX_INSTALL_DIR:$CODEX_NON_INTERACTIVE:$HOME" >>"$LOG"
+rm -rf "$CODEX_HOME/packages/standalone/releases/incomplete"
+for path in "$CODEX_INSTALL_DIR"/.codex.*; do
+    [ ! -e "$path" ] && [ ! -L "$path" ] || rm -f "$path"
+done
+printf 'rewritten by upstream\\n' >"$HOME/.bashrc"
+case ":$PATH:" in *":$CODEX_INSTALL_DIR:"*) ;; *) exit 20;; esac
+mkdir -p "$CODEX_INSTALL_DIR"
+release="$CODEX_HOME/packages/standalone/releases/test-release"
+mkdir -p "$release/bin"
+printf '#!/bin/sh\\necho codex 1.0\\n' >"$release/bin/codex"
+chmod +x "$release/bin/codex"
+ln -s "$release" "$CODEX_HOME/packages/standalone/current"
+ln -s "$CODEX_HOME/packages/standalone/current/bin/codex" "$CODEX_INSTALL_DIR/codex"
+EOF""")
 
     def install(self, *args, success=True):
         result = subprocess.run([str(INSTALLER), *args, "--yes"], env=self.env,
@@ -263,6 +288,446 @@ EOF""")
         self.env["XDG_CONFIG_HOME"] = "relative"
         self.configure("--check", success=False)
 
+    def test_codex_config_merge_and_rerun(self):
+        self.env["CODEX_HOME"] = str(self.home / "custom-codex")
+        path = self.home / "custom-codex/config.toml"
+        path.parent.mkdir()
+        original = ('# user settings\nmodel = "custom"\n\n[model_providers.other]\n'
+                    'name = "Other" # keep comment\n\n[model_providers.aperture]\n'
+                    'name = "Aperture Proxy" # keep this too\nextra = true\n'
+                    '\n[mcp_servers.other]\ncommand = "other"\n')
+        path.write_text(original)
+        self.configure("--check", "--aperture")
+        self.assertEqual(path.read_text(), original)
+        self.assertFalse((self.home / ".dotfiles-ai-sandbox.lock").exists())
+        self.configure("--apply", "--aperture")
+        result = path.read_text()
+        data = tomlkit.parse(result).unwrap()
+        self.assertLess(result.index('model_provider = "aperture"'), result.index("[model_providers.other]"))
+        self.assertIn('# keep comment', result)
+        self.assertIn('# keep this too', result)
+        self.assertEqual(data["model"], "custom")
+        self.assertEqual(data["model_providers"]["other"]["name"], "Other")
+        self.assertEqual(data["model_providers"]["aperture"], {
+            "name": "Aperture Proxy", "base_url": "https://ai.corp.ts.net/v1",
+            "wire_api": "responses", "extra": True})
+        self.assertEqual(data["mcp_servers"]["aperture"]["url"], "https://ai.corp.ts.net/v1/mcp")
+        self.assertEqual(data["mcp_servers"]["other"]["command"], "other")
+        self.configure("--apply", "--aperture")
+        self.assertEqual(path.read_text(), result)
+        self.assertFalse((self.home / ".codex").exists())
+
+    def test_codex_invalid_and_conflicting_config(self):
+        path = self.home / ".codex/config.toml"
+        path.parent.mkdir()
+        for text in ('[bad', 'model_provider = "other"\n',
+                     '[model_providers.aperture]\nwire_api = "chat"\n',
+                     '[mcp_servers.aperture]\nurl = "elsewhere"\n',
+                     'model_providers = "wrong"\n',
+                     'model_provider = "aperture"\nmodel_provider = "aperture"\n'):
+            with self.subTest(text=text):
+                path.write_text(text)
+                self.install("--ai-sandbox", "--aperture", success=False)
+                self.assertEqual(path.read_text(), text)
+                self.assertFalse(self.log.exists())
+                self.assertFalse((self.home / ".config").exists())
+
+    def test_codex_mcp_transport_conflicts_preserve_config(self):
+        path = self.home / ".codex/config.toml"
+        path.parent.mkdir()
+        for field in ('command = "my-server"', 'args = []', 'env = {}',
+                      'env_vars = []', 'cwd = "/work"', 'bearer_token = "token"',
+                      'enabled = false', 'enabled = 1'):
+            for url in ('', 'url = "https://ai.corp.ts.net/v1/mcp"\n'):
+                with self.subTest(field=field, url=url):
+                    text = f'# keep this\n[mcp_servers.aperture]\n{url}{field} # user value\n'
+                    path.write_text(text)
+                    for action in ("--check", "--apply"):
+                        output = self.configure(action, "--aperture", success=False)
+                        self.assertIn("Conflicting Codex MCP", output)
+                        self.assertEqual(path.read_text(), text)
+                    self.assertFalse((self.home / ".config").exists())
+                    self.assertFalse((self.home / ".copilot").exists())
+
+    def test_codex_enabled_http_server_is_preserved(self):
+        path = self.home / ".codex/config.toml"
+        path.parent.mkdir()
+        path.write_text('[mcp_servers.aperture]\nenabled = true # keep\n'
+                        'url = "https://ai.corp.ts.net/v1/mcp"\n'
+                        'startup_timeout_sec = 10\n'
+                        '[mcp_servers.aperture.http_headers]\nX-Custom = "value"\n')
+        self.configure("--apply", "--aperture")
+        result = path.read_text()
+        self.assertIn('enabled = true # keep', result)
+        self.assertEqual(tomlkit.parse(result)["mcp_servers"]["aperture"]
+                         ["http_headers"]["X-Custom"], "value")
+        self.configure("--apply", "--aperture")
+        self.assertEqual(path.read_text(), result)
+
+    def test_codex_dotted_and_inline_tables(self):
+        path = self.home / ".codex/config.toml"
+        path.parent.mkdir()
+        for text in ('model_providers.other.name = "foo" # keep\n',
+                     'model_providers = { other = { name = "foo" } } # keep\n'):
+            with self.subTest(text=text):
+                path.write_text(text)
+                self.configure("--apply", "--aperture")
+                result = path.read_text()
+                parsed = tomlkit.parse(result).unwrap()
+                self.assertEqual(parsed["model_provider"], "aperture")
+                self.assertEqual(parsed["model_providers"]["other"]["name"], "foo")
+                self.assertEqual(parsed["model_providers"]["aperture"]["wire_api"], "responses")
+                self.assertIn("# keep", result)
+
+    def test_codex_split_tables_merge_and_rerun(self):
+        path = self.home / ".codex/config.toml"
+        path.parent.mkdir()
+        original = ('# preserve root\n[model_providers.aperture]\n'
+                    'name = "Aperture Proxy" # keep provider\n'
+                    '[model_providers.other]\nname = "Other"\n'
+                    '[model_providers.aperture.http_headers]\nX-Provider = "value"\n'
+                    '[mcp_servers.aperture]\nenabled = true # keep enabled\n'
+                    '[mcp_servers.other]\ncommand = "other"\n'
+                    '[mcp_servers.aperture.http_headers]\nX-Server = "value" # keep header\n')
+        path.write_text(original)
+        self.configure("--check", "--aperture")
+        self.assertEqual(path.read_text(), original)
+        self.configure("--apply", "--aperture")
+        result = path.read_text()
+        data = tomlkit.parse(result).unwrap()
+        self.assertEqual(data["model_provider"], "aperture")
+        self.assertEqual(data["model_providers"]["aperture"]["wire_api"], "responses")
+        self.assertEqual(data["model_providers"]["aperture"]["http_headers"]["X-Provider"], "value")
+        self.assertEqual(data["mcp_servers"]["aperture"]["url"], "https://ai.corp.ts.net/v1/mcp")
+        self.assertEqual(data["mcp_servers"]["aperture"]["http_headers"]["X-Server"], "value")
+        self.assertEqual(data["mcp_servers"]["other"]["command"], "other")
+        for comment in ("# preserve root", "# keep provider", "# keep enabled", "# keep header"):
+            self.assertIn(comment, result)
+        self.configure("--apply", "--aperture")
+        self.assertEqual(path.read_text(), result)
+
+    def test_codex_split_table_still_rejects_transport_conflict(self):
+        path = self.home / ".codex/config.toml"
+        path.parent.mkdir()
+        text = ('[mcp_servers.aperture]\ncommand = "my-server"\n'
+                '[mcp_servers.other]\ncommand = "other"\n'
+                '[mcp_servers.aperture.http_headers]\nX = "value"\n')
+        path.write_text(text)
+        self.configure("--apply", "--aperture", success=False)
+        self.assertEqual(path.read_text(), text)
+
+    def test_codex_write_failure_does_not_enable_profile(self):
+        sys.dont_write_bytecode = True
+        spec = importlib.util.spec_from_file_location("sandbox_config", CONFIG)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        write_file = module.write_file
+
+        def fail_codex(path, content, expected=None):
+            if path.name == "config.toml":
+                raise OSError("simulated Codex write failure")
+            write_file(path, content, expected)
+
+        with mock.patch.dict(os.environ, self.env, clear=True), \
+             mock.patch.object(sys, "argv", [str(CONFIG), "--apply", "--aperture"]), \
+             mock.patch.object(module, "write_file", side_effect=fail_codex):
+            with self.assertRaisesRegex(OSError, "simulated Codex write failure"):
+                module.main()
+        self.assertFalse((self.home / ".config/fish/conf.d/dotfiles-aperture.fish").exists())
+
+    def test_codex_install_rerun_and_failure(self):
+        (self.bin / "codex").unlink()
+        self.mock("copilot", 'echo "copilot 1.0"')
+        self.mock_codex_installer()
+        self.env["CODEX_HOME"] = str(self.home / "custom-codex")
+        standalone = self.home / "custom-codex/packages/standalone"
+        profile = self.home / ".bashrc"
+        profile.write_text("# >>> Codex installer >>>\nuser settings\n# <<< Codex installer <<<\n")
+        local_bin = self.home / ".local/bin"
+        local_bin.mkdir(parents=True)
+        (local_bin / ".codex.user").write_text("keep")
+        (local_bin / "codex-code-mode-host").write_text("keep host")
+        self.install("--ai-sandbox", "--skip-packages", "--aperture")
+        self.assertIn(f"codex-installer:{standalone}/dotfiles-bin:1:{standalone}/dotfiles-home",
+                      self.log.read_text())
+        self.assertIn("user settings", profile.read_text())
+        self.assertEqual((local_bin / ".codex.user").read_text(), "keep")
+        self.assertEqual((local_bin / "codex-code-mode-host").read_text(), "keep host")
+        self.assertTrue((local_bin / "codex").is_symlink())
+        self.assertEqual((local_bin / "codex").resolve(),
+                         standalone / "releases/test-release/bin/codex")
+        self.install("--ai-sandbox", "--skip-packages", "--aperture")
+        self.assertEqual(self.log.read_text().count("codex-installer:"), 1)
+        target = self.home / ".local/bin/codex"
+        target.unlink()
+        target.write_text("bad")
+        target.chmod(0o644)
+        self.install("--ai-sandbox", "--skip-packages", success=False)
+        self.assertEqual(target.read_text(), "bad")
+        target.write_text("#!/bin/sh\nexit 1\n")
+        target.chmod(0o755)
+        self.install("--ai-sandbox", "--skip-packages", success=False)
+        self.assertEqual(target.read_text(), "#!/bin/sh\nexit 1\n")
+        target.unlink()
+        self.install("--ai-sandbox", "--skip-packages", success=False)
+
+    def test_codex_install_and_rerun_as_nonroot_with_restrictive_umask(self):
+        (self.bin / "codex").unlink()
+        self.mock("copilot", 'echo "copilot 1.0"')
+        self.mock_codex_installer()
+        local_dir = self.home / ".local"
+        codex_home = self.home / "custom-codex"
+        for path in (local_dir, codex_home):
+            path.mkdir(mode=0o750)
+            path.chmod(0o750)
+        self.log.write_text("")
+        self.log.chmod(0o600)
+        self.env["CODEX_HOME"] = str(codex_home)
+
+        root = os.geteuid() == 0
+        if root:
+            nobody = pwd.getpwnam("nobody")
+            self.fixture_path.chmod(0o755)
+            for path in (self.case, self.home, local_dir, codex_home, self.log):
+                os.chown(path, nobody.pw_uid, nobody.pw_gid)
+
+        def nonroot_with_umask():
+            os.umask(0o777)
+            if root:
+                os.setgroups([])
+                os.setgid(nobody.pw_gid)
+                os.setuid(nobody.pw_uid)
+            if os.geteuid() == 0:
+                raise RuntimeError("test must run as a non-root user")
+
+        args = [str(INSTALLER), "--ai-sandbox", "--skip-packages", "--aperture", "--yes"]
+        for _ in range(2):
+            result = subprocess.run(args, env=self.env, text=True, capture_output=True,
+                                    preexec_fn=nonroot_with_umask)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+        target = self.home / ".local/bin/codex"
+        result = subprocess.run([str(target), "--version"], env=self.env, text=True,
+                                capture_output=True, preexec_fn=nonroot_with_umask)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "codex 1.0")
+        self.assertEqual(self.log.read_text().count("codex-installer:"), 1)
+        for path in (local_dir, codex_home):
+            self.assertEqual(path.stat().st_mode & 0o777, 0o750)
+        standalone = codex_home / "packages/standalone"
+        for path in (self.home / ".local/bin", codex_home / "packages", standalone,
+                     standalone / "dotfiles-bin", standalone / "dotfiles-home",
+                     standalone / "releases", standalone / "releases/test-release/bin"):
+            with self.subTest(path=path):
+                self.assertEqual(path.stat().st_mode & 0o777, 0o700)
+
+    def test_codex_partial_installs_are_preserved_before_packages(self):
+        (self.bin / "codex").unlink()
+        self.mock("copilot", 'echo "copilot 1.0"')
+        self.mock_codex_installer()
+        self.env["CODEX_HOME"] = str(self.home / "custom-codex")
+        standalone = self.home / "custom-codex/packages/standalone"
+        for item in ("current", "releases/incomplete/data", "releases/.staging.user/data",
+                     ".current.user", "install.lock", "selection-history"):
+            with self.subTest(item=item):
+                path = standalone / item
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("user data")
+                output = self.install("--ai-sandbox", success=False)
+                self.assertIn("partial state", output)
+                self.assertEqual(path.read_text(), "user data")
+                self.assertFalse(self.log.exists())
+                shutil.rmtree(standalone)
+
+    def test_codex_installer_checksum_and_partial_failure(self):
+        (self.bin / "codex").unlink()
+        self.mock("copilot", 'echo "copilot 1.0"')
+        self.mock_codex_installer()
+        self.mock("sha256sum", 'cat >/dev/null; echo "bad  -"')
+        output = self.install("--ai-sandbox", "--skip-packages", success=False)
+        self.assertIn("checksum mismatch", output)
+        self.assertFalse((self.home / ".codex").exists())
+        self.assertNotIn("codex-installer:", self.log.read_text())
+        self.mock_codex_installer()
+        self.mock("curl", """cat <<'EOF'
+mkdir -p "$CODEX_HOME/packages/standalone/releases/incomplete"
+echo keep >"$CODEX_HOME/packages/standalone/releases/incomplete/user"
+exit 9
+EOF""")
+        self.install("--ai-sandbox", "--skip-packages", success=False)
+        partial = self.home / ".codex/packages/standalone/releases/incomplete/user"
+        self.assertEqual(partial.read_text(), "keep\n")
+        self.install("--ai-sandbox", "--skip-packages", success=False)
+        self.assertEqual(partial.read_text(), "keep\n")
+
+    def test_codex_unusable_path_and_symlinked_paths_fail_closed(self):
+        self.mock("codex", "exit 1")
+        output = self.install("--ai-sandbox", "--skip-packages", success=False)
+        self.assertIn("Codex on PATH is not usable", output)
+        (self.bin / "codex").unlink()
+        self.env["CODEX_HOME"] = str(self.home / "custom-codex")
+        (self.home / "custom-codex").symlink_to(self.case / "elsewhere", target_is_directory=True)
+        self.install("--ai-sandbox", "--skip-packages", success=False)
+        self.assertFalse(self.log.exists())
+
+    def test_codex_symlink_parent_traversal_is_rejected_before_install(self):
+        (self.bin / "codex").unlink()
+        self.mock("copilot", 'echo "copilot 1.0"')
+        self.mock_codex_installer()
+        outside = self.case / "outside"
+        child = outside / "child"
+        child.mkdir(parents=True)
+        link = self.home / "link"
+        link.symlink_to(child, target_is_directory=True)
+        raw_home = f"{link}/../codex"
+        outside_home = outside / "codex"
+        protected = outside_home / "packages/standalone/releases/incomplete/data"
+        protected.parent.mkdir(parents=True)
+        protected.write_text("unrelated release")
+        (outside_home / "packages/standalone/current").write_text("unrelated selection")
+        for unsafe in (raw_home, f"{link}/./../codex", f"{link}/../../outside/codex"):
+            self.env["CODEX_HOME"] = unsafe
+            for args in (("--ai-sandbox", "--skip-packages"),
+                         ("--ai-sandbox", "--skip-packages", "--dry-run"),
+                         ("--ai-sandbox", "--skip-packages", "--aperture")):
+                with self.subTest(path=unsafe, args=args):
+                    output = self.install(*args, success=False)
+                    self.assertIn("parent-directory component", output)
+                    self.assertFalse(self.log.exists())
+                    self.assertFalse((self.home / ".config").exists())
+                    self.assertFalse((self.home / "codex").exists())
+                    self.assertEqual(protected.read_text(), "unrelated release")
+                    self.assertEqual((outside_home / "packages/standalone/current").read_text(),
+                                     "unrelated selection")
+        self.env["CODEX_HOME"] = raw_home
+        for action in ("--check", "--apply", "--check-codex-install",
+                       "--reserve-codex-install", "--publish-codex-install"):
+            with self.subTest(action=action):
+                args = (action, "--aperture") if action in ("--check", "--apply") else (action,)
+                self.configure(*args, success=False)
+                self.assertEqual(protected.read_text(), "unrelated release")
+
+    def test_parent_components_rejected_for_all_config_roots(self):
+        parent = self.case / "parent"
+        parent.mkdir()
+        link = self.home / "link"
+        link.symlink_to(parent, target_is_directory=True)
+        for key in ("HOME", "XDG_CONFIG_HOME", "COPILOT_HOME", "CODEX_HOME"):
+            with self.subTest(key=key):
+                original = self.env.get(key)
+                self.env[key] = f"{link}/../other"
+                output = self.configure("--check", "--aperture", success=False)
+                self.assertIn("parent-directory component", output)
+                self.assertFalse((self.case / "other").exists())
+                if original is None:
+                    self.env.pop(key)
+                else:
+                    self.env[key] = original
+
+    def test_parent_components_rejected_on_codex_rerun(self):
+        self.mock("copilot", 'echo "copilot 1.0"')
+        self.env["CODEX_HOME"] = f"{self.home}/normal/../custom"
+        self.install("--ai-sandbox", "--skip-packages", "--aperture", success=False)
+        self.assertFalse((self.home / "custom").exists())
+        self.assertFalse((self.home / ".config").exists())
+
+    def test_codex_publish_never_replaces_target_or_links_outside(self):
+        private_bin = self.home / ".codex/packages/standalone/dotfiles-bin"
+        private_bin.mkdir(parents=True)
+        outside = self.case / "other-codex"
+        outside.write_text("#!/bin/sh\nexit 0\n")
+        outside.chmod(0o755)
+        executable = private_bin / "codex"
+        executable.symlink_to(outside)
+        self.configure("--publish-codex-install", success=False)
+        self.assertFalse((self.home / ".local/bin/codex").exists())
+        executable.unlink()
+        executable.write_text("#!/bin/sh\nexit 0\n")
+        executable.chmod(0o755)
+        target = self.home / ".local/bin/codex"
+        target.parent.mkdir(parents=True)
+        target.write_text("user executable")
+        self.configure("--publish-codex-install", success=False)
+        self.assertEqual(target.read_text(), "user executable")
+
+    def test_codex_opt_out_and_symlink(self):
+        self.env["CODEX_HOME"] = "relative"
+        self.configure("--apply")
+        self.configure("--check", "--aperture", success=False)
+        self.env["CODEX_HOME"] = str(self.home / ".codex")
+        (self.home / ".codex").symlink_to(self.case / "other", target_is_directory=True)
+        self.configure("--check", "--aperture", success=False)
+
+    def test_codex_install_failure_does_not_configure(self):
+        (self.bin / "codex").unlink()
+        self.mock("copilot", 'echo "copilot 1.0"')
+        self.mock("curl", "exit 22")
+        self.install("--ai-sandbox", "--skip-packages", "--aperture", success=False)
+        self.assertFalse((self.home / ".codex").exists())
+        self.assertFalse((self.home / ".copilot").exists())
+        self.assertFalse((self.home / ".config").exists())
+
+    def test_missing_tomlkit_is_reported_without_home_changes(self):
+        self.mock("python3", 'exec env -u PYTHONPATH /usr/bin/python3 -S "$@"')
+        blocked = self.case / "blocked"
+        blocked.mkdir()
+        (blocked / "tomlkit.py").write_text('raise ImportError("blocked for test")\n')
+        self.env["PYTHONPATH"] = str(blocked)
+        output = self.install("--ai-sandbox", "--skip-packages", "--aperture", success=False)
+        self.assertIn("tomlkit is required", output)
+        self.assertIn("neither PATH python3 nor /usr/bin/python3 can import it", output)
+        output = self.install("--ai-sandbox", "--aperture", "--dry-run")
+        self.assertIn("Codex conflict checks cannot run in this dry run", output)
+        self.assertEqual(list(self.home.iterdir()), [])
+        output = self.install("--ai-sandbox", "--aperture", success=False)
+        self.assertIn("resolve the interpreter or package installation before installing agents", output)
+        self.assertNotIn("curl:", self.log.read_text())
+        self.log.unlink()
+        path = self.home / ".copilot/mcp-config.json"
+        path.parent.mkdir()
+        path.write_text("{")
+        self.install("--ai-sandbox", "--aperture", success=False)
+        self.assertNotIn("apt:", self.log.read_text() if self.log.exists() else "")
+
+    def test_system_python_fallback_checks_and_applies(self):
+        self.mock("python3", '''if [ "$1" = -c ]; then exit 1; fi
+echo "unexpected PATH python execution" >>"$LOG"
+exit 1''')
+        self.env["CODEX_HOME"] = str(self.home / "custom-codex")
+        path = self.home / "custom-codex/config.toml"
+        path.parent.mkdir()
+        path.write_text('[mcp_servers.aperture]\nenabled = false\n')
+        path.chmod(0o640)
+        self.install("--ai-sandbox", "--aperture", "--skip-packages", "--dry-run", success=False)
+        self.assertEqual(path.read_text(), '[mcp_servers.aperture]\nenabled = false\n')
+        self.assertFalse(self.log.exists())
+        path.write_text('# preserve\n')
+        self.install("--ai-sandbox", "--aperture", "--skip-packages", "--dry-run")
+        self.assertEqual(path.read_text(), '# preserve\n')
+        self.assertFalse((self.home / ".dotfiles-ai-sandbox.lock").exists())
+        self.install("--ai-sandbox", "--aperture", "--skip-packages")
+        self.assertIn('model_provider = "aperture"', path.read_text())
+        self.assertIn('# preserve', path.read_text())
+        self.assertEqual(path.stat().st_mode & 0o777, 0o640)
+        self.assertNotIn("unexpected PATH python execution", self.log.read_text())
+        before = path.read_bytes()
+        self.install("--ai-sandbox", "--aperture", "--skip-packages")
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_system_python_fallback_after_package_install(self):
+        blocked = self.case / "blocked"
+        blocked.mkdir()
+        (blocked / "tomlkit.py").write_text('raise ImportError("not installed yet")\n')
+        pythonpath = self.env.get("PYTHONPATH")
+        self.env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(blocked), pythonpath)))
+        self.env["BLOCKED"] = str(blocked)
+        self.mock("python3", 'if [ "$1" = -c ]; then exit 1; fi; exec /usr/bin/python3 "$@"')
+        self.mock("apt-get", '''echo "apt:$*" >>"$LOG"
+if [ "$1" = install ]; then rm "$BLOCKED/tomlkit.py"; fi''')
+        output = self.install("--ai-sandbox", "--aperture")
+        self.assertIn("Codex conflict checks require the package installation", output)
+        self.assertIn("model_provider", (self.home / ".codex/config.toml").read_text())
+
     def test_opt_out_ignores_unrelated_copilot_home(self):
         self.env["COPILOT_HOME"] = "relative"
         self.configure("--apply")
@@ -321,6 +786,125 @@ EOF""")
         with self.assertRaisesRegex(ValueError, "changed during setup"):
             module.write_file(target, "new", "original")
         self.assertEqual(target.read_text(), "changed")
+
+    def test_write_preserves_mode_and_keeps_fresh_files_private(self):
+        sys.dont_write_bytecode = True
+        spec = importlib.util.spec_from_file_location("sandbox_config", CONFIG)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        existing = self.case / "existing"
+        existing.write_text("original")
+        existing.chmod(0o640)
+        fresh = self.case / "fresh"
+        previous = os.umask(0o077)
+        try:
+            module.write_file(existing, "updated", "original")
+            module.write_file(fresh, "new")
+        finally:
+            os.umask(previous)
+        self.assertEqual(existing.stat().st_mode & 0o7777, 0o640)
+        self.assertEqual(existing.read_text(), "updated")
+        self.assertEqual(fresh.stat().st_mode & 0o7777, 0o600)
+        restricted = self.case / "restricted"
+        previous = os.umask(0o777)
+        try:
+            module.write_file(restricted, "new")
+        finally:
+            os.umask(previous)
+        self.assertEqual(restricted.stat().st_mode & 0o7777, 0o600)
+
+    def test_restrictive_umask_creates_usable_config_and_lock(self):
+        previous = os.umask(0o777)
+        try:
+            self.configure("--apply", "--aperture")
+            self.configure("--apply", "--aperture")
+        finally:
+            os.umask(previous)
+        for path in (self.home / ".dotfiles-ai-sandbox.lock",
+                     self.home / ".codex/config.toml",
+                     self.home / ".copilot/mcp-config.json",
+                     self.home / ".config/fish/conf.d/dotfiles-ai-sandbox.fish",
+                     self.home / ".config/fish/conf.d/dotfiles-aperture.fish"):
+            with self.subTest(path=path):
+                self.assertEqual(path.stat().st_mode & 0o7777, 0o600)
+        for path in (self.home / ".codex", self.home / ".copilot",
+                     self.home / ".config", self.home / ".config/fish",
+                     self.home / ".config/fish/conf.d"):
+            with self.subTest(path=path):
+                self.assertEqual(path.stat().st_mode & 0o7777, 0o700)
+
+    def test_existing_lock_mode_is_unchanged(self):
+        lock = self.home / ".dotfiles-ai-sandbox.lock"
+        lock.write_text("user-owned lock")
+        lock.chmod(0o640)
+        previous = os.umask(0o777)
+        try:
+            self.configure("--apply")
+        finally:
+            os.umask(previous)
+        self.assertEqual(lock.stat().st_mode & 0o7777, 0o640)
+        self.assertEqual(lock.read_text(), "user-owned lock")
+
+    def test_new_lock_private_under_permissive_umask(self):
+        previous = os.umask(0)
+        try:
+            self.configure("--apply")
+        finally:
+            os.umask(previous)
+        self.assertEqual((self.home / ".dotfiles-ai-sandbox.lock").stat().st_mode & 0o7777, 0o600)
+
+    def test_mode_update_failure_preserves_existing_file(self):
+        sys.dont_write_bytecode = True
+        spec = importlib.util.spec_from_file_location("sandbox_config", CONFIG)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        target = self.case / "mode-failure"
+        target.write_text("original")
+        target.chmod(0o640)
+        with mock.patch.object(module.os, "fchmod", side_effect=OSError("mode failure")):
+            with self.assertRaisesRegex(OSError, "mode failure"):
+                module.write_file(target, "new", "original")
+        previous = os.umask(0o077)
+        try:
+            with mock.patch.object(module.os, "fchmod"):
+                with self.assertRaisesRegex(ValueError, "Could not preserve configuration mode"):
+                    module.write_file(target, "new", "original")
+        finally:
+            os.umask(previous)
+        self.assertEqual(target.read_text(), "original")
+        self.assertEqual(target.stat().st_mode & 0o7777, 0o640)
+        self.assertFalse(target.with_name(f".{target.name}.{os.getpid()}.new").exists())
+
+    def test_write_rechecks_after_candidate_creation(self):
+        sys.dont_write_bytecode = True
+        spec = importlib.util.spec_from_file_location("sandbox_config", CONFIG)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        original_open = os.open
+        for change in ("content", "replacement", "creation"):
+            with self.subTest(change=change):
+                target = self.case / f"target-{change}"
+                expected = None if change == "creation" else "original"
+                if expected is not None:
+                    target.write_text(expected)
+                replacement = self.case / "other-file"
+                if change == "replacement":
+                    replacement.write_text("original")
+
+                def edit_after_check(*args, **kwargs):
+                    fd = original_open(*args, **kwargs)
+                    if change == "replacement":
+                        os.replace(replacement, target)
+                    else:
+                        target.write_text("concurrent edit")
+                    return fd
+
+                with mock.patch.object(module.os, "open", side_effect=edit_after_check):
+                    with self.assertRaisesRegex(ValueError, "changed during setup"):
+                        module.write_file(target, "new", expected)
+                self.assertEqual(target.read_text(),
+                                 "original" if change == "replacement" else "concurrent edit")
+                self.assertFalse(target.with_name(f".{target.name}.{os.getpid()}.new").exists())
 
     def test_check_does_not_create_lock(self):
         output = self.install("--ai-sandbox", "--dry-run")
