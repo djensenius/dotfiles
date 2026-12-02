@@ -87,6 +87,30 @@ ln -s "$release" "$CODEX_HOME/packages/standalone/current"
 ln -s "$CODEX_HOME/packages/standalone/current/bin/codex" "$CODEX_INSTALL_DIR/codex"
 EOF""")
 
+    def mock_opencode_download(self):
+        fixture = self.case / "opencode.tar.gz"
+        script = b'#!/bin/sh\nprintf "1.19.6\\n"\n'
+        with tarfile.open(fixture, "w:gz") as archive:
+            member = tarfile.TarInfo("opencode")
+            member.size = len(script)
+            archive.addfile(member, io.BytesIO(script))
+        digest = hashlib.sha256(fixture.read_bytes()).hexdigest()
+        wrapper = self.bin / "python3"
+        wrapper.write_text(f"""#!/usr/bin/python3
+import os, runpy, sys
+if len(sys.argv) > 2 and sys.argv[2] == "--install-opencode":
+    module = runpy.run_path(sys.argv[1])
+    machine = os.uname().machine
+    module["OPENCODE_ASSETS"][machine] = ("fixture.tar.gz", "{digest}")
+    sys.argv = sys.argv[1:]
+    module["main"]()
+else:
+    os.execv("/usr/bin/python3", ["/usr/bin/python3", *sys.argv[1:]])
+""")
+        wrapper.chmod(0o755)
+        self.mock("curl", f'echo download >>"$LOG"\ncp "{fixture}" "$3"')
+        return script
+
     def install(self, *args, success=True):
         result = subprocess.run([str(INSTALLER), *args, "--yes"], env=self.env,
                                 text=True, capture_output=True)
@@ -530,9 +554,14 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
 
         shell_rc = self.home / ".bashrc"
         shell_rc.write_text("unchanged\n")
-        with mock.patch.dict(module.OPENCODE_ASSETS, {machine: ("fixture.tar.gz", digest)}), \
-             mock.patch.object(module.subprocess, "run", side_effect=download):
-            module.install_opencode(self.home)
+        previous = os.umask(0o777)
+        try:
+            with mock.patch.dict(module.OPENCODE_ASSETS, {machine: ("fixture.tar.gz", digest)}), \
+                 mock.patch.object(module.subprocess, "run", side_effect=download):
+                module.install_opencode(self.home)
+            self.assertEqual(os.umask(0o777), 0o777)
+        finally:
+            os.umask(previous)
         target = self.home / ".local/bin/opencode"
         self.assertEqual(subprocess.check_output([target, "--version"], text=True).strip(), "1.19.6")
         self.assertEqual(shell_rc.read_text(), "unchanged\n")
@@ -544,27 +573,7 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
     def test_setup_local_installs_fixture_opencode(self):
         (self.bin / "opencode").unlink()
         self.mock("copilot", "echo 1")
-        fixture = self.case / "opencode.tar.gz"
-        script = b'#!/bin/sh\nprintf "1.19.6\\n"\n'
-        with tarfile.open(fixture, "w:gz") as archive:
-            member = tarfile.TarInfo("opencode")
-            member.size = len(script)
-            archive.addfile(member, io.BytesIO(script))
-        digest = hashlib.sha256(fixture.read_bytes()).hexdigest()
-        wrapper = self.bin / "python3"
-        wrapper.write_text(f"""#!/usr/bin/python3
-import os, runpy, sys
-if len(sys.argv) > 2 and sys.argv[2] == "--install-opencode":
-    module = runpy.run_path(sys.argv[1])
-    machine = os.uname().machine
-    module["OPENCODE_ASSETS"][machine] = ("fixture.tar.gz", "{digest}")
-    sys.argv = sys.argv[1:]
-    module["main"]()
-else:
-    os.execv("/usr/bin/python3", ["/usr/bin/python3", *sys.argv[1:]])
-""")
-        wrapper.chmod(0o755)
-        self.mock("curl", f'echo download >>"$LOG"\ncp "{fixture}" "$3"')
+        script = self.mock_opencode_download()
         (self.home / ".bashrc").write_text("keep\n")
         args = [str(ROOT / "setup-local"), "--skip-packages", "--skip-mise", "--yes"]
         for _ in range(2):
@@ -574,6 +583,44 @@ else:
         self.assertEqual(target.read_bytes(), script)
         self.assertEqual(self.log.read_text().count("download"), 1)
         self.assertEqual((self.home / ".bashrc").read_text(), "keep\n")
+
+    def test_opencode_install_as_nonroot_with_restrictive_umask(self):
+        (self.bin / "opencode").unlink()
+        self.mock("copilot", "echo 1")
+        script = self.mock_opencode_download()
+        self.log.write_text("")
+        self.log.chmod(0o600)
+        local_dir = self.home / ".local"
+        local_dir.mkdir(mode=0o750)
+        local_dir.chmod(0o750)
+        if os.geteuid() == 0:
+            nobody = pwd.getpwnam("nobody")
+            self.fixture_path.chmod(0o755)
+            for path in (self.case, self.home, local_dir, self.log):
+                os.chown(path, nobody.pw_uid, nobody.pw_gid)
+        else:
+            nobody = None
+
+        def nonroot_with_umask():
+            os.umask(0o777)
+            if nobody:
+                os.setgroups([])
+                os.setgid(nobody.pw_gid)
+                os.setuid(nobody.pw_uid)
+            if os.geteuid() == 0:
+                raise RuntimeError("test must run as a non-root user")
+
+        args = [str(ROOT / "setup-local"), "--skip-packages", "--skip-mise", "--yes"]
+        for _ in range(2):
+            result = subprocess.run(args, env=self.env, text=True, capture_output=True,
+                                    preexec_fn=nonroot_with_umask)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        target = self.home / ".local/bin/opencode"
+        self.assertEqual(target.read_bytes(), script)
+        self.assertEqual(self.log.read_text().count("download"), 1)
+        self.assertEqual(local_dir.stat().st_mode & 0o777, 0o750)
+        self.assertEqual(target.stat().st_mode & 0o777, 0o755)
+        self.assertEqual(list(target.parent.glob(".opencode-install-*")), [])
 
     def test_opencode_failures_preserve_files(self):
         (self.bin / "opencode").unlink()
@@ -650,9 +697,14 @@ else:
             Path(command[command.index("--output") + 1]).write_bytes(b"bad")
             return subprocess.CompletedProcess(command, 0)
 
-        with mock.patch.object(module.subprocess, "run", side_effect=invalid_download):
-            with self.assertRaisesRegex(ValueError, "checksum mismatch"):
-                module.install_opencode(self.home)
+        previous = os.umask(0o777)
+        try:
+            with mock.patch.object(module.subprocess, "run", side_effect=invalid_download):
+                with self.assertRaisesRegex(ValueError, "checksum mismatch"):
+                    module.install_opencode(self.home)
+            self.assertEqual(os.umask(0o777), 0o777)
+        finally:
+            os.umask(previous)
         with mock.patch.object(module.subprocess, "run", side_effect=subprocess.CalledProcessError(22, "curl")):
             with self.assertRaises(subprocess.CalledProcessError):
                 module.install_opencode(self.home)

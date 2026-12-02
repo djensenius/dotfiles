@@ -167,9 +167,7 @@ def install_opencode(home):
     local_bin, target = check_opencode_install(home)
     asset, expected = OPENCODE_ASSETS[os.uname().machine]
     ensure_private_directory(local_bin)
-    with private_creation_umask():
-        temporary = tempfile.TemporaryDirectory(prefix=".opencode-install-", dir=local_bin)
-    with temporary as staging:
+    with private_creation_umask(), tempfile.TemporaryDirectory(prefix=".opencode-install-", dir=local_bin) as staging:
         stage = Path(staging)
         archive = stage / "release.tar.gz"
         url = f"https://github.com/anomalyco/opencode/releases/download/v{OPENCODE_VERSION}/{asset}"
