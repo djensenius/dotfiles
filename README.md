@@ -239,8 +239,10 @@ Other servers and settings are preserved. Malformed JSON, duplicate keys, a
 malformed TOML, different managed Aperture values, incompatible stdio MCP
 settings or a disabled Aperture MCP server, conflicting managed profiles or
 sandbox mise configuration, and symlinked configuration paths are rejected,
-not silently overwritten. The exact immediately previous managed sandbox mise Fish profile
-is migrated on rerun; custom profiles remain conflicts. For example, a Fish
+not silently overwritten. Configuration roots (`HOME`, `XDG_CONFIG_HOME`,
+`COPILOT_HOME` and `CODEX_HOME`) must be absolute and cannot contain `..`
+components; use a direct path instead. The exact immediately previous managed
+sandbox mise Fish profile is migrated on rerun; custom profiles remain conflicts. For example, a Fish
 configuration symlinked to this repository
 must be replaced with a real user-owned directory before setup. Resolve
 conflicts explicitly and rerun; identical configuration is retained. Omitting

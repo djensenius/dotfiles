@@ -570,6 +570,67 @@ EOF""")
         self.install("--ai-sandbox", "--skip-packages", success=False)
         self.assertFalse(self.log.exists())
 
+    def test_codex_symlink_parent_traversal_is_rejected_before_install(self):
+        (self.bin / "codex").unlink()
+        self.mock("copilot", 'echo "copilot 1.0"')
+        self.mock_codex_installer()
+        outside = self.case / "outside"
+        child = outside / "child"
+        child.mkdir(parents=True)
+        link = self.home / "link"
+        link.symlink_to(child, target_is_directory=True)
+        raw_home = f"{link}/../codex"
+        outside_home = outside / "codex"
+        protected = outside_home / "packages/standalone/releases/incomplete/data"
+        protected.parent.mkdir(parents=True)
+        protected.write_text("unrelated release")
+        (outside_home / "packages/standalone/current").write_text("unrelated selection")
+        for unsafe in (raw_home, f"{link}/./../codex", f"{link}/../../outside/codex"):
+            self.env["CODEX_HOME"] = unsafe
+            for args in (("--ai-sandbox", "--skip-packages"),
+                         ("--ai-sandbox", "--skip-packages", "--dry-run"),
+                         ("--ai-sandbox", "--skip-packages", "--aperture")):
+                with self.subTest(path=unsafe, args=args):
+                    output = self.install(*args, success=False)
+                    self.assertIn("parent-directory component", output)
+                    self.assertFalse(self.log.exists())
+                    self.assertFalse((self.home / ".config").exists())
+                    self.assertFalse((self.home / "codex").exists())
+                    self.assertEqual(protected.read_text(), "unrelated release")
+                    self.assertEqual((outside_home / "packages/standalone/current").read_text(),
+                                     "unrelated selection")
+        self.env["CODEX_HOME"] = raw_home
+        for action in ("--check", "--apply", "--check-codex-install",
+                       "--reserve-codex-install", "--publish-codex-install"):
+            with self.subTest(action=action):
+                args = (action, "--aperture") if action in ("--check", "--apply") else (action,)
+                self.configure(*args, success=False)
+                self.assertEqual(protected.read_text(), "unrelated release")
+
+    def test_parent_components_rejected_for_all_config_roots(self):
+        parent = self.case / "parent"
+        parent.mkdir()
+        link = self.home / "link"
+        link.symlink_to(parent, target_is_directory=True)
+        for key in ("HOME", "XDG_CONFIG_HOME", "COPILOT_HOME", "CODEX_HOME"):
+            with self.subTest(key=key):
+                original = self.env.get(key)
+                self.env[key] = f"{link}/../other"
+                output = self.configure("--check", "--aperture", success=False)
+                self.assertIn("parent-directory component", output)
+                self.assertFalse((self.case / "other").exists())
+                if original is None:
+                    self.env.pop(key)
+                else:
+                    self.env[key] = original
+
+    def test_parent_components_rejected_on_codex_rerun(self):
+        self.mock("copilot", 'echo "copilot 1.0"')
+        self.env["CODEX_HOME"] = f"{self.home}/normal/../custom"
+        self.install("--ai-sandbox", "--skip-packages", "--aperture", success=False)
+        self.assertFalse((self.home / "custom").exists())
+        self.assertFalse((self.home / ".config").exists())
+
     def test_codex_publish_never_replaces_target_or_links_outside(self):
         private_bin = self.home / ".codex/packages/standalone/dotfiles-bin"
         private_bin.mkdir(parents=True)

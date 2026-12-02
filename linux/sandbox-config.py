@@ -42,6 +42,8 @@ def fail(message):
 def safe_path(path):
     if not path.is_absolute():
         fail(f"Path must be absolute: {path}")
+    if ".." in path.parts:
+        fail(f"Refusing parent-directory component in configuration path: {path}")
     path = Path(os.path.abspath(path))
     for part in (path, *path.parents):
         if part.is_symlink():
