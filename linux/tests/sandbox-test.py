@@ -6,27 +6,26 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
+from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[2]
 INSTALLER = ROOT / "install-linux"
 CONFIG = ROOT / "linux/sandbox-config.py"
-FIXTURE = ROOT / "linux/tests" / (".sandbox-test-" + str(os.getpid()))
 SERVER = {"type": "http", "url": "https://ai.corp.ts.net/v1/mcp"}
 
 
 class SandboxTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        FIXTURE.mkdir()
-
-    @classmethod
-    def tearDownClass(cls):
-        shutil.rmtree(FIXTURE)
+        cls.fixture = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls.fixture.cleanup)
+        cls.fixture_path = Path(cls.fixture.name)
 
     def setUp(self):
-        self.case = FIXTURE / self._testMethodName
+        self.case = self.fixture_path / self._testMethodName
         self.home = self.case / "home"
         self.bin = self.case / "bin"
         self.home.mkdir(parents=True)
@@ -140,6 +139,75 @@ EOF""")
             "yes", "anthropic", "https://ai.corp.ts.net", "not-needed", "true",
             "anthropic/claude-opus-5-5", str(self.home / ".local/bin/copilot")])
 
+    def test_existing_local_bin_is_moved_before_other_copilot(self):
+        if not shutil.which("fish"):
+            self.skipTest("fish is unavailable")
+        local_bin = self.home / ".local/bin"
+        local_bin.mkdir(parents=True)
+        for directory in (self.bin, local_bin):
+            executable = directory / "copilot"
+            executable.write_text("#!/bin/sh\nexit 0\n")
+            executable.chmod(0o755)
+        self.env["PATH"] += f":{local_bin}"
+        self.configure("--apply")
+        result = subprocess.run(
+            ["fish", "-c", 'command -s copilot; string join ":" $PATH'],
+            env=self.env, text=True, capture_output=True, check=True,
+        )
+        selected, path = result.stdout.splitlines()
+        self.assertEqual(selected, str(local_bin / "copilot"))
+        expected = [str(local_bin), str(self.bin), "/usr/bin", "/bin"]
+        self.assertEqual([entry for entry in path.split(":") if entry in expected], expected)
+
+    def test_upgrade_old_path_profile(self):
+        profile = self.home / ".config/fish/conf.d/dotfiles-ai-sandbox.fish"
+        profile.parent.mkdir(parents=True)
+        profile.write_text('# Linux AI sandbox: make the user-local Copilot CLI available.\n'
+                           'fish_add_path --path "$HOME/.local/bin"\n')
+        self.configure("--apply")
+        self.assertIn('fish_add_path --path --move "$HOME/.local/bin"', profile.read_text())
+
+    def test_fish_overrides_are_reported(self):
+        if not shutil.which("fish"):
+            self.skipTest("fish is unavailable")
+        fish_dir = self.home / ".config/fish"
+        (fish_dir / "conf.d").mkdir(parents=True)
+        (fish_dir / "conf.d/zz-override.fish").write_text(
+            "set -gx COPILOT_PROVIDER_TYPE conf-override\n")
+        (fish_dir / "config.fish").write_text(
+            "set -gx COPILOT_PROVIDER_TYPE config-override\n")
+        output = self.configure("--apply", "--aperture")
+        self.assertIn("Fish startup files can override the Aperture provider settings", output)
+        self.assertIn("resolve any overrides", output)
+        self.assertIn("Fish startup files can override the sandbox PATH", output)
+        self.assertIn("resolves to your intended Copilot executable", output)
+        result = subprocess.run(["fish", "-c", "echo $COPILOT_PROVIDER_TYPE"],
+                                env=self.env, text=True, capture_output=True, check=True)
+        self.assertEqual(result.stdout.strip(), "config-override")
+        (fish_dir / "config.fish").unlink()
+        result = subprocess.run(["fish", "-c", "echo $COPILOT_PROVIDER_TYPE"],
+                                env=self.env, text=True, capture_output=True, check=True)
+        self.assertEqual(result.stdout.strip(), "conf-override")
+
+    def test_mcp_write_failure_does_not_enable_aperture(self):
+        sys.dont_write_bytecode = True
+        spec = importlib.util.spec_from_file_location("sandbox_config", CONFIG)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        write_file = module.write_file
+
+        def fail_mcp(path, content):
+            if path.name == "mcp-config.json":
+                raise OSError("simulated MCP write failure")
+            write_file(path, content)
+
+        with mock.patch.dict(os.environ, self.env, clear=True), \
+             mock.patch.object(sys, "argv", [str(CONFIG), "--apply", "--aperture"]), \
+             mock.patch.object(module, "write_file", side_effect=fail_mcp):
+            with self.assertRaisesRegex(OSError, "simulated MCP write failure"):
+                module.main()
+        self.assertFalse((self.home / ".config/fish/conf.d/dotfiles-aperture.fish").exists())
+
     def test_rejects_bad_json_and_conflicts_before_install(self):
         copilot = self.home / ".copilot"
         copilot.mkdir()
@@ -205,9 +273,18 @@ EOF""")
         target.parent.mkdir(parents=True)
         target.write_text("#!/bin/sh\necho 9.0.0\n")
         target.chmod(0o755)
-        self.install("--ai-sandbox", "--skip-packages", success=False)
+        self.install("--ai-sandbox", "--skip-packages")
         self.assertEqual(target.read_text(), "#!/bin/sh\necho 9.0.0\n")
-        self.assertFalse(self.log.exists())
+        self.assertNotIn("curl:", self.log.read_text() if self.log.exists() else "")
+
+    def test_preserves_existing_copilot_on_path(self):
+        target = self.bin / "copilot"
+        target.write_text("#!/bin/sh\necho 9.0.0\n")
+        target.chmod(0o755)
+        self.install("--ai-sandbox", "--skip-packages")
+        self.assertEqual(target.read_text(), "#!/bin/sh\necho 9.0.0\n")
+        self.assertNotIn("curl:", self.log.read_text() if self.log.exists() else "")
+        self.assertFalse((self.home / ".local/bin/copilot").exists())
 
     def test_dry_run_without_python(self):
         isolated = self.case / "isolated"

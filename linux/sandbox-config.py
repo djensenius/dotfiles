@@ -9,8 +9,11 @@ import stat
 import sys
 
 
-PATH_PROFILE = """# Linux AI sandbox: make the user-local Copilot CLI available.
+OLD_PATH_PROFILE = """# Linux AI sandbox: make the user-local Copilot CLI available.
 fish_add_path --path "$HOME/.local/bin"
+"""
+PATH_PROFILE = """# Linux AI sandbox: make the user-local Copilot CLI available.
+fish_add_path --path --move "$HOME/.local/bin"
 """
 APERTURE_PROFILE = """# Opt-in Copilot provider for the private Aperture gateway.
 set -gx COPILOT_PROVIDER_TYPE anthropic
@@ -90,9 +93,11 @@ def main():
     pending = []
     for path, content in profiles:
         existing = read_file(path)
-        if existing is not None and existing != content:
+        if existing is not None and existing != content and not (
+            content == PATH_PROFILE and existing == OLD_PATH_PROFILE
+        ):
             fail(f"Conflicting Fish profile: {path}")
-        if existing is None:
+        if existing != content:
             pending.append((path, content))
 
     if args.aperture:
@@ -112,12 +117,26 @@ def main():
         if "aperture" not in servers:
             servers["aperture"] = SERVER
             data["mcpServers"] = servers
-            pending.append((path, json.dumps(data, indent=2, ensure_ascii=False) + "\n"))
+            pending.insert(0, (path, json.dumps(data, indent=2, ensure_ascii=False) + "\n"))
 
     if args.apply:
         for path, content in pending:
             write_file(path, content)
             print(f"Configured {path}")
+        print(
+            "Fish startup files can override the sandbox PATH. In a new Fish shell, "
+            "run `command -s copilot` and verify it resolves to your intended Copilot executable; "
+            "if not, update your Fish configuration or PATH.",
+            file=sys.stderr,
+        )
+        if args.aperture:
+            print(
+                "Fish startup files can override the Aperture provider settings. In a new "
+                "Fish shell, check COPILOT_PROVIDER_TYPE, COPILOT_PROVIDER_BASE_URL, "
+                "COPILOT_PROVIDER_API_KEY, COPILOT_OFFLINE, and COPILOT_MODEL against "
+                f"the values in {profiles[1][0]}; resolve any overrides in your Fish configuration.",
+                file=sys.stderr,
+            )
 
 
 if __name__ == "__main__":
