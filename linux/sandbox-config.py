@@ -75,6 +75,11 @@ OPENCODE_PROVIDERS = {
     "aperture-openai": ("@ai-sdk/openai", "Aperture (Responses API)"),
     "aperture-openai-compatible": ("@ai-sdk/openai-compatible", "Aperture (Completions API)"),
 }
+OPENCODE_OUTPUT_LIMIT_MODELS = {
+    "anthropic/claude-haiku-4.5",
+    "anthropic/claude-sonnet-4.5",
+    "anthropic/claude-opus-4.5",
+}
 
 
 def fail(message):
@@ -268,11 +273,6 @@ def parse_jsonc(text, path):
 
 
 def opencode_desired():
-    models = {
-        model: dict({"name": model, "tool_call": True},
-                    **({} if model in OPENCODE_NO_REASONING else {"reasoning": True}))
-        for model in OPENCODE_MODELS
-    }
     return {
         "$schema": "https://opencode.ai/config.json",
         "model": "aperture-anthropic/alibaba/qwen3.8-max",
@@ -280,7 +280,14 @@ def opencode_desired():
             key: {
                 "npm": npm, "name": name,
                 "options": {"baseURL": "https://ai.corp.ts.net/v1", "apiKey": "not-required"},
-                "models": models,
+                "models": {
+                    model: dict({"name": model, "tool_call": True},
+                                **({} if model in OPENCODE_NO_REASONING else {"reasoning": True}),
+                                **({"limit": {"output": 64000}}
+                                   if key == "aperture-anthropic" and model in OPENCODE_OUTPUT_LIMIT_MODELS
+                                   else {}))
+                    for model in OPENCODE_MODELS
+                },
             }
             for key, (npm, name) in OPENCODE_PROVIDERS.items()
         },
@@ -338,6 +345,11 @@ def check_opencode_model_overrides(data, path):
         for model, value in config.get("models", {}).items():
             if model not in required:
                 continue
+            if provider == "aperture-anthropic" and model in OPENCODE_OUTPUT_LIMIT_MODELS and "limit" in value:
+                limit = value["limit"]
+                if (not isinstance(limit, dict) or type(limit.get("context")) not in (int, float)
+                        or not math.isfinite(limit["context"]) or "output" not in limit):
+                    fail(f"Invalid OpenCode model limit for {provider}/{model} in {path}")
             if "id" in value and value["id"] != model:
                 fail(f"Conflicting OpenCode model ID for {provider}/{model} in {path}")
             if "status" in value and value["status"] not in ("active", "beta"):
@@ -376,15 +388,26 @@ def plan_opencode(config):
         for provider in OPENCODE_PROVIDERS:
             models = data.get("provider", {}).get(provider, {}).get("models", {})
             for model in OPENCODE_NO_REASONING:
-                if isinstance(models.get(model), dict) and "reasoning" in models[model]:
+                if (isinstance(models.get(model), dict) and "reasoning" in models[model]
+                        and models[model]["reasoning"] is not False):
                     fail(f"Conflicting OpenCode reasoning setting for {provider}/{model} in {path}")
-        mcp = data.get("mcp", {}).get("aperture", {})
+        mcp_config = data.get("mcp", {})
+        if "servers" in mcp_config:
+            fail(f"Ambiguous OpenCode mcp.servers in {path}; migrate it to flat MCP entries")
+        mcp = mcp_config.get("aperture", {})
+        if "disabled" in mcp:
+            fail(f"Ambiguous OpenCode aperture MCP disabled setting in {path}; use enabled instead")
         if mcp.get("enabled", True) is not True:
             fail(f"OpenCode aperture MCP is disabled in {path}")
-        if any(key in mcp for key in ("command", "cwd", "environment", "headers", "oauth")):
+        if (any(key in mcp for key in ("command", "cwd", "environment", "headers"))
+                or ("oauth" in mcp and mcp["oauth"] is not False)):
             fail(f"Conflicting OpenCode aperture MCP transport or authentication in {path}")
         snapshots.append((path, content))
         effective = merge_opencode_layers(effective, data)
+    models = effective.get("provider", {}).get("aperture-anthropic", {}).get("models", {})
+    for model in OPENCODE_OUTPUT_LIMIT_MODELS:
+        limit = models.get(model, {}).get("limit", {})
+        desired["provider"]["aperture-anthropic"]["models"][model]["limit"]["context"] = limit.get("context", 0)
     for field in ("enabled_providers", "disabled_providers"):
         if field in effective and (not isinstance(effective[field], list)
                                    or any(not isinstance(item, str) for item in effective[field])):

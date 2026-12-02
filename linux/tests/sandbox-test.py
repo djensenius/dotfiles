@@ -149,6 +149,11 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
                 expected = {"name": model, "tool_call": True}
                 if model not in no_reasoning:
                     expected["reasoning"] = True
+                if key == "aperture-anthropic" and model in {
+                    "anthropic/claude-haiku-4.5", "anthropic/claude-sonnet-4.5",
+                    "anthropic/claude-opus-4.5",
+                }:
+                    expected["limit"] = {"context": 0, "output": 64000}
                 self.assertEqual(value, expected, model)
         before = (root / "opencode.jsonc").read_bytes()
         self.configure("--apply", "--aperture")
@@ -208,6 +213,118 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
             self.install("--ai-sandbox", "--aperture", success=False)
             self.assertEqual(self.env.pop(name), "existing")
             self.assertFalse(self.log.exists())
+
+    def test_opencode_mcp_legacy_forms_fail_before_changes(self):
+        root = self.home / ".config/opencode"
+        root.mkdir(parents=True)
+        mcp_cases = [
+            {"servers": {"aperture": {"type": "remote", "url": SERVER["url"], "disabled": True}}},
+            {"servers": {"aperture": {"type": "remote", "url": "https://example.test/other"}}},
+            {"aperture": {"type": "remote", "url": SERVER["url"], "disabled": True}},
+            {"aperture": {"type": "remote", "url": SERVER["url"], "disabled": False}},
+        ]
+        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+            source = root / filename
+            for entry in mcp_cases:
+                with self.subTest(filename=filename, entry=entry):
+                    content = json.dumps({"mcp": entry})
+                    source.write_text(content)
+                    result = self.install("--ai-sandbox", "--aperture", success=False)
+                    self.assertIn("Ambiguous OpenCode", result)
+                    self.assertEqual(source.read_text(), content)
+                    self.assertEqual(list(root.iterdir()), [source])
+                    self.assertFalse(self.log.exists())
+                    self.assertFalse((self.home / ".copilot").exists())
+            source.unlink()
+
+    def test_opencode_false_reasoning_and_oauth_are_preserved(self):
+        spec = importlib.util.spec_from_file_location("sandbox_false_values", CONFIG)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+            self.env["XDG_CONFIG_HOME"] = str(self.home / f"false-{filename}")
+            root = Path(self.env["XDG_CONFIG_HOME"]) / "opencode"
+            root.mkdir(parents=True)
+            source = root / filename
+            data = {
+                "provider": {
+                    key: {"models": {model: {"reasoning": False} for model in module.OPENCODE_NO_REASONING}}
+                    for key in module.OPENCODE_PROVIDERS
+                },
+                "mcp": {"aperture": {"type": "remote", "url": SERVER["url"], "oauth": False}},
+            }
+            content = "// preserve false values\n" + json.dumps(data)
+            source.write_text(content)
+            self.configure("--check", "--aperture")
+            self.configure("--apply", "--aperture")
+            self.configure("--apply", "--aperture")
+            self.assertEqual(source.read_text(), content)
+        self.env.pop("XDG_CONFIG_HOME")
+
+    def test_opencode_reasoning_and_oauth_conflicts_all_layers(self):
+        root = self.home / ".config/opencode"
+        root.mkdir(parents=True)
+        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+            source = root / filename
+            for value in (True, None, 0, "false"):
+                with self.subTest(filename=filename, reasoning=value):
+                    content = json.dumps({"provider": {"aperture-openai": {"models": {
+                        "alibaba/qwen3.8-max": {"reasoning": value}}}}})
+                    source.write_text(content)
+                    self.install("--ai-sandbox", "--aperture", success=False)
+                    self.assertEqual(source.read_text(), content)
+                    self.assertFalse(self.log.exists())
+            for value in (True, None, 0, {}, {"clientId": "user"}):
+                with self.subTest(filename=filename, oauth=value):
+                    content = json.dumps({"mcp": {"aperture": {
+                        "type": "remote", "url": SERVER["url"], "oauth": value}}})
+                    source.write_text(content)
+                    self.install("--ai-sandbox", "--aperture", success=False)
+                    self.assertEqual(source.read_text(), content)
+                    self.assertFalse(self.log.exists())
+            source.unlink()
+
+    def test_opencode_output_limits_keep_existing_context(self):
+        self.env["XDG_CONFIG_HOME"] = str(self.home / "custom")
+        root = Path(self.env["XDG_CONFIG_HOME"]) / "opencode"
+        root.mkdir(parents=True)
+        source = root / "opencode.jsonc"
+        model = "anthropic/claude-haiku-4.5"
+        original = json.dumps({"provider": {"aperture-anthropic": {"models": {
+            model: {"limit": {"context": 200000, "output": 64000}}}}}})
+        source.write_text(original)
+        self.configure("--apply", "--aperture")
+        generated = json.loads((root / "opencode.json").read_text())
+        self.assertEqual(generated["provider"]["aperture-anthropic"]["models"][model]["limit"],
+                         {"context": 200000, "output": 64000})
+        self.assertEqual(source.read_text(), original)
+        self.configure("--apply", "--aperture")
+        source.write_text(original.replace("64000", "32000"))
+        output = self.configure("--check", "--aperture", success=False)
+        self.assertIn("Conflicting OpenCode setting", output)
+
+    def test_opencode_existing_managed_catalog_gains_output_limits(self):
+        spec = importlib.util.spec_from_file_location("sandbox_prior_catalog", CONFIG)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        root = self.home / ".config/opencode"
+        root.mkdir(parents=True)
+        old = module.opencode_desired()
+        for model in module.OPENCODE_OUTPUT_LIMIT_MODELS:
+            del old["provider"]["aperture-anthropic"]["models"][model]["limit"]
+        source = root / "opencode.jsonc"
+        original = "// previously installed\n" + json.dumps(old)
+        source.write_text(original)
+        self.configure("--apply", "--aperture")
+        generated = root / "opencode.json"
+        before = generated.read_bytes()
+        data = json.loads(before)
+        for model in module.OPENCODE_OUTPUT_LIMIT_MODELS:
+            self.assertEqual(data["provider"]["aperture-anthropic"]["models"][model]["limit"],
+                             {"context": 0, "output": 64000})
+        self.configure("--apply", "--aperture")
+        self.assertEqual(source.read_text(), original)
+        self.assertEqual(generated.read_bytes(), before)
 
     def test_opencode_model_filters_and_overrides_in_all_layers(self):
         spec = importlib.util.spec_from_file_location("sandbox_model_filters", CONFIG)
