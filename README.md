@@ -334,6 +334,17 @@ This dotfiles collection includes configurations for:
 
 ## Applications
 
+### [mermaid-rs-renderer](https://github.com/1jehuang/mermaid-rs-renderer)
+Mise installs the native Rust Mermaid renderer as `mmdr`, replacing `mmdc`:
+
+```bash
+mmdr -i diagram.mmd -o diagram.svg -e svg
+```
+
+It supports SVG and PNG, but not PDF. It is not a drop-in replacement:
+rendering and supported features may differ, and it extracts diagrams from
+Markdown rather than rewriting the Markdown with image links.
+
 ### [atuin](https://atuin.sh) ([repo](https://github.com/ellie/atuin))
 Atuin is a powerful and customizable shell history manager.
 - **Directory**: `atuin/`
