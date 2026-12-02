@@ -486,6 +486,37 @@ else
         echo "Sandbox Go is unavailable; rerun setup-local to install it." >&2
     end
 end
+set -l proxy_dir "$sandbox/rust-proxies"
+set -l unexpected invalid
+if test -d "$proxy_dir"; and not test -L "$proxy_dir"
+    set unexpected (command find "$proxy_dir" -mindepth 1 -maxdepth 1 ! -name rustup ! -name cargo ! -name rustc -print -quit)
+    if test $status -ne 0
+        set unexpected invalid
+    end
+end
+if test (count $unexpected) -eq 0; and test -L "$proxy_dir/rustup"; and test -L "$proxy_dir/cargo"; and test -L "$proxy_dir/rustc"; and test -x "$proxy_dir/rustup"; and test -x "$proxy_dir/cargo"; and test -x "$proxy_dir/rustc"; and test "$proxy_dir/rustup" -ef "$proxy_dir/cargo"; and test "$proxy_dir/rustup" -ef "$proxy_dir/rustc"
+    fish_add_path --path --move "$proxy_dir"
+else
+    echo "Sandbox Rust proxies are unavailable; check rustup or rerun setup-local." >&2
+end
+EOF
+}
+
+sandbox_mise_profile_recent() {
+    cat <<'EOF'
+# Isolated mise Go/Rust paths for the Linux AI sandbox.
+set -l sandbox "$HOME/.local/share/dotfiles-sandbox"
+set -l mise_bin "$sandbox/mise"
+if not test -x "$mise_bin"
+    echo "Sandbox mise is unavailable at $mise_bin; rerun setup-local." >&2
+else
+    set -l go_dir (env -i HOME="$HOME" PATH="$PATH" MISE_CONFIG_DIR="$sandbox/mise-config" MISE_GLOBAL_CONFIG_FILE="$sandbox/mise.toml" MISE_SYSTEM_CONFIG_FILE=/dev/null MISE_SYSTEM_CONFIG_DIR="$sandbox/mise-config" MISE_CEILING_PATHS="$HOME" MISE_AUTO_INSTALL=false MISE_NOT_FOUND_AUTO_INSTALL=false "$mise_bin" -C "$HOME" where go)
+    if test $status -eq 0; and test -d "$go_dir/bin"
+        fish_add_path --path "$go_dir/bin"
+    else
+        echo "Sandbox Go is unavailable; rerun setup-local to install it." >&2
+    end
+end
 set -l candidates
 if test -x "$mise_bin"
     set -l rust_dir (env -i HOME="$HOME" PATH="$PATH" MISE_CONFIG_DIR="$sandbox/mise-config" MISE_GLOBAL_CONFIG_FILE="$sandbox/mise.toml" MISE_SYSTEM_CONFIG_FILE=/dev/null MISE_SYSTEM_CONFIG_DIR="$sandbox/mise-config" MISE_CEILING_PATHS="$HOME" MISE_AUTO_INSTALL=false MISE_NOT_FOUND_AUTO_INSTALL=false "$mise_bin" -C "$HOME" where rust)
@@ -512,6 +543,35 @@ for candidate in $candidates
 end
 if test "$found_proxy" = false
     echo "Sandbox Rust proxies are unavailable; check rustup or rerun setup-local." >&2
+end
+EOF
+}
+
+sandbox_mise_profile_5178() {
+    cat <<'EOF'
+# Isolated mise Go/Rust paths for the Linux AI sandbox.
+set -l sandbox "$HOME/.local/share/dotfiles-sandbox"
+set -l mise_bin "$sandbox/mise"
+if not test -x "$mise_bin"
+    echo "Sandbox mise is unavailable at $mise_bin; rerun setup-local." >&2
+else
+    set -l go_dir (env -i HOME="$HOME" PATH="$PATH" MISE_CONFIG_DIR="$sandbox/mise-config" MISE_GLOBAL_CONFIG_FILE="$sandbox/mise.toml" MISE_SYSTEM_CONFIG_FILE=/dev/null MISE_SYSTEM_CONFIG_DIR="$sandbox/mise-config" MISE_CEILING_PATHS="$HOME" MISE_AUTO_INSTALL=false MISE_NOT_FOUND_AUTO_INSTALL=false "$mise_bin" -C "$HOME" where go)
+    if test $status -eq 0; and test -d "$go_dir/bin"
+        fish_add_path --path "$go_dir/bin"
+    else
+        echo "Sandbox Go is unavailable; rerun setup-local to install it." >&2
+    end
+end
+if not command -sq rustup; or not command -sq cargo; or not command -sq rustc
+    set -l cargo_bin "$HOME/.cargo/bin"
+    if set -q CARGO_HOME; and test -n "$CARGO_HOME"
+        set cargo_bin "$CARGO_HOME/bin"
+    end
+    if test -x "$cargo_bin/rustup"; and test -x "$cargo_bin/cargo"; and test -x "$cargo_bin/rustc"
+        fish_add_path --path "$cargo_bin"
+    else
+        echo "Sandbox Rust proxies are unavailable; check rustup or rerun setup-local." >&2
+    end
 end
 EOF
 }
@@ -543,6 +603,37 @@ end
 EOF
 }
 
+sandbox_mise_profile_is_old() {
+    cmp -s "$1" <(sandbox_mise_profile_recent) ||
+        cmp -s "$1" <(sandbox_mise_profile_legacy) ||
+        cmp -s "$1" <(sandbox_mise_profile_5178)
+}
+
+check_sandbox_rust_proxies() {
+    local sandbox="$HOME/.local/share/dotfiles-sandbox"
+    local dir="$sandbox/rust-proxies" record="$sandbox/rust-proxy-source" source path name
+    if [ ! -e "$dir" ] && [ ! -L "$dir" ] && [ ! -e "$record" ] && [ ! -L "$record" ]; then
+        return
+    fi
+    if [ -L "$dir" ] || [ ! -d "$dir" ] || [ -L "$record" ] || [ ! -f "$record" ]; then
+        die "Conflicting sandbox Rust proxy directory or source record: $dir"
+    fi
+    source="$(cat "$record")"
+    [[ "$source" = /* && "$source" != *$'\n'* ]] || die "Invalid sandbox Rust proxy source: $record"
+    for name in rustup cargo rustc; do
+        path="$dir/$name"
+        if [ ! -L "$path" ] || [ "$(readlink "$path")" != "$source/$name" ] || [ ! -x "$path" ]; then
+            die "Conflicting or unavailable sandbox Rust proxy: $path"
+        fi
+    done
+    [ "$dir/rustup" -ef "$dir/cargo" ] && [ "$dir/rustup" -ef "$dir/rustc" ] ||
+        die "Sandbox Rust proxies do not refer to rustup: $dir"
+    for path in "$dir"/* "$dir"/.[!.]* "$dir"/..?*; do
+        [ -e "$path" ] || [ -L "$path" ] || continue
+        case "${path##*/}" in rustup|cargo|rustc) ;; *) die "Unexpected sandbox Rust proxy entry: $path" ;; esac
+    done
+}
+
 check_sandbox_mise() {
     local sandbox="$HOME/.local/share/dotfiles-sandbox"
     local profile="${XDG_CONFIG_HOME:-$HOME/.config}/fish/conf.d/dotfiles-sandbox-mise.fish"
@@ -566,12 +657,13 @@ check_sandbox_mise() {
     elif [ -e "$sandbox/mise-source" ] || [ -L "$sandbox/mise-source" ]; then
         die "Conflicting sandbox mise executable record: $sandbox/mise-source"
     fi
+    check_sandbox_rust_proxies
     if [ -d "$sandbox/mise-config" ] && [ -n "$(ls -A "$sandbox/mise-config")" ]; then
         die "Sandbox mise config directory must be empty: $sandbox/mise-config"
     fi
     if [ -e "$profile" ] || [ -L "$profile" ]; then
         if [ -L "$profile" ] || [ ! -f "$profile" ] ||
-            { ! cmp -s "$profile" <(sandbox_mise_profile) && ! cmp -s "$profile" <(sandbox_mise_profile_legacy); }; then
+            { ! cmp -s "$profile" <(sandbox_mise_profile) && ! sandbox_mise_profile_is_old "$profile"; }; then
             die "Conflicting sandbox mise Fish profile: $profile"
         fi
     fi
@@ -621,10 +713,10 @@ install_sandbox_mise() {
     fi
     if [ ! -f "$profile" ]; then
         (set -o noclobber; sandbox_mise_profile >"$profile") || die "Cannot create $profile"
-    elif cmp -s "$profile" <(sandbox_mise_profile_legacy); then
+    elif sandbox_mise_profile_is_old "$profile"; then
         local updated="$profile.update.$$"
         (set -o noclobber; sandbox_mise_profile >"$updated") || die "Cannot create $updated"
-        if [ -L "$profile" ] || ! cmp -s "$profile" <(sandbox_mise_profile_legacy); then
+        if [ -L "$profile" ] || ! sandbox_mise_profile_is_old "$profile"; then
             rm -f -- "$updated"
             die "Sandbox mise Fish profile changed during update: $profile"
         fi
@@ -661,6 +753,20 @@ install_sandbox_mise() {
         fi
     done
     [ -n "$rustup_bin" ] || die "Rust was installed but rustup proxies are unavailable"
+    candidate="$(realpath -s -- "$candidate")"
+    [[ "$candidate" != *$'\n'* ]] || die "Sandbox Rust proxy path contains a newline"
+    if [ -d "$sandbox/rust-proxies" ]; then
+        [ "$(cat "$sandbox/rust-proxy-source")" = "$candidate" ] ||
+            die "Sandbox Rust proxy source changed; preserving existing $sandbox/rust-proxies"
+    else
+        mkdir "$sandbox/rust-proxies"
+        (set -o noclobber; printf '%s\n' "$candidate" >"$sandbox/rust-proxy-source") ||
+            die "Cannot create sandbox Rust proxy source record"
+        for name in rustup cargo rustc; do
+            ln -s "$candidate/$name" "$sandbox/rust-proxies/$name"
+        done
+    fi
+    check_sandbox_rust_proxies
     if default_result="$(env -i HOME="$HOME" PATH="$PATH" "${network_env[@]}" LC_ALL=C "$rustup_bin" default 2>&1)"; then
         skip "Keeping existing rustup default"
     else
