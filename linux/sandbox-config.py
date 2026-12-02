@@ -75,10 +75,41 @@ OPENCODE_PROVIDERS = {
     "aperture-openai": ("@ai-sdk/openai", "Aperture (Responses API)"),
     "aperture-openai-compatible": ("@ai-sdk/openai-compatible", "Aperture (Completions API)"),
 }
+# Owner-supplied maxTokens for models whose v1.19.6 Anthropic variants need a budget.
 OPENCODE_OUTPUT_LIMIT_MODELS = {
-    "anthropic/claude-haiku-4.5",
-    "anthropic/claude-sonnet-4.5",
-    "anthropic/claude-opus-4.5",
+    **dict.fromkeys("""
+anthropic/claude-haiku-4.5 anthropic/claude-sonnet-4.5 anthropic/claude-opus-4.5 tencent/hy4-flash
+""".split(), 64000),
+    **dict.fromkeys("""
+openai/gpt-5.4 openai/gpt-5.4-mini openai/gpt-5.4-nano openai/gpt-5.4-pro openai/gpt-5.5
+openai/gpt-5.5-pro openai/gpt-5.6-luna openai/gpt-5.6-sol openai/gpt-5.6-terra openai/gpt-6-astra
+openai/gpt-6-luna openai/gpt-6-luna-fast openai/gpt-6-sol openai/gpt-6-sol-fast openai/gpt-6.1-sol
+openai/gpt-6.1-sol-fast openai/gpt-6.1-terra openai/gpt-6.2-astra openai/gpt-6.2-sol
+openai/gpt-6.2-sol-fast
+""".split(), 128000),
+    **dict.fromkeys("""
+amazon/ergo-1.0 xiaomi/mimo-v2.6-flash xiaomi/mimo-v2.6-pro
+""".split(), 131072),
+    **dict.fromkeys("""
+deepseek/deepseek-v4-flash deepseek/deepseek-v4-flash-0731
+""".split(), 384000),
+    **dict.fromkeys("""
+deepseek/deepseek-v4-pro deepseek/deepseek-v4-pro-0813
+""".split(), 1048600),
+    **dict.fromkeys("""
+deepseek/deepseek-v4.1-flash deepseek/deepseek-v4.1-flash-1017-ultrafast meta/muse-wonder-1.0
+""".split(), 1048576),
+    **dict.fromkeys("""
+deepseek/deepseek-v4.1-flash-1017 thinkingmachines/inkling-2-small
+""".split(), 262144),
+    **dict.fromkeys("""
+google/gemini-3.7-flash google/gemini-3.8-flash
+""".split(), 65535),
+    **dict.fromkeys("""
+google/gemini-4-argon google/gemini-4-carbon google/gemini-4-hydrogen google/gemini-4-neon
+thinkingmachines/inkling-2-mini
+""".split(), 1000000),
+    "google/gemini-3.1-flash-lite": 65000,
 }
 
 
@@ -281,7 +312,7 @@ def opencode_desired():
                 "models": {
                     model: dict({"name": model, "tool_call": True},
                                 **({} if model in OPENCODE_NO_REASONING else {"reasoning": True}),
-                                **({"limit": {"output": 64000}}
+                                **({"limit": {"output": OPENCODE_OUTPUT_LIMIT_MODELS[model]}}
                                    if key == "aperture-anthropic" and model in OPENCODE_OUTPUT_LIMIT_MODELS
                                    else {}))
                     for model in OPENCODE_MODELS

@@ -253,9 +253,9 @@ extend that list explicitly, retaining your other providers, before retrying.
 Provider model whitelists must include every supplied model and blacklists must
 exclude them; provider API and model ID, status, protocol and endpoint
 overrides that conflict with the supplied catalog are rejected.
-For the Anthropic API provider, Haiku 4.5, Sonnet 4.5 and Opus 4.5 use the
-supplied 64,000-token output limit for OpenCode's reasoning budgets. OpenCode
-requires a context value with that limit; when none exists, setup uses its
+For models whose Anthropic API reasoning variants need an explicit budget,
+setup uses the supplied per-model output limits. OpenCode requires a context
+value with each limit; when none exists, setup uses its
 `0` unknown-context default rather than guessing a window. An existing finite,
 non-negative integer context value is preserved. Ambiguous legacy `mcp.servers` and `disabled` entries for
 the Aperture MCP server must be migrated to flat `enabled` entries first.

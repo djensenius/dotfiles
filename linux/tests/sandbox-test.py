@@ -20,6 +20,54 @@ ROOT = Path(__file__).resolve().parents[2]
 INSTALLER = ROOT / "install-linux"
 CONFIG = ROOT / "linux/sandbox-config.py"
 SERVER = {"type": "http", "url": "https://ai.corp.ts.net/v1/mcp"}
+OPENCODE_TEST_LIMITS = {
+    model: int(tokens) for model, tokens in (line.split() for line in """
+amazon/ergo-1.0 131072
+anthropic/claude-haiku-4.5 64000
+anthropic/claude-opus-4.5 64000
+anthropic/claude-sonnet-4.5 64000
+deepseek/deepseek-v4-flash 384000
+deepseek/deepseek-v4-flash-0731 384000
+deepseek/deepseek-v4-pro 1048600
+deepseek/deepseek-v4-pro-0813 1048600
+deepseek/deepseek-v4.1-flash 1048576
+deepseek/deepseek-v4.1-flash-1017 262144
+deepseek/deepseek-v4.1-flash-1017-ultrafast 1048576
+google/gemini-3.1-flash-lite 65000
+google/gemini-3.7-flash 65535
+google/gemini-3.8-flash 65535
+google/gemini-4-argon 1000000
+google/gemini-4-carbon 1000000
+google/gemini-4-hydrogen 1000000
+google/gemini-4-neon 1000000
+meta/muse-wonder-1.0 1048576
+openai/gpt-5.4 128000
+openai/gpt-5.4-mini 128000
+openai/gpt-5.4-nano 128000
+openai/gpt-5.4-pro 128000
+openai/gpt-5.5 128000
+openai/gpt-5.5-pro 128000
+openai/gpt-5.6-luna 128000
+openai/gpt-5.6-sol 128000
+openai/gpt-5.6-terra 128000
+openai/gpt-6-astra 128000
+openai/gpt-6-luna 128000
+openai/gpt-6-luna-fast 128000
+openai/gpt-6-sol 128000
+openai/gpt-6-sol-fast 128000
+openai/gpt-6.1-sol 128000
+openai/gpt-6.1-sol-fast 128000
+openai/gpt-6.1-terra 128000
+openai/gpt-6.2-astra 128000
+openai/gpt-6.2-sol 128000
+openai/gpt-6.2-sol-fast 128000
+tencent/hy4-flash 64000
+thinkingmachines/inkling-2-mini 1000000
+thinkingmachines/inkling-2-small 262144
+xiaomi/mimo-v2.6-flash 131072
+xiaomi/mimo-v2.6-pro 131072
+""".strip().splitlines())
+}
 
 
 class SandboxTest(unittest.TestCase):
@@ -173,11 +221,11 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
                 expected = {"name": model, "tool_call": True}
                 if model not in no_reasoning:
                     expected["reasoning"] = True
-                if key == "aperture-anthropic" and model in {
-                    "anthropic/claude-haiku-4.5", "anthropic/claude-sonnet-4.5",
-                    "anthropic/claude-opus-4.5",
-                }:
-                    expected["limit"] = {"context": 0, "output": 64000}
+                if key == "aperture-anthropic" and model in OPENCODE_TEST_LIMITS:
+                    output = OPENCODE_TEST_LIMITS[model]
+                    expected["limit"] = {"context": 0, "output": output}
+                    self.assertGreater(min(16000, output // 2 - 1), 0)
+                    self.assertGreater(min(31999, output - 1), 0)
                 self.assertEqual(value, expected, model)
         before = (root / "opencode.jsonc").read_bytes()
         self.configure("--apply", "--aperture")
@@ -331,14 +379,15 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
         root = self.home / ".config/opencode"
         root.mkdir(parents=True)
         models = ("anthropic/claude-haiku-4.5", "anthropic/claude-sonnet-4.5",
-                  "anthropic/claude-opus-4.5")
+                  "anthropic/claude-opus-4.5", "deepseek/deepseek-v4-pro")
         for filename in ("config.json", "opencode.json", "opencode.jsonc"):
             source = root / filename
             for model in models:
                 for context in ("-1", "-0.5", "1.5", "1e999", "-1e999", "true", "null"):
                     with self.subTest(filename=filename, model=model, context=context):
                         data = {"provider": {"aperture-anthropic": {"models": {
-                            model: {"limit": {"context": "REPLACE", "output": 64000}}}}}}
+                            model: {"limit": {
+                                "context": "REPLACE", "output": OPENCODE_TEST_LIMITS[model]}}}}}}
                         content = json.dumps(data).replace('"REPLACE"', context)
                         source.write_text(content)
                         result = self.install("--ai-sandbox", "--aperture", success=False)
@@ -351,7 +400,8 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
 
     def test_opencode_valid_contexts_are_preserved(self):
         models = ("anthropic/claude-haiku-4.5", "anthropic/claude-sonnet-4.5",
-                  "anthropic/claude-opus-4.5")
+                  "anthropic/claude-opus-4.5", "deepseek/deepseek-v4-pro",
+                  "google/gemini-3.1-flash-lite", "openai/gpt-5.4")
         for filename in ("config.json", "opencode.json", "opencode.jsonc"):
             for index, context in enumerate((0, 200000, 200000.0)):
                 with self.subTest(filename=filename, context=context):
@@ -360,7 +410,7 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
                     root.mkdir(parents=True)
                     source = root / filename
                     content = json.dumps({"provider": {"aperture-anthropic": {"models": {
-                        model: {"limit": {"context": context, "output": 64000}}
+                        model: {"limit": {"context": context, "output": OPENCODE_TEST_LIMITS[model]}}
                         for model in models}}}})
                     source.write_text(content)
                     self.configure("--check", "--aperture")
@@ -370,7 +420,7 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
                     data = json.loads(generated.read_text())
                     for model in models:
                         self.assertEqual(data["provider"]["aperture-anthropic"]["models"][model]["limit"],
-                                         {"context": context, "output": 64000})
+                                         {"context": context, "output": OPENCODE_TEST_LIMITS[model]})
                     self.assertEqual(source.read_text(), content)
                     self.configure("--apply", "--aperture")
 
@@ -381,8 +431,16 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
         root = self.home / ".config/opencode"
         root.mkdir(parents=True)
         old = module.opencode_desired()
-        for model in module.OPENCODE_OUTPUT_LIMIT_MODELS:
+        for model in set(OPENCODE_TEST_LIMITS) - {
+            "anthropic/claude-haiku-4.5", "anthropic/claude-sonnet-4.5",
+            "anthropic/claude-opus-4.5",
+        }:
             del old["provider"]["aperture-anthropic"]["models"][model]["limit"]
+        for model in set(OPENCODE_TEST_LIMITS) & {
+            "anthropic/claude-haiku-4.5", "anthropic/claude-sonnet-4.5",
+            "anthropic/claude-opus-4.5",
+        }:
+            old["provider"]["aperture-anthropic"]["models"][model]["limit"]["context"] = 0
         source = root / "opencode.jsonc"
         original = "// previously installed\n" + json.dumps(old)
         source.write_text(original)
@@ -390,12 +448,31 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
         generated = root / "opencode.json"
         before = generated.read_bytes()
         data = json.loads(before)
-        for model in module.OPENCODE_OUTPUT_LIMIT_MODELS:
+        for model, output in OPENCODE_TEST_LIMITS.items():
             self.assertEqual(data["provider"]["aperture-anthropic"]["models"][model]["limit"],
-                             {"context": 0, "output": 64000})
+                             {"context": 0, "output": output})
         self.configure("--apply", "--aperture")
         self.assertEqual(source.read_text(), original)
         self.assertEqual(generated.read_bytes(), before)
+
+    def test_opencode_new_output_limit_conflicts_fail_before_side_effects(self):
+        root = self.home / ".config/opencode"
+        root.mkdir(parents=True)
+        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+            source = root / filename
+            for model in ("deepseek/deepseek-v4-pro", "openai/gpt-5.4"):
+                with self.subTest(filename=filename, model=model):
+                    content = json.dumps({"provider": {"aperture-anthropic": {"models": {
+                        model: {"limit": {"context": 200000, "output": 1}}
+                    }}}})
+                    source.write_text(content)
+                    result = self.install("--ai-sandbox", "--aperture", success=False)
+                    self.assertIn("Conflicting OpenCode setting", result)
+                    self.assertEqual(source.read_text(), content)
+                    self.assertEqual(list(root.iterdir()), [source])
+                    self.assertFalse(self.log.exists())
+                    self.assertFalse((self.home / ".copilot").exists())
+            source.unlink()
 
     def test_opencode_model_filters_and_overrides_in_all_layers(self):
         spec = importlib.util.spec_from_file_location("sandbox_model_filters", CONFIG)
