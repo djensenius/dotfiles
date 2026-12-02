@@ -172,17 +172,19 @@ rather than whichever mise later appears on PATH. If it becomes unavailable or
 the managed record conflicts, resolve the conflict explicitly.
 
 Rust uses rustup's `rustc` and `cargo` proxies, not direct toolchain `bin`
-directories, so rustup can honor project toolchain selection. The Fish profile
-uses the commands already on PATH when available, or adds
-`${CARGO_HOME:-~/.cargo}/bin` when the proxies are present there. During tool
-installation, an existing rustup default is preserved; if none is configured,
-the installer sets the default to the sandbox Rust toolchain only after
-confirming it is already installed in rustup. This changes the user's rustup
+directories, so rustup can honor project toolchain selection. The installer and
+Fish look for proxies first in the isolated mise Rust location, including
+external directories, then in `${CARGO_HOME:-~/.cargo}/bin` or alongside
+`rustup` on PATH. They require all three commands to resolve to the same binary;
+Fish prioritizes the verified proxy directory. During tool installation, an
+existing rustup default is preserved; if none is configured, the installer
+sets it only when the isolated mise-selected numeric version or `stable`
+matches exactly one installed rustup toolchain. This changes the user's rustup
 default and may affect other projects without their own toolchain selection.
 The installer does not set a project override or `RUSTUP_TOOLCHAIN`. Its
 isolated mise install clears inherited `MISE_*` settings while preserving
 proxy, certificate and relevant Rust home/mirror variables for downloads.
-Live verification with real mise remains pending.
+Live verification with real mise and its mirror fallback remains pending.
 
 For `setup-local`, `--skip-packages` assumes the needed dependencies are
 already available; `--skip-mise` skips mise and its tools;
@@ -196,7 +198,9 @@ unauthenticated HTTP MCP server into `${COPILOT_HOME:-~/.copilot}/mcp-config.jso
 Other servers and settings are preserved. Malformed JSON, duplicate keys, a
 different `aperture` server, conflicting managed profiles or sandbox mise
 configuration, and symlinked configuration paths are rejected, not silently
-overwritten. For example, a Fish configuration symlinked to this repository
+overwritten. The exact immediately previous managed sandbox mise Fish profile
+is migrated on rerun; custom profiles remain conflicts. For example, a Fish
+configuration symlinked to this repository
 must be replaced with a real user-owned directory before setup. Resolve
 conflicts explicitly and rerun; identical configuration is retained. Omitting
 `--aperture` on a later run does not undo an earlier opt-in: remove

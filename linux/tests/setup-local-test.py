@@ -10,6 +10,30 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 
+OLD_MISE_PROFILE = """# Isolated mise Go/Rust paths for the Linux AI sandbox.
+set -l sandbox "$HOME/.local/share/dotfiles-sandbox"
+set -l mise_bin "$sandbox/mise"
+if not test -x "$mise_bin"
+    echo "Sandbox mise is unavailable at $mise_bin; rerun setup-local." >&2
+else
+    set -l go_dir (env -i HOME="$HOME" PATH="$PATH" MISE_CONFIG_DIR="$sandbox/mise-config" MISE_GLOBAL_CONFIG_FILE="$sandbox/mise.toml" MISE_SYSTEM_CONFIG_FILE=/dev/null MISE_SYSTEM_CONFIG_DIR="$sandbox/mise-config" MISE_CEILING_PATHS="$HOME" MISE_AUTO_INSTALL=false MISE_NOT_FOUND_AUTO_INSTALL=false "$mise_bin" -C "$HOME" where go)
+    if test $status -eq 0; and test -d "$go_dir/bin"
+        fish_add_path --path "$go_dir/bin"
+    else
+        echo "Sandbox Go is unavailable; rerun setup-local to install it." >&2
+    end
+end
+set -l cargo_bin "$HOME/.cargo/bin"
+if set -q CARGO_HOME; and test -n "$CARGO_HOME"
+    set cargo_bin "$CARGO_HOME/bin"
+end
+if test -x "$cargo_bin/rustup"; and test -x "$cargo_bin/cargo"; and test -x "$cargo_bin/rustc"
+    fish_add_path --path --move "$cargo_bin"
+else if not command -sq rustup; or not command -sq cargo; or not command -sq rustc
+    echo "Sandbox Rust proxies are unavailable; check rustup or rerun setup-local." >&2
+end
+"""
+
 
 class LocalSetupTest(unittest.TestCase):
     @classmethod
@@ -41,14 +65,18 @@ class LocalSetupTest(unittest.TestCase):
         self.mock("id", 'if [ "$1" = -u ]; then echo 1000; else exec /usr/bin/id "$@"; fi')
         self.mock("copilot", 'echo 999.0.0')
         self.mock("mise", f'if [ "$1" = --version ]; then echo "mise 2026"; exit; fi\n'
-                          f'env | sort >"{self.log}"\nprintf "%s\\n" "$*" >>"{self.log}"')
+                          f'env | sort >>"{self.log}"\nprintf "%s\\n" "$*" >>"{self.log}"')
         self.mock("rustup", 'echo "stable (default)"')
+        (self.bin / "cargo").symlink_to("rustup")
+        (self.bin / "rustc").symlink_to("rustup")
         self.mock("sudo", 'if [ "$1" = -n ]; then exit 0; fi; exec "$@"')
         self.mock("apt-get", f'echo "$*" >>"{self.case / "packages"}"')
         self.mock("pacman", f'echo "$*" >>"{self.case / "packages"}"')
 
     def mock(self, name, body):
         path = self.bin / name
+        if path.is_symlink():
+            path.unlink()
         path.write_text("#!/bin/sh\nset -eu\n" + body + "\n")
         path.chmod(0o755)
 
@@ -131,6 +159,20 @@ class LocalSetupTest(unittest.TestCase):
         self.assertEqual(profile.read_text(), "custom")
         self.assertFalse((self.case / "packages").exists())
 
+    def test_upgrades_only_exact_previous_profile(self):
+        self.run_setup("--skip-packages", "--skip-mise-tools")
+        profile = self.home / ".config/fish/conf.d/dotfiles-sandbox-mise.fish"
+        expected = profile.read_text()
+        profile.write_text(OLD_MISE_PROFILE)
+        profile.chmod(0o640)
+        self.run_setup("--skip-packages", "--skip-mise-tools")
+        self.assertEqual(profile.read_text(), expected)
+        self.assertEqual(profile.stat().st_mode & 0o777, 0o640)
+        profile.write_text(OLD_MISE_PROFILE + "\n")
+        self.assertIn("Conflicting sandbox mise Fish profile",
+                      self.run_setup("--skip-packages", success=False))
+        self.assertEqual(profile.read_text(), OLD_MISE_PROFILE + "\n")
+
     def test_unowned_mise_path_conflicts_without_config(self):
         target = self.home / ".local/share/dotfiles-sandbox"
         target.mkdir(parents=True)
@@ -202,6 +244,19 @@ esac""")
         self.assertIn("2 matching installed rustup toolchains", output)
         self.assertFalse((self.case / "unexpected-rustup").exists())
 
+    def test_selects_stable_mirror_toolchain(self):
+        self.mock("mise", """if [ "$1" = --version ]; then exit; fi
+case "$*" in *"current rust") echo stable;; esac""")
+        self.mock("rustup", f"""case "$*" in
+    default) echo "error: no default toolchain is configured" >&2; exit 1;;
+    "toolchain list") echo "stable-x86_64-unknown-linux-gnu";;
+    "default stable-x86_64-unknown-linux-gnu") echo "$*" >"{self.case}/default";;
+    *) exit 1;;
+esac""")
+        self.run_setup("--skip-packages")
+        self.assertEqual((self.case / "default").read_text().strip(),
+                         "default stable-x86_64-unknown-linux-gnu")
+
     def test_refuses_invalid_or_multiple_mise_versions(self):
         for version in ("", "latest", "1.94.0 1.93.0", "1.94.0\n1.93.0"):
             with self.subTest(version=version):
@@ -217,6 +272,8 @@ case "$*" in *"current rust") printf '%s\\n' '{version}';; esac""")
         cargo_home = self.case / "real-cargo"
         (cargo_home / "bin").mkdir(parents=True)
         (cargo_home / "bin/rustup").symlink_to(rustup)
+        (cargo_home / "bin/cargo").symlink_to("rustup")
+        (cargo_home / "bin/rustc").symlink_to("rustup")
         self.env.update(RUSTUP_HOME=str(rust_home), CARGO_HOME=str(cargo_home))
         self.env.pop("RUSTUP_TOOLCHAIN", None)
         name = "1.94.0-x86_64-unknown-linux-gnu"
@@ -244,12 +301,17 @@ esac""")
     def test_fish_loads_isolated_tool_paths(self):
         for tool in ("go", "rust"):
             (self.case / tool / "bin").mkdir(parents=True)
+        for name in ("cargo", "rustc"):
+            binary = self.case / "rust/bin" / name
+            binary.write_text("#!/bin/sh\necho direct-toolchain\n")
+            binary.chmod(0o755)
         cargo_bin = self.case / "cargo/bin"
         cargo_bin.mkdir(parents=True)
-        for name in ("cargo", "rustc", "rustup"):
-            proxy = cargo_bin / name
-            proxy.write_text('#!/bin/sh\nprintf "proxy:%s\\n" "$PWD"\n')
-            proxy.chmod(0o755)
+        proxy = cargo_bin / "rustup"
+        proxy.write_text('#!/bin/sh\nprintf "proxy:%s\\n" "$PWD"\n')
+        proxy.chmod(0o755)
+        for name in ("cargo", "rustc"):
+            (cargo_bin / name).symlink_to("rustup")
         for name in ("cargo", "rustc"):
             self.mock(name, f'echo system-{name}')
         self.env["PATH"] += f":{cargo_bin}"
@@ -279,6 +341,27 @@ esac""")
         self.assertNotIn("MISE_GO_VERSION=", env)
         self.assertIn(f"MISE_CEILING_PATHS={self.home}\n", env)
         self.assertIn("MISE_AUTO_INSTALL=false\n", env)
+
+    @unittest.skipUnless(shutil.which("fish"), "fish unavailable")
+    def test_external_mise_rustup_proxies_take_priority(self):
+        external = self.case / "external/bin"
+        external.mkdir(parents=True)
+        rustup = external / "rustup"
+        rustup.write_text('#!/bin/sh\ncase "$*" in default) echo external-default;; '
+                          '*) echo "external:$(basename "$0")";; esac\n')
+        rustup.chmod(0o755)
+        (external / "cargo").symlink_to("rustup")
+        (external / "rustc").symlink_to("rustup")
+        mise_rust = self.case / "rust-install"
+        mise_rust.symlink_to(external)
+        self.mock("mise", f"""if [ "$1" = --version ]; then exit; fi
+case "$*" in *"where rust") echo "{mise_rust}";; esac""")
+        for name in ("cargo", "rustc"):
+            self.mock(name, f'echo system-{name}')
+        self.assertIn("Keeping existing rustup default", self.run_setup("--skip-packages"))
+        result = subprocess.run(["fish", "-c", "command cargo; command rustc"],
+                                env=self.env, cwd=ROOT, capture_output=True, text=True, check=True)
+        self.assertEqual(result.stdout.splitlines(), ["external:cargo", "external:rustc"])
 
     @unittest.skipUnless(shutil.which("fish"), "fish unavailable")
     def test_missing_selected_mise_warns_instead_of_falling_back(self):

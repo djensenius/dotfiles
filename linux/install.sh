@@ -486,6 +486,51 @@ else
         echo "Sandbox Go is unavailable; rerun setup-local to install it." >&2
     end
 end
+set -l candidates
+if test -x "$mise_bin"
+    set -l rust_dir (env -i HOME="$HOME" PATH="$PATH" MISE_CONFIG_DIR="$sandbox/mise-config" MISE_GLOBAL_CONFIG_FILE="$sandbox/mise.toml" MISE_SYSTEM_CONFIG_FILE=/dev/null MISE_SYSTEM_CONFIG_DIR="$sandbox/mise-config" MISE_CEILING_PATHS="$HOME" MISE_AUTO_INSTALL=false MISE_NOT_FOUND_AUTO_INSTALL=false "$mise_bin" -C "$HOME" where rust)
+    if test $status -eq 0; and test -n "$rust_dir"
+        set -a candidates "$rust_dir" "$rust_dir/bin"
+    end
+end
+set -l cargo_bin "$HOME/.cargo/bin"
+if set -q CARGO_HOME; and test -n "$CARGO_HOME"
+    set cargo_bin "$CARGO_HOME/bin"
+end
+set -a candidates "$cargo_bin"
+set -l path_rustup (command -s rustup)
+if test -n "$path_rustup"
+    set -a candidates (dirname "$path_rustup")
+end
+set -l found_proxy false
+for candidate in $candidates
+    if test -x "$candidate/rustup"; and test -x "$candidate/cargo"; and test -x "$candidate/rustc"; and test "$candidate/rustup" -ef "$candidate/cargo"; and test "$candidate/rustup" -ef "$candidate/rustc"
+        fish_add_path --path --move "$candidate"
+        set found_proxy true
+        break
+    end
+end
+if test "$found_proxy" = false
+    echo "Sandbox Rust proxies are unavailable; check rustup or rerun setup-local." >&2
+end
+EOF
+}
+
+sandbox_mise_profile_legacy() {
+    cat <<'EOF'
+# Isolated mise Go/Rust paths for the Linux AI sandbox.
+set -l sandbox "$HOME/.local/share/dotfiles-sandbox"
+set -l mise_bin "$sandbox/mise"
+if not test -x "$mise_bin"
+    echo "Sandbox mise is unavailable at $mise_bin; rerun setup-local." >&2
+else
+    set -l go_dir (env -i HOME="$HOME" PATH="$PATH" MISE_CONFIG_DIR="$sandbox/mise-config" MISE_GLOBAL_CONFIG_FILE="$sandbox/mise.toml" MISE_SYSTEM_CONFIG_FILE=/dev/null MISE_SYSTEM_CONFIG_DIR="$sandbox/mise-config" MISE_CEILING_PATHS="$HOME" MISE_AUTO_INSTALL=false MISE_NOT_FOUND_AUTO_INSTALL=false "$mise_bin" -C "$HOME" where go)
+    if test $status -eq 0; and test -d "$go_dir/bin"
+        fish_add_path --path "$go_dir/bin"
+    else
+        echo "Sandbox Go is unavailable; rerun setup-local to install it." >&2
+    end
+end
 set -l cargo_bin "$HOME/.cargo/bin"
 if set -q CARGO_HOME; and test -n "$CARGO_HOME"
     set cargo_bin "$CARGO_HOME/bin"
@@ -525,7 +570,8 @@ check_sandbox_mise() {
         die "Sandbox mise config directory must be empty: $sandbox/mise-config"
     fi
     if [ -e "$profile" ] || [ -L "$profile" ]; then
-        if [ -L "$profile" ] || [ ! -f "$profile" ] || [ "$(cat "$profile")" != "$(sandbox_mise_profile)" ]; then
+        if [ -L "$profile" ] || [ ! -f "$profile" ] ||
+            { ! cmp -s "$profile" <(sandbox_mise_profile) && ! cmp -s "$profile" <(sandbox_mise_profile_legacy); }; then
             die "Conflicting sandbox mise Fish profile: $profile"
         fi
     fi
@@ -575,6 +621,15 @@ install_sandbox_mise() {
     fi
     if [ ! -f "$profile" ]; then
         (set -o noclobber; sandbox_mise_profile >"$profile") || die "Cannot create $profile"
+    elif cmp -s "$profile" <(sandbox_mise_profile_legacy); then
+        local updated="$profile.update.$$"
+        (set -o noclobber; sandbox_mise_profile >"$updated") || die "Cannot create $updated"
+        if [ -L "$profile" ] || ! cmp -s "$profile" <(sandbox_mise_profile_legacy); then
+            rm -f -- "$updated"
+            die "Sandbox mise Fish profile changed during update: $profile"
+        fi
+        chmod --reference="$profile" "$updated"
+        mv -- "$updated" "$profile"
     fi
     $DO_MISE_TOOLS || { skip "Skipping sandbox mise tools (--skip-mise-tools)"; return; }
     for name in HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy \
@@ -590,11 +645,22 @@ install_sandbox_mise() {
         MISE_SYSTEM_CONFIG_FILE=/dev/null MISE_SYSTEM_CONFIG_DIR="$sandbox/mise-config" \
         MISE_CEILING_PATHS="$HOME" MISE_AUTO_INSTALL=false MISE_NOT_FOUND_AUTO_INSTALL=false)
     "${mise_env[@]}" "$sandbox/mise" -C "$HOME" install
-    local rustup_bin="${CARGO_HOME:-$HOME/.cargo}/bin/rustup" default_result version toolchain installed
+    local rustup_bin="" default_result version toolchain installed rust_dir candidate path_rustup
     local -a matching_toolchains=()
-    if [ ! -x "$rustup_bin" ]; then
-        rustup_bin="$(command -v rustup)" || die "Rust was installed but rustup is unavailable"
+    local -a candidates=()
+    if rust_dir="$("${mise_env[@]}" "$sandbox/mise" -C "$HOME" where rust)" && [ -n "$rust_dir" ]; then
+        candidates+=("$rust_dir" "$rust_dir/bin")
     fi
+    candidates+=("${CARGO_HOME:-$HOME/.cargo}/bin")
+    if path_rustup="$(command -v rustup)"; then candidates+=("$(dirname "$path_rustup")"); fi
+    for candidate in "${candidates[@]}"; do
+        if [ -x "$candidate/rustup" ] && [ -x "$candidate/cargo" ] && [ -x "$candidate/rustc" ] &&
+            [ "$candidate/rustup" -ef "$candidate/cargo" ] && [ "$candidate/rustup" -ef "$candidate/rustc" ]; then
+            rustup_bin="$candidate/rustup"
+            break
+        fi
+    done
+    [ -n "$rustup_bin" ] || die "Rust was installed but rustup proxies are unavailable"
     if default_result="$(env -i HOME="$HOME" PATH="$PATH" "${network_env[@]}" LC_ALL=C "$rustup_bin" default 2>&1)"; then
         skip "Keeping existing rustup default"
     else
@@ -602,7 +668,7 @@ install_sandbox_mise() {
             die "Cannot determine rustup default: $default_result"
         version="$("${mise_env[@]}" "$sandbox/mise" -C "$HOME" current rust)" ||
             die "Cannot determine the selected sandbox Rust version"
-        [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([+-][a-zA-Z0-9.-]+)?$ ]] ||
+        [[ "$version" = stable || "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([+-][a-zA-Z0-9.-]+)?$ ]] ||
             die "Unexpected sandbox Rust version '$version'; refusing to set a default"
         installed="$(env -i HOME="$HOME" PATH="$PATH" "${network_env[@]}" LC_ALL=C "$rustup_bin" toolchain list)" ||
             die "Cannot list installed rustup toolchains"
