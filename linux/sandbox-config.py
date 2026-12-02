@@ -5,6 +5,7 @@ import argparse
 from contextlib import contextmanager, nullcontext
 import fcntl
 import json
+import math
 import os
 from pathlib import Path
 import stat
@@ -25,6 +26,12 @@ set -gx COPILOT_OFFLINE true
 set -gx COPILOT_MODEL anthropic/claude-opus-5-5
 """
 SERVER = {"type": "http", "url": "https://ai.corp.ts.net/v1/mcp"}
+CODEX_PROVIDER = {
+    "name": "Aperture Proxy",
+    "base_url": "https://ai.corp.ts.net/v1",
+    "wire_api": "responses",
+}
+CODEX_SERVER = {"url": "https://ai.corp.ts.net/v1/mcp"}
 
 
 def fail(message):
@@ -55,6 +62,69 @@ def unique_object(pairs):
         if key in result:
             fail(f"Duplicate JSON key: {key}")
         result[key] = value
+    return result
+
+
+def merge_codex(existing, path):
+    try:
+        import tomlkit
+    except ImportError:
+        fail("python3 tomlkit is required for Aperture Codex configuration")
+    try:
+        document = tomlkit.parse(existing or "")
+    except Exception as error:
+        fail(f"Invalid TOML in {path}: {error}")
+    original = document.unwrap()
+
+    def merge_table(parent, key, values):
+        if key not in parent:
+            parent[key] = (tomlkit.inline_table() if isinstance(parent, tomlkit.items.InlineTable)
+                           else tomlkit.table())
+        table = parent[key]
+        if not isinstance(table, (tomlkit.items.Table, tomlkit.items.InlineTable)):
+            fail(f"Conflicting Codex table {key} in {path}")
+        for name, value in values.items():
+            if name in table and table[name] != value:
+                fail(f"Conflicting Codex setting {key}.{name} in {path}")
+            if name not in table:
+                table[name] = value
+        return table
+
+    if "model_provider" in document and document["model_provider"] != "aperture":
+        fail(f"Conflicting Codex model_provider in {path}")
+    if "model_provider" not in document:
+        document = tomlkit.parse('model_provider = "aperture"\n' + (existing or ""))
+    providers = merge_table(document, "model_providers", {})
+    merge_table(providers, "aperture", CODEX_PROVIDER)
+    servers = merge_table(document, "mcp_servers", {})
+    merge_table(servers, "aperture", CODEX_SERVER)
+    result = tomlkit.dumps(document)
+    try:
+        checked = tomlkit.parse(result)
+        def preserves(before, after):
+            if isinstance(before, dict):
+                return isinstance(after, dict) and all(
+                    key in after and preserves(value, after[key])
+                    for key, value in before.items()
+                )
+            if isinstance(before, list):
+                return isinstance(after, list) and len(before) == len(after) and all(
+                    preserves(left, right) for left, right in zip(before, after)
+                )
+            if isinstance(before, float) and math.isnan(before):
+                return isinstance(after, float) and math.isnan(after)
+            return before == after
+
+        if not preserves(original, checked.unwrap()):
+            fail(f"Codex TOML merge would change existing settings in {path}")
+        if (checked.get("model_provider") != "aperture"
+                or any(checked["model_providers"]["aperture"].get(k) != v
+                       for k, v in CODEX_PROVIDER.items())
+                or any(checked["mcp_servers"]["aperture"].get(k) != v
+                       for k, v in CODEX_SERVER.items())):
+            fail(f"Codex TOML merge did not produce the requested settings in {path}")
+    except Exception as error:
+        fail(f"Cannot safely merge Codex TOML in {path}: {error}")
     return result
 
 
@@ -94,16 +164,20 @@ def write_file(path, content, expected=None):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--aperture", action="store_true")
+    parser.add_argument("--defer-codex-check", action="store_true", help=argparse.SUPPRESS)
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument("--check", action="store_true")
     action.add_argument("--apply", action="store_true")
     args = parser.parse_args()
+    if args.defer_codex_check and (not args.check or not args.aperture):
+        parser.error("--defer-codex-check requires --check --aperture")
 
     home = safe_path(Path(os.environ["HOME"]))
     config = safe_path(Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config"))
     profiles = [(safe_path(config / "fish/conf.d/dotfiles-ai-sandbox.fish"), PATH_PROFILE)]
     if args.aperture:
         copilot = safe_path(Path(os.environ.get("COPILOT_HOME") or home / ".copilot"))
+        codex = safe_path(Path(os.environ.get("CODEX_HOME") or home / ".codex"))
         profiles.append((safe_path(config / "fish/conf.d/dotfiles-aperture.fish"), APERTURE_PROFILE))
     lock = configuration_lock(home) if args.apply else nullcontext()
     with lock:
@@ -118,6 +192,12 @@ def main():
                 pending.append((path, content, existing))
 
         if args.aperture:
+            if not args.defer_codex_check:
+                codex_path = safe_path(codex / "config.toml")
+                codex_existing = read_file(codex_path)
+                codex_content = merge_codex(codex_existing, codex_path)
+                if codex_content != codex_existing:
+                    pending.insert(0, (codex_path, codex_content, codex_existing))
             path = safe_path(copilot / "mcp-config.json")
             existing = read_file(path)
             data = {} if existing is None else json.loads(
