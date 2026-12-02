@@ -230,6 +230,9 @@ if neither can import it after package installation, setup stops before
 installing the CLIs. If it is missing during a package-installing run, Codex
 conflict checks happen after the package installation and before CLI
 installation; a dry run warns that those checks could not be performed.
+New configuration files and the sandbox lock are created with mode `0600`,
+and newly created configuration directories with mode `0700`, even under a
+restrictive umask. Existing file and lock modes are preserved.
 Other servers and settings are preserved. Malformed JSON, duplicate keys, a
 malformed TOML, different managed Aperture values, incompatible stdio MCP
 settings or a disabled Aperture MCP server, conflicting managed profiles or

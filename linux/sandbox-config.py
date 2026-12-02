@@ -182,17 +182,45 @@ def merge_codex(existing, path):
 
 
 @contextmanager
+def private_creation_umask():
+    previous = os.umask(0o077)
+    try:
+        yield
+    finally:
+        os.umask(previous)
+
+
+def ensure_config_directory(path):
+    safe_path(path)
+    with private_creation_umask():
+        path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    safe_path(path)
+
+
+@contextmanager
 def configuration_lock(home):
     lock = safe_path(home / ".dotfiles-ai-sandbox.lock")
-    lock.parent.mkdir(parents=True, exist_ok=True)
-    safe_path(lock)
-    with lock.open("a+", encoding="utf-8") as handle:
+    ensure_config_directory(lock.parent)
+    with private_creation_umask():
+        try:
+            fd = os.open(lock, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            created = True
+        except FileExistsError:
+            fd = os.open(lock, os.O_RDWR | os.O_NOFOLLOW)
+            created = False
+    with os.fdopen(fd, "r+", encoding="utf-8") as handle:
+        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+            fail(f"Expected a regular file: {lock}")
+        if created:
+            os.fchmod(handle.fileno(), 0o600)
+            if stat.S_IMODE(os.fstat(handle.fileno()).st_mode) != 0o600:
+                fail(f"Could not set private lock mode: {lock}")
         fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
         yield
 
 
 def write_file(path, content, expected=None):
-    path.parent.mkdir(parents=True, exist_ok=True)
+    ensure_config_directory(path.parent)
     safe_path(path)
 
     def file_identity():
@@ -218,11 +246,10 @@ def write_file(path, content, expected=None):
         created = True
         with os.fdopen(fd, "w", encoding="utf-8") as output:
             output.write(content)
-            if identity is not None:
-                output.flush()
-                os.fchmod(output.fileno(), mode)
-                if stat.S_IMODE(os.fstat(output.fileno()).st_mode) != mode:
-                    fail(f"Could not preserve configuration mode: {path}")
+            output.flush()
+            os.fchmod(output.fileno(), mode)
+            if stat.S_IMODE(os.fstat(output.fileno()).st_mode) != mode:
+                fail(f"Could not preserve configuration mode: {path}")
         safe_path(path)
         if (file_identity() != identity or read_file(path) != expected
                 or file_identity() != identity):

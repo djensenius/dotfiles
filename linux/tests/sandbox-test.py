@@ -670,7 +670,7 @@ if [ "$1" = install ]; then rm "$BLOCKED/tomlkit.py"; fi''')
             module.write_file(target, "new", "original")
         self.assertEqual(target.read_text(), "changed")
 
-    def test_write_preserves_mode_and_respects_fresh_file_umask(self):
+    def test_write_preserves_mode_and_keeps_fresh_files_private(self):
         sys.dont_write_bytecode = True
         spec = importlib.util.spec_from_file_location("sandbox_config", CONFIG)
         module = importlib.util.module_from_spec(spec)
@@ -694,7 +694,47 @@ if [ "$1" = install ]; then rm "$BLOCKED/tomlkit.py"; fi''')
             module.write_file(restricted, "new")
         finally:
             os.umask(previous)
-        self.assertEqual(restricted.stat().st_mode & 0o7777, 0)
+        self.assertEqual(restricted.stat().st_mode & 0o7777, 0o600)
+
+    def test_restrictive_umask_creates_usable_config_and_lock(self):
+        previous = os.umask(0o777)
+        try:
+            self.configure("--apply", "--aperture")
+            self.configure("--apply", "--aperture")
+        finally:
+            os.umask(previous)
+        for path in (self.home / ".dotfiles-ai-sandbox.lock",
+                     self.home / ".codex/config.toml",
+                     self.home / ".copilot/mcp-config.json",
+                     self.home / ".config/fish/conf.d/dotfiles-ai-sandbox.fish",
+                     self.home / ".config/fish/conf.d/dotfiles-aperture.fish"):
+            with self.subTest(path=path):
+                self.assertEqual(path.stat().st_mode & 0o7777, 0o600)
+        for path in (self.home / ".codex", self.home / ".copilot",
+                     self.home / ".config", self.home / ".config/fish",
+                     self.home / ".config/fish/conf.d"):
+            with self.subTest(path=path):
+                self.assertEqual(path.stat().st_mode & 0o7777, 0o700)
+
+    def test_existing_lock_mode_is_unchanged(self):
+        lock = self.home / ".dotfiles-ai-sandbox.lock"
+        lock.write_text("user-owned lock")
+        lock.chmod(0o640)
+        previous = os.umask(0o777)
+        try:
+            self.configure("--apply")
+        finally:
+            os.umask(previous)
+        self.assertEqual(lock.stat().st_mode & 0o7777, 0o640)
+        self.assertEqual(lock.read_text(), "user-owned lock")
+
+    def test_new_lock_private_under_permissive_umask(self):
+        previous = os.umask(0)
+        try:
+            self.configure("--apply")
+        finally:
+            os.umask(previous)
+        self.assertEqual((self.home / ".dotfiles-ai-sandbox.lock").stat().st_mode & 0o7777, 0o600)
 
     def test_mode_update_failure_preserves_existing_file(self):
         sys.dont_write_bytecode = True
