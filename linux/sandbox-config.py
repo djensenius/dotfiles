@@ -9,6 +9,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import subprocess
@@ -273,6 +274,9 @@ def parse_jsonc(text, path):
                 end = len(chars)
             elif block:
                 end += 2
+            # File contents are substituted before parsing and can close a block comment.
+            if block and re.search(r"\{file:[^}]+\}", text[index:end]):
+                fail(f"Resolve OpenCode file substitutions in block comments in {path}")
             for position in range(index, end):
                 if chars[position] not in "\r\n":
                     chars[position] = " "
@@ -334,6 +338,12 @@ def opencode_desired():
     }
 
 
+def opencode_equal(existing, desired):
+    if type(existing) in (int, float) and type(desired) in (int, float):
+        return existing == desired
+    return type(existing) is type(desired) and existing == desired
+
+
 def check_opencode_values(existing, desired, location):
     if isinstance(desired, dict):
         if not isinstance(existing, dict):
@@ -341,7 +351,7 @@ def check_opencode_values(existing, desired, location):
         for key, value in desired.items():
             if key in existing:
                 check_opencode_values(existing[key], value, f"{location}.{key}")
-    elif type(existing) is not type(desired) or existing != desired:
+    elif not opencode_equal(existing, desired):
         fail(f"Conflicting OpenCode setting {location}")
 
 
@@ -351,7 +361,57 @@ def contains_opencode_values(existing, desired):
             key in existing and contains_opencode_values(existing[key], value)
             for key, value in desired.items()
         )
-    return type(existing) is type(desired) and existing == desired
+    return opencode_equal(existing, desired)
+
+
+def check_opencode_substitutions(data, path):
+    pattern = re.compile(r"\{(?:env|file):[^}]+\}")
+
+    def reject(value):
+        if isinstance(value, str) and pattern.search(value):
+            fail(f"Resolve OpenCode substitutions in managed settings or keys in {path}")
+        if isinstance(value, list):
+            for item in value:
+                reject(item)
+        if isinstance(value, dict):
+            for key, item in value.items():
+                reject(key)
+                reject(item)
+
+    def fields(obj, names):
+        if not isinstance(obj, dict):
+            return
+        for key in obj:
+            if pattern.search(key):
+                fail(f"Resolve OpenCode substitutions in managed settings or keys in {path}")
+        for key in names:
+            if key in obj:
+                reject(obj[key])
+
+    fields(data, ("$schema", "model", "enabled_providers", "disabled_providers"))
+    providers = data.get("provider", {})
+    fields(providers, ())
+    if isinstance(providers, dict):
+        for provider in OPENCODE_PROVIDERS:
+            config = providers.get(provider, {})
+            fields(config, ("npm", "name", "api", "whitelist", "blacklist"))
+            if not isinstance(config, dict):
+                continue
+            fields(config.get("options"), ("baseURL", "apiKey"))
+            models = config.get("models", {})
+            fields(models, ())
+            if not isinstance(models, dict):
+                continue
+            for model in OPENCODE_MODELS:
+                value = models.get(model, {})
+                fields(value, ("id", "name", "status", "reasoning", "tool_call", "limit"))
+                if isinstance(value, dict):
+                    fields(value.get("provider"), ("npm", "api"))
+                    fields(value.get("options"), ("baseURL", "apiKey"))
+    mcp = data.get("mcp", {})
+    fields(mcp, ())
+    if isinstance(mcp, dict):
+        fields(mcp.get("aperture"), ("type", "url", "enabled", "disabled", "oauth"))
 
 
 def merge_opencode_layers(left, right):
@@ -415,6 +475,40 @@ def check_opencode_model_overrides(data, path):
                     fail(f"Conflicting OpenCode model option {key} for {provider}/{model} in {path}")
 
 
+def check_opencode_layer(data, desired, path):
+    check_opencode_substitutions(data, path)
+    check_opencode_values(data, desired, str(path))
+    check_opencode_model_overrides(data, path)
+    for provider in OPENCODE_PROVIDERS:
+        models = data.get("provider", {}).get(provider, {}).get("models", {})
+        for model in OPENCODE_NO_REASONING:
+            if (isinstance(models.get(model), dict) and "reasoning" in models[model]
+                    and models[model]["reasoning"] is not False):
+                fail(f"Conflicting OpenCode reasoning setting for {provider}/{model} in {path}")
+    mcp_config = data.get("mcp", {})
+    if "servers" in mcp_config:
+        fail(f"Ambiguous OpenCode mcp.servers in {path}; migrate it to flat MCP entries")
+    mcp = mcp_config.get("aperture", {})
+    if "disabled" in mcp:
+        fail(f"Ambiguous OpenCode aperture MCP disabled setting in {path}; use enabled instead")
+    if mcp.get("enabled", True) is not True:
+        fail(f"OpenCode aperture MCP is disabled in {path}")
+    if (any(key in mcp for key in ("command", "cwd", "environment", "headers"))
+            or ("oauth" in mcp and mcp["oauth"] is not False)):
+        fail(f"Conflicting OpenCode aperture MCP transport or authentication in {path}")
+
+
+def check_opencode_provider_selection(effective):
+    for field in ("enabled_providers", "disabled_providers"):
+        if field in effective and (not isinstance(effective[field], list)
+                                   or any(not isinstance(item, str) for item in effective[field])):
+            fail(f"Invalid OpenCode {field}")
+    if "enabled_providers" in effective and not set(OPENCODE_PROVIDERS).issubset(effective["enabled_providers"]):
+        fail("OpenCode enabled_providers excludes an Aperture provider; extend it explicitly")
+    if set(OPENCODE_PROVIDERS).intersection(effective.get("disabled_providers", [])):
+        fail("OpenCode disabled_providers disables an Aperture provider")
+
+
 def plan_opencode(config):
     for name in ("OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR", "OPENCODE_CONFIG_CONTENT"):
         if os.environ.get(name):
@@ -427,30 +521,24 @@ def plan_opencode(config):
     desired = opencode_desired()
     snapshots = [(legacy, None)]
     effective = {}
+    expanded_effective = {}
     for path in paths:
         content = read_file(path)
         data = {} if content is None else parse_jsonc(content, path)
-        check_opencode_values(data, desired, str(path))
-        check_opencode_model_overrides(data, path)
-        for provider in OPENCODE_PROVIDERS:
-            models = data.get("provider", {}).get(provider, {}).get("models", {})
-            for model in OPENCODE_NO_REASONING:
-                if (isinstance(models.get(model), dict) and "reasoning" in models[model]
-                        and models[model]["reasoning"] is not False):
-                    fail(f"Conflicting OpenCode reasoning setting for {provider}/{model} in {path}")
-        mcp_config = data.get("mcp", {})
-        if "servers" in mcp_config:
-            fail(f"Ambiguous OpenCode mcp.servers in {path}; migrate it to flat MCP entries")
-        mcp = mcp_config.get("aperture", {})
-        if "disabled" in mcp:
-            fail(f"Ambiguous OpenCode aperture MCP disabled setting in {path}; use enabled instead")
-        if mcp.get("enabled", True) is not True:
-            fail(f"OpenCode aperture MCP is disabled in {path}")
-        if (any(key in mcp for key in ("command", "cwd", "environment", "headers"))
-                or ("oauth" in mcp and mcp["oauth"] is not False)):
-            fail(f"Conflicting OpenCode aperture MCP transport or authentication in {path}")
+        check_opencode_layer(data, desired, path)
+        expanded = data
+        if content is not None:
+            # OpenCode inserts environment values into raw JSONC before parsing.
+            text = re.sub(r"\{env:([^}]+)\}", lambda match: os.environ.get(match.group(1), ""), content)
+            if text != content:
+                try:
+                    expanded = parse_jsonc(text, path)
+                except ValueError:
+                    fail(f"OpenCode environment substitution produces invalid or ambiguous JSONC in {path}")
+                check_opencode_layer(expanded, desired, path)
         snapshots.append((path, content))
         effective = merge_opencode_layers(effective, data)
+        expanded_effective = merge_opencode_layers(expanded_effective, expanded)
     models = effective.get("provider", {}).get("aperture-anthropic", {}).get("models", {})
     for model in OPENCODE_OUTPUT_LIMIT_MODELS:
         limit = models.get(model, {}).get("limit", {})
@@ -460,14 +548,8 @@ def plan_opencode(config):
         desired["provider"]["aperture-anthropic"]["models"][model]["limit"] = {
             "context": limit.get("context", 0), "output": limit.get("output", output),
         }
-    for field in ("enabled_providers", "disabled_providers"):
-        if field in effective and (not isinstance(effective[field], list)
-                                   or any(not isinstance(item, str) for item in effective[field])):
-            fail(f"Invalid OpenCode {field}")
-    if "enabled_providers" in effective and not set(OPENCODE_PROVIDERS).issubset(effective["enabled_providers"]):
-        fail("OpenCode enabled_providers excludes an Aperture provider; extend it explicitly")
-    if set(OPENCODE_PROVIDERS).intersection(effective.get("disabled_providers", [])):
-        fail("OpenCode disabled_providers disables an Aperture provider")
+    check_opencode_provider_selection(effective)
+    check_opencode_provider_selection(expanded_effective)
     if contains_opencode_values(effective, desired):
         return snapshots, None
     for path, content in reversed(snapshots[1:]):

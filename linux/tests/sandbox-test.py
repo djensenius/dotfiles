@@ -387,6 +387,108 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
         output = self.configure("--check", "--aperture", success=False)
         self.assertIn("Conflicting OpenCode setting", output)
 
+    def test_opencode_equivalent_numeric_values_are_idempotent(self):
+        self.configure("--apply", "--aperture")
+        root = self.home / ".config/opencode"
+        source = root / "opencode.jsonc"
+        original = source.read_text()
+        decimal = original.replace('"output": 64000,', '"output": 64000.0,')
+        self.assertNotEqual(original, decimal)
+        source.write_text(decimal)
+        self.configure("--check", "--aperture")
+        self.configure("--apply", "--aperture")
+        self.assertEqual(source.read_text(), decimal)
+        self.assertEqual(list(root.iterdir()), [source])
+
+    def test_opencode_numeric_mismatches_and_booleans_fail(self):
+        root = self.home / ".config/opencode"
+        root.mkdir(parents=True)
+        source = root / "opencode.jsonc"
+        for value in (63999, 63999.0, True, False):
+            with self.subTest(value=value):
+                content = json.dumps({"provider": {"aperture-anthropic": {"models": {
+                    "anthropic/claude-haiku-4.5": {"limit": {"context": 200000, "output": value}}
+                }}}})
+                source.write_text(content)
+                self.configure("--check", "--aperture", success=False)
+                self.assertEqual(source.read_text(), content)
+                self.assertEqual(list(root.iterdir()), [source])
+        content = '{"provider":{"aperture-anthropic":{"models":{"alibaba/qwen3.8-max":{"tool_call":1}}}}}'
+        source.write_text(content)
+        self.configure("--check", "--aperture", success=False)
+        self.assertEqual(source.read_text(), content)
+
+    def test_opencode_substitutions_in_managed_fields_fail_before_writes(self):
+        root = self.home / ".config/opencode"
+        root.mkdir(parents=True)
+        self.env["FILTER"] = "aperture-anthropic"
+        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+            source = root / filename
+            for token in ("{env:FILTER}", "{file:filter.txt}"):
+                cases = [
+                    {"disabled_providers": [token]},
+                    {"enabled_providers": ["aperture-anthropic", "aperture-openai",
+                                           "aperture-openai-compatible", token]},
+                    {"provider": {"aperture-anthropic": {"blacklist": [token]}}},
+                    {"provider": {"aperture-openai": {"whitelist": [token]}}},
+                    {"provider": {token: {"name": "other"}}},
+                    {"provider": {"aperture-anthropic": {"models": {token: {}}}}},
+                    {"provider": {"aperture-anthropic": {"models": {
+                        "alibaba/qwen3.8-max": {"provider": {"api": token}}}}}},
+                    {"provider": {"aperture-anthropic": {"options": {"baseURL": token}}}},
+                    {"mcp": {token: {"type": "remote", "url": "https://example.test"}}},
+                    {"mcp": {"aperture": {"url": token}}},
+                    {token: "value"},
+                ]
+                for case in cases:
+                    with self.subTest(filename=filename, token=token, case=case):
+                        content = json.dumps(case)
+                        source.write_text(content)
+                        result = self.configure("--check", "--aperture", success=False)
+                        self.assertIn("Resolve OpenCode substitutions", result)
+                        self.assertEqual(source.read_text(), content)
+                        self.assertEqual(list(root.iterdir()), [source])
+                        self.assertFalse(self.log.exists())
+            source.unlink()
+
+    def test_opencode_environment_injection_and_block_comment_file_fail_closed(self):
+        root = self.home / ".config/opencode"
+        root.mkdir(parents=True)
+        self.env["INJECT"] = 'manual", "disabled_providers":["aperture-anthropic"], "username":"x'
+        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+            source = root / filename
+            for content in ('{"share":"{env:INJECT}"}', '/* {file:filter.txt} */ {}'):
+                with self.subTest(filename=filename, content=content):
+                    source.write_text(content)
+                    self.configure("--check", "--aperture", success=False)
+                    self.assertEqual(source.read_text(), content)
+                    self.assertEqual(list(root.iterdir()), [source])
+            source.unlink()
+
+    def test_opencode_unrelated_substitutions_are_preserved(self):
+        root = self.home / ".config/opencode"
+        root.mkdir(parents=True)
+        self.env["OTHER_API_KEY"] = "unrelated-key"
+        self.env["OTHER_MODEL"] = "other-model"
+        url_file = root / "other-url.txt"
+        url_file.write_text("https://example.test/mcp\n")
+        source = root / "opencode.jsonc"
+        content = '''{
+  // unrelated substitutions stay as written
+  "provider": {"other": {"options": {"apiKey": "{env:OTHER_API_KEY}"},
+                         "models": {"{env:OTHER_MODEL}": {}}}},
+  "mcp": {"other": {"type": "remote", "url": "{file:other-url.txt}"}}
+}'''
+        source.write_text(content)
+        self.configure("--check", "--aperture")
+        self.assertEqual(set(root.iterdir()), {source, url_file})
+        self.configure("--apply", "--aperture")
+        generated = root / "opencode.json"
+        before = generated.read_bytes()
+        self.assertEqual(source.read_text(), content)
+        self.configure("--apply", "--aperture")
+        self.assertEqual(generated.read_bytes(), before)
+
     def test_opencode_invalid_contexts_fail_before_side_effects(self):
         root = self.home / ".config/opencode"
         root.mkdir(parents=True)
