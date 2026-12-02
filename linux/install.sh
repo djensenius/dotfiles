@@ -486,16 +486,14 @@ else
         echo "Sandbox Go is unavailable; rerun setup-local to install it." >&2
     end
 end
-if not command -sq rustup; or not command -sq cargo; or not command -sq rustc
-    set -l cargo_bin "$HOME/.cargo/bin"
-    if set -q CARGO_HOME; and test -n "$CARGO_HOME"
-        set cargo_bin "$CARGO_HOME/bin"
-    end
-    if test -x "$cargo_bin/rustup"; and test -x "$cargo_bin/cargo"; and test -x "$cargo_bin/rustc"
-        fish_add_path --path "$cargo_bin"
-    else
-        echo "Sandbox Rust proxies are unavailable; check rustup or rerun setup-local." >&2
-    end
+set -l cargo_bin "$HOME/.cargo/bin"
+if set -q CARGO_HOME; and test -n "$CARGO_HOME"
+    set cargo_bin "$CARGO_HOME/bin"
+end
+if test -x "$cargo_bin/rustup"; and test -x "$cargo_bin/cargo"; and test -x "$cargo_bin/rustc"
+    fish_add_path --path --move "$cargo_bin"
+else if not command -sq rustup; or not command -sq cargo; or not command -sq rustc
+    echo "Sandbox Rust proxies are unavailable; check rustup or rerun setup-local." >&2
 end
 EOF
 }
@@ -592,7 +590,8 @@ install_sandbox_mise() {
         MISE_SYSTEM_CONFIG_FILE=/dev/null MISE_SYSTEM_CONFIG_DIR="$sandbox/mise-config" \
         MISE_CEILING_PATHS="$HOME" MISE_AUTO_INSTALL=false MISE_NOT_FOUND_AUTO_INSTALL=false)
     "${mise_env[@]}" "$sandbox/mise" -C "$HOME" install
-    local rustup_bin="${CARGO_HOME:-$HOME/.cargo}/bin/rustup" default_result tool_dir toolchain installed
+    local rustup_bin="${CARGO_HOME:-$HOME/.cargo}/bin/rustup" default_result version toolchain installed
+    local -a matching_toolchains=()
     if [ ! -x "$rustup_bin" ]; then
         rustup_bin="$(command -v rustup)" || die "Rust was installed but rustup is unavailable"
     fi
@@ -601,13 +600,17 @@ install_sandbox_mise() {
     else
         [ "$default_result" = "error: no default toolchain is configured" ] ||
             die "Cannot determine rustup default: $default_result"
-        tool_dir="$("${mise_env[@]}" "$sandbox/mise" -C "$HOME" where rust)" ||
-            die "Cannot locate the installed sandbox Rust toolchain"
-        toolchain="$(basename "$(readlink -f -- "$tool_dir")")"
+        version="$("${mise_env[@]}" "$sandbox/mise" -C "$HOME" current rust)" ||
+            die "Cannot determine the selected sandbox Rust version"
+        [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([+-][a-zA-Z0-9.-]+)?$ ]] ||
+            die "Unexpected sandbox Rust version '$version'; refusing to set a default"
         installed="$(env -i HOME="$HOME" PATH="$PATH" "${network_env[@]}" LC_ALL=C "$rustup_bin" toolchain list)" ||
             die "Cannot list installed rustup toolchains"
-        printf '%s\n' "$installed" | awk '{print $1}' | grep -Fxq -- "$toolchain" ||
-            die "Sandbox Rust toolchain '$toolchain' is not installed in rustup; refusing to set a default"
+        mapfile -t matching_toolchains < <(printf '%s\n' "$installed" |
+            awk -v version="$version" '$1 == version || index($1, version "-") == 1 {print $1}')
+        [ "${#matching_toolchains[@]}" -eq 1 ] ||
+            die "Sandbox Rust version '$version' has ${#matching_toolchains[@]} matching installed rustup toolchains; refusing to set a default"
+        toolchain="${matching_toolchains[0]}"
         env -i HOME="$HOME" PATH="$PATH" "${network_env[@]}" LC_ALL=C "$rustup_bin" default "$toolchain" ||
             die "Cannot set rustup default to installed toolchain $toolchain"
         ok "Set rustup default to installed toolchain $toolchain"

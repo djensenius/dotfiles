@@ -148,18 +148,24 @@ class LocalSetupTest(unittest.TestCase):
         self.assertEqual(link.read_text(), "user file")
 
     def test_sets_rust_default_only_when_missing(self):
-        toolchain = self.case / "toolchains/1.94.0-x86_64-unknown-linux-gnu"
-        toolchain.mkdir(parents=True)
+        proxy_dir = self.case / "cargo/bin"
+        proxy_dir.mkdir(parents=True)
+        mise_rust = self.case / "mise-rust"
+        mise_rust.symlink_to(proxy_dir)
+        toolchain = "1.94.0-x86_64-unknown-linux-gnu"
         self.mock("mise", f"""if [ "$1" = --version ]; then echo "mise 2026"; exit; fi
-case "$*" in *"where rust") echo "{toolchain}";; esac""")
+case "$*" in
+    *"where rust") echo "{mise_rust}";;
+    *"current rust") echo "1.94.0";;
+esac""")
         self.mock("rustup", f"""case "$*" in
     default) echo "error: no default toolchain is configured" >&2; exit 1;;
-    "toolchain list") echo "{toolchain.name}";;
-    "default {toolchain.name}") echo "$*" >"{self.case}/default";;
+    "toolchain list") echo "{toolchain}";;
+    "default {toolchain}") echo "$*" >"{self.case}/default";;
     *) exit 1;;
 esac""")
         self.run_setup("--skip-packages")
-        self.assertEqual((self.case / "default").read_text().strip(), f"default {toolchain.name}")
+        self.assertEqual((self.case / "default").read_text().strip(), f"default {toolchain}")
 
     def test_rust_default_error_is_not_overwritten(self):
         self.mock("rustup", 'echo "error: settings corrupted" >&2; exit 1')
@@ -173,10 +179,8 @@ echo "$*" >"{self.case}/unexpected-rustup"; exit 1""")
         self.assertFalse((self.case / "unexpected-rustup").exists())
 
     def test_does_not_install_unlisted_rust_default(self):
-        toolchain = self.case / "toolchains/not-installed"
-        toolchain.mkdir(parents=True)
         self.mock("mise", f"""if [ "$1" = --version ]; then exit; fi
-case "$*" in *"where rust") echo "{toolchain}";; esac""")
+case "$*" in *"current rust") echo "1.94.0";; esac""")
         self.mock("rustup", f"""case "$*" in
     default) echo "error: no default toolchain is configured" >&2; exit 1;;
     "toolchain list") echo "different";;
@@ -185,6 +189,26 @@ esac""")
         output = self.run_setup("--skip-packages", success=False)
         self.assertIn("refusing to set a default", output)
         self.assertFalse((self.case / "unexpected-rustup").exists())
+
+    def test_refuses_ambiguous_installed_rust_toolchains(self):
+        self.mock("mise", """if [ "$1" = --version ]; then exit; fi
+case "$*" in *"current rust") echo "1.94.0";; esac""")
+        self.mock("rustup", f"""case "$*" in
+    default) echo "error: no default toolchain is configured" >&2; exit 1;;
+    "toolchain list") printf '%s\\n' 1.94.0-x86_64-unknown-linux-gnu 1.94.0-aarch64-unknown-linux-gnu;;
+    *) echo called >"{self.case}/unexpected-rustup"; exit 1;;
+esac""")
+        output = self.run_setup("--skip-packages", success=False)
+        self.assertIn("2 matching installed rustup toolchains", output)
+        self.assertFalse((self.case / "unexpected-rustup").exists())
+
+    def test_refuses_invalid_or_multiple_mise_versions(self):
+        for version in ("", "latest", "1.94.0 1.93.0", "1.94.0\n1.93.0"):
+            with self.subTest(version=version):
+                self.mock("mise", f"""if [ "$1" = --version ]; then exit; fi
+case "$*" in *"current rust") printf '%s\\n' '{version}';; esac""")
+                self.mock("rustup", 'echo "error: no default toolchain is configured" >&2; exit 1')
+                self.assertIn("Unexpected sandbox Rust version", self.run_setup("--skip-packages", success=False))
 
     @unittest.skipUnless(shutil.which("rustup"), "rustup unavailable")
     def test_real_rustup_sets_missing_default_without_download(self):
@@ -195,21 +219,26 @@ esac""")
         (cargo_home / "bin/rustup").symlink_to(rustup)
         self.env.update(RUSTUP_HOME=str(rust_home), CARGO_HOME=str(cargo_home))
         self.env.pop("RUSTUP_TOOLCHAIN", None)
-        toolchain = self.case / "toolchains/sandbox-test"
+        name = "1.94.0-x86_64-unknown-linux-gnu"
+        toolchain = self.case / "toolchains" / name
         (toolchain / "bin").mkdir(parents=True)
         (toolchain / "lib").mkdir()
         rustc = toolchain / "bin/rustc"
         rustc.write_text('#!/bin/sh\necho "rustc 1.94.0"\n')
         rustc.chmod(0o755)
-        link = subprocess.run([rustup, "toolchain", "link", "sandbox-test", str(toolchain)],
-                              env=self.env, cwd=self.case, text=True, capture_output=True)
-        self.assertEqual(link.returncode, 0, link.stdout + link.stderr)
+        (rust_home / "toolchains").mkdir(parents=True)
+        (rust_home / "toolchains" / name).symlink_to(toolchain)
+        mise_rust = self.case / "mise-rust"
+        mise_rust.symlink_to(cargo_home / "bin")
         self.mock("mise", f"""if [ "$1" = --version ]; then exit; fi
-case "$*" in *"where rust") echo "{toolchain}";; esac""")
+case "$*" in
+    *"where rust") echo "{mise_rust}";;
+    *"current rust") echo "1.94.0";;
+esac""")
         self.run_setup("--skip-packages")
         result = subprocess.run([rustup, "default"], env=self.env, cwd=self.case,
                                 text=True, capture_output=True, check=True)
-        self.assertIn("sandbox-test", result.stdout)
+        self.assertIn(name, result.stdout)
 
     @unittest.skipUnless(shutil.which("fish"), "fish unavailable")
     def test_fish_loads_isolated_tool_paths(self):
@@ -221,6 +250,9 @@ case "$*" in *"where rust") echo "{toolchain}";; esac""")
             proxy = cargo_bin / name
             proxy.write_text('#!/bin/sh\nprintf "proxy:%s\\n" "$PWD"\n')
             proxy.chmod(0o755)
+        for name in ("cargo", "rustc"):
+            self.mock(name, f'echo system-{name}')
+        self.env["PATH"] += f":{cargo_bin}"
         self.mock("mise", f"""if [ "$1" = --version ]; then echo "mise 2026"; exit; fi
 env | sort >"{self.log}"
 case "$*" in
