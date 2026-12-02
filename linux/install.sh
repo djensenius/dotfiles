@@ -462,8 +462,10 @@ install_ai_tools() {
 
 check_codex_preflight() {
     if [ -e "$HOME/.local/bin/codex" ] || [ -L "$HOME/.local/bin/codex" ]; then
-        [ -x "$HOME/.local/bin/codex" ] && "$HOME/.local/bin/codex" --version >/dev/null 2>&1 ||
+        if [ ! -x "$HOME/.local/bin/codex" ] ||
+            ! "$HOME/.local/bin/codex" --version >/dev/null 2>&1; then
             die "Existing ~/.local/bin/codex is not usable; preserving it. Resolve the conflict before installing."
+        fi
     elif have codex; then
         codex --version >/dev/null 2>&1 ||
             die "Existing Codex on PATH is not usable; preserving it. Resolve the conflict before installing."
@@ -700,8 +702,9 @@ check_sandbox_rust_proxies() {
             die "Conflicting or unavailable sandbox Rust proxy: $path"
         fi
     done
-    [ "$dir/rustup" -ef "$dir/cargo" ] && [ "$dir/rustup" -ef "$dir/rustc" ] ||
+    if [ ! "$dir/rustup" -ef "$dir/cargo" ] || [ ! "$dir/rustup" -ef "$dir/rustc" ]; then
         die "Sandbox Rust proxies do not refer to rustup: $dir"
+    fi
     for path in "$dir"/* "$dir"/.[!.]* "$dir"/..?*; do
         [ -e "$path" ] || [ -L "$path" ] || continue
         case "${path##*/}" in rustup|cargo|rustc) ;; *) die "Unexpected sandbox Rust proxy entry: $path" ;; esac
