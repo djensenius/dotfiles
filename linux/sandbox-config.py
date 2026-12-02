@@ -218,6 +218,11 @@ def write_file(path, content, expected=None):
         created = True
         with os.fdopen(fd, "w", encoding="utf-8") as output:
             output.write(content)
+            if identity is not None:
+                output.flush()
+                os.fchmod(output.fileno(), mode)
+                if stat.S_IMODE(os.fstat(output.fileno()).st_mode) != mode:
+                    fail(f"Could not preserve configuration mode: {path}")
         safe_path(path)
         if (file_identity() != identity or read_file(path) != expected
                 or file_identity() != identity):

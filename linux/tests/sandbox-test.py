@@ -601,7 +601,8 @@ exit 1''')
         blocked = self.case / "blocked"
         blocked.mkdir()
         (blocked / "tomlkit.py").write_text('raise ImportError("not installed yet")\n')
-        self.env["PYTHONPATH"] = f'{blocked}:{self.env["PYTHONPATH"]}'
+        pythonpath = self.env.get("PYTHONPATH")
+        self.env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(blocked), pythonpath)))
         self.env["BLOCKED"] = str(blocked)
         self.mock("python3", 'if [ "$1" = -c ]; then exit 1; fi; exec /usr/bin/python3 "$@"')
         self.mock("apt-get", '''echo "apt:$*" >>"$LOG"
@@ -668,6 +669,54 @@ if [ "$1" = install ]; then rm "$BLOCKED/tomlkit.py"; fi''')
         with self.assertRaisesRegex(ValueError, "changed during setup"):
             module.write_file(target, "new", "original")
         self.assertEqual(target.read_text(), "changed")
+
+    def test_write_preserves_mode_and_respects_fresh_file_umask(self):
+        sys.dont_write_bytecode = True
+        spec = importlib.util.spec_from_file_location("sandbox_config", CONFIG)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        existing = self.case / "existing"
+        existing.write_text("original")
+        existing.chmod(0o640)
+        fresh = self.case / "fresh"
+        previous = os.umask(0o077)
+        try:
+            module.write_file(existing, "updated", "original")
+            module.write_file(fresh, "new")
+        finally:
+            os.umask(previous)
+        self.assertEqual(existing.stat().st_mode & 0o7777, 0o640)
+        self.assertEqual(existing.read_text(), "updated")
+        self.assertEqual(fresh.stat().st_mode & 0o7777, 0o600)
+        restricted = self.case / "restricted"
+        previous = os.umask(0o777)
+        try:
+            module.write_file(restricted, "new")
+        finally:
+            os.umask(previous)
+        self.assertEqual(restricted.stat().st_mode & 0o7777, 0)
+
+    def test_mode_update_failure_preserves_existing_file(self):
+        sys.dont_write_bytecode = True
+        spec = importlib.util.spec_from_file_location("sandbox_config", CONFIG)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        target = self.case / "mode-failure"
+        target.write_text("original")
+        target.chmod(0o640)
+        with mock.patch.object(module.os, "fchmod", side_effect=OSError("mode failure")):
+            with self.assertRaisesRegex(OSError, "mode failure"):
+                module.write_file(target, "new", "original")
+        previous = os.umask(0o077)
+        try:
+            with mock.patch.object(module.os, "fchmod"):
+                with self.assertRaisesRegex(ValueError, "Could not preserve configuration mode"):
+                    module.write_file(target, "new", "original")
+        finally:
+            os.umask(previous)
+        self.assertEqual(target.read_text(), "original")
+        self.assertEqual(target.stat().st_mode & 0o7777, 0o640)
+        self.assertFalse(target.with_name(f".{target.name}.{os.getpid()}.new").exists())
 
     def test_write_rechecks_after_candidate_creation(self):
         sys.dont_write_bytecode = True
