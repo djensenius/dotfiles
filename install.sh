@@ -538,15 +538,15 @@ function setup_software() {
       fi
     fi
 
-    # Install Ghostty terminfo if not already present
-    start_time=$(start_operation "Installing Ghostty terminfo")
+    # Ghostty's terminal definition must match the connecting client.
     if ! infocmp xterm-ghostty > /dev/null 2>&1; then
-      echo "Installing Ghostty terminfo..."
-      sudo tic -x "$(pwd)/ghostty/xterm-ghostty.terminfo"
+      echo "⚠️  Ghostty terminfo (xterm-ghostty) is missing on this machine." >&2
+      echo "From your local Ghostty client, install it on this host (which needs tic):" >&2
+      echo "  infocmp -x xterm-ghostty | ssh YOUR-SERVER -- tic -x -" >&2
+      echo "See https://ghostty.org/docs/help/terminfo" >&2
     else
       echo "✅ Ghostty terminfo already installed"
     fi
-    log_with_timing "Installing Ghostty terminfo" "$start_time"
 }
 
 function start_rust_background_installation() {

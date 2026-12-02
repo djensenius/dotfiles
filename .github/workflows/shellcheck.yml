@@ -15,6 +15,8 @@ jobs:
         run: python3 -B ai-tools/tests/xbuild-cleanup-derived-data.py
       - name: 'Test Herdr cache snapshot'
         run: herdr/tests/herdr-cli-update-test.sh
+      - name: 'Test Ghostty terminfo setup'
+        run: bash linux/tests/ghostty-terminfo-test.sh
       - name: 'Test macOS bootstrap'
         run: |
           mac/tests/brewfile-mise-lint.sh
