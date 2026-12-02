@@ -447,12 +447,13 @@ For local installation, most configurations can be symlinked to your `~/.config`
 
 See the [install.sh](install.sh) script for the complete automated setup process used in GitHub Codespaces.
 
-The mise configurations intentionally pin Mermaid CLI to 11.17.1 and Puppeteer
-to 24.34.0 to avoid unreviewed `chromium-bidi` trust drift. Mise installs npm
-tools separately, so the Puppeteer tool pin does not itself constrain Mermaid's
-peer dependency; inspect Mermaid's resolved dependency graph and trust evidence
-before installation or upgrades. Revisit both pins together after checking Node
-and peer compatibility and reviewing the resolved `chromium-bidi` version.
+The mise configurations intentionally pin Mermaid CLI to 11.15.0 and Puppeteer
+to 24.34.0 to avoid unreviewed `chromium-bidi` trust drift. Mermaid's peer range
+excludes Puppeteer 25, which can resolve `chromium-bidi` 157. Mise installs npm
+tools separately, so the Puppeteer tool pin does not fix Mermaid's peer version
+within its allowed range. Inspect the resolved dependency graph and trust
+evidence before installation or upgrades; revisit both pins together after
+checking Node and peer compatibility and the resolved `chromium-bidi` version.
 
 ## Overview
 

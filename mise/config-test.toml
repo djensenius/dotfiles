@@ -15,7 +15,7 @@ zig = 'latest'
 ## NPM packages
 "npm:@anthropic-ai/claude-code" = "latest"
 "npm:@githubnext/github-copilot-cli" = "latest"
-"npm:@mermaid-js/mermaid-cli" = "11.17.1"
+"npm:@mermaid-js/mermaid-cli" = "11.15.0"
 "npm:@tobilu/qmd" = "latest"
 "npm:corepack" = "latest"
 "npm:eslint_d" = "latest"
