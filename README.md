@@ -256,8 +256,8 @@ overrides that conflict with the supplied catalog are rejected.
 For the Anthropic API provider, Haiku 4.5, Sonnet 4.5 and Opus 4.5 use the
 supplied 64,000-token output limit for OpenCode's reasoning budgets. OpenCode
 requires a context value with that limit; when none exists, setup uses its
-`0` unknown-context default rather than guessing a window. An existing context
-value is preserved. Ambiguous legacy `mcp.servers` and `disabled` entries for
+`0` unknown-context default rather than guessing a window. An existing finite,
+non-negative integer context value is preserved. Ambiguous legacy `mcp.servers` and `disabled` entries for
 the Aperture MCP server must be migrated to flat `enabled` entries first.
 Without an allowlist, setup does not create one. Setup refuses `--aperture`
 when `OPENCODE_CONFIG`, `OPENCODE_CONFIG_DIR` or `OPENCODE_CONFIG_CONTENT` is

@@ -347,8 +347,11 @@ def check_opencode_model_overrides(data, path):
                 continue
             if provider == "aperture-anthropic" and model in OPENCODE_OUTPUT_LIMIT_MODELS and "limit" in value:
                 limit = value["limit"]
-                if (not isinstance(limit, dict) or type(limit.get("context")) not in (int, float)
-                        or not math.isfinite(limit["context"]) or "output" not in limit):
+                context = limit.get("context") if isinstance(limit, dict) else None
+                if (type(context) not in (int, float) or context < 0
+                        or (type(context) is float and (not math.isfinite(context) or not context.is_integer()))
+                        or (type(context) is int and context > sys.float_info.max)
+                        or "output" not in limit):
                     fail(f"Invalid OpenCode model limit for {provider}/{model} in {path}")
             if "id" in value and value["id"] != model:
                 fail(f"Conflicting OpenCode model ID for {provider}/{model} in {path}")

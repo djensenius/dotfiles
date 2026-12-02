@@ -303,6 +303,53 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
         output = self.configure("--check", "--aperture", success=False)
         self.assertIn("Conflicting OpenCode setting", output)
 
+    def test_opencode_invalid_contexts_fail_before_side_effects(self):
+        root = self.home / ".config/opencode"
+        root.mkdir(parents=True)
+        models = ("anthropic/claude-haiku-4.5", "anthropic/claude-sonnet-4.5",
+                  "anthropic/claude-opus-4.5")
+        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+            source = root / filename
+            for model in models:
+                for context in ("-1", "-0.5", "1.5", "1e999", "-1e999", "true", "null"):
+                    with self.subTest(filename=filename, model=model, context=context):
+                        data = {"provider": {"aperture-anthropic": {"models": {
+                            model: {"limit": {"context": "REPLACE", "output": 64000}}}}}}
+                        content = json.dumps(data).replace('"REPLACE"', context)
+                        source.write_text(content)
+                        result = self.install("--ai-sandbox", "--aperture", success=False)
+                        self.assertIn("Invalid OpenCode model limit", result)
+                        self.assertEqual(source.read_text(), content)
+                        self.assertEqual(list(root.iterdir()), [source])
+                        self.assertFalse(self.log.exists())
+                        self.assertFalse((self.home / ".copilot").exists())
+            source.unlink()
+
+    def test_opencode_valid_contexts_are_preserved(self):
+        models = ("anthropic/claude-haiku-4.5", "anthropic/claude-sonnet-4.5",
+                  "anthropic/claude-opus-4.5")
+        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+            for index, context in enumerate((0, 200000, 200000.0)):
+                with self.subTest(filename=filename, context=context):
+                    self.env["XDG_CONFIG_HOME"] = str(self.home / f"valid-{filename}-{index}")
+                    root = Path(self.env["XDG_CONFIG_HOME"]) / "opencode"
+                    root.mkdir(parents=True)
+                    source = root / filename
+                    content = json.dumps({"provider": {"aperture-anthropic": {"models": {
+                        model: {"limit": {"context": context, "output": 64000}}
+                        for model in models}}}})
+                    source.write_text(content)
+                    self.configure("--check", "--aperture")
+                    self.assertEqual(list(root.iterdir()), [source])
+                    self.configure("--apply", "--aperture")
+                    generated = root / ("opencode.json" if filename == "opencode.jsonc" else "opencode.jsonc")
+                    data = json.loads(generated.read_text())
+                    for model in models:
+                        self.assertEqual(data["provider"]["aperture-anthropic"]["models"][model]["limit"],
+                                         {"context": context, "output": 64000})
+                    self.assertEqual(source.read_text(), content)
+                    self.configure("--apply", "--aperture")
+
     def test_opencode_existing_managed_catalog_gains_output_limits(self):
         spec = importlib.util.spec_from_file_location("sandbox_prior_catalog", CONFIG)
         module = importlib.util.module_from_spec(spec)
