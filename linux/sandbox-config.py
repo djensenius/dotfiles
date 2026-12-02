@@ -2,6 +2,8 @@
 """Install user-owned Fish and optional Aperture configuration."""
 
 import argparse
+from contextlib import contextmanager
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -56,9 +58,22 @@ def unique_object(pairs):
     return result
 
 
-def write_file(path, content):
+@contextmanager
+def configuration_lock(home):
+    lock = safe_path(home / ".dotfiles-ai-sandbox.lock")
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    safe_path(lock)
+    with lock.open("a+", encoding="utf-8") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        yield
+
+
+def write_file(path, content, expected=None):
     path.parent.mkdir(parents=True, exist_ok=True)
     safe_path(path)
+    current = read_file(path)
+    if current != expected:
+        fail(f"Configuration changed during setup; refusing to overwrite {path}")
     mode = stat.S_IMODE(path.stat().st_mode) if path.exists() else 0o600
     # Create an exclusive sibling before replacement; never follow a destination link.
     candidate = path.with_name(f".{path.name}.{os.getpid()}.new")
@@ -90,53 +105,54 @@ def main():
     if args.aperture:
         copilot = safe_path(Path(os.environ.get("COPILOT_HOME") or home / ".copilot"))
         profiles.append((safe_path(config / "fish/conf.d/dotfiles-aperture.fish"), APERTURE_PROFILE))
-    pending = []
-    for path, content in profiles:
-        existing = read_file(path)
-        if existing is not None and existing != content and not (
-            content == PATH_PROFILE and existing == OLD_PATH_PROFILE
-        ):
-            fail(f"Conflicting Fish profile: {path}")
-        if existing != content:
-            pending.append((path, content))
+    with configuration_lock(home):
+        pending = []
+        for path, content in profiles:
+            existing = read_file(path)
+            if existing is not None and existing != content and not (
+                content == PATH_PROFILE and existing == OLD_PATH_PROFILE
+            ):
+                fail(f"Conflicting Fish profile: {path}")
+            if existing != content:
+                pending.append((path, content, existing))
 
-    if args.aperture:
-        path = safe_path(copilot / "mcp-config.json")
-        existing = read_file(path)
-        data = {} if existing is None else json.loads(
-            existing, object_pairs_hook=unique_object,
-            parse_constant=lambda value: fail(f"Invalid JSON constant: {value}"),
-        )
-        if not isinstance(data, dict):
-            fail(f"Expected a JSON object in {path}")
-        servers = data.get("mcpServers", {})
-        if not isinstance(servers, dict):
-            fail(f"Expected mcpServers to be an object in {path}")
-        if "aperture" in servers and servers["aperture"] != SERVER:
-            fail(f"Conflicting aperture MCP server in {path}")
-        if "aperture" not in servers:
-            servers["aperture"] = SERVER
-            data["mcpServers"] = servers
-            pending.insert(0, (path, json.dumps(data, indent=2, ensure_ascii=False) + "\n"))
-
-    if args.apply:
-        for path, content in pending:
-            write_file(path, content)
-            print(f"Configured {path}")
-        print(
-            "Fish startup files can override the sandbox PATH. In a new Fish shell, "
-            "run `command -s copilot` and verify it resolves to your intended Copilot executable; "
-            "if not, update your Fish configuration or PATH.",
-            file=sys.stderr,
-        )
         if args.aperture:
+            path = safe_path(copilot / "mcp-config.json")
+            existing = read_file(path)
+            data = {} if existing is None else json.loads(
+                existing, object_pairs_hook=unique_object,
+                parse_constant=lambda value: fail(f"Invalid JSON constant: {value}"),
+            )
+            if not isinstance(data, dict):
+                fail(f"Expected a JSON object in {path}")
+            servers = data.get("mcpServers", {})
+            if not isinstance(servers, dict):
+                fail(f"Expected mcpServers to be an object in {path}")
+            if "aperture" in servers and servers["aperture"] != SERVER:
+                fail(f"Conflicting aperture MCP server in {path}")
+            if "aperture" not in servers:
+                servers["aperture"] = SERVER
+                data["mcpServers"] = servers
+                pending.insert(0, (path, json.dumps(data, indent=2, ensure_ascii=False) + "\n", existing))
+
+        if args.apply:
+            for path, content, expected in pending:
+                write_file(path, content, expected)
+                print(f"Configured {path}")
             print(
-                "Fish startup files can override the Aperture provider settings. In a new "
-                "Fish shell, check COPILOT_PROVIDER_TYPE, COPILOT_PROVIDER_BASE_URL, "
-                "COPILOT_PROVIDER_API_KEY, COPILOT_OFFLINE, and COPILOT_MODEL against "
-                f"the values in {profiles[1][0]}; resolve any overrides in your Fish configuration.",
+                "Fish startup files can override the sandbox PATH. In a new Fish shell, "
+                "run `command -s copilot` and verify it resolves to your intended Copilot executable; "
+                "if not, update your Fish configuration or PATH.",
                 file=sys.stderr,
             )
+            if args.aperture:
+                print(
+                    "Fish startup files can override the Aperture provider settings. In a new "
+                    "Fish shell, check COPILOT_PROVIDER_TYPE, COPILOT_PROVIDER_BASE_URL, "
+                    "COPILOT_PROVIDER_API_KEY, COPILOT_OFFLINE, and COPILOT_MODEL against "
+                    f"the values in {profiles[1][0]}; resolve any overrides in your Fish configuration.",
+                    file=sys.stderr,
+                )
 
 
 if __name__ == "__main__":

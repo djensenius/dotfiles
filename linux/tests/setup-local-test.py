@@ -418,6 +418,7 @@ case "$*" in *"where rust") echo "{mise_rust}";; *"where go") echo "{go_bin.pare
             self.mock(name, f'echo system-{name}')
         self.assertIn("Keeping existing rustup default", self.run_setup("--skip-packages"))
         self.env["PATH"] = f"{self.home / '.local/share/dotfiles-sandbox/rust-proxies'}:{self.env['PATH']}"
+        self.env["PATH"] = self.env["PATH"].replace(f"{external}:", "", 1)
         self.run_setup("--skip-packages")
         result = subprocess.run(["fish", "-c", "command cargo; command rustc; command go; command custom-tool; printf '%s\\n' $PATH"],
                                 env=self.env, cwd=ROOT, capture_output=True, text=True, check=True)

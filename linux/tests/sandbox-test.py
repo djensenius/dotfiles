@@ -196,10 +196,10 @@ EOF""")
         spec.loader.exec_module(module)
         write_file = module.write_file
 
-        def fail_mcp(path, content):
+        def fail_mcp(path, content, expected=None):
             if path.name == "mcp-config.json":
                 raise OSError("simulated MCP write failure")
-            write_file(path, content)
+            write_file(path, content, expected)
 
         with mock.patch.dict(os.environ, self.env, clear=True), \
              mock.patch.object(sys, "argv", [str(CONFIG), "--apply", "--aperture"]), \
@@ -310,6 +310,17 @@ EOF""")
             module.write_file(target, "new")
         self.assertEqual(candidate.read_text(), "someone else's file")
         self.assertFalse(target.exists())
+
+    def test_write_aborts_after_intervening_change(self):
+        sys.dont_write_bytecode = True
+        spec = importlib.util.spec_from_file_location("sandbox_config", CONFIG)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        target = self.case / "target"
+        target.write_text("changed")
+        with self.assertRaisesRegex(ValueError, "changed during setup"):
+            module.write_file(target, "new", "original")
+        self.assertEqual(target.read_text(), "changed")
 
 
 if __name__ == "__main__":
