@@ -221,6 +221,8 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
             source = root / filename
             for provider in module.OPENCODE_PROVIDERS:
                 cases = [
+                    {"api": "https://example.test/other-gateway"},
+                    {"api": 123},
                     {"blacklist": [model]},
                     {"whitelist": [item for item in module.OPENCODE_MODELS if item != model]},
                     {"whitelist": "invalid"},
@@ -235,7 +237,9 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
                     with self.subTest(filename=filename, provider=provider, setting=setting):
                         content = json.dumps({"provider": {provider: setting}})
                         source.write_text(content)
-                        self.install("--ai-sandbox", "--aperture", success=False)
+                        output = self.install("--ai-sandbox", "--aperture", success=False)
+                        if "api" in setting:
+                            self.assertIn(f"Conflicting OpenCode provider API for {provider}", output)
                         self.assertEqual(source.read_text(), content)
                         self.assertEqual(list(root.iterdir()), [source])
                         self.assertFalse(self.log.exists())
@@ -254,6 +258,7 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
             source = root / filename
             settings = {
                 name: {
+                    "api": "https://ai.corp.ts.net/v1",
                     "whitelist": module.OPENCODE_MODELS + ["other/model"],
                     "blacklist": ["other/model"],
                     "models": {
@@ -266,6 +271,7 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
                 }
                 for name, (npm, _) in module.OPENCODE_PROVIDERS.items()
             }
+            settings["other"] = {"api": "https://example.test/unrelated"}
             content = json.dumps({"provider": settings})
             source.write_text(content)
             self.configure("--check", "--aperture")

@@ -323,6 +323,9 @@ def check_opencode_model_overrides(data, path):
     required = set(OPENCODE_MODELS)
     for provider, (npm, _) in OPENCODE_PROVIDERS.items():
         config = providers.get(provider, {})
+        if "api" in config and config["api"] != "https://ai.corp.ts.net/v1":
+            fail(f"Conflicting OpenCode provider API for {provider} in {path}; "
+                 "use the supplied Aperture gateway or remove the override")
         for field in ("whitelist", "blacklist"):
             if field not in config:
                 continue
