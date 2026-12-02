@@ -41,7 +41,7 @@ class SandboxTest(unittest.TestCase):
         self.env = os.environ.copy()
         for key in ("XDG_CONFIG_HOME", "COPILOT_HOME", "CODEX_HOME", "CODESPACES", "COPILOT_PROVIDER_TYPE",
                     "COPILOT_PROVIDER_BASE_URL", "COPILOT_PROVIDER_API_KEY", "COPILOT_OFFLINE",
-                    "COPILOT_MODEL"):
+                    "COPILOT_MODEL", "OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR", "OPENCODE_CONFIG_CONTENT"):
             self.env.pop(key, None)
         self.env.update(HOME=str(self.home), PATH=f"{self.bin}:/usr/bin:/bin",
                         INSTALL_LINUX_OS_RELEASE=str(self.release), LOG=str(self.log))
@@ -98,6 +98,181 @@ EOF""")
                                 text=True, capture_output=True)
         self.assertEqual(result.returncode == 0, success, result.stdout + result.stderr)
         return result.stdout + result.stderr
+
+    def test_opencode_aperture_catalog_and_opt_out(self):
+        self.configure("--apply")
+        root = self.home / ".config/opencode"
+        self.assertFalse(root.exists())
+        self.configure("--check", "--aperture")
+        self.assertFalse(root.exists())
+        self.configure("--apply", "--aperture")
+        config = json.loads((root / "opencode.jsonc").read_text())
+        expected_models = set("""
+alibaba/qwen3.8-max amazon/ergo-1.0 anthropic/claude-haiku-4.5 anthropic/claude-haiku-5.5
+anthropic/claude-opus-4.5 anthropic/claude-opus-4.6 anthropic/claude-opus-4.7 anthropic/claude-opus-4.8
+anthropic/claude-opus-5 anthropic/claude-opus-5-5 anthropic/claude-opus-5-5-fast anthropic/claude-opus-5-fast
+anthropic/claude-sonnet-4.5 anthropic/claude-sonnet-4.6 anthropic/claude-sonnet-5 anthropic/claude-sonnet-5.5
+deepseek/deepseek-v4-flash deepseek/deepseek-v4-flash-0731 deepseek/deepseek-v4-pro deepseek/deepseek-v4-pro-0813
+deepseek/deepseek-v4.1-flash deepseek/deepseek-v4.1-flash-1017 deepseek/deepseek-v4.1-flash-1017-ultrafast
+google/gemini-3.1-flash-lite google/gemini-3.7-flash google/gemini-3.8-flash google/gemini-4-argon
+google/gemini-4-carbon google/gemini-4-hydrogen google/gemini-4-neon meta/muse-wonder-1.0
+minimax/minimax-m2.5 mistral/mistral-large-4 moonshotai/kimi-k3 moonshotai/kimi-k3.1-pro
+openai/gpt-5.4 openai/gpt-5.4-mini openai/gpt-5.4-nano openai/gpt-5.4-pro openai/gpt-5.5
+openai/gpt-5.5-pro openai/gpt-5.6-luna openai/gpt-5.6-sol openai/gpt-5.6-terra openai/gpt-6-astra
+openai/gpt-6-luna openai/gpt-6-luna-fast openai/gpt-6-sol openai/gpt-6-sol-fast openai/gpt-6.1-sol
+openai/gpt-6.1-sol-fast openai/gpt-6.1-terra openai/gpt-6.2-astra openai/gpt-6.2-sol
+openai/gpt-6.2-sol-fast tencent/hy4-flash thinkingmachines/inkling-2-mini thinkingmachines/inkling-2-small
+xai/grok-4.5 xai/grok-4.6 xai/grok-4.7 xiaomi/mimo-v2.5-pro xiaomi/mimo-v2.6-flash
+xiaomi/mimo-v2.6-pro zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
+""".split())
+        no_reasoning = set("""
+alibaba/qwen3.8-max anthropic/claude-opus-5-5 anthropic/claude-opus-5-5-fast minimax/minimax-m2.5
+mistral/mistral-large-4 xai/grok-4.5 xai/grok-4.6 xai/grok-4.7 xiaomi/mimo-v2.5-pro
+zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
+""".split())
+        self.assertEqual(config["$schema"], "https://opencode.ai/config.json")
+        self.assertEqual(config["model"], "aperture-anthropic/alibaba/qwen3.8-max")
+        self.assertNotIn("enabled_providers", config)
+        self.assertEqual(config["mcp"]["aperture"], {"type": "remote", "url": SERVER["url"]})
+        providers = {
+            "aperture-anthropic": ("@ai-sdk/anthropic", "Aperture (Claude API)"),
+            "aperture-openai": ("@ai-sdk/openai", "Aperture (Responses API)"),
+            "aperture-openai-compatible": ("@ai-sdk/openai-compatible", "Aperture (Completions API)"),
+        }
+        self.assertEqual(set(config["provider"]), set(providers))
+        for key, (npm, name) in providers.items():
+            provider = config["provider"][key]
+            self.assertEqual((provider["npm"], provider["name"]), (npm, name))
+            self.assertEqual(provider["options"], {"baseURL": "https://ai.corp.ts.net/v1", "apiKey": "not-required"})
+            self.assertEqual(set(provider["models"]), expected_models)
+            for model, value in provider["models"].items():
+                expected = {"name": model, "tool_call": True}
+                if model not in no_reasoning:
+                    expected["reasoning"] = True
+                self.assertEqual(value, expected, model)
+        before = (root / "opencode.jsonc").read_bytes()
+        self.configure("--apply", "--aperture")
+        self.assertEqual((root / "opencode.jsonc").read_bytes(), before)
+        self.assertEqual((root / "opencode.jsonc").stat().st_mode & 0o777, 0o600)
+
+    def test_opencode_jsonc_existing_config_is_preserved(self):
+        self.env["XDG_CONFIG_HOME"] = str(self.home / "other config")
+        root = Path(self.env["XDG_CONFIG_HOME"]) / "opencode"
+        root.mkdir(parents=True)
+        original = '''{
+  // Keep this comment and URL with //.
+  "provider": {"other": {"name": "untouched",},},
+  "mcp": {"other": {"type": "remote", "url": "https://example.test/mcp"}},
+  "enabled_providers": ["other", "aperture-anthropic", "aperture-openai",
+                         "aperture-openai-compatible",],
+}'''
+        source = root / "opencode.jsonc"
+        source.write_text(original)
+        self.configure("--check", "--aperture")
+        self.assertEqual(list(root.iterdir()), [source])
+        self.configure("--apply", "--aperture")
+        self.assertEqual(source.read_text(), original)
+        generated = root / "opencode.json"
+        self.assertTrue(generated.is_file())
+        self.assertNotIn("enabled_providers", json.loads(generated.read_text()))
+        before = generated.read_bytes()
+        self.configure("--apply", "--aperture")
+        self.assertEqual(generated.read_bytes(), before)
+        self.assertFalse((self.home / ".config/opencode").exists())
+
+    def test_opencode_conflicts_before_side_effects(self):
+        root = self.home / ".config/opencode"
+        root.mkdir(parents=True)
+        source = root / "opencode.jsonc"
+        cases = [
+            '{"model":"other/model"}',
+            '{"provider":{"aperture-anthropic":{"options":{"apiKey":"other"}}}}',
+            '{"mcp":{"aperture":{"type":"local","command":["x"]}}}',
+            '{"mcp":{"aperture":{"type":"remote","url":"https://ai.corp.ts.net/v1/mcp","enabled":false}}}',
+            '{"enabled_providers":["other"]}',
+            '{"disabled_providers":["aperture-openai"]}',
+            '{"provider":{"aperture-openai":{"models":{"alibaba/qwen3.8-max":{"reasoning":true}}}}}',
+            '{"provider":{}, "provider":{}}',
+            '{"provider": /* unterminated',
+        ]
+        for content in cases:
+            with self.subTest(content=content):
+                source.write_text(content)
+                self.install("--ai-sandbox", "--aperture", success=False)
+                self.assertEqual(source.read_text(), content)
+                self.assertFalse(self.log.exists())
+                self.assertFalse((self.home / ".copilot").exists())
+        source.unlink()
+        for name in ("OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR", "OPENCODE_CONFIG_CONTENT"):
+            self.env[name] = "existing"
+            self.install("--ai-sandbox", "--aperture", success=False)
+            self.assertEqual(self.env.pop(name), "existing")
+            self.assertFalse(self.log.exists())
+
+    def test_opencode_symlink_and_all_files_conflicts(self):
+        root = self.home / ".config/opencode"
+        root.mkdir(parents=True)
+        target = root / "opencode.jsonc"
+        target.symlink_to(self.case / "elsewhere")
+        self.configure("--check", "--aperture", success=False)
+        target.unlink()
+        legacy = root / "config"
+        legacy.write_text("legacy")
+        self.configure("--check", "--aperture", success=False)
+        self.assertEqual(legacy.read_text(), "legacy")
+        legacy.unlink()
+        for name in ("config.json", "opencode.json", "opencode.jsonc"):
+            (root / name).write_text("{}")
+        self.configure("--apply", "--aperture", success=False)
+        self.assertEqual([(root / name).read_text() for name in (
+            "config.json", "opencode.json", "opencode.jsonc")], ["{}", "{}", "{}"])
+        self.env["XDG_CONFIG_HOME"] = str(self.home / "unsafe/../config")
+        self.configure("--check", "--aperture", success=False)
+
+    def test_opencode_write_failure_and_snapshot_change(self):
+        sys.dont_write_bytecode = True
+        spec = importlib.util.spec_from_file_location("sandbox_config_opencode_write", CONFIG)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        root = self.home / ".config/opencode"
+        root.mkdir(parents=True)
+        source = root / "config.json"
+        source.write_text('{"provider":{"other":{"name":"keep"}}}')
+        self.env["XDG_CONFIG_HOME"] = str(self.home / ".config")
+        real_read = module.read_file
+        calls = 0
+
+        def changed(path):
+            nonlocal calls
+            result = real_read(path)
+            if path == source:
+                calls += 1
+                if calls == 2:
+                    return '{"changed":true}'
+            return result
+
+        with mock.patch.dict(os.environ, self.env, clear=True), \
+             mock.patch.object(sys, "argv", ["sandbox-config.py", "--apply", "--aperture"]), \
+             mock.patch.object(module, "read_file", side_effect=changed):
+            with self.assertRaisesRegex(ValueError, "OpenCode configuration changed"):
+                module.main()
+        self.assertEqual(source.read_text(), '{"provider":{"other":{"name":"keep"}}}')
+        self.assertFalse((root / "opencode.jsonc").exists())
+        self.assertFalse((self.home / ".config/fish/conf.d/dotfiles-aperture.fish").exists())
+
+        real_write = module.write_file
+        def write_failure(path, content, expected=None):
+            if path == root / "opencode.jsonc":
+                raise OSError("OpenCode write failed")
+            return real_write(path, content, expected)
+
+        with mock.patch.dict(os.environ, self.env, clear=True), \
+             mock.patch.object(sys, "argv", ["sandbox-config.py", "--apply", "--aperture"]), \
+             mock.patch.object(module, "write_file", side_effect=write_failure):
+            with self.assertRaisesRegex(OSError, "OpenCode write failed"):
+                module.main()
+        self.assertFalse((root / "opencode.jsonc").exists())
+        self.assertFalse((self.home / ".config/fish/conf.d/dotfiles-aperture.fish").exists())
 
     def test_opencode_install_offline_and_rerun(self):
         spec = importlib.util.spec_from_file_location("sandbox_config_opencode", CONFIG)

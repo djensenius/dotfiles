@@ -45,6 +45,36 @@ OPENCODE_ASSETS = {
     "aarch64": ("opencode-linux-arm64.tar.gz",
                 "5b68c1f4c5e75b4134e664cc8f36d634d64208d4fcfe5bcf3b48bab699c2dbac"),
 }
+OPENCODE_MODELS = """
+alibaba/qwen3.8-max amazon/ergo-1.0 anthropic/claude-haiku-4.5 anthropic/claude-haiku-5.5
+anthropic/claude-opus-4.5 anthropic/claude-opus-4.6 anthropic/claude-opus-4.7
+anthropic/claude-opus-4.8 anthropic/claude-opus-5 anthropic/claude-opus-5-5
+anthropic/claude-opus-5-5-fast anthropic/claude-opus-5-fast anthropic/claude-sonnet-4.5
+anthropic/claude-sonnet-4.6 anthropic/claude-sonnet-5 anthropic/claude-sonnet-5.5
+deepseek/deepseek-v4-flash deepseek/deepseek-v4-flash-0731 deepseek/deepseek-v4-pro
+deepseek/deepseek-v4-pro-0813 deepseek/deepseek-v4.1-flash deepseek/deepseek-v4.1-flash-1017
+deepseek/deepseek-v4.1-flash-1017-ultrafast google/gemini-3.1-flash-lite google/gemini-3.7-flash
+google/gemini-3.8-flash google/gemini-4-argon google/gemini-4-carbon google/gemini-4-hydrogen
+google/gemini-4-neon meta/muse-wonder-1.0 minimax/minimax-m2.5 mistral/mistral-large-4
+moonshotai/kimi-k3 moonshotai/kimi-k3.1-pro openai/gpt-5.4 openai/gpt-5.4-mini openai/gpt-5.4-nano
+openai/gpt-5.4-pro openai/gpt-5.5 openai/gpt-5.5-pro openai/gpt-5.6-luna openai/gpt-5.6-sol
+openai/gpt-5.6-terra openai/gpt-6-astra openai/gpt-6-luna openai/gpt-6-luna-fast openai/gpt-6-sol
+openai/gpt-6-sol-fast openai/gpt-6.1-sol openai/gpt-6.1-sol-fast openai/gpt-6.1-terra
+openai/gpt-6.2-astra openai/gpt-6.2-sol openai/gpt-6.2-sol-fast tencent/hy4-flash
+thinkingmachines/inkling-2-mini thinkingmachines/inkling-2-small xai/grok-4.5 xai/grok-4.6
+xai/grok-4.7 xiaomi/mimo-v2.5-pro xiaomi/mimo-v2.6-flash xiaomi/mimo-v2.6-pro
+zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
+""".split()
+OPENCODE_NO_REASONING = set("""
+alibaba/qwen3.8-max anthropic/claude-opus-5-5 anthropic/claude-opus-5-5-fast
+minimax/minimax-m2.5 mistral/mistral-large-4 xai/grok-4.5 xai/grok-4.6 xai/grok-4.7
+xiaomi/mimo-v2.5-pro zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
+""".split())
+OPENCODE_PROVIDERS = {
+    "aperture-anthropic": ("@ai-sdk/anthropic", "Aperture (Claude API)"),
+    "aperture-openai": ("@ai-sdk/openai", "Aperture (Responses API)"),
+    "aperture-openai-compatible": ("@ai-sdk/openai-compatible", "Aperture (Completions API)"),
+}
 
 
 def fail(message):
@@ -169,6 +199,167 @@ def unique_object(pairs):
             fail(f"Duplicate JSON key: {key}")
         result[key] = value
     return result
+
+
+def parse_jsonc(text, path):
+    chars = list(text)
+    index = 0
+    in_string = False
+    escaped = False
+    while index < len(chars):
+        char = chars[index]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+            index += 1
+            continue
+        if char == '"':
+            in_string = True
+            index += 1
+        elif char == "/" and index + 1 < len(chars) and chars[index + 1] in ("/", "*"):
+            block = chars[index + 1] == "*"
+            end = text.find("*/" if block else "\n", index + 2)
+            if end < 0:
+                if block:
+                    fail(f"Unterminated JSONC comment in {path}")
+                end = len(chars)
+            elif block:
+                end += 2
+            for position in range(index, end):
+                if chars[position] not in "\r\n":
+                    chars[position] = " "
+            index = end
+        else:
+            index += 1
+    in_string = escaped = False
+    for index, char in enumerate(chars):
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+        elif char == '"':
+            in_string = True
+        elif char == ",":
+            rest = index + 1
+            while rest < len(chars) and chars[rest] in " \t\r\n":
+                rest += 1
+            if rest < len(chars) and chars[rest] in "}]":
+                previous = index - 1
+                while previous >= 0 and chars[previous] in " \t\r\n":
+                    previous -= 1
+                if previous < 0 or chars[previous] in "[{,:":
+                    fail(f"Invalid trailing comma in {path}")
+                chars[index] = " "
+    try:
+        result = json.loads("".join(chars), object_pairs_hook=unique_object,
+                            parse_constant=lambda value: fail(f"Invalid JSON constant: {value}"))
+    except ValueError as error:
+        fail(f"Invalid OpenCode JSONC in {path}: {error}")
+    if not isinstance(result, dict):
+        fail(f"Expected an OpenCode configuration object in {path}")
+    return result
+
+
+def opencode_desired():
+    models = {
+        model: dict({"name": model, "tool_call": True},
+                    **({} if model in OPENCODE_NO_REASONING else {"reasoning": True}))
+        for model in OPENCODE_MODELS
+    }
+    return {
+        "$schema": "https://opencode.ai/config.json",
+        "model": "aperture-anthropic/alibaba/qwen3.8-max",
+        "provider": {
+            key: {
+                "npm": npm, "name": name,
+                "options": {"baseURL": "https://ai.corp.ts.net/v1", "apiKey": "not-required"},
+                "models": models,
+            }
+            for key, (npm, name) in OPENCODE_PROVIDERS.items()
+        },
+        "mcp": {"aperture": {"type": "remote", "url": "https://ai.corp.ts.net/v1/mcp"}},
+    }
+
+
+def check_opencode_values(existing, desired, location):
+    if isinstance(desired, dict):
+        if not isinstance(existing, dict):
+            fail(f"Conflicting OpenCode setting {location}")
+        for key, value in desired.items():
+            if key in existing:
+                check_opencode_values(existing[key], value, f"{location}.{key}")
+    elif type(existing) is not type(desired) or existing != desired:
+        fail(f"Conflicting OpenCode setting {location}")
+
+
+def contains_opencode_values(existing, desired):
+    if isinstance(desired, dict):
+        return isinstance(existing, dict) and all(
+            key in existing and contains_opencode_values(existing[key], value)
+            for key, value in desired.items()
+        )
+    return type(existing) is type(desired) and existing == desired
+
+
+def merge_opencode_layers(left, right):
+    result = dict(left)
+    for key, value in right.items():
+        if isinstance(value, dict) and isinstance(result.get(key), dict):
+            result[key] = merge_opencode_layers(result[key], value)
+        else:
+            result[key] = value
+    return result
+
+
+def plan_opencode(config):
+    for name in ("OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR", "OPENCODE_CONFIG_CONTENT"):
+        if os.environ.get(name):
+            fail(f"{name} is set; resolve the OpenCode config precedence before using --aperture")
+    root = safe_path(config / "opencode")
+    paths = [safe_path(root / name) for name in ("config.json", "opencode.json", "opencode.jsonc")]
+    legacy = safe_path(root / "config")
+    if legacy.exists():
+        fail(f"Legacy OpenCode config requires manual migration before setup: {legacy}")
+    desired = opencode_desired()
+    snapshots = [(legacy, None)]
+    effective = {}
+    for path in paths:
+        content = read_file(path)
+        data = {} if content is None else parse_jsonc(content, path)
+        check_opencode_values(data, desired, str(path))
+        for provider in OPENCODE_PROVIDERS:
+            models = data.get("provider", {}).get(provider, {}).get("models", {})
+            for model in OPENCODE_NO_REASONING:
+                if isinstance(models.get(model), dict) and "reasoning" in models[model]:
+                    fail(f"Conflicting OpenCode reasoning setting for {provider}/{model} in {path}")
+        mcp = data.get("mcp", {}).get("aperture", {})
+        if mcp.get("enabled", True) is not True:
+            fail(f"OpenCode aperture MCP is disabled in {path}")
+        if any(key in mcp for key in ("command", "cwd", "environment", "headers", "oauth")):
+            fail(f"Conflicting OpenCode aperture MCP transport or authentication in {path}")
+        snapshots.append((path, content))
+        effective = merge_opencode_layers(effective, data)
+    for field in ("enabled_providers", "disabled_providers"):
+        if field in effective and (not isinstance(effective[field], list)
+                                   or any(not isinstance(item, str) for item in effective[field])):
+            fail(f"Invalid OpenCode {field}")
+    if "enabled_providers" in effective and not set(OPENCODE_PROVIDERS).issubset(effective["enabled_providers"]):
+        fail("OpenCode enabled_providers excludes an Aperture provider; extend it explicitly")
+    if set(OPENCODE_PROVIDERS).intersection(effective.get("disabled_providers", [])):
+        fail("OpenCode disabled_providers disables an Aperture provider")
+    if contains_opencode_values(effective, desired):
+        return snapshots, None
+    for path, content in reversed(snapshots[1:]):
+        if content is None:
+            return snapshots, (path, json.dumps(desired, indent=2, ensure_ascii=False) + "\n", None)
+    fail("All OpenCode global config files exist; merge the Aperture settings explicitly")
 
 
 def merge_codex(existing, path):
@@ -366,6 +557,7 @@ def main():
     lock = configuration_lock(home) if args.apply else nullcontext()
     with lock:
         pending = []
+        opencode_snapshots = []
         for path, content in profiles:
             existing = read_file(path)
             if existing is not None and existing != content and not (
@@ -376,6 +568,9 @@ def main():
                 pending.append((path, content, existing))
 
         if args.aperture:
+            opencode_snapshots, opencode_pending = plan_opencode(config)
+            if opencode_pending is not None:
+                pending.insert(0, opencode_pending)
             if not args.defer_codex_check:
                 codex_path = safe_path(codex / "config.toml")
                 codex_existing = read_file(codex_path)
@@ -401,6 +596,10 @@ def main():
                 pending.insert(0, (path, json.dumps(data, indent=2, ensure_ascii=False) + "\n", existing))
 
         if args.apply:
+            for path, expected in opencode_snapshots:
+                safe_path(path)
+                if read_file(path) != expected:
+                    fail(f"OpenCode configuration changed during setup; refusing to write: {path}")
             for path, content, expected in pending:
                 write_file(path, content, expected)
                 print(f"Configured {path}")

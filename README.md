@@ -178,8 +178,7 @@ including under restrictive umasks; existing directory modes are unchanged.
 OpenCode uses the official Linux release archives pinned to `v1.19.6`, with
 SHA-256 verification before extraction. It installs to `~/.local/bin/opencode`
 without modifying shell files or replacing an existing path; x86_64 uses the
-baseline binary, and aarch64 is also supported. No OpenCode provider settings
-are installed yet, including when `--aperture` is selected.
+baseline binary, and aarch64 is also supported.
 None of these CLI installations requires Node. An unusable
 existing `~/.local/bin/copilot`, `~/.local/bin/codex`, `~/.local/bin/opencode` or mise executable is
 preserved and reported as a conflict.
@@ -226,7 +225,11 @@ The setup writes Fish profiles under `${XDG_CONFIG_HOME:-~/.config}/fish/conf.d`
 `--aperture` additionally selects the private provider in Fish, merges an
 unauthenticated HTTP MCP server into `${COPILOT_HOME:-~/.copilot}/mcp-config.json`,
 and merges the Aperture provider and MCP server into
-`${CODEX_HOME:-~/.codex}/config.toml`. The Codex provider uses the Responses API
+`${CODEX_HOME:-~/.codex}/config.toml`. It also adds OpenCode's three Aperture
+providers, model catalog and remote MCP server under
+`${XDG_CONFIG_HOME:-~/.config}/opencode`. The OpenCode default model is
+`aperture-anthropic/alibaba/qwen3.8-max`; the supplied `not-required` API key is
+a public no-auth placeholder, not a credential. The Codex provider uses the Responses API
 at `https://ai.corp.ts.net/v1` and the MCP URL is `https://ai.corp.ts.net/v1/mcp`.
 No Codex model or authentication settings are supplied.
 The comment-preserving `tomlkit` Python package is installed through the OS
@@ -237,6 +240,19 @@ if neither can import it after package installation, setup stops before
 installing the CLIs. If it is missing during a package-installing run, Codex
 conflict checks happen after the package installation and before CLI
 installation; a dry run warns that those checks could not be performed.
+OpenCode loads global `config.json`, `opencode.json`, then `opencode.jsonc`,
+merging later files over earlier ones. Setup preserves existing JSON/JSONC files
+and comments by adding a separate, unused global filename; if all three exist
+and the requested settings are not already present, it stops for manual
+merging. A legacy `opencode/config` must be migrated manually first. Setup
+rejects conflicting values, disabled Aperture providers or MCP, and
+an existing `enabled_providers` allowlist that omits an Aperture provider:
+extend that list explicitly, retaining your other providers, before retrying.
+Without an allowlist, setup does not create one. Setup refuses `--aperture`
+when `OPENCODE_CONFIG`, `OPENCODE_CONFIG_DIR` or `OPENCODE_CONFIG_CONTENT` is
+set; it does not change those variables. Project, environment and managed
+OpenCode configs can override global settings at runtime; check their
+precedence before using the gateway.
 New configuration files and the sandbox lock are created with mode `0600`,
 and newly created configuration directories with mode `0700`, even under a
 restrictive umask. Existing file and lock modes are preserved.
@@ -253,9 +269,10 @@ must be replaced with a real user-owned directory before setup. Resolve
 conflicts explicitly and rerun; identical configuration is retained. Omitting
 `--aperture` on a later run does not undo an earlier opt-in: remove
 `dotfiles-aperture.fish`, the Copilot `aperture` MCP entry, and the managed
-Codex provider, MCP and `model_provider` settings manually to disable it.
+Codex provider, MCP and `model_provider` settings, and the managed OpenCode
+settings manually to disable it; preserve any later unrelated edits.
 
-Stop Codex, other editors and configuration tools before running setup. The
+Stop Codex, OpenCode, other editors and configuration tools before running setup. The
 sandbox lock coordinates only other sandbox runs using the same `HOME`.
 Setup rechecks file contents and identity immediately before an atomic replace,
 but a non-cooperating writer can still change a file between that check and
@@ -281,11 +298,14 @@ With Aperture enabled and the private network/gateway reachable, run `copilot`,
 send `Hi Aperture`, and verify the request in Aperture's gateway logs or
 monitoring; a CLI response alone does not prove which gateway served it.
 Similarly run `codex` and verify the Codex request in gateway monitoring.
+Run `opencode` and verify the intended OpenCode provider/model and MCP traffic
+in the gateway monitoring as well; its live provider and MCP integration has
+not been verified.
 **Live remote and Aperture end-to-end verification is pending**; it requires
 access to a suitable SSH target and the private Tailscale/gateway network.
-OpenCode provider integration is pending. Claude Code, Kilo Code, Hermes and Pi
-installation and provider configuration await separate owner instructions; this
-is not yet the complete seven-agent sandbox.
+Claude Code, Kilo Code, Hermes and Pi installation and provider configuration
+await separate owner instructions; this is not yet the complete seven-agent
+sandbox.
 
 ### macOS Installation
 
