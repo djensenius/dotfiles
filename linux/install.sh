@@ -22,6 +22,7 @@ SANDBOX_MISE=false
 APERTURE=false
 SANDBOX_PYTHON=""
 COPILOT_VERSION="v1.0.119"
+OPENCODE_VERSION="1.19.6"
 CODEX_INSTALLER_URL="https://github.com/openai/codex/releases/download/rust-v0.173.0/install.sh"
 CODEX_INSTALLER_SHA256="58a00f6540fe1abc76766e329ae799172836af75c1766e30e9dcc6c22f20ba99"
 DISTRO_FAMILY=""
@@ -479,14 +480,11 @@ check_codex_preflight() {
 }
 
 check_opencode_preflight() {
+    local executable version
     if [ -e "$HOME/.local/bin/opencode" ] || [ -L "$HOME/.local/bin/opencode" ]; then
-        if [ ! -x "$HOME/.local/bin/opencode" ] ||
-            ! "$HOME/.local/bin/opencode" --version >/dev/null 2>&1; then
-            die "Existing ~/.local/bin/opencode is not usable; preserving it. Resolve the conflict before installing."
-        fi
+        executable="$HOME/.local/bin/opencode"
     elif have opencode; then
-        opencode --version >/dev/null 2>&1 ||
-            die "Existing OpenCode on PATH is not usable; preserving it. Resolve the conflict before installing."
+        executable="$(command -v opencode)"
     else
         case "$(uname -m)" in
             x86_64|aarch64) ;;
@@ -506,6 +504,11 @@ check_opencode_preflight() {
                 path="${path%/*}"
             done
         fi
+        return
+    fi
+    if [ ! -x "$executable" ] || ! version="$("$executable" --version 2>/dev/null)" ||
+        [ "$version" != "$OPENCODE_VERSION" ]; then
+        die "Existing OpenCode at $executable is unusable or incompatible; expected $OPENCODE_VERSION. Preserving it; resolve the conflict before installing."
     fi
 }
 

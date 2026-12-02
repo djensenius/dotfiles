@@ -318,6 +318,41 @@ def merge_opencode_layers(left, right):
     return result
 
 
+def check_opencode_model_overrides(data, path):
+    providers = data.get("provider", {})
+    required = set(OPENCODE_MODELS)
+    for provider, (npm, _) in OPENCODE_PROVIDERS.items():
+        config = providers.get(provider, {})
+        for field in ("whitelist", "blacklist"):
+            if field not in config:
+                continue
+            values = config[field]
+            if not isinstance(values, list) or any(not isinstance(value, str) for value in values):
+                fail(f"Invalid OpenCode {provider}.{field} in {path}")
+            if (field == "whitelist" and not required.issubset(values)) or (
+                    field == "blacklist" and required.intersection(values)):
+                fail(f"OpenCode {provider}.{field} excludes required models in {path}")
+        for model, value in config.get("models", {}).items():
+            if model not in required:
+                continue
+            if "id" in value and value["id"] != model:
+                fail(f"Conflicting OpenCode model ID for {provider}/{model} in {path}")
+            if "status" in value and value["status"] not in ("active", "beta"):
+                fail(f"OpenCode model status disables or invalidates {provider}/{model} in {path}")
+            model_provider = value.get("provider", {})
+            if not isinstance(model_provider, dict):
+                fail(f"Invalid OpenCode model provider for {provider}/{model} in {path}")
+            for key, expected in (("npm", npm), ("api", "https://ai.corp.ts.net/v1")):
+                if key in model_provider and model_provider[key] != expected:
+                    fail(f"Conflicting OpenCode model provider {key} for {provider}/{model} in {path}")
+            options = value.get("options", {})
+            if not isinstance(options, dict):
+                fail(f"Invalid OpenCode model options for {provider}/{model} in {path}")
+            for key, expected in (("baseURL", "https://ai.corp.ts.net/v1"), ("apiKey", "not-required")):
+                if key in options and options[key] != expected:
+                    fail(f"Conflicting OpenCode model option {key} for {provider}/{model} in {path}")
+
+
 def plan_opencode(config):
     for name in ("OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR", "OPENCODE_CONFIG_CONTENT"):
         if os.environ.get(name):
@@ -334,6 +369,7 @@ def plan_opencode(config):
         content = read_file(path)
         data = {} if content is None else parse_jsonc(content, path)
         check_opencode_values(data, desired, str(path))
+        check_opencode_model_overrides(data, path)
         for provider in OPENCODE_PROVIDERS:
             models = data.get("provider", {}).get(provider, {}).get("models", {})
             for model in OPENCODE_NO_REASONING:

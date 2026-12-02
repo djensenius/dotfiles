@@ -51,7 +51,7 @@ class SandboxTest(unittest.TestCase):
         self.mock("pacman", 'echo "pacman:$* HOME=$HOME" >>"$LOG"')
         self.mock("mise", 'echo "mise:$*" >>"$LOG"; exit 1')
         self.mock("codex", 'echo "codex 1.0"')
-        self.mock("opencode", 'echo "1.0"')
+        self.mock("opencode", 'echo "1.19.6"')
         self.mock("curl", """echo "curl:$* HOME=$HOME" >>"$LOG"
 cat <<'EOF'
 echo "installer:VERSION=$VERSION PREFIX=$PREFIX HOME=$HOME" >>"$LOG"
@@ -209,6 +209,70 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
             self.assertEqual(self.env.pop(name), "existing")
             self.assertFalse(self.log.exists())
 
+    def test_opencode_model_filters_and_overrides_in_all_layers(self):
+        spec = importlib.util.spec_from_file_location("sandbox_model_filters", CONFIG)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        model = "alibaba/qwen3.8-max"
+        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+            self.env["XDG_CONFIG_HOME"] = str(self.home / f"safe-{filename}")
+            root = Path(self.env["XDG_CONFIG_HOME"]) / "opencode"
+            root.mkdir(parents=True)
+            source = root / filename
+            for provider in module.OPENCODE_PROVIDERS:
+                cases = [
+                    {"blacklist": [model]},
+                    {"whitelist": [item for item in module.OPENCODE_MODELS if item != model]},
+                    {"whitelist": "invalid"},
+                    {"models": {model: {"id": "other/model"}}},
+                    {"models": {model: {"status": "deprecated"}}},
+                    {"models": {model: {"status": "alpha"}}},
+                    {"models": {model: {"provider": {"npm": "@other/sdk"}}}},
+                    {"models": {model: {"provider": {"api": "https://example.test"}}}},
+                    {"models": {model: {"options": {"baseURL": "https://example.test"}}}},
+                ]
+                for setting in cases:
+                    with self.subTest(filename=filename, provider=provider, setting=setting):
+                        content = json.dumps({"provider": {provider: setting}})
+                        source.write_text(content)
+                        self.install("--ai-sandbox", "--aperture", success=False)
+                        self.assertEqual(source.read_text(), content)
+                        self.assertEqual(list(root.iterdir()), [source])
+                        self.assertFalse(self.log.exists())
+                        self.assertFalse((self.home / ".copilot").exists())
+            source.unlink()
+
+    def test_opencode_safe_model_filters_and_overrides_are_preserved(self):
+        spec = importlib.util.spec_from_file_location("sandbox_safe_filters", CONFIG)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        model = "alibaba/qwen3.8-max"
+        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+            self.env["XDG_CONFIG_HOME"] = str(self.home / f"safe-{filename}")
+            root = Path(self.env["XDG_CONFIG_HOME"]) / "opencode"
+            root.mkdir(parents=True)
+            source = root / filename
+            settings = {
+                name: {
+                    "whitelist": module.OPENCODE_MODELS + ["other/model"],
+                    "blacklist": ["other/model"],
+                    "models": {
+                        model: {"id": model, "status": "active",
+                                "provider": {"npm": npm, "api": "https://ai.corp.ts.net/v1"},
+                                "options": {"baseURL": "https://ai.corp.ts.net/v1",
+                                            "apiKey": "not-required", "custom": True}},
+                        "other/model": {"id": "other/new-id"},
+                    },
+                }
+                for name, (npm, _) in module.OPENCODE_PROVIDERS.items()
+            }
+            content = json.dumps({"provider": settings})
+            source.write_text(content)
+            self.configure("--check", "--aperture")
+            self.configure("--apply", "--aperture")
+            self.configure("--apply", "--aperture")
+            self.assertEqual(source.read_text(), content)
+
     def test_opencode_symlink_and_all_files_conflicts(self):
         root = self.home / ".config/opencode"
         root.mkdir(parents=True)
@@ -346,7 +410,7 @@ else:
         self.mock("copilot", "echo 1")
         self.mock("opencode", "exit 1")
         output = self.install("--ai-sandbox", success=False)
-        self.assertIn("Existing OpenCode on PATH is not usable", output)
+        self.assertIn("unusable or incompatible; expected 1.19.6", output)
         self.assertFalse(self.log.exists())
         (self.bin / "opencode").unlink()
         local = self.home / ".local"
@@ -361,6 +425,46 @@ else:
         self.install("--ai-sandbox", success=False)
         self.assertEqual(target.read_text(), "preserve")
         self.assertFalse(self.log.exists())
+
+    def test_existing_opencode_version_checked_before_changes(self):
+        local_bin = self.home / ".local/bin"
+        local_bin.mkdir(parents=True)
+        target = local_bin / "opencode"
+        for location in ("local", "path"):
+            for version in ("0.0.55", "2.0.0", "1.19.5", "1.19.6-dev",
+                            "opencode 1.19.6", "", "1.19.6\nother"):
+                with self.subTest(location=location, version=version):
+                    self.mock("opencode", "printf '%s\\n' " + repr(version))
+                    if location == "local":
+                        target.write_text((self.bin / "opencode").read_text())
+                        target.chmod(0o755)
+                        before = target.read_bytes()
+                    else:
+                        before = (self.bin / "opencode").read_bytes()
+                    output = self.install("--ai-sandbox", "--aperture", success=False)
+                    self.assertIn("unusable or incompatible; expected 1.19.6", output)
+                    self.assertEqual((target if location == "local" else self.bin / "opencode").read_bytes(), before)
+                    self.assertFalse(self.log.exists())
+                    self.assertFalse((self.home / ".config").exists())
+                    if target.exists():
+                        target.unlink()
+            self.mock("opencode", "echo 1.19.6")
+            if location == "local":
+                target.write_text((self.bin / "opencode").read_text())
+                target.chmod(0o755)
+            self.install("--ai-sandbox", "--aperture", "--skip-packages", "--dry-run")
+            self.assertFalse(self.log.exists())
+            self.assertFalse((self.home / ".config").exists())
+            if target.exists():
+                target.unlink()
+
+    def test_opencode_version_rechecked_after_packages(self):
+        self.mock("apt-get", 'printf "#!/bin/sh\\necho 2.0.0\\n" >"$HOME/../bin/opencode"; '
+                             'chmod +x "$HOME/../bin/opencode"')
+        output = self.install("--ai-sandbox", "--aperture", success=False)
+        self.assertIn("unusable or incompatible; expected 1.19.6", output)
+        self.assertFalse((self.home / ".config").exists())
+        self.assertFalse((self.home / ".copilot").exists())
 
     def test_opencode_checksum_download_failure_and_dry_run(self):
         (self.bin / "opencode").unlink()

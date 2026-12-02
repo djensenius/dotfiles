@@ -164,7 +164,9 @@ tools through apt or pacman, then sets up Go and Rust through a dedicated mise
 configuration at `~/.local/share/dotfiles-sandbox/mise.toml`. These are the
 only general-purpose toolchains selected; Ruby, Zig, Kubernetes tools and the
 full workstation tool list are not installed. Existing usable mise, Copilot, Codex and OpenCode
-executables are reused. Otherwise mise is installed user-locally and the
+executables are reused; OpenCode must report exactly `1.19.6`, the version
+verified for this setup. An incompatible or unrecognizable existing OpenCode
+is preserved and setup stops for manual resolution. Otherwise mise is installed user-locally and the
 [official Copilot CLI installer](https://docs.github.com/en/copilot/how-tos/copilot-cli/set-up-copilot-cli/install-copilot-cli)
 installs `v1.0.119` to `~/.local/bin`; an existing usable Copilot version is
 not replaced. The [official Codex standalone installer](https://github.com/openai/codex#installing-and-running-codex-cli)
@@ -248,6 +250,9 @@ merging. A legacy `opencode/config` must be migrated manually first. Setup
 rejects conflicting values, disabled Aperture providers or MCP, and
 an existing `enabled_providers` allowlist that omits an Aperture provider:
 extend that list explicitly, retaining your other providers, before retrying.
+Provider model whitelists must include every supplied model and blacklists must
+exclude them; model ID, status, protocol and endpoint overrides that conflict
+with the supplied catalog are rejected.
 Without an allowlist, setup does not create one. Setup refuses `--aperture`
 when `OPENCODE_CONFIG`, `OPENCODE_CONFIG_DIR` or `OPENCODE_CONFIG_CONTENT` is
 set; it does not change those variables. Project, environment and managed
