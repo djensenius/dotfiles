@@ -173,7 +173,9 @@ execution; it selects the current release by default. It runs with a private
 home and binary directory under `${CODEX_HOME:-~/.codex}/packages/standalone`
 so it cannot rewrite the user's shell profiles or clean unrelated files in
 `~/.local/bin`. Setup publishes `~/.local/bin/codex` as a symlink without
-replacing an existing path. Neither CLI installation requires Node. An unusable
+replacing an existing path. New installer directories use private permissions,
+including under restrictive umasks; existing directory modes are unchanged.
+Neither CLI installation requires Node. An unusable
 existing `~/.local/bin/copilot`, `~/.local/bin/codex` or mise executable is
 preserved and reported as a conflict.
 When no usable Codex is already installed, an existing standalone directory,

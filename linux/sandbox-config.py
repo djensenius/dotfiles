@@ -80,11 +80,12 @@ def check_codex_install(home):
 
 def reserve_codex_install(home):
     standalone, _, _ = check_codex_install(home)
-    standalone.parent.mkdir(parents=True, exist_ok=True)
+    ensure_private_directory(standalone.parent)
     safe_path(standalone)
-    standalone.mkdir(mode=0o700)
-    (standalone / "dotfiles-bin").mkdir(mode=0o700)
-    (standalone / "dotfiles-home").mkdir(mode=0o700)
+    with private_creation_umask():
+        standalone.mkdir(mode=0o700)
+        (standalone / "dotfiles-bin").mkdir(mode=0o700)
+        (standalone / "dotfiles-home").mkdir(mode=0o700)
 
 
 def publish_codex_install(home):
@@ -96,8 +97,7 @@ def publish_codex_install(home):
         executable.resolve(strict=True).relative_to(standalone)
     except ValueError:
         fail(f"Installed Codex executable escapes its standalone directory: {executable}")
-    local_bin.mkdir(parents=True, exist_ok=True)
-    safe_path(local_bin)
+    ensure_private_directory(local_bin)
     os.symlink(executable, target)
 
 
@@ -190,7 +190,7 @@ def private_creation_umask():
         os.umask(previous)
 
 
-def ensure_config_directory(path):
+def ensure_private_directory(path):
     safe_path(path)
     with private_creation_umask():
         path.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -200,7 +200,7 @@ def ensure_config_directory(path):
 @contextmanager
 def configuration_lock(home):
     lock = safe_path(home / ".dotfiles-ai-sandbox.lock")
-    ensure_config_directory(lock.parent)
+    ensure_private_directory(lock.parent)
     with private_creation_umask():
         try:
             fd = os.open(lock, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
@@ -220,7 +220,7 @@ def configuration_lock(home):
 
 
 def write_file(path, content, expected=None):
-    ensure_config_directory(path.parent)
+    ensure_private_directory(path.parent)
     safe_path(path)
 
     def file_identity():

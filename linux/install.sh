@@ -529,7 +529,8 @@ install_sandbox() {
             printf '%s\n' "$installer" |
                 HOME="$standalone/dotfiles-home" CODEX_HOME="$codex_home" \
                 CODEX_INSTALL_DIR="$private_bin" PATH="$private_bin:$PATH" \
-                CODEX_NON_INTERACTIVE=1 CODEX_INSTALL_DAEMON_ONLY=0 CODEX_INSTALL_DEFER_SELECTION=0 sh
+                CODEX_NON_INTERACTIVE=1 CODEX_INSTALL_DAEMON_ONLY=0 CODEX_INSTALL_DEFER_SELECTION=0 \
+                sh -c 'umask 077; exec sh'
             [ -x "$private_bin/codex" ] || die "Codex CLI installer did not create its executable"
             "$private_bin/codex" --version >/dev/null 2>&1 || die "Installed Codex CLI is not usable"
             "$SANDBOX_PYTHON" "$LINUX_DIR/sandbox-config.py" --publish-codex-install

@@ -3,6 +3,7 @@ import json
 import importlib.util
 import os
 from pathlib import Path
+import pwd
 import shutil
 import subprocess
 import sys
@@ -65,6 +66,7 @@ EOF""")
 echo "58a00f6540fe1abc76766e329ae799172836af75c1766e30e9dcc6c22f20ba99  -"''')
         self.mock("curl", """echo "curl:$* HOME=$HOME" >>"$LOG"
 cat <<'EOF'
+set -eu
 echo "codex-installer:$CODEX_INSTALL_DIR:$CODEX_NON_INTERACTIVE:$HOME" >>"$LOG"
 rm -rf "$CODEX_HOME/packages/standalone/releases/incomplete"
 for path in "$CODEX_INSTALL_DIR"/.codex.*; do
@@ -464,6 +466,56 @@ EOF""")
         self.assertEqual(target.read_text(), "bad")
         target.unlink()
         self.install("--ai-sandbox", "--skip-packages", success=False)
+
+    def test_codex_install_and_rerun_as_nonroot_with_restrictive_umask(self):
+        (self.bin / "codex").unlink()
+        self.mock("copilot", 'echo "copilot 1.0"')
+        self.mock_codex_installer()
+        local_dir = self.home / ".local"
+        codex_home = self.home / "custom-codex"
+        for path in (local_dir, codex_home):
+            path.mkdir(mode=0o750)
+            path.chmod(0o750)
+        self.log.write_text("")
+        self.log.chmod(0o600)
+        self.env["CODEX_HOME"] = str(codex_home)
+
+        root = os.geteuid() == 0
+        if root:
+            nobody = pwd.getpwnam("nobody")
+            self.fixture_path.chmod(0o755)
+            for path in (self.case, self.home, local_dir, codex_home, self.log):
+                os.chown(path, nobody.pw_uid, nobody.pw_gid)
+
+        def nonroot_with_umask():
+            os.umask(0o777)
+            if root:
+                os.setgroups([])
+                os.setgid(nobody.pw_gid)
+                os.setuid(nobody.pw_uid)
+            if os.geteuid() == 0:
+                raise RuntimeError("test must run as a non-root user")
+
+        args = [str(INSTALLER), "--ai-sandbox", "--skip-packages", "--aperture", "--yes"]
+        for _ in range(2):
+            result = subprocess.run(args, env=self.env, text=True, capture_output=True,
+                                    preexec_fn=nonroot_with_umask)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+        target = self.home / ".local/bin/codex"
+        result = subprocess.run([str(target), "--version"], env=self.env, text=True,
+                                capture_output=True, preexec_fn=nonroot_with_umask)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "codex 1.0")
+        self.assertEqual(self.log.read_text().count("codex-installer:"), 1)
+        for path in (local_dir, codex_home):
+            self.assertEqual(path.stat().st_mode & 0o777, 0o750)
+        standalone = codex_home / "packages/standalone"
+        for path in (self.home / ".local/bin", codex_home / "packages", standalone,
+                     standalone / "dotfiles-bin", standalone / "dotfiles-home",
+                     standalone / "releases", standalone / "releases/test-release/bin"):
+            with self.subTest(path=path):
+                self.assertEqual(path.stat().st_mode & 0o777, 0o700)
 
     def test_codex_partial_installs_are_preserved_before_packages(self):
         (self.bin / "codex").unlink()
