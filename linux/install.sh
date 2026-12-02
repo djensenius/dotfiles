@@ -17,6 +17,9 @@ DO_AI_TOOLS=false
 DRY_RUN=false
 ASSUME_YES=false
 FORCE=false
+AI_SANDBOX=false
+APERTURE=false
+COPILOT_VERSION="v1.0.119"
 DISTRO_FAMILY=""
 DISTRO_PRETTY=""
 SUDO=""
@@ -108,6 +111,8 @@ Options:
   --skip-mise        Do not install mise or run mise install
   --skip-mise-tools  Install/link mise, but do not run mise install
   --ai-tools         Install ./ai-tools/install.sh after Linux setup (needs Git >= 2.45)
+  --ai-sandbox       Minimal non-Codespaces sandbox: fish, Python, curl and Copilot CLI
+  --aperture         Opt in to the Aperture Fish profile and Copilot MCP (requires --ai-sandbox)
   --force            Replace existing config paths instead of leaving them alone
   --dry-run          Print what would run without changing anything
   --yes, -y          Do not prompt for confirmation
@@ -230,12 +235,20 @@ install_packages() {
         debian)
             have apt-get || die "apt-get not found for Debian/Ubuntu family install"
             as_root env DEBIAN_FRONTEND=noninteractive apt-get update
-            as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${DEBIAN_PACKAGES[@]}"
+            if $AI_SANDBOX; then
+                as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl fish python3
+            else
+                as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${DEBIAN_PACKAGES[@]}"
+            fi
             ok "Installed Debian/Ubuntu baseline packages"
             ;;
         arch)
             have pacman || die "pacman not found for Arch family install"
-            as_root pacman -Syu --needed --noconfirm "${ARCH_PACKAGES[@]}"
+            if $AI_SANDBOX; then
+                as_root pacman -Syu --needed --noconfirm ca-certificates curl fish python
+            else
+                as_root pacman -Syu --needed --noconfirm "${ARCH_PACKAGES[@]}"
+            fi
             ok "Installed Arch baseline packages"
             ;;
     esac
@@ -402,6 +415,39 @@ install_ai_tools() {
     as_user "$installer"
 }
 
+install_sandbox() {
+    local version_pattern="${COPILOT_VERSION#v}"
+    version_pattern="${version_pattern//./\\.}"
+    step "Installing Copilot CLI ($COPILOT_VERSION)"
+    if [ -e "$HOME/.local/bin/copilot" ] || [ -L "$HOME/.local/bin/copilot" ]; then
+        if [ -x "$HOME/.local/bin/copilot" ] &&
+            "$HOME/.local/bin/copilot" --version 2>/dev/null | grep -Eq "(^|[^0-9])${version_pattern}([^0-9]|$)"; then
+            skip "Copilot CLI $COPILOT_VERSION already installed in ~/.local/bin"
+        else
+            die "Existing ~/.local/bin/copilot differs from $COPILOT_VERSION; preserving it. Resolve the conflict before installing."
+        fi
+    else
+        if ! $DRY_RUN; then
+            have curl || die "curl is required for the Copilot CLI installer"
+        fi
+        # The inner shell expands the version and user home, not this shell.
+        # shellcheck disable=SC2016
+        as_user bash -o pipefail -c 'curl -fsSL https://gh.io/copilot-install | VERSION="$1" PREFIX="$HOME/.local" bash' _ "$COPILOT_VERSION"
+        if ! $DRY_RUN; then
+            [ -x "$HOME/.local/bin/copilot" ] || die "Copilot CLI installer did not create ~/.local/bin/copilot"
+            "$HOME/.local/bin/copilot" --version 2>/dev/null | grep -Eq "(^|[^0-9])${version_pattern}([^0-9]|$)" ||
+                die "Copilot CLI did not report the expected version $COPILOT_VERSION"
+        fi
+    fi
+    local -a config_args=(--apply)
+    $APERTURE && config_args+=(--aperture)
+    if $DRY_RUN; then
+        log "[dry-run] Configure sandbox Fish profile"
+    else
+        python3 "$LINUX_DIR/sandbox-config.py" "${config_args[@]}"
+    fi
+}
+
 main() {
     while [ $# -gt 0 ]; do
         case "$1" in
@@ -410,6 +456,8 @@ main() {
             --skip-mise)       DO_MISE=false ;;
             --skip-mise-tools) DO_MISE_TOOLS=false ;;
             --ai-tools)        DO_AI_TOOLS=true ;;
+            --ai-sandbox)      AI_SANDBOX=true ;;
+            --aperture)        APERTURE=true ;;
             --force)           FORCE=true ;;
             --dry-run)         DRY_RUN=true ;;
             --yes|-y)          ASSUME_YES=true ;;
@@ -419,9 +467,44 @@ main() {
         shift
     done
 
+    if $APERTURE && ! $AI_SANDBOX; then
+        die "--aperture requires --ai-sandbox"
+    fi
+    if $AI_SANDBOX; then
+        $DO_AI_TOOLS && die "--ai-sandbox cannot be combined with --ai-tools; run the full stack separately"
+        if [ -n "${CODESPACES:-}" ] || [ -d /workspaces/github ]; then
+            die "--ai-sandbox is for non-Codespaces Linux only"
+        fi
+        DO_LINKS=false
+        DO_MISE=false
+    fi
     printf '%s🐧 install-linux — Linux dotfiles setup%s\n' "$C_BOLD" "$C_RESET"
     preflight
+    if $AI_SANDBOX; then
+        # Validate existing configuration before package or CLI installation.
+        have python3 || { $DO_PACKAGES || die "python3 is required when using --skip-packages"; }
+        if have python3; then
+            config_args=(--check)
+            $APERTURE && config_args+=(--aperture)
+            python3 "$LINUX_DIR/sandbox-config.py" "${config_args[@]}"
+        fi
+    fi
     install_packages
+    if $AI_SANDBOX; then
+        if have python3; then
+            config_args=(--check)
+            $APERTURE && config_args+=(--aperture)
+            python3 "$LINUX_DIR/sandbox-config.py" "${config_args[@]}"
+        elif $DRY_RUN && $DO_PACKAGES; then
+            warn "python3 is not installed; configuration conflict checks will run after package installation."
+        else
+            die "python3 is required for sandbox configuration"
+        fi
+        install_sandbox
+        step "Done"
+        log "Start a new Fish shell; ~/.local/bin is added to PATH by the sandbox profile."
+        return
+    fi
     link_configs
     install_mise
     install_ai_tools

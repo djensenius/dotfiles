@@ -103,6 +103,49 @@ Raspberry Pi OS). Add `--ai-tools` when this Linux machine should also get the
 AI/coding-agent tooling stack from [`ai-tools/`](ai-tools/); that optional stack
 requires system Git 2.45.0 or newer.
 
+#### Minimal Linux AI sandbox
+
+For a non-Codespaces machine, run as the normal user (not `sudo`):
+
+```bash
+./install-linux --ai-sandbox
+# Separately opt in to the private gateway:
+./install-linux --ai-sandbox --aperture
+```
+
+This minimal path installs only CA certificates, curl, Fish and Python 3 via
+the system package manager, then installs GitHub's official Copilot CLI
+release `v1.0.119` using the [supported install script](https://docs.github.com/en/copilot/how-tos/copilot-cli/set-up-copilot-cli/install-copilot-cli)
+to the invoking user's `~/.local/bin`. Package commands use sudo; user files
+do not. Use `--skip-packages` if these dependencies are already installed, or
+`--dry-run` to preview. It does not link workstation dotfiles, install mise or
+its full tool set, or run `--ai-tools`. The normal Linux installer is unchanged;
+run its `--ai-tools` path separately if the full existing stack is wanted.
+An existing `~/.local/bin/copilot` with a different version is left untouched
+and reported as a conflict; resolve it explicitly before rerunning.
+
+The sandbox writes a Fish PATH profile under `${XDG_CONFIG_HOME:-~/.config}/fish/conf.d`.
+The separate `--aperture` opt-in adds a Fish profile for the supplied private
+provider and merges the unauthenticated HTTP server into
+`${COPILOT_HOME:-~/.copilot}/mcp-config.json`. Existing other servers and settings
+are preserved; malformed JSON, duplicate keys, a different `aperture` server,
+conflicting profiles, and symlinks in configuration paths are rejected rather
+than overwritten. In particular, if Fish is symlinked to this repository,
+replace that link with a real user-owned configuration directory before opting
+in. Reruns preserve identical configuration. Omitting `--aperture` does not
+remove a prior opt-in; remove the `dotfiles-aperture.fish` profile and the
+`aperture` MCP entry manually to disable it.
+
+Start a new Fish shell (`fish`), or source the new profiles in an existing Fish
+shell, then run `copilot` and send `Hi Aperture`. Verify in Aperture's gateway
+request logs or monitoring that the request reached it; a CLI response alone
+does not prove which gateway served it. The private network and gateway must be
+reachable; live end-to-end verification is still needed where access is absent.
+The placeholder `not-needed` is not a credential and the MCP endpoint uses no
+authentication. Claude Code, Codex, OpenCode, Kilo Code, Hermes and Pi setup
+and their provider configuration are pending separate owner instructions; this
+is not yet the complete seven-agent sandbox.
+
 ### macOS Installation
 
 A Mac uses the Homebrew-aware bootstrapper. On a fresh Mac (with an SSH key
