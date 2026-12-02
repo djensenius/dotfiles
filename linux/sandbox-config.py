@@ -111,6 +111,16 @@ thinkingmachines/inkling-2-mini
 """.split(), 1000000),
     "google/gemini-3.1-flash-lite": 65000,
 }
+# Adaptive variants have no budgetTokens calculation; retain valid user limits.
+OPENCODE_ADAPTIVE_OUTPUT_LIMIT_MODELS = {
+    **dict.fromkeys("""
+anthropic/claude-haiku-5.5 anthropic/claude-opus-4.6 anthropic/claude-opus-4.7
+anthropic/claude-opus-4.8 anthropic/claude-opus-5 anthropic/claude-opus-5-fast
+anthropic/claude-sonnet-4.6 anthropic/claude-sonnet-5 anthropic/claude-sonnet-5.5
+""".split(), 128000),
+    "moonshotai/kimi-k3": 131072,
+    "moonshotai/kimi-k3.1-pro": 262144,
+}
 
 
 def fail(message):
@@ -374,13 +384,18 @@ def check_opencode_model_overrides(data, path):
         for model, value in config.get("models", {}).items():
             if model not in required:
                 continue
-            if provider == "aperture-anthropic" and model in OPENCODE_OUTPUT_LIMIT_MODELS and "limit" in value:
+            if (provider == "aperture-anthropic"
+                    and model in (OPENCODE_OUTPUT_LIMIT_MODELS.keys() | OPENCODE_ADAPTIVE_OUTPUT_LIMIT_MODELS.keys())
+                    and "limit" in value):
                 limit = value["limit"]
                 context = limit.get("context") if isinstance(limit, dict) else None
+                output = limit.get("output") if isinstance(limit, dict) else None
                 if (type(context) not in (int, float) or context < 0
                         or (type(context) is float and (not math.isfinite(context) or not context.is_integer()))
                         or (type(context) is int and context > sys.float_info.max)
-                        or "output" not in limit):
+                        or type(output) not in (int, float) or output < 0
+                        or (type(output) is float and (not math.isfinite(output) or not output.is_integer()))
+                        or (type(output) is int and output > sys.float_info.max)):
                     fail(f"Invalid OpenCode model limit for {provider}/{model} in {path}")
             if "id" in value and value["id"] != model:
                 fail(f"Conflicting OpenCode model ID for {provider}/{model} in {path}")
@@ -440,6 +455,11 @@ def plan_opencode(config):
     for model in OPENCODE_OUTPUT_LIMIT_MODELS:
         limit = models.get(model, {}).get("limit", {})
         desired["provider"]["aperture-anthropic"]["models"][model]["limit"]["context"] = limit.get("context", 0)
+    for model, output in OPENCODE_ADAPTIVE_OUTPUT_LIMIT_MODELS.items():
+        limit = models.get(model, {}).get("limit", {})
+        desired["provider"]["aperture-anthropic"]["models"][model]["limit"] = {
+            "context": limit.get("context", 0), "output": limit.get("output", output),
+        }
     for field in ("enabled_providers", "disabled_providers"):
         if field in effective and (not isinstance(effective[field], list)
                                    or any(not isinstance(item, str) for item in effective[field])):

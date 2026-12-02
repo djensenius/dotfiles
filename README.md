@@ -253,9 +253,10 @@ extend that list explicitly, retaining your other providers, before retrying.
 Provider model whitelists must include every supplied model and blacklists must
 exclude them; provider API and model ID, status, protocol and endpoint
 overrides that conflict with the supplied catalog are rejected.
-For models whose Anthropic API reasoning variants need an explicit budget,
-setup uses the supplied per-model output limits. OpenCode requires a context
-value with each limit; when none exists, setup uses its
+For reasoning-enabled models on the Anthropic API provider, setup uses supplied
+per-model output limits. For adaptive reasoning models, valid existing output
+limits are preserved instead. OpenCode requires a context value with each
+limit; when none exists, setup uses its
 `0` unknown-context default rather than guessing a window. An existing finite,
 non-negative integer context value is preserved. Ambiguous legacy `mcp.servers` and `disabled` entries for
 the Aperture MCP server must be migrated to flat `enabled` entries first.

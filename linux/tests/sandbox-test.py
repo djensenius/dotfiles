@@ -24,8 +24,17 @@ OPENCODE_TEST_LIMITS = {
     model: int(tokens) for model, tokens in (line.split() for line in """
 amazon/ergo-1.0 131072
 anthropic/claude-haiku-4.5 64000
+anthropic/claude-haiku-5.5 128000
 anthropic/claude-opus-4.5 64000
+anthropic/claude-opus-4.6 128000
+anthropic/claude-opus-4.7 128000
+anthropic/claude-opus-4.8 128000
+anthropic/claude-opus-5 128000
+anthropic/claude-opus-5-fast 128000
 anthropic/claude-sonnet-4.5 64000
+anthropic/claude-sonnet-4.6 128000
+anthropic/claude-sonnet-5 128000
+anthropic/claude-sonnet-5.5 128000
 deepseek/deepseek-v4-flash 384000
 deepseek/deepseek-v4-flash-0731 384000
 deepseek/deepseek-v4-pro 1048600
@@ -41,6 +50,8 @@ google/gemini-4-carbon 1000000
 google/gemini-4-hydrogen 1000000
 google/gemini-4-neon 1000000
 meta/muse-wonder-1.0 1048576
+moonshotai/kimi-k3 131072
+moonshotai/kimi-k3.1-pro 262144
 openai/gpt-5.4 128000
 openai/gpt-5.4-mini 128000
 openai/gpt-5.4-nano 128000
@@ -202,6 +213,7 @@ alibaba/qwen3.8-max anthropic/claude-opus-5-5 anthropic/claude-opus-5-5-fast min
 mistral/mistral-large-4 xai/grok-4.5 xai/grok-4.6 xai/grok-4.7 xiaomi/mimo-v2.5-pro
 zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
 """.split())
+        self.assertEqual(set(OPENCODE_TEST_LIMITS), expected_models - no_reasoning)
         self.assertEqual(config["$schema"], "https://opencode.ai/config.json")
         self.assertEqual(config["model"], "aperture-anthropic/alibaba/qwen3.8-max")
         self.assertNotIn("enabled_providers", config)
@@ -428,32 +440,33 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
         spec = importlib.util.spec_from_file_location("sandbox_prior_catalog", CONFIG)
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
-        root = self.home / ".config/opencode"
-        root.mkdir(parents=True)
-        old = module.opencode_desired()
-        for model in set(OPENCODE_TEST_LIMITS) - {
-            "anthropic/claude-haiku-4.5", "anthropic/claude-sonnet-4.5",
-            "anthropic/claude-opus-4.5",
-        }:
-            del old["provider"]["aperture-anthropic"]["models"][model]["limit"]
-        for model in set(OPENCODE_TEST_LIMITS) & {
-            "anthropic/claude-haiku-4.5", "anthropic/claude-sonnet-4.5",
-            "anthropic/claude-opus-4.5",
-        }:
-            old["provider"]["aperture-anthropic"]["models"][model]["limit"]["context"] = 0
-        source = root / "opencode.jsonc"
-        original = "// previously installed\n" + json.dumps(old)
-        source.write_text(original)
-        self.configure("--apply", "--aperture")
-        generated = root / "opencode.json"
-        before = generated.read_bytes()
-        data = json.loads(before)
-        for model, output in OPENCODE_TEST_LIMITS.items():
-            self.assertEqual(data["provider"]["aperture-anthropic"]["models"][model]["limit"],
-                             {"context": 0, "output": output})
-        self.configure("--apply", "--aperture")
-        self.assertEqual(source.read_text(), original)
-        self.assertEqual(generated.read_bytes(), before)
+        first_limits = {"anthropic/claude-haiku-4.5", "anthropic/claude-sonnet-4.5",
+                        "anthropic/claude-opus-4.5"}
+        for revision in ("three-limits", "44-limits"):
+            with self.subTest(revision=revision):
+                self.env["XDG_CONFIG_HOME"] = str(self.home / revision)
+                root = Path(self.env["XDG_CONFIG_HOME"]) / "opencode"
+                root.mkdir(parents=True)
+                old = module.opencode_desired()
+                for model in module.OPENCODE_OUTPUT_LIMIT_MODELS:
+                    value = old["provider"]["aperture-anthropic"]["models"][model]
+                    if revision == "three-limits" and model not in first_limits:
+                        del value["limit"]
+                    else:
+                        value["limit"]["context"] = 0
+                source = root / "opencode.jsonc"
+                original = "// previously installed\n" + json.dumps(old)
+                source.write_text(original)
+                self.configure("--apply", "--aperture")
+                generated = root / "opencode.json"
+                before = generated.read_bytes()
+                data = json.loads(before)
+                for model, output in OPENCODE_TEST_LIMITS.items():
+                    self.assertEqual(data["provider"]["aperture-anthropic"]["models"][model]["limit"],
+                                     {"context": 0, "output": output})
+                self.configure("--apply", "--aperture")
+                self.assertEqual(source.read_text(), original)
+                self.assertEqual(generated.read_bytes(), before)
 
     def test_opencode_new_output_limit_conflicts_fail_before_side_effects(self):
         root = self.home / ".config/opencode"
@@ -473,6 +486,79 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
                     self.assertFalse(self.log.exists())
                     self.assertFalse((self.home / ".copilot").exists())
             source.unlink()
+
+    def test_opencode_adaptive_limits_preserve_user_values(self):
+        models = """
+anthropic/claude-haiku-5.5 anthropic/claude-opus-4.6 anthropic/claude-opus-4.7
+anthropic/claude-opus-4.8 anthropic/claude-opus-5 anthropic/claude-opus-5-fast
+anthropic/claude-sonnet-4.6 anthropic/claude-sonnet-5 anthropic/claude-sonnet-5.5
+moonshotai/kimi-k3 moonshotai/kimi-k3.1-pro
+""".split()
+        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+            with self.subTest(filename=filename):
+                self.env["XDG_CONFIG_HOME"] = str(self.home / f"adaptive-{filename}")
+                root = Path(self.env["XDG_CONFIG_HOME"]) / "opencode"
+                root.mkdir(parents=True)
+                source = root / filename
+                limits = {model: {"context": 200000 + index, "output": (0, 16000, 64000)[index % 3]}
+                          for index, model in enumerate(models)}
+                content = "// preserve user limits\n" + json.dumps({"provider": {"aperture-anthropic": {
+                    "models": {model: {"limit": limit} for model, limit in limits.items()}
+                }}})
+                source.write_text(content)
+                self.configure("--check", "--aperture")
+                self.assertEqual(list(root.iterdir()), [source])
+                self.configure("--apply", "--aperture")
+                generated = root / ("opencode.json" if filename == "opencode.jsonc" else "opencode.jsonc")
+                data = json.loads(generated.read_text())
+                for model, limit in limits.items():
+                    self.assertEqual(data["provider"]["aperture-anthropic"]["models"][model]["limit"], limit)
+                self.assertEqual(source.read_text(), content)
+                before = generated.read_bytes()
+                self.configure("--apply", "--aperture")
+                self.assertEqual(generated.read_bytes(), before)
+
+    def test_opencode_invalid_adaptive_limits_fail_before_side_effects(self):
+        root = self.home / ".config/opencode"
+        root.mkdir(parents=True)
+        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+            source = root / filename
+            for model in ("anthropic/claude-haiku-5.5", "moonshotai/kimi-k3"):
+                for field in ("context", "output"):
+                    for invalid in ("-1", "1.5", "1e999", "true", "null"):
+                        with self.subTest(filename=filename, model=model, field=field, invalid=invalid):
+                            limit = {"context": 200000, "output": 16000}
+                            limit[field] = "REPLACE"
+                            content = json.dumps({"provider": {"aperture-anthropic": {
+                                "models": {model: {"limit": limit}}
+                            }}}).replace('"REPLACE"', invalid)
+                            source.write_text(content)
+                            result = self.install("--ai-sandbox", "--aperture", success=False)
+                            self.assertIn("Invalid OpenCode model limit", result)
+                            self.assertEqual(source.read_text(), content)
+                            self.assertEqual(list(root.iterdir()), [source])
+                            self.assertFalse(self.log.exists())
+                            self.assertFalse((self.home / ".copilot").exists())
+            source.unlink()
+
+    def test_opencode_adaptive_limit_precedence_preserves_later_layer(self):
+        self.configure("--apply", "--aperture")
+        root = self.home / ".config/opencode"
+        managed = root / "opencode.json"
+        (root / "opencode.jsonc").rename(managed)
+        override = root / "opencode.jsonc"
+        content = '''{
+  // User's higher-priority limit.
+  "provider": {"aperture-anthropic": {"models": {
+    "moonshotai/kimi-k3": {"limit": {"context": 123456, "output": 16000}}
+  }}}
+}'''
+        override.write_text(content)
+        before = managed.read_bytes()
+        self.configure("--check", "--aperture")
+        self.configure("--apply", "--aperture")
+        self.assertEqual(managed.read_bytes(), before)
+        self.assertEqual(override.read_text(), content)
 
     def test_opencode_model_filters_and_overrides_in_all_layers(self):
         spec = importlib.util.spec_from_file_location("sandbox_model_filters", CONFIG)
