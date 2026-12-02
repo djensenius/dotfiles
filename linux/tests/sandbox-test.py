@@ -322,6 +322,11 @@ EOF""")
             module.write_file(target, "new", "original")
         self.assertEqual(target.read_text(), "changed")
 
+    def test_check_does_not_create_lock(self):
+        output = self.install("--ai-sandbox", "--dry-run")
+        self.assertIn("dry-run", output)
+        self.assertFalse((self.home / ".dotfiles-ai-sandbox.lock").exists())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

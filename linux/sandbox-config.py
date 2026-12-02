@@ -2,7 +2,7 @@
 """Install user-owned Fish and optional Aperture configuration."""
 
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import fcntl
 import json
 import os
@@ -105,7 +105,8 @@ def main():
     if args.aperture:
         copilot = safe_path(Path(os.environ.get("COPILOT_HOME") or home / ".copilot"))
         profiles.append((safe_path(config / "fish/conf.d/dotfiles-aperture.fish"), APERTURE_PROFILE))
-    with configuration_lock(home):
+    lock = configuration_lock(home) if args.apply else nullcontext()
+    with lock:
         pending = []
         for path, content in profiles:
             existing = read_file(path)
