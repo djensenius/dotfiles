@@ -34,6 +34,31 @@ else if not command -sq rustup; or not command -sq cargo; or not command -sq rus
 end
 """
 
+PROFILE_5178 = OLD_MISE_PROFILE.replace(
+    """set -l cargo_bin "$HOME/.cargo/bin"
+if set -q CARGO_HOME; and test -n "$CARGO_HOME"
+    set cargo_bin "$CARGO_HOME/bin"
+end
+if test -x "$cargo_bin/rustup"; and test -x "$cargo_bin/cargo"; and test -x "$cargo_bin/rustc"
+    fish_add_path --path --move "$cargo_bin"
+else if not command -sq rustup; or not command -sq cargo; or not command -sq rustc
+    echo "Sandbox Rust proxies are unavailable; check rustup or rerun setup-local." >&2
+end
+""",
+    """if not command -sq rustup; or not command -sq cargo; or not command -sq rustc
+    set -l cargo_bin "$HOME/.cargo/bin"
+    if set -q CARGO_HOME; and test -n "$CARGO_HOME"
+        set cargo_bin "$CARGO_HOME/bin"
+    end
+    if test -x "$cargo_bin/rustup"; and test -x "$cargo_bin/cargo"; and test -x "$cargo_bin/rustc"
+        fish_add_path --path "$cargo_bin"
+    else
+        echo "Sandbox Rust proxies are unavailable; check rustup or rerun setup-local." >&2
+    end
+end
+""",
+)
+
 
 class LocalSetupTest(unittest.TestCase):
     @classmethod
@@ -163,11 +188,13 @@ class LocalSetupTest(unittest.TestCase):
         self.run_setup("--skip-packages", "--skip-mise-tools")
         profile = self.home / ".config/fish/conf.d/dotfiles-sandbox-mise.fish"
         expected = profile.read_text()
-        profile.write_text(OLD_MISE_PROFILE)
-        profile.chmod(0o640)
-        self.run_setup("--skip-packages", "--skip-mise-tools")
-        self.assertEqual(profile.read_text(), expected)
-        self.assertEqual(profile.stat().st_mode & 0o777, 0o640)
+        for old in (OLD_MISE_PROFILE, PROFILE_5178):
+            with self.subTest(old=old):
+                profile.write_text(old)
+                profile.chmod(0o640)
+                self.run_setup("--skip-packages", "--skip-mise-tools")
+                self.assertEqual(profile.read_text(), expected)
+                self.assertEqual(profile.stat().st_mode & 0o777, 0o640)
         profile.write_text(OLD_MISE_PROFILE + "\n")
         self.assertIn("Conflicting sandbox mise Fish profile",
                       self.run_setup("--skip-packages", success=False))
@@ -188,6 +215,23 @@ class LocalSetupTest(unittest.TestCase):
         self.assertIn("Conflicting or unavailable sandbox mise executable",
                       self.run_setup(success=False))
         self.assertEqual(link.read_text(), "user file")
+
+    def test_unowned_proxy_paths_fail_before_packages(self):
+        sandbox = self.home / ".local/share/dotfiles-sandbox"
+        sandbox.mkdir(parents=True)
+        proxies = sandbox / "rust-proxies"
+        proxies.mkdir()
+        (proxies / "precious").write_text("user file")
+        self.assertIn("Conflicting sandbox Rust proxy", self.run_setup(success=False))
+        self.assertEqual((proxies / "precious").read_text(), "user file")
+        self.assertFalse((self.case / "packages").exists())
+
+    def test_tampered_proxy_directory_is_preserved(self):
+        self.run_setup("--skip-packages")
+        proxies = self.home / ".local/share/dotfiles-sandbox/rust-proxies"
+        (proxies / "user-file").write_text("keep")
+        self.assertIn("Unexpected sandbox Rust proxy entry", self.run_setup("--skip-packages", success=False))
+        self.assertEqual((proxies / "user-file").read_text(), "keep")
 
     def test_sets_rust_default_only_when_missing(self):
         proxy_dir = self.case / "cargo/bin"
@@ -332,7 +376,8 @@ esac""")
         result = subprocess.run(["fish", "-c", "printf '%s\\n' $PATH; command rustc"],
                                 env=self.env, cwd=project, capture_output=True, text=True, check=True)
         self.assertIn(str(self.case / "go/bin"), result.stdout.splitlines())
-        self.assertIn(str(cargo_bin), result.stdout.splitlines())
+        private_bin = self.home / ".local/share/dotfiles-sandbox/rust-proxies"
+        self.assertIn(str(private_bin), result.stdout.splitlines())
         self.assertNotIn(str(self.case / "rust/bin"), result.stdout.splitlines())
         self.assertIn(f"proxy:{project}", result.stdout.splitlines())
         self.assertFalse((self.case / "wrong-mise").exists())
@@ -352,16 +397,35 @@ esac""")
         rustup.chmod(0o755)
         (external / "cargo").symlink_to("rustup")
         (external / "rustc").symlink_to("rustup")
+        for name in ("go", "custom-tool"):
+            binary = external / name
+            binary.write_text(f"#!/bin/sh\necho external-{name}\n")
+            binary.chmod(0o755)
+        go_bin = self.case / "managed-go/bin"
+        go_bin.mkdir(parents=True)
+        (go_bin / "go").write_text("#!/bin/sh\necho managed-go\n")
+        (go_bin / "go").chmod(0o755)
+        custom_bin = self.case / "custom/bin"
+        custom_bin.mkdir(parents=True)
+        (custom_bin / "custom-tool").write_text("#!/bin/sh\necho custom-tool\n")
+        (custom_bin / "custom-tool").chmod(0o755)
+        self.env["PATH"] = f"{custom_bin}:{self.env['PATH']}"
         mise_rust = self.case / "rust-install"
         mise_rust.symlink_to(external)
         self.mock("mise", f"""if [ "$1" = --version ]; then exit; fi
-case "$*" in *"where rust") echo "{mise_rust}";; esac""")
+case "$*" in *"where rust") echo "{mise_rust}";; *"where go") echo "{go_bin.parent}";; esac""")
         for name in ("cargo", "rustc"):
             self.mock(name, f'echo system-{name}')
         self.assertIn("Keeping existing rustup default", self.run_setup("--skip-packages"))
-        result = subprocess.run(["fish", "-c", "command cargo; command rustc"],
+        self.run_setup("--skip-packages")
+        result = subprocess.run(["fish", "-c", "command cargo; command rustc; command go; command custom-tool; printf '%s\\n' $PATH"],
                                 env=self.env, cwd=ROOT, capture_output=True, text=True, check=True)
-        self.assertEqual(result.stdout.splitlines(), ["external:cargo", "external:rustc"])
+        lines = result.stdout.splitlines()
+        self.assertEqual(lines[:4], ["external:cargo", "external:rustc", "managed-go", "custom-tool"])
+        self.assertNotIn(str(external), lines[4:])
+        self.assertNotIn(str(mise_rust), lines[4:])
+        proxies = self.home / ".local/share/dotfiles-sandbox/rust-proxies"
+        self.assertEqual({p.name for p in proxies.iterdir()}, {"rustup", "cargo", "rustc"})
 
     @unittest.skipUnless(shutil.which("fish"), "fish unavailable")
     def test_missing_selected_mise_warns_instead_of_falling_back(self):
@@ -396,11 +460,10 @@ case "$*" in *"where rust") echo "{mise_rust}";; esac""")
                                    capture_output=True, check=True).stdout
         if not any(line.startswith("stable-") for line in installed.splitlines()):
             self.skipTest("stable rustup toolchain not installed")
-        self.run_setup("--skip-packages")
-        (self.bin / "rustup").unlink()
         self.env["CARGO_HOME"] = os.environ.get("CARGO_HOME", str(Path.home() / ".cargo"))
         self.env["RUSTUP_HOME"] = os.environ.get("RUSTUP_HOME", str(Path.home() / ".rustup"))
         self.env.pop("RUSTUP_TOOLCHAIN", None)
+        self.run_setup("--skip-packages")
         project = self.case / "rust-project"
         project.mkdir()
         (project / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "stable"\n')
