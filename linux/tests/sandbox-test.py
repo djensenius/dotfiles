@@ -1,0 +1,332 @@
+#!/usr/bin/env python3
+import json
+import importlib.util
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+
+ROOT = Path(__file__).resolve().parents[2]
+INSTALLER = ROOT / "install-linux"
+CONFIG = ROOT / "linux/sandbox-config.py"
+SERVER = {"type": "http", "url": "https://ai.corp.ts.net/v1/mcp"}
+
+
+class SandboxTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.fixture = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls.fixture.cleanup)
+        cls.fixture_path = Path(cls.fixture.name)
+
+    def setUp(self):
+        self.case = self.fixture_path / self._testMethodName
+        self.home = self.case / "home"
+        self.bin = self.case / "bin"
+        self.home.mkdir(parents=True)
+        self.bin.mkdir()
+        self.log = self.case / "commands"
+        self.release = self.case / "os-release"
+        self.release.write_text('ID=ubuntu\nID_LIKE=debian\nPRETTY_NAME="Ubuntu"\n')
+        self.env = os.environ.copy()
+        for key in ("XDG_CONFIG_HOME", "COPILOT_HOME", "CODESPACES", "COPILOT_PROVIDER_TYPE",
+                    "COPILOT_PROVIDER_BASE_URL", "COPILOT_PROVIDER_API_KEY", "COPILOT_OFFLINE",
+                    "COPILOT_MODEL"):
+            self.env.pop(key, None)
+        self.env.update(HOME=str(self.home), PATH=f"{self.bin}:/usr/bin:/bin",
+                        INSTALL_LINUX_OS_RELEASE=str(self.release), LOG=str(self.log))
+        self.mock("id", 'if [ "$1" = -u ]; then echo 1000; else exec /usr/bin/id "$@"; fi')
+        self.mock("sudo", 'echo "sudo:$*" >>"$LOG"; if [ "$1" = -n ]; then exit 0; fi; exec "$@"')
+        self.mock("apt-get", 'echo "apt:$* HOME=$HOME" >>"$LOG"')
+        self.mock("pacman", 'echo "pacman:$* HOME=$HOME" >>"$LOG"')
+        self.mock("mise", 'echo "mise:$*" >>"$LOG"; exit 1')
+        self.mock("curl", """echo "curl:$* HOME=$HOME" >>"$LOG"
+cat <<'EOF'
+echo "installer:VERSION=$VERSION PREFIX=$PREFIX HOME=$HOME" >>"$LOG"
+mkdir -p "$PREFIX/bin"
+printf '#!/bin/sh\\necho 1.0.119\\n' >"$PREFIX/bin/copilot"
+chmod +x "$PREFIX/bin/copilot"
+EOF""")
+
+    def mock(self, name, body):
+        path = self.bin / name
+        path.write_text("#!/bin/sh\nset -eu\n" + body + "\n")
+        path.chmod(0o755)
+
+    def install(self, *args, success=True):
+        result = subprocess.run([str(INSTALLER), *args, "--yes"], env=self.env,
+                                text=True, capture_output=True)
+        self.assertEqual(result.returncode == 0, success, result.stdout + result.stderr)
+        return result.stdout + result.stderr
+
+    def configure(self, *args, success=True):
+        result = subprocess.run(["python3", str(CONFIG), *args], env=self.env,
+                                text=True, capture_output=True)
+        self.assertEqual(result.returncode == 0, success, result.stdout + result.stderr)
+        return result.stdout + result.stderr
+
+    def test_sandbox_opt_out_and_sudo_home(self):
+        self.install("--ai-sandbox")
+        commands = self.log.read_text()
+        self.assertIn("apt:install -y --no-install-recommends ca-certificates curl fish python3", commands)
+        self.assertIn(f"curl:-fsSL https://gh.io/copilot-install HOME={self.home}", commands)
+        self.assertIn(f"installer:VERSION=v1.0.119 PREFIX={self.home}/.local HOME={self.home}", commands)
+        self.assertNotIn("mise:", commands)
+        self.assertFalse((self.home / ".copilot").exists())
+        self.assertFalse((self.home / ".config/fish/conf.d/dotfiles-aperture.fish").exists())
+        self.assertTrue((self.home / ".local/bin/copilot").exists())
+        if shutil.which("fish"):
+            result = subprocess.run(["fish", "-c", 'set -q COPILOT_PROVIDER_TYPE; and exit 1; command -s copilot'],
+                                    env=self.env, text=True, capture_output=True, check=True)
+            self.assertEqual(result.stdout.strip(), str(self.home / ".local/bin/copilot"))
+        self.install("--ai-sandbox", "--skip-packages")
+        self.assertEqual(commands.count("curl:"), self.log.read_text().count("curl:"))
+
+    def test_named_user_homes_through_sudo(self):
+        for username in ("ubuntu", "alice"):
+            with self.subTest(username=username):
+                home = self.case / username
+                home.mkdir()
+                self.env["HOME"] = str(home)
+                self.env["USER"] = username
+                self.install("--ai-sandbox", "--aperture")
+                self.assertTrue((home / ".local/bin/copilot").exists())
+                self.assertTrue((home / ".copilot/mcp-config.json").is_file())
+                self.assertIn(f"HOME={home}", self.log.read_text())
+
+    def test_arch_sandbox_packages(self):
+        self.release.write_text('ID=arch\nPRETTY_NAME="Arch"\n')
+        self.install("--ai-sandbox")
+        self.assertIn("pacman:-Syu --needed --noconfirm ca-certificates curl fish python",
+                      self.log.read_text())
+
+    def test_download_failure_does_not_enable_aperture(self):
+        self.mock("curl", "exit 22")
+        self.install("--ai-sandbox", "--aperture", "--skip-packages", success=False)
+        self.assertFalse((self.home / ".config").exists())
+        self.assertFalse((self.home / ".copilot").exists())
+
+    def test_aperture_merge_rerun_and_real_fish(self):
+        self.env["XDG_CONFIG_HOME"] = str(self.home / "custom-config")
+        fish_dir = self.home / "custom-config/fish"
+        fish_dir.mkdir(parents=True)
+        (fish_dir / "config.fish").write_text("set -gx EXISTING_FISH_CONFIG yes\n")
+        copilot = self.home / ".copilot"
+        copilot.mkdir()
+        config = copilot / "mcp-config.json"
+        config.write_text('{"extra": true, "mcpServers": {"other": {"command": "existing"}}}')
+        self.install("--ai-sandbox", "--aperture", "--skip-packages")
+        data = json.loads(config.read_text())
+        self.assertEqual(data["mcpServers"]["aperture"], SERVER)
+        self.assertEqual(data["mcpServers"]["other"], {"command": "existing"})
+        self.assertTrue(data["extra"])
+        before = config.read_bytes()
+        self.install("--ai-sandbox", "--aperture", "--skip-packages")
+        self.assertEqual(config.read_bytes(), before)
+        if not shutil.which("fish"):
+            self.skipTest("fish is unavailable")
+        result = subprocess.run(["fish", "-c", 'printf "%s\\n" "$EXISTING_FISH_CONFIG" '
+                                 '"$COPILOT_PROVIDER_TYPE" "$COPILOT_PROVIDER_BASE_URL" '
+                                 '"$COPILOT_PROVIDER_API_KEY" "$COPILOT_OFFLINE" "$COPILOT_MODEL"; '
+                                 'command -s copilot'], env=self.env, text=True,
+                                capture_output=True, check=True)
+        self.assertEqual(result.stdout.splitlines(), [
+            "yes", "anthropic", "https://ai.corp.ts.net", "not-needed", "true",
+            "anthropic/claude-opus-5-5", str(self.home / ".local/bin/copilot")])
+
+    def test_existing_local_bin_is_moved_before_other_copilot(self):
+        if not shutil.which("fish"):
+            self.skipTest("fish is unavailable")
+        local_bin = self.home / ".local/bin"
+        local_bin.mkdir(parents=True)
+        for directory in (self.bin, local_bin):
+            executable = directory / "copilot"
+            executable.write_text("#!/bin/sh\nexit 0\n")
+            executable.chmod(0o755)
+        self.env["PATH"] += f":{local_bin}"
+        self.configure("--apply")
+        result = subprocess.run(
+            ["fish", "-c", 'command -s copilot; string join ":" $PATH'],
+            env=self.env, text=True, capture_output=True, check=True,
+        )
+        selected, path = result.stdout.splitlines()
+        self.assertEqual(selected, str(local_bin / "copilot"))
+        expected = [str(local_bin), str(self.bin), "/usr/bin", "/bin"]
+        self.assertEqual([entry for entry in path.split(":") if entry in expected], expected)
+
+    def test_upgrade_old_path_profile(self):
+        profile = self.home / ".config/fish/conf.d/dotfiles-ai-sandbox.fish"
+        profile.parent.mkdir(parents=True)
+        profile.write_text('# Linux AI sandbox: make the user-local Copilot CLI available.\n'
+                           'fish_add_path --path "$HOME/.local/bin"\n')
+        self.configure("--apply")
+        self.assertIn('fish_add_path --path --move "$HOME/.local/bin"', profile.read_text())
+
+    def test_fish_overrides_are_reported(self):
+        if not shutil.which("fish"):
+            self.skipTest("fish is unavailable")
+        fish_dir = self.home / ".config/fish"
+        (fish_dir / "conf.d").mkdir(parents=True)
+        (fish_dir / "conf.d/zz-override.fish").write_text(
+            "set -gx COPILOT_PROVIDER_TYPE conf-override\n")
+        (fish_dir / "config.fish").write_text(
+            "set -gx COPILOT_PROVIDER_TYPE config-override\n")
+        output = self.configure("--apply", "--aperture")
+        self.assertIn("Fish startup files can override the Aperture provider settings", output)
+        self.assertIn("resolve any overrides", output)
+        self.assertIn("Fish startup files can override the sandbox PATH", output)
+        self.assertIn("resolves to your intended Copilot executable", output)
+        result = subprocess.run(["fish", "-c", "echo $COPILOT_PROVIDER_TYPE"],
+                                env=self.env, text=True, capture_output=True, check=True)
+        self.assertEqual(result.stdout.strip(), "config-override")
+        (fish_dir / "config.fish").unlink()
+        result = subprocess.run(["fish", "-c", "echo $COPILOT_PROVIDER_TYPE"],
+                                env=self.env, text=True, capture_output=True, check=True)
+        self.assertEqual(result.stdout.strip(), "conf-override")
+
+    def test_mcp_write_failure_does_not_enable_aperture(self):
+        sys.dont_write_bytecode = True
+        spec = importlib.util.spec_from_file_location("sandbox_config", CONFIG)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        write_file = module.write_file
+
+        def fail_mcp(path, content, expected=None):
+            if path.name == "mcp-config.json":
+                raise OSError("simulated MCP write failure")
+            write_file(path, content, expected)
+
+        with mock.patch.dict(os.environ, self.env, clear=True), \
+             mock.patch.object(sys, "argv", [str(CONFIG), "--apply", "--aperture"]), \
+             mock.patch.object(module, "write_file", side_effect=fail_mcp):
+            with self.assertRaisesRegex(OSError, "simulated MCP write failure"):
+                module.main()
+        self.assertFalse((self.home / ".config/fish/conf.d/dotfiles-aperture.fish").exists())
+
+    def test_rejects_bad_json_and_conflicts_before_install(self):
+        copilot = self.home / ".copilot"
+        copilot.mkdir()
+        config = copilot / "mcp-config.json"
+        for text in ('{', '[]', '{"mcpServers":[]}',
+                     '{"mcpServers":{"aperture":{"url":"other"}}}',
+                     '{"mcpServers":{},"mcpServers":{}}',
+                     '{"value":NaN}'):
+            with self.subTest(text=text):
+                config.write_text(text)
+                self.install("--ai-sandbox", "--aperture", success=False)
+                self.assertEqual(config.read_text(), text)
+                self.assertFalse(self.log.exists())
+                self.assertFalse((self.home / ".config").exists())
+
+    def test_symlink_and_profile_conflicts(self):
+        fish = self.home / ".config/fish"
+        fish.parent.mkdir()
+        fish.symlink_to(ROOT / "fish", target_is_directory=True)
+        self.install("--ai-sandbox", "--aperture", "--skip-packages", success=False)
+        fish.unlink()
+        conf = fish / "conf.d"
+        conf.mkdir(parents=True)
+        profile = conf / "dotfiles-aperture.fish"
+        profile.write_text("custom\n")
+        self.install("--ai-sandbox", "--aperture", "--skip-packages", success=False)
+        self.assertEqual(profile.read_text(), "custom\n")
+        profile.unlink()
+        copilot = self.home / ".copilot"
+        copilot.mkdir()
+        (copilot / "mcp-config.json").symlink_to(self.case / "missing")
+        self.install("--ai-sandbox", "--aperture", "--skip-packages", success=False)
+        self.assertFalse(self.log.exists())
+
+    def test_flags_dry_run_and_codespaces(self):
+        self.install("--aperture", success=False)
+        self.install("--ai-sandbox", "--ai-tools", success=False)
+        self.env["CODESPACES"] = "true"
+        self.install("--ai-sandbox", success=False)
+        self.env.pop("CODESPACES")
+        output = self.install("--ai-sandbox", "--aperture", "--dry-run")
+        self.assertIn("[dry-run]", output)
+        self.assertNotIn("apt:", self.log.read_text())
+        self.assertNotIn("curl:", self.log.read_text())
+        self.assertFalse((self.home / ".config").exists())
+
+    def test_custom_copilot_home_and_other_user_home(self):
+        self.env["COPILOT_HOME"] = str(self.home / "custom-copilot")
+        self.configure("--apply", "--aperture")
+        self.assertEqual(json.loads((self.home / "custom-copilot/mcp-config.json").read_text())
+                         ["mcpServers"]["aperture"], SERVER)
+        self.assertFalse((self.home / ".copilot").exists())
+        self.env["XDG_CONFIG_HOME"] = "relative"
+        self.configure("--check", success=False)
+
+    def test_opt_out_ignores_unrelated_copilot_home(self):
+        self.env["COPILOT_HOME"] = "relative"
+        self.configure("--apply")
+        self.assertTrue((self.home / ".config/fish/conf.d/dotfiles-ai-sandbox.fish").is_file())
+
+    def test_preserves_existing_copilot(self):
+        target = self.home / ".local/bin/copilot"
+        target.parent.mkdir(parents=True)
+        target.write_text("#!/bin/sh\necho 9.0.0\n")
+        target.chmod(0o755)
+        self.install("--ai-sandbox", "--skip-packages")
+        self.assertEqual(target.read_text(), "#!/bin/sh\necho 9.0.0\n")
+        self.assertNotIn("curl:", self.log.read_text() if self.log.exists() else "")
+
+    def test_preserves_existing_copilot_on_path(self):
+        target = self.bin / "copilot"
+        target.write_text("#!/bin/sh\necho 9.0.0\n")
+        target.chmod(0o755)
+        self.install("--ai-sandbox", "--skip-packages")
+        self.assertEqual(target.read_text(), "#!/bin/sh\necho 9.0.0\n")
+        self.assertNotIn("curl:", self.log.read_text() if self.log.exists() else "")
+        self.assertFalse((self.home / ".local/bin/copilot").exists())
+
+    def test_dry_run_without_python(self):
+        isolated = self.case / "isolated"
+        isolated.mkdir()
+        for name in ("bash", "dirname", "uname", "grep", "tail", "tr"):
+            (isolated / name).symlink_to(shutil.which(name))
+        for name in ("id", "sudo", "apt-get"):
+            (isolated / name).symlink_to(self.bin / name)
+        self.env["PATH"] = str(isolated)
+        output = self.install("--ai-sandbox", "--dry-run")
+        self.assertIn("python3 is not installed", output)
+        self.assertFalse((self.home / ".config").exists())
+
+    def test_exclusive_write_preserves_existing_candidate(self):
+        sys.dont_write_bytecode = True
+        spec = importlib.util.spec_from_file_location("sandbox_config", CONFIG)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        target = self.case / "target"
+        candidate = self.case / f".target.{os.getpid()}.new"
+        candidate.write_text("someone else's file")
+        with self.assertRaises(FileExistsError):
+            module.write_file(target, "new")
+        self.assertEqual(candidate.read_text(), "someone else's file")
+        self.assertFalse(target.exists())
+
+    def test_write_aborts_after_intervening_change(self):
+        sys.dont_write_bytecode = True
+        spec = importlib.util.spec_from_file_location("sandbox_config", CONFIG)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        target = self.case / "target"
+        target.write_text("changed")
+        with self.assertRaisesRegex(ValueError, "changed during setup"):
+            module.write_file(target, "new", "original")
+        self.assertEqual(target.read_text(), "changed")
+
+    def test_check_does_not_create_lock(self):
+        output = self.install("--ai-sandbox", "--dry-run")
+        self.assertIn("dry-run", output)
+        self.assertFalse((self.home / ".dotfiles-ai-sandbox.lock").exists())
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

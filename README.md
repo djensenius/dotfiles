@@ -117,6 +117,133 @@ This copies the definition from the current client, rather than installing
 Ghostty's GUI on the remote host. See the [Ghostty terminfo documentation](https://ghostty.org/docs/help/terminfo)
 for details and alternatives.
 
+#### Minimal Linux AI sandbox
+
+These entry points are opt-in and separate from the normal `install-linux`
+workstation and `--ai-tools` paths. On the target, run as a non-root user on a
+non-Codespaces Debian/Ubuntu- or Arch-family Linux system (not Raspberry Pi OS).
+Git is needed to obtain the repository; Bash, network access and interactive
+sudo for package installation are also needed.
+
+On the machine to configure:
+
+```bash
+git clone https://github.com/djensenius/dotfiles.git ~/dotfiles
+cd ~/dotfiles
+./setup-local
+# Or explicitly opt in to the private Tailscale/Aperture gateway:
+./setup-local --aperture
+```
+
+Alternatively, run from a checkout on the operator's machine:
+
+```bash
+./setup-remote
+# Or enable Aperture on the remote target:
+./setup-remote --aperture
+```
+
+`setup-remote` prompts for an SSH username (empty means `ubuntu`) and hostname.
+It uses normal SSH host-key checking and your usual SSH identity, agent and
+configuration; verify the host key and arrange login access before proceeding.
+It requests a terminal for interactive remote sudo, uses the remote non-root
+user's own `HOME`, and explicitly runs Bash even with a Fish login shell.
+Git must already be installed on the remote host. The script clones the public
+repository over HTTPS to `~/dotfiles`; an existing checkout is reused **as-is**,
+without pulling, resetting or deleting changes, only if it is the checkout root
+with the expected HTTPS origin and is not a symlink. An unrelated directory,
+unexpected origin, missing Git, clone failure or setup failure stops the run.
+Update a reused checkout deliberately if it needs newer setup scripts.
+Remote setup forwards `--aperture`, `--skip-packages`, `--skip-mise`,
+`--skip-mise-tools`, `--dry-run` and `--yes` to `setup-local`; `--help`
+shows remote usage. Remote `--dry-run` still connects over SSH and clones the
+repository if needed; only the `setup-local` installation is previewed.
+
+The local setup installs CA certificates, curl, Fish, Python 3, Git and build
+tools through apt or pacman, then sets up Go and Rust through a dedicated mise
+configuration at `~/.local/share/dotfiles-sandbox/mise.toml`. These are the
+only general-purpose toolchains selected; Ruby, Zig, Kubernetes tools and the
+full workstation tool list are not installed. Existing usable mise and Copilot
+executables are reused. Otherwise mise is installed user-locally and the
+[official Copilot CLI installer](https://docs.github.com/en/copilot/how-tos/copilot-cli/set-up-copilot-cli/install-copilot-cli)
+installs `v1.0.119` to `~/.local/bin`; an existing usable Copilot version is
+not replaced. This native Copilot installation does not require Node. An
+unusable existing `~/.local/bin/copilot` or mise executable is preserved and
+reported as a conflict.
+
+The sandbox uses an isolated mise configuration and disables automatic installs
+for its own install and Fish path lookup, avoiding inherited global, system
+and repository mise config in those operations. It does not replace your normal
+mise configuration or link workstation dotfiles. This is configuration
+isolation, not a security boundary: system packages, user-local binaries, mise
+tool storage and shell PATH can still be shared with other setups, and later
+ordinary mise commands can use their normal configuration.
+
+The setup records its selected mise executable at
+`~/.local/share/dotfiles-sandbox/mise` (a symlink with a corresponding
+`mise-source` record), so Fish uses that executable for the sandbox Go lookup
+rather than whichever mise later appears on PATH. If it becomes unavailable or
+the managed record conflicts, resolve the conflict explicitly.
+
+Rust uses rustup's `rustc` and `cargo` proxies, not direct toolchain `bin`
+directories, so rustup can honor project toolchain selection. The installer and
+Fish look for proxies first in the isolated mise Rust location, including
+external directories, then in `${CARGO_HOME:-~/.cargo}/bin` or alongside
+`rustup` on PATH. They require all three commands to resolve to the same binary;
+Fish prioritizes the verified proxy directory. During tool installation, an
+existing rustup default is preserved; if none is configured, the installer
+sets it only when the isolated mise-selected numeric version or `stable`
+matches exactly one installed rustup toolchain. This changes the user's rustup
+default and may affect other projects without their own toolchain selection.
+The installer does not set a project override or `RUSTUP_TOOLCHAIN`. Its
+isolated mise install clears inherited `MISE_*` settings while preserving
+proxy, certificate and relevant Rust home/mirror variables for downloads.
+Live verification with real mise and its mirror fallback remains pending.
+
+For `setup-local`, `--skip-packages` assumes the needed dependencies are
+already available; `--skip-mise` skips mise and its tools;
+`--skip-mise-tools` configures mise without installing Go or Rust; `--dry-run`
+previews changes, and `--yes` skips the installer confirmation. Sudo may still
+prompt. See `./setup-local --help`.
+
+The setup writes Fish profiles under `${XDG_CONFIG_HOME:-~/.config}/fish/conf.d`.
+`--aperture` additionally selects the private provider in Fish and merges an
+unauthenticated HTTP MCP server into `${COPILOT_HOME:-~/.copilot}/mcp-config.json`.
+Other servers and settings are preserved. Malformed JSON, duplicate keys, a
+different `aperture` server, conflicting managed profiles or sandbox mise
+configuration, and symlinked configuration paths are rejected, not silently
+overwritten. The exact immediately previous managed sandbox mise Fish profile
+is migrated on rerun; custom profiles remain conflicts. For example, a Fish
+configuration symlinked to this repository
+must be replaced with a real user-owned directory before setup. Resolve
+conflicts explicitly and rerun; identical configuration is retained. Omitting
+`--aperture` on a later run does not undo an earlier opt-in: remove
+`dotfiles-aperture.fish` and the `aperture` MCP entry manually to disable it.
+
+Start a new Fish shell (`fish`) to load the profiles, or source the installed
+`dotfiles-ai-sandbox.fish`, `dotfiles-sandbox-mise.fish` (if installed), and
+`dotfiles-aperture.fish` (if opted in) from the Fish `conf.d` directory in an
+existing shell. Fish startup files can override the resulting PATH or provider
+settings. In that shell, check `command -s copilot`, `command -s go`,
+`command -s rustup`, `command -s cargo` and `command -s rustc` resolve to the
+intended executables. Run `go version`, `rustc --version` and
+`rustup show active-toolchain` in the relevant project to verify the tools and
+Rust toolchain; a project override or existing default can select a different
+Rust version. When using Aperture, check the
+`COPILOT_PROVIDER_TYPE`, `COPILOT_PROVIDER_BASE_URL`, `COPILOT_OFFLINE` and
+`COPILOT_MODEL` values against `dotfiles-aperture.fish`; also check that
+`COPILOT_PROVIDER_API_KEY` matches the profile. Resolve any overrides before
+proceeding. The placeholder `not-needed` is not a credential.
+
+With Aperture enabled and the private network/gateway reachable, run `copilot`,
+send `Hi Aperture`, and verify the request in Aperture's gateway logs or
+monitoring; a CLI response alone does not prove which gateway served it.
+**Live remote and Aperture end-to-end verification is pending**; it requires
+access to a suitable SSH target and the private Tailscale/gateway network.
+Claude Code, Codex, OpenCode, Kilo Code, Hermes and Pi installation and provider
+configuration await separate owner instructions; this is not yet the complete
+seven-agent sandbox.
+
 ### macOS Installation
 
 A Mac uses the Homebrew-aware bootstrapper. On a fresh Mac (with an SSH key

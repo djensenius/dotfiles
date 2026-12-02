@@ -17,6 +17,10 @@ DO_AI_TOOLS=false
 DRY_RUN=false
 ASSUME_YES=false
 FORCE=false
+AI_SANDBOX=false
+SANDBOX_MISE=false
+APERTURE=false
+COPILOT_VERSION="v1.0.119"
 DISTRO_FAMILY=""
 DISTRO_PRETTY=""
 SUDO=""
@@ -87,6 +91,20 @@ die()  { log "${C_RED}✗${C_RESET} $*"; exit 1; }
 have() { command -v "$1" >/dev/null 2>&1; }
 
 show_help() {
+    if $SANDBOX_MISE; then
+        cat <<'EOF'
+setup-local — opt in to a minimal non-Codespaces Linux AI sandbox
+
+Usage: ./setup-local [--aperture] [--skip-packages] [--skip-mise]
+                     [--skip-mise-tools] [--dry-run] [--yes]
+
+Installs Copilot CLI and an isolated mise profile with Go and Rust.
+--aperture explicitly enables the private Copilot provider and MCP server.
+--skip-mise-tools installs mise without installing Go and Rust.
+--help shows this help.
+EOF
+        return
+    fi
     cat <<'EOF'
 install-linux — provision a supported Linux machine with these dotfiles
 
@@ -108,6 +126,8 @@ Options:
   --skip-mise        Do not install mise or run mise install
   --skip-mise-tools  Install/link mise, but do not run mise install
   --ai-tools         Install ./ai-tools/install.sh after Linux setup (needs Git >= 2.45)
+  --ai-sandbox       Minimal non-Codespaces sandbox: fish, Python, curl and Copilot CLI
+  --aperture         Opt in to the Aperture Fish profile and Copilot MCP (requires --ai-sandbox)
   --force            Replace existing config paths instead of leaving them alone
   --dry-run          Print what would run without changing anything
   --yes, -y          Do not prompt for confirmation
@@ -230,12 +250,28 @@ install_packages() {
         debian)
             have apt-get || die "apt-get not found for Debian/Ubuntu family install"
             as_root env DEBIAN_FRONTEND=noninteractive apt-get update
-            as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${DEBIAN_PACKAGES[@]}"
+            if $AI_SANDBOX; then
+                if $SANDBOX_MISE; then
+                    as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl fish python3 git build-essential
+                else
+                    as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl fish python3
+                fi
+            else
+                as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${DEBIAN_PACKAGES[@]}"
+            fi
             ok "Installed Debian/Ubuntu baseline packages"
             ;;
         arch)
             have pacman || die "pacman not found for Arch family install"
-            as_root pacman -Syu --needed --noconfirm "${ARCH_PACKAGES[@]}"
+            if $AI_SANDBOX; then
+                if $SANDBOX_MISE; then
+                    as_root pacman -Syu --needed --noconfirm ca-certificates curl fish python git base-devel
+                else
+                    as_root pacman -Syu --needed --noconfirm ca-certificates curl fish python
+                fi
+            else
+                as_root pacman -Syu --needed --noconfirm "${ARCH_PACKAGES[@]}"
+            fi
             ok "Installed Arch baseline packages"
             ;;
     esac
@@ -402,6 +438,366 @@ install_ai_tools() {
     as_user "$installer"
 }
 
+install_sandbox() {
+    step "Installing Copilot CLI ($COPILOT_VERSION)"
+    if [ -e "$HOME/.local/bin/copilot" ] || [ -L "$HOME/.local/bin/copilot" ]; then
+        if [ -x "$HOME/.local/bin/copilot" ] &&
+            "$HOME/.local/bin/copilot" --version >/dev/null 2>&1; then
+            skip "Using existing Copilot CLI in ~/.local/bin"
+        else
+            die "Existing ~/.local/bin/copilot is not usable; preserving it. Resolve the conflict before installing."
+        fi
+    elif have copilot && copilot --version >/dev/null 2>&1; then
+        skip "Using Copilot CLI from PATH ($(command -v copilot))"
+    else
+        if ! $DRY_RUN; then
+            have curl || die "curl is required for the Copilot CLI installer"
+        fi
+        # The inner shell expands the version and user home, not this shell.
+        # shellcheck disable=SC2016
+        as_user bash -o pipefail -c 'curl -fsSL https://gh.io/copilot-install | VERSION="$1" PREFIX="$HOME/.local" bash' _ "$COPILOT_VERSION"
+        if ! $DRY_RUN; then
+            [ -x "$HOME/.local/bin/copilot" ] || die "Copilot CLI installer did not create ~/.local/bin/copilot"
+            "$HOME/.local/bin/copilot" --version >/dev/null 2>&1 ||
+                die "Installed Copilot CLI is not usable"
+        fi
+    fi
+    local -a config_args=(--apply)
+    $APERTURE && config_args+=(--aperture)
+    if $DRY_RUN; then
+        log "[dry-run] Configure sandbox Fish profile"
+    else
+        python3 "$LINUX_DIR/sandbox-config.py" "${config_args[@]}"
+    fi
+}
+
+sandbox_mise_profile() {
+    cat <<'EOF'
+# Isolated mise Go/Rust paths for the Linux AI sandbox.
+set -l sandbox "$HOME/.local/share/dotfiles-sandbox"
+set -l mise_bin "$sandbox/mise"
+if not test -x "$mise_bin"
+    echo "Sandbox mise is unavailable at $mise_bin; rerun setup-local." >&2
+else
+    set -l go_dir (env -i HOME="$HOME" PATH="$PATH" MISE_CONFIG_DIR="$sandbox/mise-config" MISE_GLOBAL_CONFIG_FILE="$sandbox/mise.toml" MISE_SYSTEM_CONFIG_FILE=/dev/null MISE_SYSTEM_CONFIG_DIR="$sandbox/mise-config" MISE_CEILING_PATHS="$HOME" MISE_AUTO_INSTALL=false MISE_NOT_FOUND_AUTO_INSTALL=false "$mise_bin" -C "$HOME" where go)
+    if test $status -eq 0; and test -d "$go_dir/bin"
+        fish_add_path --path --move "$go_dir/bin"
+    else
+        echo "Sandbox Go is unavailable; rerun setup-local to install it." >&2
+    end
+end
+set -l proxy_dir "$sandbox/rust-proxies"
+set -l unexpected invalid
+if test -d "$proxy_dir"; and not test -L "$proxy_dir"
+    set unexpected (command find "$proxy_dir" -mindepth 1 -maxdepth 1 ! -name rustup ! -name cargo ! -name rustc -print -quit)
+    if test $status -ne 0
+        set unexpected invalid
+    end
+end
+if test (count $unexpected) -eq 0; and test -L "$proxy_dir/rustup"; and test -L "$proxy_dir/cargo"; and test -L "$proxy_dir/rustc"; and test -x "$proxy_dir/rustup"; and test -x "$proxy_dir/cargo"; and test -x "$proxy_dir/rustc"; and test "$proxy_dir/rustup" -ef "$proxy_dir/cargo"; and test "$proxy_dir/rustup" -ef "$proxy_dir/rustc"
+    fish_add_path --path --move "$proxy_dir"
+else
+    echo "Sandbox Rust proxies are unavailable; check rustup or rerun setup-local." >&2
+end
+EOF
+}
+
+sandbox_mise_profile_recent() {
+    cat <<'EOF'
+# Isolated mise Go/Rust paths for the Linux AI sandbox.
+set -l sandbox "$HOME/.local/share/dotfiles-sandbox"
+set -l mise_bin "$sandbox/mise"
+if not test -x "$mise_bin"
+    echo "Sandbox mise is unavailable at $mise_bin; rerun setup-local." >&2
+else
+    set -l go_dir (env -i HOME="$HOME" PATH="$PATH" MISE_CONFIG_DIR="$sandbox/mise-config" MISE_GLOBAL_CONFIG_FILE="$sandbox/mise.toml" MISE_SYSTEM_CONFIG_FILE=/dev/null MISE_SYSTEM_CONFIG_DIR="$sandbox/mise-config" MISE_CEILING_PATHS="$HOME" MISE_AUTO_INSTALL=false MISE_NOT_FOUND_AUTO_INSTALL=false "$mise_bin" -C "$HOME" where go)
+    if test $status -eq 0; and test -d "$go_dir/bin"
+        fish_add_path --path "$go_dir/bin"
+    else
+        echo "Sandbox Go is unavailable; rerun setup-local to install it." >&2
+    end
+end
+set -l candidates
+if test -x "$mise_bin"
+    set -l rust_dir (env -i HOME="$HOME" PATH="$PATH" MISE_CONFIG_DIR="$sandbox/mise-config" MISE_GLOBAL_CONFIG_FILE="$sandbox/mise.toml" MISE_SYSTEM_CONFIG_FILE=/dev/null MISE_SYSTEM_CONFIG_DIR="$sandbox/mise-config" MISE_CEILING_PATHS="$HOME" MISE_AUTO_INSTALL=false MISE_NOT_FOUND_AUTO_INSTALL=false "$mise_bin" -C "$HOME" where rust)
+    if test $status -eq 0; and test -n "$rust_dir"
+        set -a candidates "$rust_dir" "$rust_dir/bin"
+    end
+end
+set -l cargo_bin "$HOME/.cargo/bin"
+if set -q CARGO_HOME; and test -n "$CARGO_HOME"
+    set cargo_bin "$CARGO_HOME/bin"
+end
+set -a candidates "$cargo_bin"
+set -l path_rustup (command -s rustup)
+if test -n "$path_rustup"
+    set -a candidates (dirname "$path_rustup")
+end
+set -l found_proxy false
+for candidate in $candidates
+    if test -x "$candidate/rustup"; and test -x "$candidate/cargo"; and test -x "$candidate/rustc"; and test "$candidate/rustup" -ef "$candidate/cargo"; and test "$candidate/rustup" -ef "$candidate/rustc"
+        fish_add_path --path --move "$candidate"
+        set found_proxy true
+        break
+    end
+end
+if test "$found_proxy" = false
+    echo "Sandbox Rust proxies are unavailable; check rustup or rerun setup-local." >&2
+end
+EOF
+}
+
+sandbox_mise_profile_5178() {
+    cat <<'EOF'
+# Isolated mise Go/Rust paths for the Linux AI sandbox.
+set -l sandbox "$HOME/.local/share/dotfiles-sandbox"
+set -l mise_bin "$sandbox/mise"
+if not test -x "$mise_bin"
+    echo "Sandbox mise is unavailable at $mise_bin; rerun setup-local." >&2
+else
+    set -l go_dir (env -i HOME="$HOME" PATH="$PATH" MISE_CONFIG_DIR="$sandbox/mise-config" MISE_GLOBAL_CONFIG_FILE="$sandbox/mise.toml" MISE_SYSTEM_CONFIG_FILE=/dev/null MISE_SYSTEM_CONFIG_DIR="$sandbox/mise-config" MISE_CEILING_PATHS="$HOME" MISE_AUTO_INSTALL=false MISE_NOT_FOUND_AUTO_INSTALL=false "$mise_bin" -C "$HOME" where go)
+    if test $status -eq 0; and test -d "$go_dir/bin"
+        fish_add_path --path "$go_dir/bin"
+    else
+        echo "Sandbox Go is unavailable; rerun setup-local to install it." >&2
+    end
+end
+if not command -sq rustup; or not command -sq cargo; or not command -sq rustc
+    set -l cargo_bin "$HOME/.cargo/bin"
+    if set -q CARGO_HOME; and test -n "$CARGO_HOME"
+        set cargo_bin "$CARGO_HOME/bin"
+    end
+    if test -x "$cargo_bin/rustup"; and test -x "$cargo_bin/cargo"; and test -x "$cargo_bin/rustc"
+        fish_add_path --path "$cargo_bin"
+    else
+        echo "Sandbox Rust proxies are unavailable; check rustup or rerun setup-local." >&2
+    end
+end
+EOF
+}
+
+sandbox_mise_profile_legacy() {
+    cat <<'EOF'
+# Isolated mise Go/Rust paths for the Linux AI sandbox.
+set -l sandbox "$HOME/.local/share/dotfiles-sandbox"
+set -l mise_bin "$sandbox/mise"
+if not test -x "$mise_bin"
+    echo "Sandbox mise is unavailable at $mise_bin; rerun setup-local." >&2
+else
+    set -l go_dir (env -i HOME="$HOME" PATH="$PATH" MISE_CONFIG_DIR="$sandbox/mise-config" MISE_GLOBAL_CONFIG_FILE="$sandbox/mise.toml" MISE_SYSTEM_CONFIG_FILE=/dev/null MISE_SYSTEM_CONFIG_DIR="$sandbox/mise-config" MISE_CEILING_PATHS="$HOME" MISE_AUTO_INSTALL=false MISE_NOT_FOUND_AUTO_INSTALL=false "$mise_bin" -C "$HOME" where go)
+    if test $status -eq 0; and test -d "$go_dir/bin"
+        fish_add_path --path "$go_dir/bin"
+    else
+        echo "Sandbox Go is unavailable; rerun setup-local to install it." >&2
+    end
+end
+set -l cargo_bin "$HOME/.cargo/bin"
+if set -q CARGO_HOME; and test -n "$CARGO_HOME"
+    set cargo_bin "$CARGO_HOME/bin"
+end
+if test -x "$cargo_bin/rustup"; and test -x "$cargo_bin/cargo"; and test -x "$cargo_bin/rustc"
+    fish_add_path --path --move "$cargo_bin"
+else if not command -sq rustup; or not command -sq cargo; or not command -sq rustc
+    echo "Sandbox Rust proxies are unavailable; check rustup or rerun setup-local." >&2
+end
+EOF
+}
+
+sandbox_mise_profile_is_old() {
+    cmp -s "$1" <(sandbox_mise_profile_recent) ||
+        cmp -s "$1" <(sandbox_mise_profile_legacy) ||
+        cmp -s "$1" <(sandbox_mise_profile_5178)
+}
+
+check_sandbox_rust_proxies() {
+    local sandbox="$HOME/.local/share/dotfiles-sandbox"
+    local dir="$sandbox/rust-proxies" record="$sandbox/rust-proxy-source" source path name
+    if [ ! -e "$dir" ] && [ ! -L "$dir" ] && [ ! -e "$record" ] && [ ! -L "$record" ]; then
+        return
+    fi
+    if [ -L "$dir" ] || [ ! -d "$dir" ] || [ -L "$record" ] || [ ! -f "$record" ]; then
+        die "Conflicting sandbox Rust proxy directory or source record: $dir"
+    fi
+    source="$(cat "$record")"
+    [[ "$source" = /* && "$source" != *$'\n'* ]] || die "Invalid sandbox Rust proxy source: $record"
+    for name in rustup cargo rustc; do
+        path="$dir/$name"
+        if [ ! -L "$path" ] || [ "$(readlink "$path")" != "$source/$name" ] || [ ! -x "$path" ]; then
+            die "Conflicting or unavailable sandbox Rust proxy: $path"
+        fi
+    done
+    [ "$dir/rustup" -ef "$dir/cargo" ] && [ "$dir/rustup" -ef "$dir/rustc" ] ||
+        die "Sandbox Rust proxies do not refer to rustup: $dir"
+    for path in "$dir"/* "$dir"/.[!.]* "$dir"/..?*; do
+        [ -e "$path" ] || [ -L "$path" ] || continue
+        case "${path##*/}" in rustup|cargo|rustc) ;; *) die "Unexpected sandbox Rust proxy entry: $path" ;; esac
+    done
+}
+
+check_sandbox_mise() {
+    local sandbox="$HOME/.local/share/dotfiles-sandbox"
+    local profile="${XDG_CONFIG_HOME:-$HOME/.config}/fish/conf.d/dotfiles-sandbox-mise.fish"
+    local path
+    # Refuse symlinked ancestors and conflicting managed files, including dangling links.
+    for path in "$HOME/.local" "$HOME/.local/share" "$sandbox" "$sandbox/mise-config"; do
+        [ ! -L "$path" ] || die "Sandbox mise path is a symlink: $path"
+        [ ! -e "$path" ] || [ -d "$path" ] || die "Sandbox mise path is not a directory: $path"
+    done
+    if [ -e "$sandbox/mise.toml" ] || [ -L "$sandbox/mise.toml" ]; then
+        if [ ! -L "$sandbox/mise.toml" ] || [ "$(readlink "$sandbox/mise.toml")" != "$LINUX_DIR/sandbox-mise.toml" ]; then
+            die "Conflicting sandbox mise config: $sandbox/mise.toml"
+        fi
+    fi
+    if [ -e "$sandbox/mise" ] || [ -L "$sandbox/mise" ]; then
+        if [ ! -L "$sandbox/mise" ] || [ ! -x "$sandbox/mise" ] ||
+            [ -L "$sandbox/mise-source" ] || [ ! -f "$sandbox/mise-source" ] ||
+            [ "$(readlink "$sandbox/mise")" != "$(cat "$sandbox/mise-source")" ]; then
+            die "Conflicting or unavailable sandbox mise executable: $sandbox/mise"
+        fi
+    elif [ -e "$sandbox/mise-source" ] || [ -L "$sandbox/mise-source" ]; then
+        die "Conflicting sandbox mise executable record: $sandbox/mise-source"
+    fi
+    check_sandbox_rust_proxies
+    if [ -d "$sandbox/mise-config" ] && [ -n "$(ls -A "$sandbox/mise-config")" ]; then
+        die "Sandbox mise config directory must be empty: $sandbox/mise-config"
+    fi
+    if [ -e "$profile" ] || [ -L "$profile" ]; then
+        if [ -L "$profile" ] || [ ! -f "$profile" ] ||
+            { ! cmp -s "$profile" <(sandbox_mise_profile) && ! sandbox_mise_profile_is_old "$profile"; }; then
+            die "Conflicting sandbox mise Fish profile: $profile"
+        fi
+    fi
+}
+
+install_sandbox_mise() {
+    $DO_MISE || { skip "Skipping sandbox mise (--skip-mise)"; return; }
+    local sandbox="$HOME/.local/share/dotfiles-sandbox" mise_bin name
+    local -a network_env=()
+    local profile="${XDG_CONFIG_HOME:-$HOME/.config}/fish/conf.d/dotfiles-sandbox-mise.fish"
+    step "Installing isolated sandbox mise"
+    if [ -L "$sandbox/mise" ]; then
+        mise_bin="$sandbox/mise"
+    elif have mise; then
+        mise_bin="$(command -v mise)"
+    else
+        if [ -e "$HOME/.local/bin/mise" ] || [ -L "$HOME/.local/bin/mise" ]; then
+            if [ ! -x "$HOME/.local/bin/mise" ] || ! "$HOME/.local/bin/mise" --version >/dev/null 2>&1; then
+                die "Existing ~/.local/bin/mise is not usable; preserving it."
+            fi
+            export PATH="$HOME/.local/bin:$PATH"
+            mise_bin="$HOME/.local/bin/mise"
+        fi
+    fi
+    if [ -z "${mise_bin:-}" ]; then
+        have curl || $DRY_RUN || die "curl is required to install mise"
+        as_user bash -o pipefail -c 'curl -fsSL https://mise.run | sh'
+        add_mise_paths_to_path
+        have mise || $DRY_RUN || die "mise install failed"
+        if have mise; then mise_bin="$(command -v mise)"; fi
+    fi
+    if $DRY_RUN; then
+        log "[dry-run] Configure isolated mise and install Go and Rust"
+        return
+    fi
+    check_sandbox_mise
+    mise_bin="$(realpath -s -- "$mise_bin")"
+    if [ ! -x "$mise_bin" ] || ! "$mise_bin" --version >/dev/null 2>&1; then
+        die "Selected sandbox mise is not usable: $mise_bin"
+    fi
+    mkdir -p "$sandbox/mise-config" "$(dirname "$profile")"
+    [ -L "$sandbox/mise.toml" ] || ln -s "$LINUX_DIR/sandbox-mise.toml" "$sandbox/mise.toml"
+    if [ ! -L "$sandbox/mise" ]; then
+        (set -o noclobber; printf '%s\n' "$mise_bin" >"$sandbox/mise-source") ||
+            die "Cannot create sandbox mise executable record"
+        ln -s "$mise_bin" "$sandbox/mise"
+    fi
+    if [ ! -f "$profile" ]; then
+        (set -o noclobber; sandbox_mise_profile >"$profile") || die "Cannot create $profile"
+    elif sandbox_mise_profile_is_old "$profile"; then
+        local updated="$profile.update.$$"
+        (set -o noclobber; sandbox_mise_profile >"$updated") || die "Cannot create $updated"
+        if [ -L "$profile" ] || ! sandbox_mise_profile_is_old "$profile"; then
+            rm -f -- "$updated"
+            die "Sandbox mise Fish profile changed during update: $profile"
+        fi
+        chmod --reference="$profile" "$updated"
+        mv -- "$updated" "$profile"
+    fi
+    $DO_MISE_TOOLS || { skip "Skipping sandbox mise tools (--skip-mise-tools)"; return; }
+    for name in HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy \
+        SSL_CERT_FILE SSL_CERT_DIR CURL_CA_BUNDLE REQUESTS_CA_BUNDLE GIT_SSL_CAINFO GIT_SSL_CAPATH \
+        CARGO_HOME RUSTUP_HOME RUSTUP_DIST_SERVER RUSTUP_UPDATE_ROOT; do
+        if printenv "$name" >/dev/null; then
+            network_env+=("$name=$(printenv "$name")")
+        fi
+    done
+    local -a mise_env=(env -i HOME="$HOME" PATH="$PATH" "${network_env[@]}"
+        MISE_CONFIG_DIR="$sandbox/mise-config" \
+        MISE_GLOBAL_CONFIG_FILE="$sandbox/mise.toml" \
+        MISE_SYSTEM_CONFIG_FILE=/dev/null MISE_SYSTEM_CONFIG_DIR="$sandbox/mise-config" \
+        MISE_CEILING_PATHS="$HOME" MISE_AUTO_INSTALL=false MISE_NOT_FOUND_AUTO_INSTALL=false)
+    "${mise_env[@]}" "$sandbox/mise" -C "$HOME" install
+    local rustup_bin="" default_result version toolchain installed rust_dir candidate path_rustup
+    local -a matching_toolchains=()
+    local -a candidates=()
+    if rust_dir="$("${mise_env[@]}" "$sandbox/mise" -C "$HOME" where rust)" && [ -n "$rust_dir" ]; then
+        candidates+=("$rust_dir" "$rust_dir/bin")
+    fi
+    candidates+=("${CARGO_HOME:-$HOME/.cargo}/bin")
+    if path_rustup="$(command -v rustup)"; then candidates+=("$(dirname "$path_rustup")"); fi
+    for candidate in "${candidates[@]}"; do
+        if [ -x "$candidate/rustup" ] && [ -x "$candidate/cargo" ] && [ -x "$candidate/rustc" ] &&
+            [ "$candidate/rustup" -ef "$candidate/cargo" ] && [ "$candidate/rustup" -ef "$candidate/rustc" ]; then
+            rustup_bin="$candidate/rustup"
+            break
+        fi
+    done
+    [ -n "$rustup_bin" ] || die "Rust was installed but rustup proxies are unavailable"
+    if [ -d "$sandbox/rust-proxies" ]; then
+        local recorded_source
+        recorded_source="$(cat "$sandbox/rust-proxy-source")"
+        candidate="$(realpath -s -- "$candidate")"
+        [[ "$candidate" != *$'\n'* ]] || die "Sandbox Rust proxy path contains a newline"
+        if [ "$candidate" -ef "$sandbox/rust-proxies" ] || [ "$candidate" -ef "$recorded_source" ]; then
+            candidate="$recorded_source"
+        else
+            die "Sandbox Rust proxy source changed; preserving existing $sandbox/rust-proxies"
+        fi
+    else
+        candidate="$(realpath -s -- "$candidate")"
+        [[ "$candidate" != *$'\n'* ]] || die "Sandbox Rust proxy path contains a newline"
+        mkdir "$sandbox/rust-proxies"
+        (set -o noclobber; printf '%s\n' "$candidate" >"$sandbox/rust-proxy-source") ||
+            die "Cannot create sandbox Rust proxy source record"
+        for name in rustup cargo rustc; do
+            ln -s "$candidate/$name" "$sandbox/rust-proxies/$name"
+        done
+    fi
+    check_sandbox_rust_proxies
+    if default_result="$(env -i HOME="$HOME" PATH="$PATH" "${network_env[@]}" LC_ALL=C "$rustup_bin" default 2>&1)"; then
+        skip "Keeping existing rustup default"
+    else
+        [ "$default_result" = "error: no default toolchain is configured" ] ||
+            die "Cannot determine rustup default: $default_result"
+        version="$("${mise_env[@]}" "$sandbox/mise" -C "$HOME" current rust)" ||
+            die "Cannot determine the selected sandbox Rust version"
+        [[ "$version" = stable || "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([+-][a-zA-Z0-9.-]+)?$ ]] ||
+            die "Unexpected sandbox Rust version '$version'; refusing to set a default"
+        installed="$(env -i HOME="$HOME" PATH="$PATH" "${network_env[@]}" LC_ALL=C "$rustup_bin" toolchain list)" ||
+            die "Cannot list installed rustup toolchains"
+        mapfile -t matching_toolchains < <(printf '%s\n' "$installed" |
+            awk -v version="$version" '$1 == version || index($1, version "-") == 1 {print $1}')
+        [ "${#matching_toolchains[@]}" -eq 1 ] ||
+            die "Sandbox Rust version '$version' has ${#matching_toolchains[@]} matching installed rustup toolchains; refusing to set a default"
+        toolchain="${matching_toolchains[0]}"
+        env -i HOME="$HOME" PATH="$PATH" "${network_env[@]}" LC_ALL=C "$rustup_bin" default "$toolchain" ||
+            die "Cannot set rustup default to installed toolchain $toolchain"
+        ok "Set rustup default to installed toolchain $toolchain"
+    fi
+    ok "Installed sandbox Go and Rust"
+    log "Rust uses rustup proxies and respects project toolchains."
+}
+
 main() {
     while [ $# -gt 0 ]; do
         case "$1" in
@@ -410,6 +806,9 @@ main() {
             --skip-mise)       DO_MISE=false ;;
             --skip-mise-tools) DO_MISE_TOOLS=false ;;
             --ai-tools)        DO_AI_TOOLS=true ;;
+            --ai-sandbox)      AI_SANDBOX=true ;;
+            --sandbox-mise)    SANDBOX_MISE=true ;;
+            --aperture)        APERTURE=true ;;
             --force)           FORCE=true ;;
             --dry-run)         DRY_RUN=true ;;
             --yes|-y)          ASSUME_YES=true ;;
@@ -419,9 +818,55 @@ main() {
         shift
     done
 
+    if $APERTURE && ! $AI_SANDBOX; then
+        die "--aperture requires --ai-sandbox"
+    fi
+    if $SANDBOX_MISE && ! $AI_SANDBOX; then
+        die "--sandbox-mise requires --ai-sandbox"
+    fi
+    if $SANDBOX_MISE && [[ "$HOME" == *:* ]]; then
+        die "Sandbox mise does not support a HOME containing ':'"
+    fi
+    if $AI_SANDBOX; then
+        $DO_AI_TOOLS && die "--ai-sandbox cannot be combined with --ai-tools; run the full stack separately"
+        if [ -n "${CODESPACES:-}" ] || [ -d /workspaces/github ]; then
+            die "--ai-sandbox is for non-Codespaces Linux only"
+        fi
+        DO_LINKS=false
+    fi
     printf '%s🐧 install-linux — Linux dotfiles setup%s\n' "$C_BOLD" "$C_RESET"
     preflight
+    if $AI_SANDBOX; then
+        # Validate existing configuration before package or CLI installation.
+        have python3 || { $DO_PACKAGES || die "python3 is required when using --skip-packages"; }
+        if have python3; then
+            config_args=(--check)
+            $APERTURE && config_args+=(--aperture)
+            python3 "$LINUX_DIR/sandbox-config.py" "${config_args[@]}"
+        fi
+        if $SANDBOX_MISE && $DO_MISE; then
+            check_sandbox_mise
+        fi
+    fi
     install_packages
+    if $AI_SANDBOX; then
+        if have python3; then
+            config_args=(--check)
+            $APERTURE && config_args+=(--aperture)
+            python3 "$LINUX_DIR/sandbox-config.py" "${config_args[@]}"
+        elif $DRY_RUN && $DO_PACKAGES; then
+            warn "python3 is not installed; configuration conflict checks will run after package installation."
+        else
+            die "python3 is required for sandbox configuration"
+        fi
+        install_sandbox
+        if $SANDBOX_MISE; then
+            install_sandbox_mise
+        fi
+        step "Done"
+        log "Start a new Fish shell; ~/.local/bin is added to PATH by the sandbox profile."
+        return
+    fi
     link_configs
     install_mise
     install_ai_tools
