@@ -218,13 +218,16 @@ No Codex model or authentication settings are supplied.
 The comment-preserving `tomlkit` Python package is installed through the OS
 package manager only for `--aperture`; with `--skip-packages`, install
 `python3-tomlkit` (Debian/Ubuntu) or `python-tomlkit` (Arch) first. If it is
-missing during a package-installing run, Codex conflict checks happen after
-the package installation and before CLI installation; a dry run warns that
-those checks could not be performed.
+not importable by the PATH-selected Python, setup tries `/usr/bin/python3`;
+if neither can import it after package installation, setup stops before
+installing the CLIs. If it is missing during a package-installing run, Codex
+conflict checks happen after the package installation and before CLI
+installation; a dry run warns that those checks could not be performed.
 Other servers and settings are preserved. Malformed JSON, duplicate keys, a
-malformed TOML, different managed Aperture values, conflicting managed profiles or sandbox mise
-configuration, and symlinked configuration paths are rejected, not silently
-overwritten. The exact immediately previous managed sandbox mise Fish profile
+malformed TOML, different managed Aperture values, incompatible stdio MCP
+settings or a disabled Aperture MCP server, conflicting managed profiles or
+sandbox mise configuration, and symlinked configuration paths are rejected,
+not silently overwritten. The exact immediately previous managed sandbox mise Fish profile
 is migrated on rerun; custom profiles remain conflicts. For example, a Fish
 configuration symlinked to this repository
 must be replaced with a real user-owned directory before setup. Resolve

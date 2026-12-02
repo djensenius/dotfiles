@@ -32,6 +32,7 @@ CODEX_PROVIDER = {
     "wire_api": "responses",
 }
 CODEX_SERVER = {"url": "https://ai.corp.ts.net/v1/mcp"}
+CODEX_INCOMPATIBLE_MCP_FIELDS = ("command", "args", "env", "env_vars", "cwd", "bearer_token")
 
 
 def fail(message):
@@ -97,6 +98,12 @@ def merge_codex(existing, path):
     providers = merge_table(document, "model_providers", {})
     merge_table(providers, "aperture", CODEX_PROVIDER)
     servers = merge_table(document, "mcp_servers", {})
+    server = merge_table(servers, "aperture", {})
+    for field in CODEX_INCOMPATIBLE_MCP_FIELDS:
+        if field in server:
+            fail(f"Conflicting Codex MCP transport setting aperture.{field} in {path}")
+    if "enabled" in server and server["enabled"] is not True:
+        fail(f"Conflicting Codex MCP setting aperture.enabled in {path}")
     merge_table(servers, "aperture", CODEX_SERVER)
     result = tomlkit.dumps(document)
     try:

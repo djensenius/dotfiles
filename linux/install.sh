@@ -20,6 +20,7 @@ FORCE=false
 AI_SANDBOX=false
 SANDBOX_MISE=false
 APERTURE=false
+SANDBOX_PYTHON=""
 COPILOT_VERSION="v1.0.119"
 DISTRO_FAMILY=""
 DISTRO_PRETTY=""
@@ -89,6 +90,18 @@ warn() { log "${C_YELLOW}⚠${C_RESET} $*"; }
 die()  { log "${C_RED}✗${C_RESET} $*"; exit 1; }
 
 have() { command -v "$1" >/dev/null 2>&1; }
+
+select_sandbox_python() {
+    SANDBOX_PYTHON="$(command -v python3)" || return 1
+    if [ "${1:-}" != tomlkit ] || "$SANDBOX_PYTHON" -c 'import tomlkit' >/dev/null 2>&1; then
+        return 0
+    fi
+    if [ -x /usr/bin/python3 ] && /usr/bin/python3 -c 'import tomlkit' >/dev/null 2>&1; then
+        SANDBOX_PYTHON=/usr/bin/python3
+        return 0
+    fi
+    return 1
+}
 
 show_help() {
     if $SANDBOX_MISE; then
@@ -496,7 +509,7 @@ install_sandbox() {
     if $DRY_RUN; then
         log "[dry-run] Configure sandbox Fish profile"
     else
-        python3 "$LINUX_DIR/sandbox-config.py" "${config_args[@]}"
+        "$SANDBOX_PYTHON" "$LINUX_DIR/sandbox-config.py" "${config_args[@]}"
     fi
 }
 
@@ -869,18 +882,19 @@ main() {
         # Validate existing configuration before package or CLI installation.
         have python3 || { $DO_PACKAGES || die "python3 is required when using --skip-packages"; }
         if have python3; then
+            select_sandbox_python
             config_args=(--check)
             if $APERTURE; then
-                if python3 -c 'import tomlkit' >/dev/null 2>&1; then
+                if select_sandbox_python tomlkit; then
                     config_args+=(--aperture)
                 elif $DO_PACKAGES; then
                     warn "tomlkit is not installed; Codex conflict checks require the package installation."
                     config_args+=(--aperture --defer-codex-check)
                 else
-                    die "python3 tomlkit is required for --aperture with --skip-packages"
+                    die "python3 tomlkit is required for --aperture: neither PATH python3 nor /usr/bin/python3 can import it"
                 fi
             fi
-            python3 "$LINUX_DIR/sandbox-config.py" "${config_args[@]}"
+            "$SANDBOX_PYTHON" "$LINUX_DIR/sandbox-config.py" "${config_args[@]}"
         fi
         if $SANDBOX_MISE && $DO_MISE; then
             check_sandbox_mise
@@ -889,18 +903,19 @@ main() {
     install_packages
     if $AI_SANDBOX; then
         if have python3; then
+            select_sandbox_python
             config_args=(--check)
             if $APERTURE; then
-                if python3 -c 'import tomlkit' >/dev/null 2>&1; then
+                if select_sandbox_python tomlkit; then
                     config_args+=(--aperture)
                 elif $DRY_RUN && $DO_PACKAGES; then
                     warn "tomlkit is not installed; Codex conflict checks cannot run in this dry run."
                     config_args+=(--aperture --defer-codex-check)
                 else
-                    die "python3 tomlkit is required for Aperture configuration"
+                    die "python3 tomlkit is required for Aperture: neither PATH python3 nor /usr/bin/python3 can import it; resolve the interpreter or package installation before installing agents"
                 fi
             fi
-            python3 "$LINUX_DIR/sandbox-config.py" "${config_args[@]}"
+            "$SANDBOX_PYTHON" "$LINUX_DIR/sandbox-config.py" "${config_args[@]}"
         elif $DRY_RUN && $DO_PACKAGES; then
             warn "python3 is not installed; configuration conflict checks will run after package installation."
         else

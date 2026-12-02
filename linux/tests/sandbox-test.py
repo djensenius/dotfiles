@@ -309,6 +309,38 @@ EOF""")
                 self.assertFalse(self.log.exists())
                 self.assertFalse((self.home / ".config").exists())
 
+    def test_codex_mcp_transport_conflicts_preserve_config(self):
+        path = self.home / ".codex/config.toml"
+        path.parent.mkdir()
+        for field in ('command = "my-server"', 'args = []', 'env = {}',
+                      'env_vars = []', 'cwd = "/work"', 'bearer_token = "token"',
+                      'enabled = false', 'enabled = 1'):
+            for url in ('', 'url = "https://ai.corp.ts.net/v1/mcp"\n'):
+                with self.subTest(field=field, url=url):
+                    text = f'# keep this\n[mcp_servers.aperture]\n{url}{field} # user value\n'
+                    path.write_text(text)
+                    for action in ("--check", "--apply"):
+                        output = self.configure(action, "--aperture", success=False)
+                        self.assertIn("Conflicting Codex MCP", output)
+                        self.assertEqual(path.read_text(), text)
+                    self.assertFalse((self.home / ".config").exists())
+                    self.assertFalse((self.home / ".copilot").exists())
+
+    def test_codex_enabled_http_server_is_preserved(self):
+        path = self.home / ".codex/config.toml"
+        path.parent.mkdir()
+        path.write_text('[mcp_servers.aperture]\nenabled = true # keep\n'
+                        'url = "https://ai.corp.ts.net/v1/mcp"\n'
+                        'startup_timeout_sec = 10\n'
+                        '[mcp_servers.aperture.http_headers]\nX-Custom = "value"\n')
+        self.configure("--apply", "--aperture")
+        result = path.read_text()
+        self.assertIn('enabled = true # keep', result)
+        self.assertEqual(tomlkit.parse(result)["mcp_servers"]["aperture"]
+                         ["http_headers"]["X-Custom"], "value")
+        self.configure("--apply", "--aperture")
+        self.assertEqual(path.read_text(), result)
+
     def test_codex_dotted_and_inline_tables(self):
         path = self.home / ".codex/config.toml"
         path.parent.mkdir()
@@ -385,16 +417,63 @@ EOF""")
 
     def test_missing_tomlkit_is_reported_without_home_changes(self):
         self.mock("python3", 'exec env -u PYTHONPATH /usr/bin/python3 -S "$@"')
+        blocked = self.case / "blocked"
+        blocked.mkdir()
+        (blocked / "tomlkit.py").write_text('raise ImportError("blocked for test")\n')
+        self.env["PYTHONPATH"] = str(blocked)
         output = self.install("--ai-sandbox", "--skip-packages", "--aperture", success=False)
         self.assertIn("tomlkit is required", output)
+        self.assertIn("neither PATH python3 nor /usr/bin/python3 can import it", output)
         output = self.install("--ai-sandbox", "--aperture", "--dry-run")
         self.assertIn("Codex conflict checks cannot run in this dry run", output)
         self.assertEqual(list(self.home.iterdir()), [])
+        output = self.install("--ai-sandbox", "--aperture", success=False)
+        self.assertIn("resolve the interpreter or package installation before installing agents", output)
+        self.assertNotIn("curl:", self.log.read_text())
+        self.log.unlink()
         path = self.home / ".copilot/mcp-config.json"
         path.parent.mkdir()
         path.write_text("{")
         self.install("--ai-sandbox", "--aperture", success=False)
         self.assertNotIn("apt:", self.log.read_text() if self.log.exists() else "")
+
+    def test_system_python_fallback_checks_and_applies(self):
+        self.mock("python3", '''if [ "$1" = -c ]; then exit 1; fi
+echo "unexpected PATH python execution" >>"$LOG"
+exit 1''')
+        self.env["CODEX_HOME"] = str(self.home / "custom-codex")
+        path = self.home / "custom-codex/config.toml"
+        path.parent.mkdir()
+        path.write_text('[mcp_servers.aperture]\nenabled = false\n')
+        path.chmod(0o640)
+        self.install("--ai-sandbox", "--aperture", "--skip-packages", "--dry-run", success=False)
+        self.assertEqual(path.read_text(), '[mcp_servers.aperture]\nenabled = false\n')
+        self.assertFalse(self.log.exists())
+        path.write_text('# preserve\n')
+        self.install("--ai-sandbox", "--aperture", "--skip-packages", "--dry-run")
+        self.assertEqual(path.read_text(), '# preserve\n')
+        self.assertFalse((self.home / ".dotfiles-ai-sandbox.lock").exists())
+        self.install("--ai-sandbox", "--aperture", "--skip-packages")
+        self.assertIn('model_provider = "aperture"', path.read_text())
+        self.assertIn('# preserve', path.read_text())
+        self.assertEqual(path.stat().st_mode & 0o777, 0o640)
+        self.assertNotIn("unexpected PATH python execution", self.log.read_text())
+        before = path.read_bytes()
+        self.install("--ai-sandbox", "--aperture", "--skip-packages")
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_system_python_fallback_after_package_install(self):
+        blocked = self.case / "blocked"
+        blocked.mkdir()
+        (blocked / "tomlkit.py").write_text('raise ImportError("not installed yet")\n')
+        self.env["PYTHONPATH"] = f'{blocked}:{self.env["PYTHONPATH"]}'
+        self.env["BLOCKED"] = str(blocked)
+        self.mock("python3", 'if [ "$1" = -c ]; then exit 1; fi; exec /usr/bin/python3 "$@"')
+        self.mock("apt-get", '''echo "apt:$*" >>"$LOG"
+if [ "$1" = install ]; then rm "$BLOCKED/tomlkit.py"; fi''')
+        output = self.install("--ai-sandbox", "--aperture")
+        self.assertIn("Codex conflict checks require the package installation", output)
+        self.assertIn("model_provider", (self.home / ".codex/config.toml").read_text())
 
     def test_opt_out_ignores_unrelated_copilot_home(self):
         self.env["COPILOT_HOME"] = "relative"
