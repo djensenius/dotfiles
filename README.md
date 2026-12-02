@@ -255,9 +255,9 @@ exclude them; provider API and model ID, status, protocol and endpoint
 overrides that conflict with the supplied catalog are rejected.
 Resolve `{env:...}` and `{file:...}` substitutions in managed settings,
 provider/model/MCP keys, and provider filters before setup; unrelated
-substitutions are preserved. Current environment expansion is also checked for
-structural conflicts; later environment changes are not monitored. File
-substitutions in block comments are rejected.
+substitutions are preserved. Current environment expansion must not add,
+remove, or change managed settings; later environment changes are not
+monitored. File substitutions in block comments are rejected.
 For reasoning-enabled models on the Anthropic API provider, setup uses supplied
 per-model output limits. For adaptive reasoning models, valid existing output
 limits are preserved instead. OpenCode requires a context value with each

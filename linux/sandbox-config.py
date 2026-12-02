@@ -364,6 +364,19 @@ def contains_opencode_values(existing, desired):
     return opencode_equal(existing, desired)
 
 
+def preserves_opencode_values(before, after, desired):
+    if not isinstance(desired, dict):
+        return opencode_equal(before, after)
+    if not isinstance(before, dict) or not isinstance(after, dict):
+        return False
+    return all(
+        key not in before or (
+            key in after and preserves_opencode_values(before[key], after[key], value)
+        )
+        for key, value in desired.items()
+    )
+
+
 def check_opencode_substitutions(data, path):
     pattern = re.compile(r"\{(?:env|file):[^}]+\}")
 
@@ -522,6 +535,7 @@ def plan_opencode(config):
     snapshots = [(legacy, None)]
     effective = {}
     expanded_effective = {}
+    expanded_layers = []
     for path in paths:
         content = read_file(path)
         data = {} if content is None else parse_jsonc(content, path)
@@ -537,6 +551,7 @@ def plan_opencode(config):
                     fail(f"OpenCode environment substitution produces invalid or ambiguous JSONC in {path}")
                 check_opencode_layer(expanded, desired, path)
         snapshots.append((path, content))
+        expanded_layers.append(expanded)
         effective = merge_opencode_layers(effective, data)
         expanded_effective = merge_opencode_layers(expanded_effective, expanded)
     models = effective.get("provider", {}).get("aperture-anthropic", {}).get("models", {})
@@ -550,10 +565,21 @@ def plan_opencode(config):
         }
     check_opencode_provider_selection(effective)
     check_opencode_provider_selection(expanded_effective)
+    if (not preserves_opencode_values(effective, expanded_effective, desired)
+            or not preserves_opencode_values(expanded_effective, effective, desired)):
+        fail("OpenCode environment substitution changes managed settings; resolve it before using --aperture")
     if contains_opencode_values(effective, desired):
+        if not contains_opencode_values(expanded_effective, desired):
+            fail("OpenCode environment substitution changes managed settings; resolve it before using --aperture")
         return snapshots, None
-    for path, content in reversed(snapshots[1:]):
+    for index in reversed(range(len(paths))):
+        path, content = snapshots[index + 1]
         if content is None:
+            prospective = {}
+            for layer_index, layer in enumerate(expanded_layers):
+                prospective = merge_opencode_layers(prospective, desired if layer_index == index else layer)
+            if not contains_opencode_values(prospective, desired):
+                fail("OpenCode environment substitution changes managed settings; resolve it before using --aperture")
             return snapshots, (path, json.dumps(desired, indent=2, ensure_ascii=False) + "\n", None)
     fail("All OpenCode global config files exist; merge the Aperture settings explicitly")
 

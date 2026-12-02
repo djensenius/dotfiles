@@ -489,6 +489,71 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
         self.configure("--apply", "--aperture")
         self.assertEqual(generated.read_bytes(), before)
 
+    def test_opencode_comment_expansion_cannot_hide_complete_catalog(self):
+        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+            with self.subTest(filename=filename):
+                self.env["XDG_CONFIG_HOME"] = str(self.home / f"hidden-{filename}")
+                self.env["MASK"] = "ordinary comment"
+                root = Path(self.env["XDG_CONFIG_HOME"]) / "opencode"
+                self.configure("--apply", "--aperture")
+                source = root / "opencode.jsonc"
+                content = source.read_text()
+                before_model = '        "anthropic/claude-haiku-4.5": {'
+                after_model = '        "anthropic/claude-haiku-5.5": {'
+                self.assertIn(before_model, content)
+                self.assertIn(after_model, content)
+                content = content.replace(before_model, '        // {env:MASK}\n' + before_model, 1)
+                content = content.replace(after_model, '        // end */\n' + after_model, 1)
+                source.unlink()
+                for name in ("config.json", "opencode.json", "opencode.jsonc"):
+                    (root / name).write_text(content if name == filename else "{}")
+                snapshot = {path: path.read_bytes() for path in root.iterdir()}
+                self.configure("--check", "--aperture")
+                self.configure("--apply", "--aperture")
+                self.assertEqual({path: path.read_bytes() for path in root.iterdir()}, snapshot)
+                self.env["MASK"] = "\n/*"
+                for action in ("--check", "--apply"):
+                    result = self.configure(action, "--aperture", success=False)
+                    self.assertIn("OpenCode environment substitution changes managed settings", result)
+                    self.assertEqual({path: path.read_bytes() for path in root.iterdir()}, snapshot)
+
+    def test_opencode_comment_expansion_cannot_hide_partial_config(self):
+        root = self.home / ".config/opencode"
+        root.mkdir(parents=True)
+        source = root / "config.json"
+        content = '''{
+  // {env:MASK}
+  "model": "aperture-anthropic/alibaba/qwen3.8-max",
+  // end */
+  "theme": "dark"
+}'''
+        source.write_text(content)
+        self.env["MASK"] = "\n/*"
+        for action in ("--check", "--apply"):
+            result = self.configure(action, "--aperture", success=False)
+            self.assertIn("OpenCode environment substitution changes managed settings", result)
+            self.assertEqual(source.read_text(), content)
+            self.assertEqual(list(root.iterdir()), [source])
+            self.assertFalse((self.home / ".copilot").exists())
+
+    def test_opencode_expansion_cannot_add_managed_limits_to_partial_config(self):
+        root = self.home / ".config/opencode"
+        root.mkdir(parents=True)
+        source = root / "opencode.json"
+        content = '{"theme":"{env:INJECT}"}'
+        source.write_text(content)
+        self.env["INJECT"] = (
+            'dark", "provider":{"aperture-anthropic":{"models":{'
+            '"moonshotai/kimi-k3":{"limit":{"context":123456,"output":16000}}'
+            '}}}, "share":"manual'
+        )
+        for action in ("--check", "--apply"):
+            result = self.configure(action, "--aperture", success=False)
+            self.assertIn("OpenCode environment substitution changes managed settings", result)
+            self.assertEqual(source.read_text(), content)
+            self.assertEqual(list(root.iterdir()), [source])
+            self.assertFalse((self.home / ".copilot").exists())
+
     def test_opencode_invalid_contexts_fail_before_side_effects(self):
         root = self.home / ".config/opencode"
         root.mkdir(parents=True)
