@@ -481,7 +481,7 @@ if not test -x "$mise_bin"
 else
     set -l go_dir (env -i HOME="$HOME" PATH="$PATH" MISE_CONFIG_DIR="$sandbox/mise-config" MISE_GLOBAL_CONFIG_FILE="$sandbox/mise.toml" MISE_SYSTEM_CONFIG_FILE=/dev/null MISE_SYSTEM_CONFIG_DIR="$sandbox/mise-config" MISE_CEILING_PATHS="$HOME" MISE_AUTO_INSTALL=false MISE_NOT_FOUND_AUTO_INSTALL=false "$mise_bin" -C "$HOME" where go)
     if test $status -eq 0; and test -d "$go_dir/bin"
-        fish_add_path --path "$go_dir/bin"
+        fish_add_path --path --move "$go_dir/bin"
     else
         echo "Sandbox Go is unavailable; rerun setup-local to install it." >&2
     end
@@ -753,12 +753,19 @@ install_sandbox_mise() {
         fi
     done
     [ -n "$rustup_bin" ] || die "Rust was installed but rustup proxies are unavailable"
-    candidate="$(realpath -s -- "$candidate")"
-    [[ "$candidate" != *$'\n'* ]] || die "Sandbox Rust proxy path contains a newline"
     if [ -d "$sandbox/rust-proxies" ]; then
-        [ "$(cat "$sandbox/rust-proxy-source")" = "$candidate" ] ||
+        local recorded_source
+        recorded_source="$(cat "$sandbox/rust-proxy-source")"
+        candidate="$(realpath -s -- "$candidate")"
+        [[ "$candidate" != *$'\n'* ]] || die "Sandbox Rust proxy path contains a newline"
+        if [ "$candidate" -ef "$sandbox/rust-proxies" ] || [ "$candidate" -ef "$recorded_source" ]; then
+            candidate="$recorded_source"
+        else
             die "Sandbox Rust proxy source changed; preserving existing $sandbox/rust-proxies"
+        fi
     else
+        candidate="$(realpath -s -- "$candidate")"
+        [[ "$candidate" != *$'\n'* ]] || die "Sandbox Rust proxy path contains a newline"
         mkdir "$sandbox/rust-proxies"
         (set -o noclobber; printf '%s\n' "$candidate" >"$sandbox/rust-proxy-source") ||
             die "Cannot create sandbox Rust proxy source record"
