@@ -684,6 +684,28 @@ def check_kilo_legacy_mcp(path, snapshots):
         fail(f"Conflicting Kilo legacy aperture MCP server in {path}")
 
 
+def check_kilo_auth(home, snapshots):
+    if "KILO_AUTH_CONTENT" in os.environ:
+        fail("KILO_AUTH_CONTENT is set; resolve Kilo auth precedence before using --aperture")
+    data_root = safe_path(Path(os.environ.get("XDG_DATA_HOME") or home / ".local/share"))
+    path = safe_path(data_root / "kilo/auth.json")
+    content = read_file(path, preserve_newlines=True)
+    snapshots.append((path, content))
+    if content is None:
+        return
+    try:
+        data = json.loads(content, object_pairs_hook=unique_object,
+                          parse_constant=lambda value: fail("Invalid JSON constant"))
+    except (ValueError, TypeError):
+        fail("Cannot safely inspect Kilo auth store; resolve it before using --aperture")
+    if not isinstance(data, dict):
+        fail("Cannot safely inspect Kilo auth store; resolve it before using --aperture")
+    for entry in data.values():
+        if not isinstance(entry, dict) or entry.get("type") not in ("api", "oauth"):
+            fail("Kilo auth store contains a remote or unrecognized configuration source; "
+                 "resolve it before using --aperture")
+
+
 def plan_kilo(home, config):
     check_kilo_active_org(home)
     for name in ("KILO_CONFIG", "KILO_CONFIG_DIR", "KILO_CONFIG_CONTENT",
@@ -695,6 +717,7 @@ def plan_kilo(home, config):
         if path.exists() and not path.is_dir():
             fail(f"Expected a directory: {path}")
     snapshots = []
+    check_kilo_auth(home, snapshots)
     pending = []
     desired = kilo_desired()
     global_root = root
@@ -743,7 +766,7 @@ def plan_kilo(home, config):
         data = parse_jsonc(source, path, kind="Kilo")
         check_kilo_schema(data, path)
         check_kilo_managed_overrides(data, desired, path)
-        if path in (global_root / "config.json", global_root / "kilo.json") and "model" in data:
+        if path in global_contents and "model" in data:
             merge_kilo_values(data["model"], desired["model"], f"{path}.model")
         if re.search(r"\{(?:env|file):", source):
             fail(f"Kilo substitutions require manual precedence inspection: {path}")
