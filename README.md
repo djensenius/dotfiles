@@ -274,8 +274,10 @@ per-model output limits. For adaptive reasoning models, valid existing output
 limits are preserved instead. OpenCode requires a context value with each
 limit; when none exists, setup uses its
 `0` unknown-context default rather than guessing a window. An existing finite,
-non-negative integer context value is preserved. Ambiguous legacy `mcp.servers` and `disabled` entries for
-the Aperture MCP server must be migrated to flat `enabled` entries first.
+non-negative integer context value is preserved. A flat MCP server named
+`servers` is preserved, but legacy nested `mcp.servers` envelopes and
+`disabled` entries for the Aperture MCP server must be migrated to flat
+`enabled` entries first.
 Without an allowlist, setup does not create one. Setup refuses `--aperture`
 when `OPENCODE_CONFIG`, `OPENCODE_CONFIG_DIR` or `OPENCODE_CONFIG_CONTENT` is
 set; it does not change those variables. Project, environment and managed

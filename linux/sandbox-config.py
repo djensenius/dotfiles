@@ -553,7 +553,14 @@ def check_opencode_layer(data, desired, path):
                 fail(f"Conflicting OpenCode reasoning setting for {provider}/{model} in {path}")
     mcp_config = data.get("mcp", {})
     if "servers" in mcp_config:
-        fail(f"Ambiguous OpenCode mcp.servers in {path}; migrate it to flat MCP entries")
+        servers = mcp_config["servers"]
+        # OpenCode reserves object-valued "type" and "enabled" for nested server names.
+        direct = isinstance(servers, dict) and any(
+            key in servers and not isinstance(servers[key], dict)
+            for key in ("type", "enabled")
+        )
+        if not direct:
+            fail(f"Ambiguous OpenCode mcp.servers in {path}; migrate it to flat MCP entries")
     mcp = mcp_config.get("aperture", {})
     if "disabled" in mcp:
         fail(f"Ambiguous OpenCode aperture MCP disabled setting in {path}; use enabled instead")

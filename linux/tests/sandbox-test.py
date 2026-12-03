@@ -395,6 +395,10 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
         mcp_cases = [
             {"servers": {"aperture": {"type": "remote", "url": SERVER["url"], "disabled": True}}},
             {"servers": {"aperture": {"type": "remote", "url": "https://example.test/other"}}},
+            {"servers": {"type": {"type": "remote", "url": "https://example.test/other"},
+                         "aperture": {"type": "remote", "url": SERVER["url"], "disabled": True}}},
+            {"servers": {"enabled": {"type": "remote", "url": "https://example.test/other"},
+                         "aperture": {"type": "remote", "url": SERVER["url"], "disabled": True}}},
             {"aperture": {"type": "remote", "url": SERVER["url"], "disabled": True}},
             {"aperture": {"type": "remote", "url": SERVER["url"], "disabled": False}},
         ]
@@ -411,6 +415,54 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
                     self.assertFalse(self.log.exists())
                     self.assertFalse((self.home / ".copilot").exists())
             source.unlink()
+
+    def test_opencode_flat_servers_name_and_unrelated_disabled_are_preserved(self):
+        root = self.home / ".config/opencode"
+        root.mkdir(parents=True)
+        cases = [
+            {"servers": {"type": "remote", "url": "https://example.test/mcp"}},
+            {"servers": {"type": "local", "command": ["echo", "ok"], "disabled": True}},
+            {"servers": {"enabled": False}},
+            {"other": {"type": "remote", "url": "https://example.test/mcp", "disabled": True}},
+        ]
+        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+            source = root / filename
+            generated = root / ("opencode.json" if filename == "opencode.jsonc" else "opencode.jsonc")
+            for entry in cases:
+                with self.subTest(filename=filename, entry=entry):
+                    content = json.dumps({"mcp": entry}, indent=2)
+                    source.write_text(content)
+                    self.configure("--check", "--aperture")
+                    self.assertEqual(list(root.iterdir()), [source])
+                    self.configure("--apply", "--aperture")
+                    self.assertEqual(source.read_text(), content)
+                    before = generated.read_bytes()
+                    self.configure("--apply", "--aperture")
+                    self.assertEqual(generated.read_bytes(), before)
+                    self.assertEqual(source.read_text(), content)
+                    generated.unlink()
+                    source.unlink()
+
+    def test_opencode_flat_servers_cannot_expand_into_nested_envelope(self):
+        root = self.home / ".config/opencode"
+        root.mkdir(parents=True)
+        self.env["OPEN_COMMENT"] = "\n/*"
+        self.env["CLOSE_COMMENT"] = "\n*/"
+        content = '''{"mcp":{"servers":{
+// {env:OPEN_COMMENT}
+"type":"remote","url":"https://example.test/mcp", // {env:CLOSE_COMMENT}
+"aperture":{"type":"remote","url":"https://example.test/other","disabled":true}
+}}}'''
+        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+            with self.subTest(filename=filename):
+                source = root / filename
+                source.write_text(content)
+                result = self.configure("--check", "--aperture", success=False)
+                self.assertIn("Ambiguous OpenCode mcp.servers", result)
+                self.assertEqual(source.read_text(), content)
+                self.assertEqual(list(root.iterdir()), [source])
+                self.assertFalse(self.log.exists())
+                source.unlink()
 
     def test_opencode_config_directory_files_fail_before_installation(self):
         (self.bin / "opencode").unlink()
