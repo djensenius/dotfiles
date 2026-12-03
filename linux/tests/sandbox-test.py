@@ -102,7 +102,7 @@ class SandboxTest(unittest.TestCase):
         for key in ("XDG_CONFIG_HOME", "COPILOT_HOME", "CODEX_HOME", "CODESPACES", "COPILOT_PROVIDER_TYPE",
                     "COPILOT_PROVIDER_BASE_URL", "COPILOT_PROVIDER_API_KEY", "COPILOT_OFFLINE",
                     "COPILOT_MODEL", "OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR", "OPENCODE_CONFIG_CONTENT",
-                    "OPENCODE_TEST_HOME", "PI_CODING_AGENT_DIR"):
+                    "OPENCODE_TEST_HOME", "PI_CODING_AGENT_DIR", "CLAUDE_CONFIG_DIR"):
             self.env.pop(key, None)
         self.env.update(HOME=str(self.home), PATH=f"{self.bin}:/usr/bin:/bin",
                         INSTALL_LINUX_OS_RELEASE=str(self.release), LOG=str(self.log))
@@ -114,6 +114,7 @@ class SandboxTest(unittest.TestCase):
         self.mock("codex", 'echo "codex 1.0"')
         self.mock("opencode", 'echo "1.19.6"')
         self.mock("pi", 'echo "1.7.0"')
+        self.mock("claude", 'echo "2.1.335 (Claude Code)"')
         self.mock("curl", """echo "curl:$* HOME=$HOME" >>"$LOG"
 cat <<'EOF'
 echo "installer:VERSION=$VERSION PREFIX=$PREFIX HOME=$HOME" >>"$LOG"
@@ -184,6 +185,247 @@ else:
                                 text=True, capture_output=True)
         self.assertEqual(result.returncode == 0, success, result.stdout + result.stderr)
         return result.stdout + result.stderr
+
+    def claude_module(self):
+        spec = importlib.util.spec_from_file_location("sandbox_claude", CONFIG)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def claude_archive(self, *, name="claude", version="2.1.335 (Claude Code)", symlink=False):
+        archive = self.case / "claude.tar.gz"
+        script = f'#!/bin/sh\nprintf "%s\\n" "{version}"\n'.encode()
+        with tarfile.open(archive, "w:gz") as release:
+            member = tarfile.TarInfo(name)
+            member.size = len(script)
+            if symlink:
+                member.type = tarfile.SYMTYPE
+                member.linkname = "/outside"
+                member.size = 0
+            release.addfile(member, None if symlink else io.BytesIO(script))
+        return archive, script
+
+    def test_claude_install_pinned_release_both_architectures(self):
+        module = self.claude_module()
+        archive, script = self.claude_archive()
+        target = self.home / ".local/bin/claude"
+        for machine, asset in (("x86_64", "claude-linux-x64.tar.gz"),
+                               ("aarch64", "claude-linux-arm64.tar.gz")):
+            with self.subTest(machine=machine):
+                real_run = module.subprocess.run
+                downloads = []
+                def download(command, **kwargs):
+                    if command[0] == "curl":
+                        downloads.append(command[-1])
+                        shutil.copyfile(archive, command[3])
+                        return subprocess.CompletedProcess(command, 0)
+                    return real_run(command, **kwargs)
+                with mock.patch.object(module.os, "uname",
+                                       return_value=mock.Mock(sysname="Linux", machine=machine)), \
+                     mock.patch.dict(module.CLAUDE_ASSETS, {
+                         machine: (asset, hashlib.sha256(archive.read_bytes()).hexdigest())}), \
+                     mock.patch.object(module.subprocess, "run", side_effect=download):
+                    previous = os.umask(0o777)
+                    try:
+                        module.install_claude(self.home)
+                    finally:
+                        os.umask(previous)
+                self.assertEqual(downloads, [
+                    f"https://github.com/anthropics/claude-code/releases/download/v2.1.335/{asset}"])
+                self.assertEqual(target.read_bytes(), script)
+                self.assertEqual(target.stat().st_mode & 0o777, 0o755)
+                self.assertEqual(list(target.parent.glob(".claude-install-*")), [])
+                with self.assertRaisesRegex(ValueError, "Existing Claude Code"):
+                    module.install_claude(self.home)
+                target.unlink()
+
+    def test_claude_new_configuration_is_private_and_symlinks_are_rejected(self):
+        result = subprocess.run(["python3", str(CONFIG), "--apply", "--aperture"], env=self.env,
+                                text=True, capture_output=True, preexec_fn=lambda: os.umask(0o777))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        settings = self.home / ".claude/settings.json"
+        user = self.home / ".claude.json"
+        self.assertEqual(settings.parent.stat().st_mode & 0o777, 0o700)
+        for path in (settings, user):
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            saved = path.read_bytes()
+            path.unlink()
+            path.symlink_to(self.case / "absent")
+            self.assertIn("symlink", self.configure("--check", "--aperture", success=False))
+            self.assertFalse((self.case / "absent").exists())
+            path.unlink()
+            path.write_bytes(saved)
+        settings.unlink()
+        settings.parent.rmdir()
+        settings.parent.symlink_to(self.case / "absent")
+        self.assertIn("symlink", self.configure("--check", "--aperture", success=False))
+
+    def test_claude_installer_fails_closed(self):
+        module = self.claude_module()
+        target = self.home / ".local/bin/claude"
+        for name, symlink, version, bad_hash, message in (
+            ("claude", False, "2.1.335 (Claude Code)", True, "checksum mismatch"),
+            ("../claude", False, "2.1.335 (Claude Code)", False, "archive contents"),
+            ("claude", True, "", False, "archive contents"),
+            ("claude", False, "2.1.334 (Claude Code)", False, "incompatible"),
+        ):
+            with self.subTest(message=message, name=name):
+                archive, _ = self.claude_archive(name=name, symlink=symlink, version=version)
+                real_run = module.subprocess.run
+                def download(command, **kwargs):
+                    if command[0] == "curl":
+                        shutil.copyfile(archive, command[3])
+                        return subprocess.CompletedProcess(command, 0)
+                    return real_run(command, **kwargs)
+                digest = "0" * 64 if bad_hash else hashlib.sha256(archive.read_bytes()).hexdigest()
+                with mock.patch.dict(module.CLAUDE_ASSETS, {os.uname().machine: ("fixture", digest)}), \
+                     mock.patch.object(module.subprocess, "run", side_effect=download):
+                    with self.assertRaisesRegex(ValueError, message):
+                        module.install_claude(self.home)
+                self.assertFalse(target.exists())
+                self.assertEqual(list(target.parent.glob(".claude-install-*")), [])
+        target.symlink_to(self.case / "absent")
+        with self.assertRaisesRegex(ValueError, "symlink"):
+            module.check_claude_install(self.home)
+        target.unlink()
+        with mock.patch.object(module.os, "uname", return_value=mock.Mock(sysname="Linux", machine="riscv64")):
+            with self.assertRaisesRegex(ValueError, "Linux x86_64 or aarch64"):
+                module.check_claude_install(self.home)
+
+    def test_claude_concurrent_executable_is_preserved(self):
+        module = self.claude_module()
+        archive, _ = self.claude_archive()
+        target = self.home / ".local/bin/claude"
+        real_run = module.subprocess.run
+        def download(command, **kwargs):
+            if command[0] == "curl":
+                shutil.copyfile(archive, command[3])
+                target.write_text("created concurrently")
+                return subprocess.CompletedProcess(command, 0)
+            return real_run(command, **kwargs)
+        with mock.patch.dict(module.CLAUDE_ASSETS, {
+            os.uname().machine: ("fixture", hashlib.sha256(archive.read_bytes()).hexdigest())}), \
+             mock.patch.object(module.subprocess, "run", side_effect=download):
+            with self.assertRaisesRegex(ValueError, "Existing Claude Code"):
+                module.install_claude(self.home)
+        self.assertEqual(target.read_text(), "created concurrently")
+
+    def test_claude_aperture_merge_opt_in_and_rerun(self):
+        settings = self.home / ".claude/settings.json"
+        settings.parent.mkdir()
+        settings.write_text('{"theme":"dark","env":{"KEEP":"yes"}}')
+        settings.chmod(0o640)
+        user = self.home / ".claude.json"
+        user.write_text('{"projects":{"/work":{"keep":true}},"mcpServers":{"other":{"command":"keep"}}}')
+        before = {path: path.read_bytes() for path in (settings, user)}
+        self.configure("--check", "--aperture")
+        self.assertEqual({path: path.read_bytes() for path in before}, before)
+        self.configure("--apply")
+        self.assertEqual({path: path.read_bytes() for path in before}, before)
+        self.configure("--apply", "--aperture")
+        self.assertEqual(json.loads(settings.read_text()), {
+            "theme": "dark", "apiKeyHelper": "echo '-'",
+            "env": {"KEEP": "yes", "ANTHROPIC_BASE_URL": "https://ai.corp.ts.net",
+                    "ENABLE_TOOL_SEARCH": "auto"}})
+        self.assertEqual(json.loads(user.read_text()), {
+            "projects": {"/work": {"keep": True}},
+            "mcpServers": {"other": {"command": "keep"}, "aperture": SERVER}})
+        self.assertEqual(settings.stat().st_mode & 0o777, 0o640)
+        before = {path: (path.read_bytes(), path.stat().st_mtime_ns, path.stat().st_ino)
+                  for path in (settings, user)}
+        self.configure("--apply", "--aperture")
+        self.configure("--apply")
+        self.assertEqual({path: (path.read_bytes(), path.stat().st_mtime_ns, path.stat().st_ino)
+                          for path in before}, before)
+
+    def test_claude_settings_and_mcp_conflicts_before_mutation(self):
+        settings = self.home / ".claude/settings.json"
+        settings.parent.mkdir()
+        user = self.home / ".claude.json"
+        for path, content in (
+            (settings, '{"apiKeyHelper":"other"}'),
+            (settings, '{"env":{"ANTHROPIC_BASE_URL":"https://other"}}'),
+            (settings, '{"env":{"ENABLE_TOOL_SEARCH":"false"}}'),
+            (settings, '{"env":null}'),
+            (settings, '{"env":{},"env":{}}'),
+            (settings, '{"env":NaN}'),
+            (settings, '[]'),
+            (settings, '{invalid'),
+            (user, '{"mcpServers":[] }'),
+            (user, '{"mcpServers":{"aperture":{"url":"https://other"}}}'),
+            (user, '{"mcpServers":{"aperture":{"type":"http","url":"https://ai.corp.ts.net/v1/mcp",'
+                   '"headers":{"Authorization":"private"}}}}'),
+        ):
+            with self.subTest(path=path, content=content):
+                path.write_text(content)
+                self.configure("--check", "--aperture", success=False)
+                self.assertEqual(path.read_text(), content)
+                self.assertFalse((self.home / ".config").exists())
+                self.assertFalse((self.home / ".dotfiles-ai-sandbox.lock").exists())
+                path.unlink()
+        settings.symlink_to(self.case / "absent")
+        self.assertIn("symlink", self.configure("--check", "--aperture", success=False))
+        settings.unlink()
+        self.env["CLAUDE_CONFIG_DIR"] = str(self.home / "custom")
+        self.assertIn("Unset CLAUDE_CONFIG_DIR", self.configure("--check", "--aperture", success=False))
+        self.assertFalse((self.home / "custom").exists())
+
+    def test_claude_non_directory_ancestor_stops_before_config_writes(self):
+        ancestor = self.home / ".claude"
+        ancestor.write_text("keep")
+        copilot = self.home / ".copilot/mcp-config.json"
+        copilot.parent.mkdir()
+        copilot.write_text("{}")
+        for action in ("--check", "--apply"):
+            with self.subTest(action=action):
+                output = self.configure(action, "--aperture", success=False)
+                self.assertIn(f"Expected a directory: {ancestor}", output)
+                self.assertEqual(ancestor.read_text(), "keep")
+                self.assertEqual(copilot.read_text(), "{}")
+                for path in (".claude.json", ".config", ".codex", ".pi"):
+                    self.assertFalse((self.home / path).exists(), path)
+
+    def test_claude_concurrent_config_change_before_any_write(self):
+        module = self.claude_module()
+        settings = self.home / ".claude/settings.json"
+        settings.parent.mkdir()
+        # Exercise pending and already-correct files, including newline-only changes.
+        for path, before in ((settings, '{}'),
+                             (settings, json.dumps(module.CLAUDE_SETTINGS) + "\r\n"),
+                             (self.home / ".claude.json", '{"mcpServers":{"aperture":'
+                              '{"type":"http","url":"https://ai.corp.ts.net/v1/mcp"}}}')):
+            with self.subTest(path=path, before=before):
+                path.write_bytes(before.encode())
+                original = module.plan_opencode
+                def mutate(config):
+                    path.write_bytes(before.replace("\r\n", "\n").encode() if "\r" in before
+                                     else b'{"concurrent":true}')
+                    return original(config)
+                with mock.patch.dict(os.environ, self.env, clear=True), \
+                     mock.patch.object(sys, "argv", ["sandbox-config.py", "--apply", "--aperture"]), \
+                     mock.patch.object(module, "plan_opencode", side_effect=mutate):
+                    with self.assertRaisesRegex(ValueError, "Claude Code configuration changed"):
+                        module.main()
+                self.assertFalse((self.home / ".config").exists())
+                self.assertFalse((self.home / ".pi").exists())
+                path.unlink()
+
+    def test_claude_preflight_preserves_bad_existing_and_isolates_probe(self):
+        self.mock("claude", 'echo "2.1.334 (Claude Code)"')
+        self.assertIn("preserving it", self.install("--ai-sandbox", "--aperture", success=False))
+        self.assertFalse(self.log.exists())
+        self.assertFalse((self.home / ".claude").exists())
+        self.mock("claude", 'test "$HOME" = /proc/self\n'
+                           'test "$CLAUDE_CONFIG_DIR" = /proc/self\n'
+                           'test "$TMPDIR" = /proc/self\n'
+                           'test "$PWD" = /proc\n'
+                           'test -z "${ANTHROPIC_API_KEY:-}"\n'
+                           'echo "2.1.335 (Claude Code)"')
+        self.env["ANTHROPIC_API_KEY"] = "do-not-inherit"
+        self.mock("copilot", "echo 1.0")
+        self.install("--ai-sandbox", "--skip-packages")
+        self.assertFalse((self.home / ".claude").exists())
+        self.assertFalse((self.home / ".claude.json").exists())
 
     def configure(self, *args, success=True, cwd=None):
         result = subprocess.run(["python3", str(CONFIG), *args], env=self.env,

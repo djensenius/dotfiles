@@ -114,7 +114,7 @@ setup-local — opt in to a minimal non-Codespaces Linux AI sandbox
 Usage: ./setup-local [--aperture] [--skip-packages] [--skip-mise]
                      [--skip-mise-tools] [--dry-run] [--yes]
 
-Installs Copilot, Codex, OpenCode and Pi CLIs and an isolated mise profile with Go and Rust.
+Installs Copilot, Codex, OpenCode, Pi and Claude Code CLIs and isolated Go/Rust.
 --aperture explicitly enables the private providers and MCP servers.
 --skip-mise-tools installs mise without installing Go and Rust.
 --help shows this help.
@@ -549,6 +549,33 @@ check_pi_preflight() {
     fi
 }
 
+check_claude_preflight() {
+    local executable
+    if [ -e "$HOME/.local/bin/claude" ] || [ -L "$HOME/.local/bin/claude" ]; then
+        executable="$HOME/.local/bin/claude"
+    elif have claude; then
+        executable="$(command -v claude)"
+    else
+        case "$(uname -m)" in
+            x86_64|aarch64) ;;
+            *) die "Claude Code requires Linux x86_64 or aarch64" ;;
+        esac
+        if [ -n "$SANDBOX_PYTHON" ]; then
+            "$SANDBOX_PYTHON" "$LINUX_DIR/sandbox-config.py" --check-claude-install
+        else
+            warn "python3 is not installed; Claude Code installation paths will be checked before CLI installation."
+        fi
+        return
+    fi
+    if [ -z "$SANDBOX_PYTHON" ]; then
+        warn "python3 is not installed; Claude Code will be inspected before CLI installation."
+        return
+    fi
+    if ! "$SANDBOX_PYTHON" "$LINUX_DIR/sandbox-config.py" --probe-claude "$executable" >/dev/null; then
+        die "Existing Claude Code at $executable cannot be safely verified; preserving it. Resolve the conflict before installing."
+    fi
+}
+
 install_sandbox() {
     step "Installing Copilot CLI ($COPILOT_VERSION)"
     if [ -e "$HOME/.local/bin/copilot" ] || [ -L "$HOME/.local/bin/copilot" ]; then
@@ -633,6 +660,19 @@ install_sandbox() {
         have curl || die "curl is required for the Pi CLI"
         "$SANDBOX_PYTHON" "$LINUX_DIR/sandbox-config.py" --install-pi
         check_pi_preflight
+    fi
+    step "Installing Claude Code CLI"
+    check_claude_preflight
+    if [ -e "$HOME/.local/bin/claude" ] || [ -L "$HOME/.local/bin/claude" ]; then
+        skip "Using existing Claude Code CLI in ~/.local/bin"
+    elif have claude; then
+        skip "Using Claude Code CLI from PATH ($(command -v claude))"
+    elif $DRY_RUN; then
+        log "[dry-run] Download and verify the pinned Claude Code release"
+    else
+        have curl || die "curl is required for the Claude Code CLI"
+        "$SANDBOX_PYTHON" "$LINUX_DIR/sandbox-config.py" --install-claude
+        check_claude_preflight
     fi
     local -a config_args=(--apply)
     $APERTURE && config_args+=(--aperture)
@@ -1030,6 +1070,7 @@ main() {
         check_codex_preflight
         check_opencode_preflight
         check_pi_preflight
+        check_claude_preflight
         if $SANDBOX_MISE && $DO_MISE; then
             check_sandbox_mise
         fi
@@ -1057,6 +1098,7 @@ main() {
         fi
         check_opencode_preflight
         check_pi_preflight
+        check_claude_preflight
         install_sandbox
         if $SANDBOX_MISE; then
             install_sandbox_mise
