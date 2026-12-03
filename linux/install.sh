@@ -14,6 +14,7 @@ DO_LINKS=true
 DO_MISE=true
 DO_MISE_TOOLS=true
 DO_AI_TOOLS=false
+DO_FISH_SHELL=false
 DRY_RUN=false
 ASSUME_YES=false
 FORCE=false
@@ -112,11 +113,12 @@ show_help() {
 setup-local — opt in to a minimal non-Codespaces Linux AI sandbox
 
 Usage: ./setup-local [--aperture] [--skip-packages] [--skip-mise]
-                     [--skip-mise-tools] [--dry-run] [--yes]
+                     [--skip-mise-tools] [--fish-shell] [--dry-run] [--yes]
 
 Installs Copilot, Codex, OpenCode, Pi, Claude Code and Kilo CLIs and isolated Go/Rust.
 --aperture explicitly enables the private providers and MCP servers.
 --skip-mise-tools installs mise without installing Go and Rust.
+--fish-shell explicitly makes Fish the login shell (unchanged by default).
 --help shows this help.
 EOF
         return
@@ -142,6 +144,7 @@ Options:
   --skip-mise        Do not install mise or run mise install
   --skip-mise-tools  Install/link mise, but do not run mise install
   --ai-tools         Install ./ai-tools/install.sh after Linux setup (needs Git >= 2.45)
+  --fish-shell       Opt in to making Fish your login shell (unchanged by default)
   --ai-sandbox       Minimal non-Codespaces sandbox: fish, Python, curl and AI CLIs
   --aperture         Opt in to Aperture providers and MCP (requires --ai-sandbox)
   --force            Replace existing config paths instead of leaving them alone
@@ -201,14 +204,14 @@ detect_distro_family() {
 
 setup_sudo() {
     if [ "$(id -u)" -eq 0 ]; then
-        die "Do not run install-linux as root or with sudo; run it as your normal user so dotfiles are installed in your home directory. The installer uses sudo only for package-manager commands."
+        die "Do not run install-linux as root or with sudo; run it as your normal user so dotfiles are installed in your home directory. The installer uses sudo for package-manager commands and requested login-shell changes."
     fi
-    have sudo || die "sudo is not installed. Install sudo or install baseline packages separately and re-run with --skip-packages."
+    have sudo || die "sudo is not installed. Install sudo for package installation or requested login-shell changes; otherwise install packages separately and re-run with --skip-packages."
     SUDO="sudo"
     if sudo -n true 2>/dev/null; then
         ok "sudo available without a password prompt"
     else
-        log "sudo needs your password for package installation."
+        log "sudo needs your password for package installation or requested login-shell changes."
         $DRY_RUN || sudo -v || die "Could not obtain sudo privileges"
     fi
 }
@@ -237,7 +240,7 @@ preflight() {
     step "Preflight"
     [ "$(uname -s)" = "Linux" ] || die "install-linux targets Linux. On macOS use ./install-mac."
     if [ "$(id -u)" -eq 0 ]; then
-        die "Do not run install-linux as root or with sudo; run it as your normal user so dotfiles are installed in your home directory. The installer uses sudo only for package-manager commands."
+        die "Do not run install-linux as root or with sudo; run it as your normal user so dotfiles are installed in your home directory. The installer uses sudo for package-manager commands and requested login-shell changes."
     fi
     [ -d "$DOTFILES_DIR/fish" ] || die "$DOTFILES_DIR does not look like the dotfiles repo (no fish/ directory)."
     detect_distro_family
@@ -255,6 +258,40 @@ preflight() {
             [nN]*) die "Aborted." ;;
         esac
     fi
+}
+
+set_fish_shell() {
+    $DO_FISH_SHELL || return 0
+    step "Setting Fish as the login shell (--fish-shell)"
+    local fish_path target_user account current_shell
+    fish_path="$(command -v fish || true)"
+    if [ -z "$fish_path" ] && $DRY_RUN; then
+        log "[dry-run] Resolve installed Fish, register it in /etc/shells if necessary, and change the current account's login shell"
+        return
+    fi
+    [[ "$fish_path" = /* && "$fish_path" != *$'\n'* && -f "$fish_path" && -x "$fish_path" ]] ||
+        die "A valid absolute Fish executable is required for --fish-shell; install fish and rerun."
+    target_user="$(id -un)" || die "Cannot determine the current account"
+    account="$(getent passwd "$target_user")" || die "Cannot read the passwd entry for $target_user"
+    [[ "$account" != *$'\n'* && "${account%%:*}" = "$target_user" ]] ||
+        die "Invalid passwd entry for $target_user"
+    current_shell="${account##*:}"
+    if [ "$current_shell" = "$fish_path" ] || [ "$current_shell" -ef "$fish_path" ]; then
+        skip "Fish is already $target_user's login shell"
+        return
+    fi
+    [ -n "$SUDO" ] || setup_sudo
+    if ! grep -qxF "$fish_path" /etc/shells 2>/dev/null; then
+        if $DRY_RUN; then
+            log "[dry-run] append $fish_path to /etc/shells"
+        else
+            printf '%s\n' "$fish_path" | as_root tee -a /etc/shells >/dev/null
+        fi
+    fi
+    # Name the account under sudo to avoid chsh's user password prompt or changing root.
+    as_root chsh -s "$fish_path" "$target_user" ||
+        die "Could not change the login shell for $target_user"
+    ok "Login shell for $target_user set to $fish_path"
 }
 
 install_packages() {
@@ -724,6 +761,11 @@ install_sandbox() {
 }
 
 sandbox_mise_profile() {
+    sandbox_mise_profile_pre_543 |
+        sed "s@MISE_SYSTEM_CONFIG_FILE=/dev/null@MISE_SYSTEM_CONFIG_FILE=\"\$sandbox/mise-config/system.toml\"@g"
+}
+
+sandbox_mise_profile_pre_543() {
     cat <<'EOF'
 # Isolated mise Go/Rust paths for the Linux AI sandbox.
 set -l sandbox "$HOME/.local/share/dotfiles-sandbox"
@@ -856,7 +898,8 @@ EOF
 }
 
 sandbox_mise_profile_is_old() {
-    cmp -s "$1" <(sandbox_mise_profile_recent) ||
+    cmp -s "$1" <(sandbox_mise_profile_pre_543) ||
+        cmp -s "$1" <(sandbox_mise_profile_recent) ||
         cmp -s "$1" <(sandbox_mise_profile_legacy) ||
         cmp -s "$1" <(sandbox_mise_profile_5178)
 }
@@ -987,7 +1030,7 @@ install_sandbox_mise() {
     local -a mise_env=(env -i HOME="$HOME" PATH="$PATH" "${network_env[@]}"
         MISE_CONFIG_DIR="$sandbox/mise-config" \
         MISE_GLOBAL_CONFIG_FILE="$sandbox/mise.toml" \
-        MISE_SYSTEM_CONFIG_FILE=/dev/null MISE_SYSTEM_CONFIG_DIR="$sandbox/mise-config" \
+        MISE_SYSTEM_CONFIG_FILE="$sandbox/mise-config/system.toml" MISE_SYSTEM_CONFIG_DIR="$sandbox/mise-config" \
         MISE_CEILING_PATHS="$HOME" MISE_AUTO_INSTALL=false MISE_NOT_FOUND_AUTO_INSTALL=false)
     "${mise_env[@]}" "$sandbox/mise" -C "$HOME" install
     local rustup_bin="" default_result version toolchain installed rust_dir candidate path_rustup
@@ -1059,6 +1102,7 @@ main() {
             --skip-mise)       DO_MISE=false ;;
             --skip-mise-tools) DO_MISE_TOOLS=false ;;
             --ai-tools)        DO_AI_TOOLS=true ;;
+            --fish-shell)      DO_FISH_SHELL=true ;;
             --ai-sandbox)      AI_SANDBOX=true ;;
             --sandbox-mise)    SANDBOX_MISE=true ;;
             --aperture)        APERTURE=true ;;
@@ -1148,6 +1192,7 @@ main() {
         if $SANDBOX_MISE; then
             install_sandbox_mise
         fi
+        set_fish_shell
         step "Done"
         log "Start a new Fish shell; ~/.local/bin is added to PATH by the sandbox profile."
         return
@@ -1155,6 +1200,7 @@ main() {
     link_configs
     install_mise
     install_ai_tools
+    set_fish_shell
 
     step "Done"
     printf '\nNext:\n'

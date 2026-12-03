@@ -240,13 +240,31 @@ default and may affect other projects without their own toolchain selection.
 The installer does not set a project override or `RUSTUP_TOOLCHAIN`. Its
 isolated mise install clears inherited `MISE_*` settings while preserving
 proxy, certificate and relevant Rust home/mirror variables for downloads.
-Live verification with real mise and its mirror fallback remains pending.
+Its system config path is a nonexistent `system.toml` inside the enforced-empty
+`~/.local/share/dotfiles-sandbox/mise-config` directory, not `/dev/null`.
+Configuration isolation and warning-free Fish lookup have been verified with
+mise 2026.12.1; live tool downloads and mirror fallback remain unverified.
 
 For `setup-local`, `--skip-packages` assumes the needed dependencies are
 already available; `--skip-mise` skips mise and its tools;
 `--skip-mise-tools` configures mise without installing Go or Rust; `--dry-run`
 previews changes, and `--yes` skips the installer confirmation. Sudo may still
 prompt. See `./setup-local --help`.
+
+The login shell stays unchanged by default. On Linux, explicitly add
+`--fish-shell` to `./setup-local` or `./install-linux` to register the installed
+Fish in `/etc/shells` if needed and change your account's login shell using
+sudo. An account already using that Fish is left alone. This flag also works
+with `--skip-packages`; `--dry-run` previews it without authenticating or changing
+the shell. It is local-only, not forwarded by `setup-remote`. After pulling this
+fix, recover a partial Aperture setup with:
+
+```sh
+git pull
+./setup-local --aperture --fish-shell
+```
+
+Omit `--fish-shell` if you do not want to change the login shell.
 
 The setup writes Fish profiles under `${XDG_CONFIG_HOME:-~/.config}/fish/conf.d`.
 `--aperture` additionally selects the private provider in Fish, merges an
@@ -520,8 +538,9 @@ settings or a disabled Aperture MCP server, conflicting managed profiles or
 sandbox mise configuration, and symlinked configuration paths are rejected,
 not silently overwritten. Configuration roots (`HOME`, `XDG_CONFIG_HOME`,
 `COPILOT_HOME`, `CODEX_HOME` and `PI_CODING_AGENT_DIR`) must be absolute and cannot contain `..`
-components; use a direct path instead. The exact immediately previous managed
-sandbox mise Fish profile is migrated on rerun; custom profiles remain conflicts. For example, a Fish
+components; use a direct path instead. Exact known-old managed sandbox mise Fish
+profiles, including the pre-fix `/dev/null` profile, are migrated on rerun;
+modified or custom profiles remain conflicts. For example, a Fish
 configuration symlinked to this repository
 must be replaced with a real user-owned directory before setup. Resolve
 conflicts explicitly and rerun; identical configuration is retained. Omitting

@@ -63,6 +63,52 @@ end
 """,
 )
 
+PRE_543_MISE_PROFILE = OLD_MISE_PROFILE.split('set -l cargo_bin')[0].replace(
+    'fish_add_path --path "$go_dir/bin"', 'fish_add_path --path --move "$go_dir/bin"'
+) + """set -l proxy_dir "$sandbox/rust-proxies"
+set -l unexpected invalid
+if test -d "$proxy_dir"; and not test -L "$proxy_dir"
+    set unexpected (command find "$proxy_dir" -mindepth 1 -maxdepth 1 ! -name rustup ! -name cargo ! -name rustc -print -quit)
+    if test $status -ne 0
+        set unexpected invalid
+    end
+end
+if test (count $unexpected) -eq 0; and test -L "$proxy_dir/rustup"; and test -L "$proxy_dir/cargo"; and test -L "$proxy_dir/rustc"; and test -x "$proxy_dir/rustup"; and test -x "$proxy_dir/cargo"; and test -x "$proxy_dir/rustc"; and test "$proxy_dir/rustup" -ef "$proxy_dir/cargo"; and test "$proxy_dir/rustup" -ef "$proxy_dir/rustc"
+    fish_add_path --path --move "$proxy_dir"
+else
+    echo "Sandbox Rust proxies are unavailable; check rustup or rerun setup-local." >&2
+end
+"""
+
+RECENT_MISE_PROFILE = OLD_MISE_PROFILE.split('set -l cargo_bin')[0] + """set -l candidates
+if test -x "$mise_bin"
+    set -l rust_dir (env -i HOME="$HOME" PATH="$PATH" MISE_CONFIG_DIR="$sandbox/mise-config" MISE_GLOBAL_CONFIG_FILE="$sandbox/mise.toml" MISE_SYSTEM_CONFIG_FILE=/dev/null MISE_SYSTEM_CONFIG_DIR="$sandbox/mise-config" MISE_CEILING_PATHS="$HOME" MISE_AUTO_INSTALL=false MISE_NOT_FOUND_AUTO_INSTALL=false "$mise_bin" -C "$HOME" where rust)
+    if test $status -eq 0; and test -n "$rust_dir"
+        set -a candidates "$rust_dir" "$rust_dir/bin"
+    end
+end
+set -l cargo_bin "$HOME/.cargo/bin"
+if set -q CARGO_HOME; and test -n "$CARGO_HOME"
+    set cargo_bin "$CARGO_HOME/bin"
+end
+set -a candidates "$cargo_bin"
+set -l path_rustup (command -s rustup)
+if test -n "$path_rustup"
+    set -a candidates (dirname "$path_rustup")
+end
+set -l found_proxy false
+for candidate in $candidates
+    if test -x "$candidate/rustup"; and test -x "$candidate/cargo"; and test -x "$candidate/rustc"; and test "$candidate/rustup" -ef "$candidate/cargo"; and test "$candidate/rustup" -ef "$candidate/rustc"
+        fish_add_path --path --move "$candidate"
+        set found_proxy true
+        break
+    end
+end
+if test "$found_proxy" = false
+    echo "Sandbox Rust proxies are unavailable; check rustup or rerun setup-local." >&2
+end
+"""
+
 
 class LocalSetupTest(unittest.TestCase):
     @classmethod
@@ -116,6 +162,15 @@ class LocalSetupTest(unittest.TestCase):
         path = self.bin / name
         if path.is_symlink():
             path.unlink()
+        if name == "mise":
+            body = """if [ "${1:-}" != --version ]; then
+    case "${MISE_SYSTEM_CONFIG_FILE:-}" in
+        "$MISE_CONFIG_DIR/system.toml") ;;
+        *) echo "invalid mise system config path" >&2; exit 1;;
+    esac
+    [ ! -e "$MISE_SYSTEM_CONFIG_FILE" ] && [ ! -L "$MISE_SYSTEM_CONFIG_FILE" ] || exit 1
+fi
+""" + body
         path.write_text("#!/bin/sh\nset -eu\n" + body + "\n")
         path.chmod(0o755)
         if name == "pi":
@@ -131,6 +186,101 @@ class LocalSetupTest(unittest.TestCase):
         self.assertEqual(result.returncode == 0, success, result.stdout + result.stderr)
         return result.stdout + result.stderr
 
+    def mock_shell_change(self, current_shell="/bin/bash", registered=False):
+        self.shell_log = self.case / "shell-commands"
+        self.mock("fish", "exit 0")
+        self.mock("id", 'case "$1" in -u) echo 1000;; -un) echo actual-user;; *) exit 1;; esac')
+        self.mock("getent", f"""[ "$1" = passwd ] && [ "$2" = actual-user ]
+printf '%s\\n' 'actual-user:x:1000:1000:User:{self.home}:{current_shell}'""")
+        self.mock("sudo", f"""echo "sudo:$*" >>"{self.shell_log}"
+case "$1" in -n|-v) exit 0;; esac
+exec "$@"
+""")
+        self.mock("chsh", f'echo "chsh:$*" >>"{self.shell_log}"')
+        self.mock("tee", f"""[ "$*" = "-a /etc/shells" ]
+echo "register" >>"{self.shell_log}"
+cat >>"{self.case}/shells"
+""")
+        if registered:
+            self.mock("grep", """case "$*" in *"/etc/shells") exit 0;; esac
+exec /usr/bin/grep "$@"
+""")
+        self.env.update(USER="not-the-account", SHELL=str(self.bin / "fish"))
+
+    def test_login_shell_unchanged_by_default(self):
+        self.mock_shell_change()
+        self.run_setup("--skip-packages", "--skip-mise")
+        self.assertFalse(self.shell_log.exists())
+
+    def test_fish_shell_opt_in_without_packages(self):
+        self.mock_shell_change()
+        self.run_setup("--skip-packages", "--skip-mise", "--fish-shell")
+        commands = self.shell_log.read_text().splitlines()
+        self.assertEqual(commands, [
+            "sudo:-n true", "sudo:tee -a /etc/shells", "register",
+            f"sudo:chsh -s {self.bin}/fish actual-user",
+            f"chsh:-s {self.bin}/fish actual-user",
+        ])
+        self.assertEqual((self.case / "shells").read_text(), f"{self.bin}/fish\n")
+
+    def test_fish_shell_registered_does_not_append(self):
+        self.mock_shell_change(registered=True)
+        self.run_setup("--skip-packages", "--skip-mise", "--fish-shell")
+        self.assertIn("chsh:", self.shell_log.read_text())
+        self.assertFalse((self.case / "shells").exists())
+
+    def test_fish_shell_already_selected_does_not_sudo(self):
+        self.mock_shell_change(current_shell=str(self.bin / "fish"))
+        self.env["SHELL"] = "/bin/bash"
+        self.run_setup("--skip-packages", "--skip-mise", "--fish-shell")
+        self.assertFalse(self.shell_log.exists())
+
+    def test_fish_shell_account_alias_does_not_sudo(self):
+        alias = self.case / "fish-alias"
+        alias.symlink_to(self.bin / "fish")
+        self.mock_shell_change(current_shell=str(alias))
+        self.run_setup("--skip-packages", "--skip-mise", "--fish-shell")
+        self.assertFalse(self.shell_log.exists())
+
+    def test_install_linux_supports_fish_shell_opt_in(self):
+        self.mock_shell_change(registered=True)
+        subprocess.run([str(ROOT / "install-linux"), "--skip-packages", "--skip-links",
+                        "--skip-mise", "--fish-shell", "--yes"], cwd=ROOT, env=self.env,
+                       text=True, capture_output=True, check=True)
+        self.assertIn(f"chsh:-s {self.bin}/fish actual-user\n", self.shell_log.read_text())
+
+    def test_fish_shell_dry_run_never_authenticates_or_changes_shell(self):
+        self.mock_shell_change()
+        self.mock("sudo", f'echo "sudo:$*" >>"{self.shell_log}"; exit 1')
+        result = self.run_setup("--skip-packages", "--skip-mise", "--fish-shell", "--dry-run")
+        self.assertIn(f"[dry-run] append {self.bin}/fish to /etc/shells", result)
+        self.assertIn(f"[dry-run] sudo chsh -s {self.bin}/fish actual-user", result)
+        self.assertEqual(self.shell_log.read_text(), "sudo:-n true\n")
+        self.assertFalse((self.case / "shells").exists())
+
+    def test_fish_shell_sudo_authentication_failure(self):
+        self.mock_shell_change()
+        self.mock("sudo", f'echo "sudo:$*" >>"{self.shell_log}"; exit 1')
+        result = self.run_setup("--skip-packages", "--skip-mise", "--fish-shell", success=False)
+        self.assertIn("Could not obtain sudo privileges", result)
+        self.assertEqual(self.shell_log.read_text(), "sudo:-n true\nsudo:-v\n")
+        self.assertFalse((self.case / "shells").exists())
+
+    def test_fish_shell_chsh_failure_is_reported(self):
+        self.mock_shell_change(registered=True)
+        self.mock("chsh", "exit 1")
+        result = self.run_setup("--skip-packages", "--skip-mise", "--fish-shell", success=False)
+        self.assertIn("Could not change the login shell for actual-user", result)
+
+    def test_help_documents_fish_shell_opt_in(self):
+        for entry in ("setup-local", "install-linux"):
+            with self.subTest(entry=entry):
+                result = subprocess.run([str(ROOT / entry), "--help"], cwd=ROOT, env=self.env,
+                                        text=True, capture_output=True, check=True)
+                self.assertIn("--fish-shell", result.stdout)
+                self.assertIn("unchanged by default", result.stdout)
+        self.assertFalse((self.case / "packages").exists())
+
     def test_isolated_tools_and_rerun(self):
         for username in ("ubuntu", "alice"):
             with self.subTest(username=username):
@@ -145,7 +295,7 @@ class LocalSetupTest(unittest.TestCase):
         self.assertIn(f"MISE_GLOBAL_CONFIG_FILE={sandbox}/mise.toml\n", env)
         self.assertIn(f"MISE_CONFIG_DIR={sandbox}/mise-config\n", env)
         self.assertIn(f"MISE_CEILING_PATHS={self.home}\n", env)
-        self.assertIn("MISE_SYSTEM_CONFIG_FILE=/dev/null\n", env)
+        self.assertIn(f"MISE_SYSTEM_CONFIG_FILE={sandbox}/mise-config/system.toml\n", env)
         self.assertIn("MISE_AUTO_INSTALL=false\n", env)
         self.assertIn("MISE_NOT_FOUND_AUTO_INSTALL=false\n", env)
         self.assertNotIn("MISE_ENV=", env)
@@ -272,21 +422,67 @@ else:
         self.assertEqual(profile.read_text(), "custom")
         self.assertFalse((self.case / "packages").exists())
 
+    def test_old_profile_symlink_is_not_migrated(self):
+        profile = self.home / ".config/fish/conf.d/dotfiles-sandbox-mise.fish"
+        profile.parent.mkdir(parents=True)
+        external = self.case / "external-profile"
+        external.write_text(PRE_543_MISE_PROFILE)
+        profile.symlink_to(external)
+        self.assertIn("Conflicting sandbox mise Fish profile", self.run_setup(success=False))
+        self.assertTrue(profile.is_symlink())
+        self.assertEqual(external.read_text(), PRE_543_MISE_PROFILE)
+        self.assertFalse((self.case / "packages").exists())
+
+    def test_system_config_directory_stays_empty_and_not_symlinked(self):
+        config = self.home / ".local/share/dotfiles-sandbox/mise-config"
+        config.mkdir(parents=True)
+        system = config / "system.toml"
+        system.write_text('[tools]\nruby = "latest"\n')
+        self.assertIn("must be empty", self.run_setup(success=False))
+        self.assertEqual(system.read_text(), '[tools]\nruby = "latest"\n')
+        system.unlink()
+        system.symlink_to(self.case / "missing")
+        self.assertIn("must be empty", self.run_setup(success=False))
+        self.assertTrue(system.is_symlink())
+        system.unlink()
+        config.rmdir()
+        external = self.case / "external-config"
+        external.mkdir()
+        config.symlink_to(external)
+        self.assertIn("Sandbox mise path is a symlink", self.run_setup(success=False))
+        self.assertEqual(list(external.iterdir()), [])
+        self.assertFalse((self.case / "packages").exists())
+
     def test_upgrades_only_exact_previous_profile(self):
         self.run_setup("--skip-packages", "--skip-mise-tools")
         profile = self.home / ".config/fish/conf.d/dotfiles-sandbox-mise.fish"
         expected = profile.read_text()
-        for old in (OLD_MISE_PROFILE, PROFILE_5178):
+        for old in (OLD_MISE_PROFILE, PROFILE_5178, RECENT_MISE_PROFILE, PRE_543_MISE_PROFILE):
             with self.subTest(old=old):
                 profile.write_text(old)
                 profile.chmod(0o640)
                 self.run_setup("--skip-packages", "--skip-mise-tools")
                 self.assertEqual(profile.read_text(), expected)
                 self.assertEqual(profile.stat().st_mode & 0o777, 0o640)
-        profile.write_text(OLD_MISE_PROFILE + "\n")
-        self.assertIn("Conflicting sandbox mise Fish profile",
-                      self.run_setup("--skip-packages", success=False))
-        self.assertEqual(profile.read_text(), OLD_MISE_PROFILE + "\n")
+        for old in (OLD_MISE_PROFILE, PROFILE_5178, RECENT_MISE_PROFILE, PRE_543_MISE_PROFILE):
+            with self.subTest(modified=old):
+                profile.write_text(old + "\n")
+                self.assertIn("Conflicting sandbox mise Fish profile",
+                              self.run_setup("--skip-packages", success=False))
+                self.assertEqual(profile.read_text(), old + "\n")
+
+    def test_partial_install_recovers_and_migrates_pre_543_profile(self):
+        original_mise = (self.bin / "mise").read_text()
+        self.mock("mise", 'if [ "$1" = --version ]; then exit; fi\nexit 7')
+        self.run_setup("--skip-packages", success=False)
+        profile = self.home / ".config/fish/conf.d/dotfiles-sandbox-mise.fish"
+        self.assertTrue(profile.is_file())
+        profile.write_text(PRE_543_MISE_PROFILE)
+        (self.bin / "mise").write_text(original_mise)
+        self.run_setup("--skip-packages")
+        self.assertNotIn("/dev/null", profile.read_text())
+        self.assertIn('MISE_SYSTEM_CONFIG_FILE="$sandbox/mise-config/system.toml"', profile.read_text())
+        self.run_setup("--skip-packages")
 
     def test_unowned_mise_path_conflicts_without_config(self):
         target = self.home / ".local/share/dotfiles-sandbox"
@@ -564,27 +760,29 @@ case "$*" in *"where rust") echo "{mise_rust}";; *"where go") echo "{go_bin.pare
 
     @unittest.skipUnless(shutil.which("mise"), "real mise unavailable")
     def test_real_mise_effective_configuration(self):
-        config_dir = self.case / "config"
-        config_dir.mkdir()
+        real_mise = shutil.which("mise")
         (self.home / ".config/mise").mkdir(parents=True)
         (self.home / ".config/mise/config.toml").write_text('[tools]\nruby = "latest"\n')
         (self.home / "mise.toml").write_text('[tools]\nzig = "latest"\n')
         system = self.case / "system.toml"
         system.write_text('[tools]\nkubectl = "latest"\n')
-        env = {
-            "HOME": str(self.home), "PATH": os.environ["PATH"],
-            "MISE_CONFIG_DIR": str(config_dir),
-            "MISE_GLOBAL_CONFIG_FILE": str(ROOT / "linux/sandbox-mise.toml"),
-            "MISE_SYSTEM_CONFIG_FILE": "/dev/null",
-            "MISE_SYSTEM_CONFIG_DIR": str(config_dir),
-            "MISE_CEILING_PATHS": str(self.home),
-            "MISE_AUTO_INSTALL": "false", "MISE_NOT_FOUND_AUTO_INSTALL": "false",
-        }
-        cmd = [shutil.which("mise"), "-C", str(self.home)]
+        self.env["MISE_SYSTEM_CONFIG_FILE"] = str(system)
+        captured = self.case / "actual-mise-env.json"
+        self.mock("mise", f"""if [ "$1" = --version ]; then exit; fi
+case "$*" in *" install")
+    /usr/bin/python3 -c 'import json, os; print(json.dumps(dict(os.environ)))' >"{captured}";;
+esac""")
+        self.run_setup("--skip-packages")
+        env = json.loads(captured.read_text())
+        sandbox = self.home / ".local/share/dotfiles-sandbox"
+        self.assertEqual(env["MISE_SYSTEM_CONFIG_FILE"], str(sandbox / "mise-config/system.toml"))
+        self.assertEqual(list((sandbox / "mise-config").iterdir()), [])
+        cmd = [real_mise, "-C", str(self.home)]
         result = subprocess.run([*cmd, "config", "ls", "--json"], cwd=ROOT, env=env,
                                 text=True, capture_output=True, check=True)
+        self.assertEqual(result.stderr, "")
         config = json.dumps(json.loads(result.stdout))
-        self.assertIn("sandbox-mise.toml", config)
+        self.assertIn(str(sandbox / "mise.toml"), config)
         self.assertIn("go", config)
         self.assertIn("rust", config)
         for tool in ("ruby", "zig", "kubectl"):
@@ -593,6 +791,26 @@ case "$*" in *"where rust") echo "{mise_rust}";; *"where go") echo "{go_bin.pare
             value = subprocess.run([*cmd, "settings", "get", setting], cwd=ROOT, env=env,
                                    text=True, capture_output=True, check=True)
             self.assertEqual(value.stdout.strip(), "false")
+            self.assertEqual(value.stderr, "")
+        if shutil.which("fish"):
+            go_dir = self.case / "go"
+            (go_dir / "bin").mkdir(parents=True)
+            fish_config = self.case / "fish-mise-config.json"
+            self.mock("mise", f"""if [ "$1" = --version ]; then exit; fi
+case "$*" in *"where go")
+    "{real_mise}" -C "$HOME" config ls --json >"{fish_config}" || exit
+    echo "{go_dir}";;
+esac
+""")
+            result = subprocess.run(["fish", "-c", "true"], cwd=ROOT, env=self.env,
+                                    text=True, capture_output=True, check=True)
+            self.assertEqual(result.stderr, "")
+            config = json.dumps(json.loads(fish_config.read_text()))
+            self.assertIn(str(sandbox / "mise.toml"), config)
+            self.assertIn("go", config)
+            self.assertIn("rust", config)
+            for tool in ("ruby", "zig", "kubectl"):
+                self.assertNotIn(tool, config)
 
 
 if __name__ == "__main__":
