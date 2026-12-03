@@ -631,8 +631,19 @@ def check_opencode_auth_headers(effective):
         config = effective.get("provider", {}).get(provider, {})
         options = config.get("options", {})
         headers = options.get("headers", {})
-        if not isinstance(headers, dict):
+        if headers is None:
             headers = {}
+        elif not isinstance(headers, dict):
+            fail(f"Invalid OpenCode provider headers for {provider}; expected an object or null")
+        for key, value in headers.items():
+            if value is None:
+                continue
+            if (not isinstance(value, str)
+                    or not re.fullmatch(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+", key)
+                    or any(ord(char) > 255 for char in value)
+                    or any(char in "\0\r\n" for char in value.strip(" \t\r\n"))):
+                fail(f"Invalid OpenCode provider headers for {provider}; "
+                     "expected valid HTTP names and string or null values")
         native = "x-api-key" if provider == "aperture-anthropic" else "Authorization"
         expected = "not-required" if provider == "aperture-anthropic" else "Bearer not-required"
 
@@ -640,7 +651,7 @@ def check_opencode_auth_headers(effective):
             result = {}
             for key, value in values.items():
                 if value is not None:
-                    result[key.lower()] = value
+                    result[key.lower()] = value.strip(" \t\r\n")
             return result
 
         for model in OPENCODE_MODELS:

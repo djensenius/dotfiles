@@ -261,7 +261,10 @@ zero, and an empty string are preserved. Model-level options do not configure
 SDK authentication. For all three Aperture protocols, provider and model
 `Authorization` and `x-api-key` headers must not change the supplied no-auth
 placeholder or add the other authentication scheme. Header names are
-case-insensitive; unrelated headers are preserved.
+case-insensitive; unrelated headers are preserved. Effective provider headers
+must be an object or null. Non-null entries require valid HTTP names and string
+values; null entries are ignored by OpenCode. Other types are rejected rather
+than coerced into unexpected headers.
 Resolve `{env:...}` and `{file:...}` substitutions in managed settings,
 provider/model/MCP keys, provider filters, global agent model selections, and
 Aperture authentication header names or values before setup; unrelated

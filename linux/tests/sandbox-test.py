@@ -2006,6 +2006,130 @@ moonshotai/kimi-k3 moonshotai/kimi-k3.1-pro
         self.assertEqual(first.read_text(), "{}")
         self.assertEqual(second.read_bytes(), saved)
 
+    def test_opencode_invalid_provider_header_types_and_http_fields(self):
+        root = self.home / ".config/opencode"
+        root.mkdir(parents=True)
+        invalid = (
+            "fixture-secret", [], ["fixture-secret"], False, True, 0, 1.5,
+            {"X-Fixture": False}, {"X-Fixture": 1}, {"X-Fixture": ["fixture-secret"]},
+            {"X-Fixture": {"nested": "fixture-secret"}}, {"bad name": "fixture-secret"},
+            {"": "fixture-secret"}, {"X-Fixture": "fixture-secret\nvalue"},
+            {"X-Fixture": "fixture-secret\rvalue"}, {"X-Fixture": "fixture-secret\0value"},
+            {"X-Fixture": "fixture-secret😀"},
+        )
+        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+            source = root / filename
+            for provider in ("aperture-anthropic", "aperture-openai", "aperture-openai-compatible"):
+                for headers in invalid:
+                    with self.subTest(filename=filename, provider=provider, headers=headers):
+                        content = json.dumps({"provider": {provider: {"options": {"headers": headers}}}})
+                        source.write_text(content)
+                        result = self.configure("--check", "--aperture", success=False)
+                        self.assertIn(f"Invalid OpenCode provider headers for {provider}", result)
+                        self.assertNotIn("fixture-secret", result)
+                        self.assertEqual(source.read_text(), content)
+                        self.assertEqual(list(root.iterdir()), [source])
+                        self.assertFalse(self.log.exists())
+                        source.unlink()
+                content = json.dumps({"provider": {provider: {"options": {"headers": "fixture-secret"}}}})
+                source.write_text(content)
+                result = self.install("--ai-sandbox", "--aperture", success=False)
+                self.assertIn(f"Invalid OpenCode provider headers for {provider}", result)
+                self.assertNotIn("fixture-secret", result)
+                self.assertEqual(source.read_text(), content)
+                self.assertEqual(list(root.iterdir()), [source])
+                self.assertFalse(self.log.exists())
+                self.assertFalse((self.home / ".local").exists())
+                self.assertFalse((self.home / ".copilot").exists())
+                self.assertFalse((self.home / ".dotfiles-ai-sandbox.lock").exists())
+                source.unlink()
+
+    def test_opencode_valid_provider_header_nulls_and_wire_values_are_preserved(self):
+        root = self.home / ".config/opencode"
+        root.mkdir(parents=True)
+        source = root / "config.json"
+        self.env["UNRELATED_HEADER"] = "untouched"
+        content = json.dumps({"provider": {
+            "aperture-anthropic": {"options": {"headers": None}},
+            "aperture-openai": {"options": {"headers": {
+                "authorization": " \tBearer not-required\r\n",
+                "X-Null": None, "bad name": None,
+                "X-Latin": "é", "X-Tab": "a\tb", "X-Custom": "{env:UNRELATED_HEADER}"}}},
+            "aperture-openai-compatible": {"options": {"headers": {}}},
+            "unrelated": {"options": {"headers": "unrelated untouched"}},
+        }})
+        source.write_text(content)
+        self.configure("--check", "--aperture")
+        self.assertEqual(list(root.iterdir()), [source])
+        self.configure("--apply", "--aperture")
+        generated = root / "opencode.jsonc"
+        saved = generated.read_bytes()
+        self.configure("--apply", "--aperture")
+        self.assertEqual(generated.read_bytes(), saved)
+        self.assertEqual(source.read_text(), content)
+
+    def test_opencode_provider_header_validation_uses_effective_layer(self):
+        root = self.home / ".config/opencode"
+        root.mkdir(parents=True)
+        paths = [root / name for name in ("config.json", "opencode.json", "opencode.jsonc")]
+        for early_index, later_index in ((0, 1), (0, 2), (1, 2)):
+            early, late = paths[early_index], paths[later_index]
+            generated = paths[3 - early_index - later_index]
+            for provider in ("aperture-anthropic", "aperture-openai", "aperture-openai-compatible"):
+                for first, second, safe in (
+                    ("fixture-secret", {}, True),
+                    ("fixture-secret", None, True),
+                    (None, "fixture-secret", False),
+                    ({"X-Custom": False}, {"X-Custom": "valid"}, True),
+                    ({"X-Custom": "valid"}, {"X-Custom": False}, False),
+                    ({"X-Custom": False}, {"X-Other": "valid"}, False),
+                ):
+                    with self.subTest(early=early.name, late=late.name, provider=provider, safe=safe):
+                        before = json.dumps({"provider": {provider: {"options": {"headers": first}}}})
+                        after = json.dumps({"provider": {provider: {"options": {"headers": second}}}})
+                        early.write_text(before)
+                        late.write_text(after)
+                        result = self.configure("--check", "--aperture", success=safe)
+                        if safe:
+                            self.configure("--apply", "--aperture")
+                            saved = generated.read_bytes()
+                            self.configure("--apply", "--aperture")
+                            self.assertEqual(generated.read_bytes(), saved)
+                            generated.unlink()
+                        else:
+                            self.assertIn(f"Invalid OpenCode provider headers for {provider}", result)
+                            self.assertNotIn("fixture-secret", result)
+                            self.assertFalse(generated.exists())
+                        self.assertEqual(early.read_text(), before)
+                        self.assertEqual(late.read_text(), after)
+                        early.unlink()
+                        late.unlink()
+
+    def test_opencode_invalid_provider_headers_in_complete_and_expanded_config(self):
+        self.configure("--apply", "--aperture")
+        root = self.home / ".config/opencode"
+        managed = root / "opencode.jsonc"
+        saved = managed.read_bytes()
+        first = root / "config.json"
+        first.write_text("{}")
+        second = root / "opencode.json"
+        content = json.dumps({"provider": {"aperture-openai": {"options": {"headers": "fixture-secret"}}}})
+        second.write_text(content)
+        result = self.configure("--check", "--aperture", success=False)
+        self.assertIn("Invalid OpenCode provider headers for aperture-openai", result)
+        self.assertNotIn("fixture-secret", result)
+        self.assertEqual(managed.read_bytes(), saved)
+        self.assertEqual(first.read_text(), "{}")
+        self.assertEqual(second.read_text(), content)
+
+        self.env["INJECT_HEADERS"] = '\n"provider":{"aperture-openai":{"options":{"headers":"bad"}}},'
+        content = '{"username":"ok",\n// {env:INJECT_HEADERS}\n"theme":"dark"}'
+        second.write_text(content)
+        result = self.configure("--check", "--aperture", success=False)
+        self.assertIn("OpenCode", result)
+        self.assertEqual(managed.read_bytes(), saved)
+        self.assertEqual(second.read_text(), content)
+
     def test_opencode_environment_cannot_inject_anthropic_auth_token(self):
         root = self.home / ".config/opencode"
         root.mkdir(parents=True)
