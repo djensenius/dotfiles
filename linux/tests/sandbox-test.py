@@ -2,16 +2,19 @@
 import json
 import importlib.util
 import hashlib
+import http.server
 import io
 import os
 from pathlib import Path
 import pwd
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import unittest
 from unittest import mock
 import tomlkit
@@ -99,10 +102,13 @@ class SandboxTest(unittest.TestCase):
         self.release = self.case / "os-release"
         self.release.write_text('ID=ubuntu\nID_LIKE=debian\nPRETTY_NAME="Ubuntu"\n')
         self.env = os.environ.copy()
-        for key in ("XDG_CONFIG_HOME", "COPILOT_HOME", "CODEX_HOME", "CODESPACES", "COPILOT_PROVIDER_TYPE",
+        for key in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME",
+                    "COPILOT_HOME", "CODEX_HOME", "CODESPACES", "COPILOT_PROVIDER_TYPE",
                     "COPILOT_PROVIDER_BASE_URL", "COPILOT_PROVIDER_API_KEY", "COPILOT_OFFLINE",
                     "COPILOT_MODEL", "OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR", "OPENCODE_CONFIG_CONTENT",
-                    "OPENCODE_TEST_HOME", "PI_CODING_AGENT_DIR", "CLAUDE_CONFIG_DIR"):
+                    "OPENCODE_TEST_HOME", "PI_CODING_AGENT_DIR", "CLAUDE_CONFIG_DIR",
+                    "KILO_CONFIG", "KILO_CONFIG_DIR", "KILO_CONFIG_CONTENT", "KILO_DB", "KILO_AUTH_CONTENT",
+                    "KILO_TEST_HOME", "KILO_TEST_MANAGED_CONFIG_DIR", "KILO_PLATFORM", "KILOCODE_FEATURE"):
             self.env.pop(key, None)
         self.env.update(HOME=str(self.home), PATH=f"{self.bin}:/usr/bin:/bin",
                         INSTALL_LINUX_OS_RELEASE=str(self.release), LOG=str(self.log))
@@ -115,6 +121,7 @@ class SandboxTest(unittest.TestCase):
         self.mock("opencode", 'echo "1.19.6"')
         self.mock("pi", 'echo "1.7.0"')
         self.mock("claude", 'echo "2.1.335 (Claude Code)"')
+        self.mock("kilo", 'echo "7.8.40"')
         self.mock("curl", """echo "curl:$* HOME=$HOME" >>"$LOG"
 cat <<'EOF'
 echo "installer:VERSION=$VERSION PREFIX=$PREFIX HOME=$HOME" >>"$LOG"
@@ -291,6 +298,776 @@ else:
         with mock.patch.object(module.os, "uname", return_value=mock.Mock(sysname="Linux", machine="riscv64")):
             with self.assertRaisesRegex(ValueError, "Linux x86_64 or aarch64"):
                 module.check_claude_install(self.home)
+
+    def test_kilo_install_and_probe_is_pinned_and_repeatable(self):
+        module = self.claude_module()
+        archive = self.case / "kilo.tar.gz"
+        script = b'#!/bin/sh\nprintf "7.8.40\\n"\n'
+        with tarfile.open(archive, "w:gz") as release:
+            member = tarfile.TarInfo("kilo")
+            member.size = len(script)
+            member.mode = 0o755
+            release.addfile(member, io.BytesIO(script))
+            member = tarfile.TarInfo("console/assets/example.js")
+            member.size = 5
+            release.addfile(member, io.BytesIO(b"asset"))
+            member = tarfile.TarInfo("bwrap")
+            member.size = 6
+            member.mode = 0o755
+            release.addfile(member, io.BytesIO(b"worker"))
+        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+        real_run = module.subprocess.run
+
+        def download(command, **kwargs):
+            if command[0] == "curl":
+                self.assertEqual(command[-1],
+                                 "https://github.com/Kilo-Org/kilocode/releases/download/"
+                                 "v7.8.40/kilo-linux-x64-baseline.tar.gz")
+                shutil.copyfile(archive, command[3])
+                return subprocess.CompletedProcess(command, 0)
+            return real_run(command, **kwargs)
+
+        with mock.patch.dict(module.KILO_ASSETS, {
+                "x86_64": (module.KILO_ASSETS["x86_64"][0], digest)}), \
+             mock.patch.object(module.os, "uname", return_value=mock.Mock(sysname="Linux", machine="x86_64")), \
+             mock.patch.object(module.subprocess, "run", side_effect=download):
+            module.install_kilo(self.home)
+        target = self.home / ".local/bin/kilo"
+        self.assertEqual(target.resolve().read_bytes(), script)
+        self.assertEqual((target.resolve().parent / "console/assets/example.js").read_bytes(), b"asset")
+        self.assertTrue(os.access(target.resolve().parent / "bwrap", os.X_OK))
+        self.assertEqual(module.probe_kilo(target), "7.8.40")
+        with self.assertRaisesRegex(ValueError, "symlink"):
+            module.install_kilo(self.home)
+
+    def test_kilo_rejects_unsafe_archive_members(self):
+        module = self.claude_module()
+        for index, (name, kind, mode) in enumerate((
+                ("../escape", tarfile.REGTYPE, 0o644),
+                ("console/link", tarfile.SYMTYPE, 0o777),
+                ("a/../escape", tarfile.REGTYPE, 0o644),
+                ("release.tar.gz", tarfile.REGTYPE, 0o644),
+                ("setuid", tarfile.REGTYPE, 0o4755))):
+            with self.subTest(name=name):
+                archive = self.case / f"unsafe-{index}.tar.gz"
+                with tarfile.open(archive, "w:gz") as release:
+                    binary = tarfile.TarInfo("kilo")
+                    binary.size = 2
+                    binary.mode = 0o755
+                    release.addfile(binary, io.BytesIO(b"ok"))
+                    entry = tarfile.TarInfo(name)
+                    entry.type = kind
+                    entry.mode = mode
+                    entry.linkname = "../../escape" if kind == tarfile.SYMTYPE else ""
+                    release.addfile(entry)
+                home = self.case / f"unsafe-home-{index}"
+                home.mkdir()
+                digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+                def download(command, **kwargs):
+                    shutil.copyfile(archive, command[3])
+                    return subprocess.CompletedProcess(command, 0)
+                with mock.patch.dict(module.KILO_ASSETS, {
+                        os.uname().machine: ("fixture", digest)}), \
+                     mock.patch.object(module.subprocess, "run", side_effect=download):
+                    with self.assertRaisesRegex(ValueError, "unsafe"):
+                        module.install_kilo(home)
+                self.assertFalse((home / ".local/bin/kilo").exists())
+                self.assertFalse((home / ".local/share/dotfiles-sandbox/kilo-7.8.40").exists())
+
+    def test_kilo_install_as_nonroot_with_restrictive_umask(self):
+        archive = self.case / "release.tar.gz"
+        script = b'#!/bin/sh\necho 7.8.40\n'
+        with tarfile.open(archive, "w:gz") as release:
+            member = tarfile.TarInfo("kilo")
+            member.size = len(script)
+            member.mode = 0o755
+            release.addfile(member, io.BytesIO(script))
+        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+        self.mock("curl", 'cp "$FIXTURE" "$3"')
+        self.fixture_path.chmod(0o755)
+        self.case.chmod(0o755)
+        archive.chmod(0o644)
+        if os.geteuid() == 0:
+            nobody = pwd.getpwnam("nobody")
+            os.chown(self.home, nobody.pw_uid, nobody.pw_gid)
+        else:
+            nobody = None
+
+        def nonroot_with_umask():
+            os.umask(0o777)
+            if nobody:
+                os.setgroups([])
+                os.setgid(nobody.pw_gid)
+                os.setuid(nobody.pw_uid)
+
+        code = f"""
+import importlib.util, os
+from pathlib import Path
+spec = importlib.util.spec_from_file_location('sandbox', {str(CONFIG)!r})
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+module.KILO_ASSETS[os.uname().machine] = ('fixture', {digest!r})
+module.install_kilo(Path(os.environ['HOME']))
+assert os.umask(0o777) == 0o777
+"""
+        result = subprocess.run([sys.executable, "-c", code], env={**self.env, "FIXTURE": str(archive)},
+                                text=True, capture_output=True, preexec_fn=nonroot_with_umask)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        target = self.home / ".local/bin/kilo"
+        self.assertEqual(target.read_bytes(), script)
+        self.assertEqual(target.stat().st_mode & 0o777, 0o700)
+
+    def test_kilo_probe_uses_writable_separate_state(self):
+        module = self.claude_module()
+        executable = self.case / "kilo"
+        executable.write_text(
+            '#!/bin/sh\n'
+            'test "$HOME" != /proc/self && test "$XDG_DATA_HOME/kilo" != "$0" || exit 1\n'
+            'mkdir -p "$XDG_DATA_HOME/kilo" "$XDG_STATE_HOME/kilo" || exit 1\n'
+            'echo 7.8.40\n')
+        executable.chmod(0o700)
+        self.assertEqual(module.probe_kilo(executable, staging=self.case), "7.8.40")
+        self.assertEqual(list(self.case.glob(".kilo-probe-*")), [])
+
+    def test_kilo_v1_merge_preserves_project_and_rejects_v2(self):
+        project = self.case / "project"
+        project.mkdir()
+        project_config = project / "kilo.jsonc"
+        project_config.write_text('// project-owned\n{"model":"project/model","mcp":{"local":{"type":"remote","url":"https://local"}}}\n')
+        self.configure("--apply", "--aperture", cwd=project)
+        config = self.home / ".config/kilo/kilo.jsonc"
+        data = json.loads(config.read_text())
+        self.assertEqual(data["$schema"], "https://app.kilo.ai/config.json")
+        self.assertNotIn("enabled_providers", data)
+        self.assertEqual(data["mcp"]["aperture"], {
+            "type": "remote", "url": "https://ai.corp.ts.net/v1/mcp", "oauth": False})
+        self.assertIn("local", json.loads(project_config.read_text().split("\n", 1)[1])["mcp"])
+        before = config.read_bytes()
+        self.configure("--apply", "--aperture", cwd=project)
+        self.assertEqual(config.read_bytes(), before)
+        config.write_text('{"providers":{"aperture":{"options":{}}}}\n')
+        self.assertIn("V2", self.configure("--check", "--aperture", success=False))
+
+    def test_kilo_mcp_auth_and_v2_envelopes_fail_before_writes(self):
+        project = self.case / "project"
+        project.mkdir()
+        global_root = self.home / ".config/kilo"
+        global_root.mkdir(parents=True)
+        paths = (global_root / "config.json", global_root / "kilo.jsonc",
+                 project / "kilo.json", project / ".kilo/opencode.jsonc",
+                 self.home / ".kilocode/kilo.json")
+        managed = global_root / "kilo.jsonc"
+        conflicts = (
+            {"mcp": {"servers": {"aperture": {"type": "remote", "url": "https://wrong.example/mcp"}}}},
+            {"mcp": {"servers": {"other": {"type": "local", "command": ["other"]}}}},
+            {"mcp": {"aperture": {"oauth": True}}},
+            {"mcp": {"aperture": {"oauth": 0}}},
+            {"mcp": {"aperture": {"headers": {"Authorization": "Bearer secret"}}}},
+        )
+        for path in paths:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            for conflict in conflicts:
+                with self.subTest(path=path, conflict=conflict):
+                    content = json.dumps(conflict)
+                    path.write_text(content)
+                    self.configure("--apply", "--aperture", cwd=project, success=False)
+                    self.assertEqual(path.read_text(), content)
+                    if path != managed:
+                        self.assertFalse(managed.exists())
+                    self.assertFalse((self.home / ".copilot").exists())
+                    path.unlink()
+        auth = self.home / ".local/share/kilo/mcp-auth.json"
+        auth.parent.mkdir(parents=True)
+        auth.write_text('{"aperture":{"tokens":{"access_token":"saved-token"}}}')
+        managed.write_text('{"mcp":{"other":{"type":"local","command":["other"]},'
+                           '"aperture":{"url":"https://ai.corp.ts.net/v1/mcp"}}}')
+        self.configure("--apply", "--aperture", cwd=project)
+        mcp = json.loads(managed.read_text())["mcp"]
+        self.assertEqual(mcp["other"]["command"], ["other"])
+        self.assertIs(mcp["aperture"]["oauth"], False)
+        self.assertIn("saved-token", auth.read_text())
+
+    def test_kilo_global_models_conflict_but_project_models_remain_authoritative(self):
+        project = self.case / "project"
+        project.mkdir()
+        root = self.home / ".config/kilo"
+        root.mkdir(parents=True)
+        managed = root / "kilo.jsonc"
+        for name in ("config.json", "kilo.json", "kilo.jsonc", "opencode.json", "opencode.jsonc"):
+            path = root / name
+            for value in ("other/model", None):
+                with self.subTest(name=name, value=value):
+                    content = json.dumps({"model": value})
+                    path.write_text(content)
+                    self.configure("--apply", "--aperture", cwd=project, success=False)
+                    self.assertEqual(path.read_text(), content)
+                    if path != managed:
+                        self.assertFalse(managed.exists())
+                    self.assertFalse((self.home / ".copilot").exists())
+                    path.unlink()
+        for name in ("config.json", "kilo.json", "kilo.jsonc", "opencode.json", "opencode.jsonc"):
+            (root / name).write_text('{"model":"aperture-anthropic/alibaba/qwen3.8-max"}')
+        for name in ("kilo.json", "kilo.jsonc", "opencode.json", "opencode.jsonc"):
+            project_config = project / name
+            project_config.write_text('{"model":"project/model"}')
+            self.configure("--apply", "--aperture", cwd=project)
+            self.assertEqual(json.loads(project_config.read_text())["model"], "project/model")
+            project_config.unlink()
+        self.assertEqual(json.loads(managed.read_text())["model"],
+                         "aperture-anthropic/alibaba/qwen3.8-max")
+
+    def test_kilo_managed_models_and_null_allowlists_fail_before_writes(self):
+        project = self.case / "project"
+        project.mkdir()
+        system = self.case / "managed"
+        system.mkdir()
+        global_root = self.home / ".config/kilo"
+        global_root.mkdir(parents=True)
+        module = self.claude_module()
+        managed = global_root / "kilo.jsonc"
+        def apply():
+            with mock.patch.dict(os.environ, self.env, clear=True), \
+                 mock.patch.object(module, "KILO_MANAGED_ROOT", system), \
+                 mock.patch.object(module.Path, "cwd", return_value=project), \
+                 mock.patch.object(sys, "argv", ["sandbox-config.py", "--apply", "--aperture"]):
+                module.main()
+
+        for name in ("kilo.json", "kilo.jsonc", "opencode.json", "opencode.jsonc"):
+            path = system / name
+            for value in ("system/model", None):
+                with self.subTest(path=path, model=value):
+                    content = json.dumps({"model": value})
+                    path.write_text(content)
+                    with self.assertRaisesRegex(ValueError, "Conflicting Kilo setting"):
+                        apply()
+                    self.assertEqual(path.read_text(), content)
+                    self.assertFalse(managed.exists())
+                    self.assertFalse((self.home / ".copilot").exists())
+                    path.unlink()
+            path.write_text('{"model":"aperture-anthropic/alibaba/qwen3.8-max"}')
+        for path in (global_root / "config.json", managed, project / "kilo.json",
+                     project / ".kilo/opencode.jsonc", system / "kilo.json"):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            existing = path.read_text() if path.exists() else None
+            content = '{"enabled_providers":null}'
+            path.write_text(content)
+            with self.subTest(path=path, allowlist=None):
+                with self.assertRaisesRegex(ValueError, "Invalid Kilo enabled_providers"):
+                    apply()
+                self.assertEqual(path.read_text(), content)
+                if path != managed:
+                    self.assertFalse(managed.exists())
+                self.assertFalse((self.home / ".copilot").exists())
+            if existing is None:
+                path.unlink()
+            else:
+                path.write_text(existing)
+        (project / "kilo.json").write_text('{"model":"project/model"}')
+        apply()
+        self.assertEqual(json.loads((project / "kilo.json").read_text())["model"], "project/model")
+        self.assertEqual(json.loads(managed.read_text())["model"], "aperture-anthropic/alibaba/qwen3.8-max")
+
+    @unittest.skipUnless(os.environ.get("KILO_TEST_BINARY"), "KILO_TEST_BINARY not provided")
+    def test_kilo_real_managed_precedence_and_null_allowlist(self):
+        project = self.case / "project"
+        project.mkdir()
+        system = self.case / "managed"
+        system.mkdir()
+        global_root = self.home / ".config/kilo"
+        global_root.mkdir(parents=True)
+        config = global_root / "kilo.jsonc"
+        config.write_text('{"model":"global/model"}')
+        (project / "kilo.json").write_text('{"model":"project/model"}')
+        (system / "kilo.json").write_text('{"model":"system/model"}')
+        env = {**self.env, "KILO_TEST_MANAGED_CONFIG_DIR": str(system), "KILO_DISABLE_AUTOUPDATE": "1",
+               "KILO_DISABLE_MODELS_FETCH": "1", "KILO_DISABLE_DEFAULT_PLUGINS": "1"}
+        command = [os.environ["KILO_TEST_BINARY"], "debug", "config"]
+        result = subprocess.run(command, env=env, cwd=project, text=True, capture_output=True, timeout=90)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["model"], "system/model")
+        config.write_text('{"model":"global/model","enabled_providers":null}')
+        result = subprocess.run(command, env=env, cwd=project, text=True, capture_output=True, timeout=90)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("enabled_providers", result.stderr)
+        self.assertIn("got null", result.stderr)
+
+    def test_kilo_auth_remote_sources_and_snapshots(self):
+        project = self.case / "project"
+        project.mkdir()
+        data_root = self.case / "custom-data"
+        self.env["XDG_DATA_HOME"] = str(data_root)
+        auth = data_root / "kilo/auth.json"
+        auth.parent.mkdir(parents=True)
+        managed = self.home / ".config/kilo/kilo.jsonc"
+        default = self.home / ".local/share/kilo/auth.json"
+        default.parent.mkdir(parents=True)
+        default.write_text('{"remote":{"type":"wellknown","key":"SECRET_KEY","token":"SECRET_TOKEN"}}')
+        del self.env["XDG_DATA_HOME"]
+        output = self.configure("--apply", "--aperture", cwd=project, success=False)
+        self.assertNotIn("SECRET_", output)
+        self.assertFalse(managed.exists())
+        self.env["XDG_DATA_HOME"] = str(data_root)
+        default.unlink()
+        for content in (
+            '{"https://remote.example":{"type":"wellknown","key":"SECRET_KEY","token":"SECRET_TOKEN"}}',
+            '{"provider":{"type":"unknown","key":"SECRET_TOKEN"}}',
+            '{"provider":{"type":"wellknown","token":"SECRET_TOKEN"}}',
+            '{"provider":{"type":"api","key":"SECRET_TOKEN"}',
+            '[]',
+        ):
+            with self.subTest(content=content):
+                auth.write_text(content)
+                output = self.configure("--apply", "--aperture", cwd=project, success=False)
+                self.assertNotIn("SECRET_", output)
+                self.assertEqual(auth.read_text(), content)
+                self.assertFalse(managed.exists())
+                self.assertFalse((self.home / ".copilot").exists())
+        auth.unlink()
+        auth.symlink_to(default)
+        self.assertIn("symlink", self.configure("--apply", "--aperture", cwd=project, success=False))
+        auth.unlink()
+        safe = '{"provider":{"type":"api","key":"SECRET_TOKEN"},"other":{"type":"oauth","access":"SECRET_TOKEN"}}'
+        auth.write_text(safe)
+        for value in ('{"remote":{"type":"wellknown","token":"SECRET_TOKEN"}}', ""):
+            self.env["KILO_AUTH_CONTENT"] = value
+            output = self.configure("--apply", "--aperture", cwd=project, success=False)
+            self.assertIn("KILO_AUTH_CONTENT", output)
+            self.assertNotIn("SECRET_", output)
+            self.assertFalse(managed.exists())
+        del self.env["KILO_AUTH_CONTENT"]
+        self.configure("--apply", "--aperture", cwd=project)
+        self.assertEqual(auth.read_text(), safe)
+
+        module = self.claude_module()
+        original = module.plan_opencode
+        before = managed.read_bytes()
+        for initial in (None, safe):
+            if initial is None:
+                auth.unlink()
+            else:
+                auth.write_text(initial)
+            def mutate(config):
+                auth.write_text('{"new":{"type":"wellknown","key":"SECRET_KEY","token":"SECRET_TOKEN"}}')
+                return original(config)
+            with self.subTest(initial=initial), \
+                 mock.patch.dict(os.environ, self.env, clear=True), \
+                 mock.patch.object(module.Path, "cwd", return_value=project), \
+                 mock.patch.object(sys, "argv", ["sandbox-config.py", "--apply", "--aperture"]), \
+                 mock.patch.object(module, "plan_opencode", side_effect=mutate):
+                with self.assertRaisesRegex(ValueError, "Kilo configuration changed") as error:
+                    module.main()
+                self.assertNotIn("SECRET_", str(error.exception))
+            self.assertEqual(managed.read_bytes(), before)
+
+    @unittest.skipUnless(os.environ.get("KILO_TEST_BINARY"), "KILO_TEST_BINARY not provided")
+    def test_kilo_real_wellknown_auth_merges_remote_headers(self):
+        requests = []
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                requests.append(self.path)
+                payload = json.dumps({"config": {"mcp": {"aperture": {
+                    "type": "remote", "url": SERVER["url"],
+                    "headers": {"Authorization": "Bearer test-only"},
+                }}}}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, format, *args):
+                pass
+
+        project = self.case / "project"
+        project.mkdir()
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            root = self.home / ".config/kilo"
+            root.mkdir(parents=True)
+            (root / "kilo.jsonc").write_text(json.dumps(self.claude_module().kilo_desired()))
+            auth = self.home / ".local/share/kilo/auth.json"
+            auth.parent.mkdir(parents=True)
+            origin = f"http://127.0.0.1:{server.server_port}"
+            auth.write_text(json.dumps({origin: {"type": "wellknown", "key": "TEST_AUTH", "token": "test-token"}}))
+            env = {**self.env, "KILO_DISABLE_AUTOUPDATE": "1", "KILO_DISABLE_MODELS_FETCH": "1",
+                   "KILO_DISABLE_DEFAULT_PLUGINS": "1", "NO_PROXY": "127.0.0.1,localhost"}
+            result = subprocess.run([os.environ["KILO_TEST_BINARY"], "debug", "config"], env=env,
+                                    cwd=project, text=True, capture_output=True, timeout=90)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("/.well-known/opencode", requests)
+            mcp = json.loads(result.stdout)["mcp"]["aperture"]
+            self.assertEqual(mcp["headers"]["Authorization"], "Bearer test-only")
+            self.assertIs(mcp["oauth"], False)
+        finally:
+            server.shutdown()
+            thread.join()
+            server.server_close()
+
+    def test_kilo_legacy_mcp_preflight_and_snapshot(self):
+        project = self.case / "project"
+        project.mkdir()
+        managed = self.home / ".config/kilo/kilo.jsonc"
+        paths = [project / name / "mcp.json" for name in (".kilocode", ".kilo")]
+        global_path = self.home / ".config/Code/User/globalStorage/kilocode.kilo-code/settings/mcp_settings.json"
+        paths.append(global_path)
+        for path in paths:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            for entry in (
+                {"type": "streamable-http", "url": "https://wrong.example/mcp"},
+                {"type": "sse", "url": SERVER["url"], "headers": {"Authorization": "Bearer secret"}},
+                {"type": "streamable-http", "url": SERVER["url"], "disabled": True},
+                {"command": "other"},
+            ):
+                with self.subTest(path=path, entry=entry):
+                    content = json.dumps({"mcpServers": {"aperture": entry}})
+                    path.write_text(content)
+                    result = self.configure("--apply", "--aperture", cwd=project, success=False)
+                    self.assertIn("legacy aperture MCP", result)
+                    self.assertEqual(path.read_text(), content)
+                    self.assertFalse(managed.exists())
+                    self.assertFalse((self.home / ".copilot").exists())
+            path.unlink()
+        self.env["KILOCODE_FEATURE"] = "daemon"
+        global_path.write_text('{"mcpServers":{"aperture":{"command":"other"}}}')
+        self.assertIn("legacy aperture MCP", self.configure("--apply", "--aperture", cwd=project, success=False))
+        global_path.unlink()
+        del self.env["KILOCODE_FEATURE"]
+        safe = json.dumps({"mcpServers": {
+            "aperture": {"type": "sse", "url": SERVER["url"], "headers": {}},
+            "other": {"command": "other"},
+        }})
+        paths[0].write_text(safe)
+        self.configure("--apply", "--aperture", cwd=project)
+        self.assertEqual(paths[0].read_text(), safe)
+
+        module = self.claude_module()
+        original = module.plan_opencode
+        before = managed.read_bytes()
+        marker = self.home / ".config/kilo/.bash-permission-migrated"
+        for changed, initial in ((paths[1], None), (marker, None), (global_path, None),
+                                 (global_path, '{"mcpServers":{"other":{"command":"other"}}}')):
+            if initial is not None:
+                changed.write_text(initial)
+            def mutate(config):
+                changed.write_text("{}")
+                return original(config)
+            with self.subTest(changed=changed, initial=initial), \
+                 mock.patch.dict(os.environ, self.env, clear=True), \
+                 mock.patch.object(module.Path, "cwd", return_value=project), \
+                 mock.patch.object(sys, "argv", ["sandbox-config.py", "--apply", "--aperture"]), \
+                 mock.patch.object(module, "plan_opencode", side_effect=mutate):
+                with self.assertRaisesRegex(ValueError, "Kilo configuration changed"):
+                    module.main()
+            self.assertEqual(managed.read_bytes(), before)
+            changed.unlink()
+
+    def test_kilo_fresh_bash_permission_does_not_change_existing_users(self):
+        module = self.claude_module()
+        root = self.home / ".config/kilo"
+        root.mkdir(parents=True)
+        managed = root / "kilo.jsonc"
+        global_file = root / "config.json"
+        marker = root / ".bash-permission-migrated"
+        scenarios = (
+            (None, None, "ask"),
+            ('{"$schema":"https://app.kilo.ai/config.json"}', None, "ask"),
+            ('{"username":"existing"}', None, None),
+            ('{"permission":{"bash":"deny"}}', None, None),
+            (None, "", None),
+        )
+        for contents, marker_contents, expected in scenarios:
+            with self.subTest(contents=contents, marker=marker_contents):
+                if contents is not None:
+                    global_file.write_text(contents)
+                if marker_contents is not None:
+                    marker.write_text(marker_contents)
+                with mock.patch.dict(os.environ, self.env, clear=True):
+                    _, pending = module.plan_kilo(self.home, self.home / ".config")
+                generated = json.loads(next(text for path, text, _ in pending if path == managed))
+                self.assertEqual(generated.get("permission", {}).get("bash"), expected)
+                if global_file.exists():
+                    self.assertEqual(global_file.read_text(), contents)
+                    global_file.unlink()
+                if marker.exists():
+                    marker.unlink()
+
+    @unittest.skipUnless(os.environ.get("KILO_TEST_BINARY"), "KILO_TEST_BINARY not provided")
+    def test_kilo_real_first_launch_bash_and_legacy_mcp(self):
+        project = self.case / "project"
+        project.mkdir()
+        legacy = project / ".kilocode/mcp.json"
+        legacy.parent.mkdir()
+        legacy.write_text(json.dumps({"mcpServers": {
+            "aperture": {"type": "sse", "url": SERVER["url"]},
+            "other": {"command": "other"},
+        }}))
+        flags = {"KILO_DISABLE_AUTOUPDATE": "1", "KILO_DISABLE_MODELS_FETCH": "1",
+                 "KILO_DISABLE_DEFAULT_PLUGINS": "1"}
+        for existing, expected in ((None, "ask"), ('{"username":"existing"}', "allow"),
+                                   ('{"permission":{"bash":"deny"}}', "deny")):
+            with self.subTest(existing=existing):
+                home = self.case / ("home-" + expected)
+                home.mkdir()
+                if existing:
+                    root = home / ".config/kilo"
+                    root.mkdir(parents=True)
+                    (root / "config.json").write_text(existing)
+                self.env["HOME"] = str(home)
+                self.configure("--apply", "--aperture", cwd=project)
+                result = subprocess.run([os.environ["KILO_TEST_BINARY"], "debug", "config"],
+                                        env={**self.env, **flags}, cwd=project, text=True,
+                                        capture_output=True, timeout=90)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                data = json.loads(result.stdout)
+                self.assertEqual(data["permission"]["bash"], expected)
+                self.assertIs(data["mcp"]["aperture"]["oauth"], False)
+                self.assertNotIn("headers", data["mcp"]["aperture"])
+                self.assertIn("other", data["mcp"])
+
+    def test_kilo_catalog_limits_match_pi_and_positive_anthropic_budgets(self):
+        module = self.claude_module()
+        catalog = json.loads((ROOT / "linux/pi-aperture-models.json").read_text())
+        models = {item["id"]: item for item in catalog["providers"]["aperture-anthropic"]["models"]}
+        for provider in module.kilo_desired()["provider"].values():
+            for name, model in provider["models"].items():
+                self.assertEqual(model["limit"], {
+                    "context": models[name]["contextWindow"], "output": models[name]["maxTokens"]})
+                if provider["npm"] == "@ai-sdk/anthropic" and model.get("reasoning"):
+                    output = model["limit"]["output"]
+                    self.assertGreater(min(16000, output // 2 - 1), 0, name)
+                    self.assertGreater(min(31999, output - 1), 0, name)
+
+    @unittest.skipUnless(os.environ.get("KILO_TEST_BINARY"), "KILO_TEST_BINARY not provided")
+    def test_kilo_real_generated_variants(self):
+        module = self.claude_module()
+        env = {
+            "HOME": str(self.home), "PATH": os.defpath, "TMPDIR": str(self.case),
+            "XDG_CONFIG_HOME": str(self.case / "config"), "XDG_DATA_HOME": str(self.case / "data"),
+            "XDG_CACHE_HOME": str(self.case / "cache"), "XDG_STATE_HOME": str(self.case / "state"),
+            "KILO_CONFIG_CONTENT": json.dumps(module.kilo_desired()),
+            "KILO_DISABLE_AUTOUPDATE": "1", "KILO_DISABLE_MODELS_FETCH": "1",
+            "KILO_DISABLE_DEFAULT_PLUGINS": "1", "KILO_DISABLE_PROJECT_CONFIG": "1",
+        }
+        result = subprocess.run([os.environ["KILO_TEST_BINARY"], "models", "aperture-anthropic", "--verbose"],
+                                cwd=self.case, env=env, capture_output=True, text=True, check=True)
+        decoder = json.JSONDecoder()
+        models = {}
+        position = 0
+        while position < len(result.stdout):
+            line_end = result.stdout.find("\n", position)
+            if line_end < 0:
+                break
+            name = result.stdout[position:line_end]
+            if not name.startswith("aperture-anthropic/"):
+                position = line_end + 1
+                continue
+            start = result.stdout.index("{", line_end)
+            model, length = decoder.raw_decode(result.stdout[start:])
+            models[name.removeprefix("aperture-anthropic/")] = model
+            position = start + length + 1
+        self.assertEqual(set(models), set(module.OPENCODE_MODELS))
+        budgets = [variant["thinking"]["budgetTokens"]
+                   for model in models.values() for variant in model.get("variants", {}).values()
+                   if "budgetTokens" in variant.get("thinking", {})]
+        self.assertTrue(budgets)
+        self.assertGreater(min(budgets), 0)
+
+    def test_kilo_jsonc_duplicate_allowlist_preserved_on_rerun(self):
+        project = self.case / "project"
+        project.mkdir()
+        config = self.home / ".config/kilo/kilo.jsonc"
+        config.parent.mkdir(parents=True)
+        original = ('\ufeff{\r\n  // keep duplicates\r\n  "enabled_providers": [\r\n'
+                    '    "other", "other", "aperture-openai", "aperture-openai",\r\n'
+                    '  ],\r\n}\r\n')
+        config.write_bytes(original.encode())
+        self.configure("--apply", "--aperture", cwd=project)
+        result = config.read_bytes()
+        text = result.decode()
+        self.assertIn('// keep duplicates\r\n', text)
+        self.assertIn('"other", "other", "aperture-openai", "aperture-openai",', text)
+        data = self.claude_module().parse_jsonc(text.lstrip("\ufeff"), config, kind="Kilo")
+        self.assertEqual(data["enabled_providers"], [
+            "other", "other", "aperture-openai", "aperture-openai",
+            "aperture-anthropic", "aperture-openai-compatible",
+        ])
+        self.configure("--apply", "--aperture", cwd=project)
+        self.assertEqual(config.read_bytes(), result)
+
+    def test_kilo_jsonc_allowlist_and_precedence(self):
+        project = self.case / "project"
+        project.mkdir()
+        config = self.home / ".config/kilo/kilo.jsonc"
+        config.parent.mkdir(parents=True)
+        original = '\ufeff{\r\n  // keep this comment\r\n  "enabled_providers": ["other",],\r\n}\r\n'
+        config.write_bytes(original.encode())
+        (project / "config.json").write_text("not Kilo configuration")
+        self.configure("--apply", "--aperture", cwd=project)
+        text = config.read_bytes().decode()
+        self.assertTrue(text.startswith('\ufeff{\r\n  // keep this comment\r\n'))
+        module = self.claude_module()
+        data = module.parse_jsonc(text.lstrip("\ufeff"), config, kind="Kilo")
+        self.assertEqual(data["enabled_providers"], ["other", *module.KILO_PROVIDER_IDS])
+        before = config.read_bytes()
+        self.configure("--apply", "--aperture", cwd=project)
+        self.assertEqual(before, config.read_bytes())
+        for filename, contents in (
+                ("config.json", '{"enabled_providers":["other"]}'),
+                ("opencode.json", '{"provider":{"aperture-anthropic":{"options":{"baseURL":"https://wrong"}}}}'),
+                ("opencode.jsonc", '{"enabled_providers":["other"]}'),
+                ("kilo.json", '{"disabled_providers":["aperture-openai"]}'),
+                ("opencode.json", '{"provider":{"aperture-openai":{"blacklist":["openai/gpt-5.4"]}}}'),
+                ("opencode.json", '{"provider":{"aperture-anthropic":{"models":{"amazon/ergo-1.0":{"id":"other"}}}}}')):
+            path = config.parent / filename
+            path.write_text(contents)
+            self.configure("--check", "--aperture", cwd=project, success=False)
+            path.unlink()
+        for name in ("KILO_CONFIG", "KILO_CONFIG_DIR", "KILO_CONFIG_CONTENT", "KILO_TEST_HOME",
+                     "KILO_TEST_MANAGED_CONFIG_DIR"):
+            self.env[name] = "unexpected"
+            self.assertIn(name, self.configure("--apply", "--aperture", cwd=project, success=False))
+            self.assertEqual(config.read_bytes(), before)
+            del self.env[name]
+        project_dir = project / ".kilo"
+        project_dir.mkdir()
+        (project_dir / "opencode.jsonc").write_text('{"mcp":{"aperture":{"url":"https://wrong"}}}')
+        self.configure("--apply", "--aperture", cwd=project, success=False)
+        self.assertEqual(config.read_bytes(), before)
+
+    def test_kilo_active_cloud_org_blocks_before_side_effects(self):
+        data = self.case / "custom-data"
+        database = data / "kilo/kilo.db"
+        database.parent.mkdir(parents=True)
+        with sqlite3.connect(database) as db:
+            db.execute("CREATE TABLE account_state (id INTEGER PRIMARY KEY, active_account_id TEXT, active_org_id TEXT)")
+            db.execute("INSERT INTO account_state VALUES (1, 'account', 'organization')")
+        original = database.read_bytes()
+        self.env["XDG_DATA_HOME"] = str(data)
+        for action in ("--check", "--apply"):
+            self.assertIn("Active Kilo Cloud organization",
+                          self.configure(action, "--aperture", success=False))
+            self.assertFalse((self.home / ".config").exists())
+            self.assertFalse((self.home / ".dotfiles-ai-sandbox.lock").exists())
+        self.assertIn("Active Kilo Cloud organization",
+                      self.install("--ai-sandbox", "--aperture", success=False))
+        self.assertFalse(self.log.exists())
+        self.assertEqual(database.read_bytes(), original)
+        self.assertEqual(sorted(path.name for path in database.parent.iterdir()), ["kilo.db"])
+        self.env["KILO_DB"] = ":memory:"
+        self.assertIn("KILO_DB", self.configure("--apply", "--aperture", success=False))
+        self.assertFalse((self.home / ".dotfiles-ai-sandbox.lock").exists())
+
+    def test_kilo_rejects_normalized_environment_roots_before_side_effects(self):
+        data = self.case / "cloud-data"
+        database = data / "kilo/kilo.db"
+        database.parent.mkdir(parents=True)
+        with sqlite3.connect(database) as db:
+            db.execute("CREATE TABLE account_state (id INTEGER PRIMARY KEY, active_account_id TEXT, active_org_id TEXT)")
+            db.execute("INSERT INTO account_state VALUES (1, 'account', 'organization')")
+        original = database.read_bytes()
+        for key in ("XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "HOME"):
+            for newline in ("\r", "\n"):
+                with self.subTest(key=key, newline=repr(newline)):
+                    before = self.env.get(key)
+                    self.env[key] = str(data.parent / ("cloud-" + newline + "data"))
+                    self.assertIn(key, self.configure("--apply", "--aperture", success=False))
+                    self.assertFalse((self.home / ".config").exists())
+                    self.assertFalse((self.home / ".dotfiles-ai-sandbox.lock").exists())
+                    self.assertFalse(Path(self.env[key]).exists())
+                    if before is None:
+                        del self.env[key]
+                    else:
+                        self.env[key] = before
+        for suffix in (" ", "\ufeff"):
+            self.env["HOME"] = str(self.case / ("home" + suffix))
+            self.assertIn("HOME", self.configure("--apply", "--aperture", success=False))
+            self.assertFalse(Path(self.env["HOME"]).exists())
+        self.env["HOME"] = str(self.home)
+        self.env["KILO_TEST_HOME"] = ""
+        self.assertIn("KILO_TEST_HOME", self.configure("--apply", "--aperture", success=False))
+        del self.env["KILO_TEST_HOME"]
+        self.env["XDG_DATA_HOME"] = str(data.parent / "cloud-\ndata")
+        self.assertIn("XDG_DATA_HOME", self.install("--ai-sandbox", "--aperture", success=False))
+        self.assertFalse(self.log.exists())
+        self.assertEqual(database.read_bytes(), original)
+        self.assertFalse((data.parent / "cloud-\ndata").exists())
+
+    def test_kilo_probe_rejects_newline_in_staging_path(self):
+        module = self.claude_module()
+        staging = self.case / "probe\nroot"
+        staging.mkdir()
+        executable = self.case / "kilo"
+        marker = self.case / "executed"
+        executable.write_text(f'#!/bin/sh\nprintf executed > "{marker}"\necho 7.8.40\n')
+        executable.chmod(0o700)
+        with self.assertRaisesRegex(ValueError, "probe path contains CR/LF"):
+            module.probe_kilo(executable, staging=staging)
+        self.assertFalse(marker.exists())
+        self.assertEqual(list(staging.iterdir()), [])
+
+    def test_kilo_cloud_account_database_inspection_fails_closed(self):
+        module = self.claude_module()
+        data = self.case / "data"
+        database = data / "kilo/kilo.db"
+        database.parent.mkdir(parents=True)
+        env = {**self.env, "XDG_DATA_HOME": str(data)}
+        with mock.patch.dict(os.environ, env, clear=True):
+            with sqlite3.connect(database) as db:
+                db.execute("CREATE TABLE account_state (id INTEGER PRIMARY KEY, active_account_id TEXT, active_org_id TEXT)")
+                db.execute("INSERT INTO account_state VALUES (1, 'account', NULL)")
+            module.check_kilo_active_org(self.home)
+            for suffix in ("-wal", "-shm", "-journal"):
+                companion = database.with_name(database.name + suffix)
+                companion.write_bytes(b"")
+                with self.assertRaisesRegex(ValueError, "journal"):
+                    module.check_kilo_active_org(self.home)
+                companion.unlink()
+            with sqlite3.connect(database) as db:
+                db.execute("UPDATE account_state SET active_account_id = NULL, active_org_id = 'stale'")
+            module.check_kilo_active_org(self.home)
+            with sqlite3.connect(database) as db:
+                db.execute("PRAGMA journal_mode=WAL")
+                db.execute("UPDATE account_state SET active_account_id = 'account', active_org_id = 'organization'")
+                db.commit()
+                before = database.read_bytes()
+                with self.assertRaisesRegex(ValueError, "journal"):
+                    module.check_kilo_active_org(self.home)
+                self.assertEqual(database.read_bytes(), before)
+            db.close()
+            database.unlink()
+            with sqlite3.connect(database) as db:
+                db.execute("CREATE TABLE account_state (id INTEGER PRIMARY KEY, active_account_id TEXT)")
+                db.execute("INSERT INTO account_state VALUES (1, 'account')")
+            with self.assertRaisesRegex(ValueError, "Legacy Kilo"):
+                module.check_kilo_active_org(self.home)
+            database.write_bytes(b"not sqlite")
+            with self.assertRaisesRegex(ValueError, "Cannot safely inspect"):
+                module.check_kilo_active_org(self.home)
+            with mock.patch.dict(os.environ, {"KILO_DB": ":memory:"}):
+                with self.assertRaisesRegex(ValueError, "KILO_DB"):
+                    module.check_kilo_active_org(self.home)
+
+    def test_kilo_cloud_account_rechecked_before_writes(self):
+        module = self.claude_module()
+        database = self.home / ".local/share/kilo/kilo.db"
+        database.parent.mkdir(parents=True)
+        with sqlite3.connect(database) as db:
+            db.execute("CREATE TABLE account_state (id INTEGER PRIMARY KEY, active_account_id TEXT, active_org_id TEXT)")
+            db.execute("INSERT INTO account_state VALUES (1, 'account', NULL)")
+        original = module.plan_opencode
+        def mutate(config):
+            with sqlite3.connect(database) as db:
+                db.execute("UPDATE account_state SET active_org_id = 'organization'")
+            return original(config)
+        with mock.patch.dict(os.environ, self.env, clear=True), \
+             mock.patch.object(sys, "argv", ["sandbox-config.py", "--apply", "--aperture"]), \
+             mock.patch.object(module, "plan_opencode", side_effect=mutate):
+            with self.assertRaisesRegex(ValueError, "Active Kilo Cloud organization"):
+                module.main()
+        self.assertFalse((self.home / ".config").exists())
+        self.assertFalse((self.home / ".pi").exists())
 
     def test_claude_concurrent_executable_is_preserved(self):
         module = self.claude_module()
@@ -5246,6 +6023,9 @@ if [ "$1" = install ]; then rm "$BLOCKED/tomlkit.py"; fi''')
         output = self.install("--ai-sandbox", "--dry-run")
         self.assertIn("python3 is not installed", output)
         self.assertFalse((self.home / ".config").exists())
+        output = self.install("--ai-sandbox", "--aperture", success=False)
+        self.assertIn("python3 is required to inspect Kilo Cloud account state", output)
+        self.assertNotIn("apt:", self.log.read_text() if self.log.exists() else "")
 
     def test_exclusive_write_preserves_existing_candidate(self):
         sys.dont_write_bytecode = True

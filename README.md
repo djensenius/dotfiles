@@ -204,6 +204,11 @@ not the user's Claude settings. No additional runtime or toolchain is installed.
 None of these CLI installations requires Node. An unusable
 existing `~/.local/bin/copilot`, `~/.local/bin/codex`, `~/.local/bin/opencode`, `~/.local/bin/pi`, `~/.local/bin/claude` or mise executable is
 preserved and reported as a conflict.
+Kilo uses the official [Kilo CLI v7.8.40 release archives](https://github.com/Kilo-Org/kilocode/releases/tag/v7.8.40),
+verified against `kilo-cli-SHA256SUMS`, for Linux x86_64 and aarch64. The
+complete release (including its sandbox and console assets) is installed under
+`~/.local/share/dotfiles-sandbox/kilo-7.8.40` and exposed through
+`~/.local/bin/kilo`; existing or unrecognized installations are preserved.
 When no usable Codex is already installed, an existing standalone directory,
 including an incomplete prior installation, is a conflict; inspect and resolve
 it explicitly before retrying. Do not run another Codex installer concurrently.
@@ -251,6 +256,33 @@ and merges the Aperture provider and MCP server into
 providers, model catalog and remote MCP server under
 `${XDG_CONFIG_HOME:-~/.config}/opencode`. It also merges the supplied Pi
 provider catalog and MCP server into `${PI_CODING_AGENT_DIR:-~/.pi/agent}`.
+It merges the owner-supplied Kilo V1 provider catalog, Pi catalog context/output
+limits and remote MCP server into `${XDG_CONFIG_HOME:-~/.config}/kilo/kilo.jsonc`.
+The managed MCP endpoint disables OAuth, including reuse of saved credentials.
+An existing allowlist there is extended; without one, other providers remain
+available. Higher-precedence config files are inspected and preserved; conflicting
+Aperture settings or allowlists must be resolved manually. Conflicting model
+selections in global `config.json`, `kilo.json`, or `opencode.json[c]`, or in
+system-managed `/etc/kilo` configuration, must also be resolved manually.
+Project model selection remains authoritative unless overridden by system-managed
+configuration. KILO_CONFIG, KILO_CONFIG_DIR and
+KILO_CONFIG_CONTENT overrides, Kilo V2-only or mixed V1/V2 configuration, and
+V2 `mcp.servers` envelopes are rejected rather than migrated or overwritten.
+Legacy project `.kilo/mcp.json`, `.kilocode/mcp.json`, and the global VS Code
+legacy MCP store are also inspected for conflicting Aperture servers. Setup
+inspects the current project only: later launches in other projects or
+post-setup configuration changes can override routes or introduce credentials.
+It cannot guarantee future runtime context. For a fresh Kilo installation setup
+preserves the new-user Bash permission prompt; existing user policies are left unchanged.
+An active Kilo Cloud organization can override
+local configuration, so deselect it before setup. Setup also rejects `KILO_DB`
+overrides and account databases it cannot safely inspect, including databases
+with journal/WAL files; close Kilo and retry after they are checkpointed.
+It rejects `KILO_AUTH_CONTENT` and remote `wellknown` authentication sources,
+whose fetched configuration cannot be safely validated by setup.
+Python 3 must already be on PATH for `--aperture` so this check runs before
+package installation. Kilo normalizes newlines in XDG roots and trims HOME;
+setup rejects those ambiguous paths instead of inspecting the wrong location.
 The OpenCode default model is
 `aperture-anthropic/alibaba/qwen3.8-max`; the supplied `not-required` API key is
 a public no-auth placeholder, not a credential. The Codex provider uses the Responses API

@@ -3,7 +3,7 @@
 
 import argparse
 import copy
-from contextlib import contextmanager, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 import fcntl
 import fnmatch
 import hashlib
@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -66,6 +67,30 @@ CLAUDE_ASSETS = {
 CLAUDE_SETTINGS = {
     "apiKeyHelper": "echo '-'",
     "env": {"ANTHROPIC_BASE_URL": "https://ai.corp.ts.net", "ENABLE_TOOL_SEARCH": "auto"},
+}
+KILO_VERSION = "7.8.40"
+KILO_MANAGED_ROOT = Path("/etc/kilo")
+KILO_ASSETS = {
+    "x86_64": ("kilo-linux-x64-baseline.tar.gz",
+               "b99e39784d8c1f9c18cf0fcabd5b425e5ce5ab68101e67a044393c64908fd656"),
+    "aarch64": ("kilo-linux-arm64.tar.gz",
+                "3e7b140cd446c09b1f48589085d7b4b975889e37255eb4d71ebf80b506f54661"),
+}
+KILO_PROVIDER_IDS = ("aperture-anthropic", "aperture-openai", "aperture-openai-compatible")
+KILO_V1_KEYS = {
+    "logLevel", "server", "command", "skills", "references", "reference", "watcher",
+    "snapshot", "retention", "plugin", "share", "autoshare", "autoupdate",
+    "disabled_providers", "enabled_providers", "remote_control", "auto_collapse_reasoning",
+    "reasoning_display", "shared_agent_board", "indexing", "console",
+    "terminal_command_display", "code_edit_display", "mcp_tool_display",
+    "hide_prompt_training_models", "privacy_mode", "sandbox", "model", "small_model",
+    "subagent_model", "subagent_variant", "subagent_variant_overrides", "memory_model",
+    "default_agent", "subagent_depth", "username", "mode", "agent", "provider", "mcp",
+    "formatter", "lsp", "permission", "tools", "attachment", "layout", "experimental",
+    "instructions", "compaction", "tool_output", "enterprise",
+}
+KILO_V2_KEYS = {
+    "providers", "permissions", "agents", "commands", "attachments", "snapshots", "plugins",
 }
 OPENCODE_MODELS = """
 alibaba/qwen3.8-max amazon/ergo-1.0 anthropic/claude-haiku-4.5 anthropic/claude-haiku-5.5
@@ -353,6 +378,425 @@ def plan_claude(home):
                 data[key] = value
         if data != original:
             pending.append((path, json.dumps(data, indent=2, ensure_ascii=False) + "\n", existing))
+    return snapshots, pending
+
+
+def check_kilo_install(home):
+    local_bin = safe_path(home / ".local/bin")
+    target = safe_path(local_bin / "kilo")
+    release_dir = safe_path(home / ".local/share/dotfiles-sandbox" / f"kilo-{KILO_VERSION}")
+    for path in (local_bin, release_dir.parent, *release_dir.parents):
+        if path.exists() and not path.is_dir():
+            fail(f"Expected a directory: {path}")
+    if target.exists() or release_dir.exists():
+        fail(f"Existing Kilo executable or incomplete installation: {target}, {release_dir}")
+    if os.uname().sysname != "Linux" or os.uname().machine not in KILO_ASSETS:
+        fail("Kilo requires Linux x86_64 or aarch64")
+    return local_bin, target, release_dir
+
+
+def probe_kilo(executable, *, staging=None):
+    executable = Path(executable).resolve(strict=True)
+    if not executable.is_file() or not os.access(executable, os.X_OK):
+        fail(f"Kilo executable is unavailable: {executable}")
+    probe_parent = Path(staging or tempfile.gettempdir()).resolve()
+    if "\r" in str(probe_parent) or "\n" in str(probe_parent):
+        fail("Kilo probe path contains CR/LF; choose a different temporary directory")
+    with private_creation_umask(), tempfile.TemporaryDirectory(
+            prefix=".kilo-probe-", dir=probe_parent) as directory:
+        root = Path(directory).resolve()
+        env = {
+            "HOME": str(root), "XDG_CONFIG_HOME": str(root / "config"),
+            "XDG_DATA_HOME": str(root / "data"), "XDG_CACHE_HOME": str(root / "cache"),
+            "XDG_STATE_HOME": str(root / "state"),
+            "TMPDIR": str(root),
+            "PATH": os.environ.get("PATH", os.defpath),
+            "KILO_DISABLE_AUTOUPDATE": "1",
+        }
+        result = subprocess.run([str(executable), "--version"], cwd=str(root), env=env,
+                                capture_output=True, text=True, check=True)
+    version = result.stdout.strip().removeprefix("kilo ")
+    if version != KILO_VERSION:
+        fail(f"Existing Kilo is unusable or incompatible; expected {KILO_VERSION}. "
+             "Preserving it; resolve the conflict before installing.")
+    return version
+
+
+def install_kilo(home):
+    with private_creation_umask():
+        install_kilo_private(home)
+
+
+def install_kilo_private(home):
+    local_bin, target, release_dir = check_kilo_install(home)
+    asset, expected = KILO_ASSETS[os.uname().machine]
+    ensure_private_directory(release_dir.parent)
+    ensure_private_directory(local_bin)
+    with private_creation_umask():
+        release_dir.mkdir(mode=0o700)
+    try:
+        archive = release_dir / "release.tar.gz"
+        url = f"https://github.com/Kilo-Org/kilocode/releases/download/v{KILO_VERSION}/{asset}"
+        subprocess.run(["curl", "-fsSL", "--output", str(archive), url], check=True)
+        digest = hashlib.sha256()
+        with archive.open("rb") as source:
+            for block in iter(lambda: source.read(1024 * 1024), b""):
+                digest.update(block)
+        if digest.hexdigest() != expected:
+            fail("Kilo release checksum mismatch; refusing to install")
+        binary = release_dir / "kilo"
+        with tarfile.open(archive, "r:gz") as release:
+            members = release.getmembers()
+            names = set()
+            total = 0
+            for entry in members:
+                name = entry.name.rstrip("/")
+                parts = name.split("/")
+                if (not name or any(part in ("", ".", "..") for part in parts)
+                        or name == "release.tar.gz" or name in names
+                        or not (entry.isdir() or entry.isfile())
+                        or entry.mode & 0o7000 or entry.size < 0
+                        or (entry.isdir() and entry.size != 0)):
+                    fail("Unexpected or unsafe Kilo release archive contents")
+                names.add(name)
+                total += entry.size
+                if total > 1024 * 1024 * 1024:
+                    fail("Kilo release archive is too large")
+            candidates = [member for member in members if member.name == "kilo"]
+            if len(candidates) != 1 or not candidates[0].isfile():
+                fail("Unexpected Kilo release archive contents")
+            for entry in members:
+                destination = release_dir.joinpath(*entry.name.rstrip("/").split("/"))
+                if entry.isdir():
+                    destination.mkdir(mode=0o700, parents=True, exist_ok=True)
+                else:
+                    destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    source = release.extractfile(entry)
+                    if source is None:
+                        fail("Kilo release file is unreadable")
+                    with source, destination.open("xb") as output:
+                        shutil.copyfileobj(source, output)
+                    destination.chmod(0o700 if entry.mode & 0o111 else 0o600)
+        if not os.access(binary, os.X_OK):
+            fail("Kilo release executable is not executable")
+        probe_kilo(binary, staging=release_dir)
+        safe_path(target)
+        if target.exists() or target.is_symlink():
+            fail(f"Existing Kilo executable: {target}")
+        archive.unlink()
+        os.symlink(binary, target)
+    except BaseException:
+        shutil.rmtree(release_dir)
+        raise
+    print(f"Installed Kilo {KILO_VERSION} to {target}")
+
+
+def kilo_desired():
+    _, catalog = pi_json(Path(__file__).with_name("pi-aperture-models.json"))
+    limits = {model["id"]: {"context": model["contextWindow"], "output": model["maxTokens"]}
+              for model in catalog["providers"]["aperture-anthropic"]["models"]}
+    models = {
+        model: dict({"name": model, "tool_call": True, "limit": limits[model]},
+                    **({} if model in OPENCODE_NO_REASONING else {"reasoning": True}))
+        for model in OPENCODE_MODELS
+    }
+    providers = {
+        provider: {
+            "npm": npm, "name": name,
+            "options": {"baseURL": "https://ai.corp.ts.net/v1", "apiKey": "not-required"},
+            "models": copy.deepcopy(models),
+        }
+        for provider, (npm, name) in OPENCODE_PROVIDERS.items()
+    }
+    return {
+        "$schema": "https://app.kilo.ai/config.json",
+        "model": "aperture-anthropic/alibaba/qwen3.8-max",
+        "provider": providers,
+        "mcp": {"aperture": {"type": "remote", "url": "https://ai.corp.ts.net/v1/mcp",
+                             "oauth": False}},
+    }
+
+
+def merge_kilo_values(existing, desired, path):
+    if isinstance(desired, dict):
+        if not isinstance(existing, dict):
+            fail(f"Conflicting Kilo setting {path}")
+        result = copy.deepcopy(existing)
+        for key, value in desired.items():
+            if key in result:
+                result[key] = merge_kilo_values(result[key], value, f"{path}.{key}")
+            else:
+                result[key] = copy.deepcopy(value)
+        return result
+    if existing != desired or (isinstance(desired, bool) and type(existing) is not bool):
+        fail(f"Conflicting Kilo setting {path}")
+    return copy.deepcopy(existing)
+
+
+def check_kilo_schema(data, path):
+    if not isinstance(data, dict):
+        fail(f"Expected a Kilo configuration object in {path}")
+    v1 = set(data).intersection(KILO_V1_KEYS)
+    v2 = set(data).intersection(KILO_V2_KEYS)
+    if v1 and v2:
+        fail(f"Ambiguous mixed Kilo V1/V2 configuration in {path}")
+    if v2:
+        fail(f"Kilo V2 configuration is not supported by this integration: {path}")
+
+
+def check_kilo_managed_overrides(data, desired, path):
+    def check_fields(existing, expected, label):
+        if not isinstance(existing, dict):
+            fail(f"Conflicting Kilo setting {label} in {path}")
+        if set(existing) - set(expected):
+            fail(f"Cannot safely preserve Kilo overrides at {label} in {path}")
+        for key in existing.keys() & expected.keys():
+            if isinstance(expected[key], dict):
+                check_fields(existing[key], expected[key], f"{label}.{key}")
+
+    providers = data.get("provider", {})
+    if not isinstance(providers, dict):
+        fail(f"Invalid Kilo provider configuration in {path}")
+    for name in providers.keys() & desired["provider"].keys():
+        existing = providers[name]
+        expected = desired["provider"][name]
+        if not isinstance(existing, dict):
+            fail(f"Invalid Kilo provider {name} in {path}")
+        extra_models = existing.get("models", {})
+        if not isinstance(extra_models, dict):
+            fail(f"Invalid Kilo provider models in {path}")
+        shallow = {key: value for key, value in existing.items() if key != "models"}
+        check_fields(shallow, {key: value for key, value in expected.items() if key != "models"}, name)
+        for model in extra_models.keys() & expected["models"].keys():
+            check_fields(extra_models[model], expected["models"][model], f"{name}.models.{model}")
+    mcp = data.get("mcp", {})
+    if not isinstance(mcp, dict):
+        fail(f"Invalid Kilo MCP configuration in {path}")
+    if "servers" in mcp:
+        fail(f"Kilo V2 mcp.servers envelope requires manual inspection: {path}")
+    if "aperture" in mcp:
+        check_fields(mcp["aperture"], desired["mcp"]["aperture"], "mcp.aperture")
+
+
+def kilo_project_roots(project_root):
+    parents = (project_root, *project_root.parents)
+    try:
+        result = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=project_root,
+                                capture_output=True, text=True, check=False)
+    except FileNotFoundError:
+        return list(parents), []
+    if result.returncode:
+        return list(parents), []
+    worktree = Path(result.stdout.strip())
+    if not worktree.is_absolute() or worktree not in parents:
+        fail("Cannot safely inspect Kilo project worktree")
+    active = list(parents[:parents.index(worktree) + 1])
+    listing = subprocess.run(["git", "worktree", "list", "--porcelain", "-z"],
+                             cwd=project_root, capture_output=True, check=False)
+    if listing.returncode:
+        fail("Cannot inspect Kilo primary worktree configuration")
+    fields = listing.stdout.split(b"\0\0", 1)[0].split(b"\0")
+    if b"bare" in fields:
+        return active, []
+    paths = [field[9:] for field in fields if field.startswith(b"worktree ")]
+    if len(paths) != 1:
+        fail("Cannot inspect Kilo primary worktree configuration")
+    primary = Path(os.fsdecode(paths[0]))
+    if primary == worktree:
+        return active, []
+    relative = project_root.relative_to(worktree)
+    mirror = primary / relative
+    return active, [parent for parent in (mirror, *mirror.parents)
+                    if parent == primary or primary in parent.parents]
+
+
+def check_kilo_active_org(home):
+    # Kilo strips CR/LF from all resolved XDG roots and trims its home root.
+    for name in ("HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"):
+        value = os.environ.get(name, "")
+        if ("\r" in value or "\n" in value
+                or (name == "HOME" and re.search(r"^[\s\ufeff]|[\s\ufeff]$", value))):
+            fail(f"{name} contains whitespace Kilo would normalize; resolve it before using --aperture")
+    if "KILO_TEST_HOME" in os.environ:
+        fail("KILO_TEST_HOME is set; resolve Kilo config precedence before using --aperture")
+    if os.environ.get("KILO_DB"):
+        fail("KILO_DB is set; resolve Kilo account database precedence before using --aperture")
+    data = safe_path(Path(os.environ.get("XDG_DATA_HOME") or home / ".local/share"))
+    database = safe_path(data / "kilo/kilo.db")
+    companions = [safe_path(Path(str(database) + suffix)) for suffix in ("-wal", "-shm", "-journal")]
+
+    def check_companions():
+        if any(path.exists() for path in companions):
+            fail("Kilo account database has active or uncheckpointed journal files; close Kilo before using --aperture")
+
+    check_companions()
+    if not database.exists():
+        return
+    if not database.is_file():
+        fail(f"Expected a regular Kilo account database: {database}")
+    try:
+        before = database.stat()
+        with closing(sqlite3.connect(database.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+            columns = {row[1] for row in db.execute("PRAGMA table_info(account_state)")}
+            if not {"id", "active_account_id"}.issubset(columns):
+                fail("Cannot inspect Kilo account database schema; resolve it before using --aperture")
+            if "active_org_id" in columns:
+                row = db.execute(
+                    "SELECT active_account_id, active_org_id FROM account_state WHERE id = 1"
+                ).fetchone()
+                if row and row[0] and row[1]:
+                    fail("Active Kilo Cloud organization may override Aperture; deselect it before using --aperture")
+            else:
+                row = db.execute("SELECT active_account_id FROM account_state WHERE id = 1").fetchone()
+                if row and row[0]:
+                    fail("Legacy Kilo account state requires manual inspection before using --aperture")
+        after = database.stat()
+    except (OSError, sqlite3.Error):
+        fail("Cannot safely inspect Kilo account database before using --aperture")
+    check_companions()
+    if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
+            after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns):
+        fail("Kilo account database changed during inspection; retry after closing Kilo")
+
+
+def check_kilo_legacy_mcp(path, snapshots):
+    path = safe_path(path)
+    content = read_file(path, preserve_newlines=True)
+    snapshots.append((path, content))
+    if content is None:
+        return
+    try:
+        data = json.loads(content, object_pairs_hook=unique_object,
+                          parse_constant=lambda value: fail(f"Invalid JSON constant: {value}"))
+    except (ValueError, TypeError):
+        fail(f"Invalid Kilo legacy MCP configuration in {path}")
+    if not isinstance(data, dict) or not isinstance(data.get("mcpServers", {}), dict):
+        fail(f"Invalid Kilo legacy MCP configuration in {path}")
+    servers = data.get("mcpServers", {})
+    if "aperture" not in servers:
+        return
+    server = servers["aperture"]
+    if (not isinstance(server, dict)
+            or set(server) - {"type", "url", "headers", "disabled"}
+            or server.get("type") not in ("streamable-http", "sse")
+            or server.get("url") != "https://ai.corp.ts.net/v1/mcp"
+            or server.get("headers", {}) != {}
+            or server.get("disabled", False) is not False):
+        fail(f"Conflicting Kilo legacy aperture MCP server in {path}")
+
+
+def check_kilo_auth(home, snapshots):
+    if "KILO_AUTH_CONTENT" in os.environ:
+        fail("KILO_AUTH_CONTENT is set; resolve Kilo auth precedence before using --aperture")
+    data_root = safe_path(Path(os.environ.get("XDG_DATA_HOME") or home / ".local/share"))
+    path = safe_path(data_root / "kilo/auth.json")
+    content = read_file(path, preserve_newlines=True)
+    snapshots.append((path, content))
+    if content is None:
+        return
+    try:
+        data = json.loads(content, object_pairs_hook=unique_object,
+                          parse_constant=lambda value: fail("Invalid JSON constant"))
+    except (ValueError, TypeError):
+        fail("Cannot safely inspect Kilo auth store; resolve it before using --aperture")
+    if not isinstance(data, dict):
+        fail("Cannot safely inspect Kilo auth store; resolve it before using --aperture")
+    for entry in data.values():
+        if not isinstance(entry, dict) or entry.get("type") not in ("api", "oauth"):
+            fail("Kilo auth store contains a remote or unrecognized configuration source; "
+                 "resolve it before using --aperture")
+
+
+def plan_kilo(home, config):
+    check_kilo_active_org(home)
+    for name in ("KILO_CONFIG", "KILO_CONFIG_DIR", "KILO_CONFIG_CONTENT",
+                 "KILO_TEST_MANAGED_CONFIG_DIR"):
+        if os.environ.get(name):
+            fail(f"{name} is set; resolve Kilo config precedence before using --aperture")
+    root = safe_path(config / "kilo")
+    for path in reversed((root, *root.parents)):
+        if path.exists() and not path.is_dir():
+            fail(f"Expected a directory: {path}")
+    snapshots = []
+    check_kilo_auth(home, snapshots)
+    pending = []
+    desired = kilo_desired()
+    global_root = root
+    legacy = safe_path(global_root / "config")
+    if legacy.exists():
+        fail(f"Kilo legacy config requires manual inspection: {legacy}")
+    snapshots.append((legacy, None))
+    project_root = safe_path(Path.cwd())
+    names = ("kilo.json", "kilo.jsonc", "opencode.json", "opencode.jsonc")
+    for directory in (".kilocode", ".kilo"):
+        check_kilo_legacy_mcp(project_root / directory / "mcp.json", snapshots)
+    check_kilo_legacy_mcp(
+        home / ".config/Code/User/globalStorage/kilocode.kilo-code/settings/mcp_settings.json",
+        snapshots,
+    )
+    active, primary = kilo_project_roots(project_root)
+    roots = [global_root, *(path for parent in active
+                            for path in (parent, parent / ".kilocode", parent / ".kilo")),
+             *(path for parent in primary for path in (parent / ".kilocode", parent / ".kilo")),
+             home / ".kilocode", home / ".kilo", KILO_MANAGED_ROOT]
+    paths = list(dict.fromkeys([safe_path(global_root / "config.json"),
+                                *(safe_path(root / name) for root in roots for name in names)]))
+    managed = global_root / "kilo.jsonc"
+    marker = safe_path(global_root / ".bash-permission-migrated")
+    marker_content = read_file(marker, preserve_newlines=True)
+    snapshots.append((marker, marker_content))
+    global_paths = [safe_path(global_root / name) for name in ("config.json", *names)]
+    global_contents = {path: read_file(path, preserve_newlines=True) for path in global_paths}
+    fresh = marker_content is None
+    for path, content in global_contents.items():
+        if content is not None:
+            data = parse_jsonc(content.lstrip("\ufeff"), path, kind="Kilo")
+            if not isinstance(data, dict) or set(data) - {"$schema"}:
+                fresh = False
+    if fresh:
+        desired["permission"] = {"bash": "ask"}
+    for path in paths:
+        writable = path == managed
+        content = global_contents[path] if path in global_contents else read_file(path, preserve_newlines=True)
+        if content is None:
+            if writable:
+                pending.append((path, json.dumps(desired, indent=2, ensure_ascii=False) + "\n", content))
+            snapshots.append((path, content))
+            continue
+        source = content[1:] if content.startswith("\ufeff") else content
+        data = parse_jsonc(source, path, kind="Kilo")
+        check_kilo_schema(data, path)
+        check_kilo_managed_overrides(data, desired, path)
+        if (path in global_contents or path.parent == KILO_MANAGED_ROOT) and "model" in data:
+            merge_kilo_values(data["model"], desired["model"], f"{path}.model")
+        if re.search(r"\{(?:env|file):", source):
+            fail(f"Kilo substitutions require manual precedence inspection: {path}")
+        disabled = data.get("disabled_providers", [])
+        if not isinstance(disabled, list) or not all(isinstance(item, str) for item in disabled):
+            fail(f"Invalid Kilo disabled_providers in {path}")
+        if set(disabled).intersection(KILO_PROVIDER_IDS):
+            fail(f"Kilo Aperture provider disabled in {path}")
+        enabled = data.get("enabled_providers")
+        if "enabled_providers" in data:
+            if not isinstance(enabled, list) or not all(isinstance(item, str) for item in enabled):
+                fail(f"Invalid Kilo enabled_providers in {path}")
+            if writable:
+                desired["enabled_providers"] = [*enabled, *(name for name in KILO_PROVIDER_IDS if name not in enabled)]
+            elif not set(KILO_PROVIDER_IDS).issubset(enabled):
+                fail(f"Kilo enabled_providers restricts Aperture in {path}; resolve it manually")
+        snapshots.append((path, content))
+        if writable:
+            base = copy.deepcopy(data)
+            if enabled is not None:
+                base["enabled_providers"] = desired["enabled_providers"]
+            merged = merge_kilo_values(base, desired, str(path))
+            if merged != data:
+                pending.append((path, merge_pi_models_text(content, path, data, merged,
+                                                           allow_trailing=True), content))
+        else:
+            for key in ("provider", "mcp"):
+                if key in data:
+                    merge_kilo_values(data[key], desired[key], f"{path}.{key}")
     return snapshots, pending
 
 
@@ -2335,6 +2779,9 @@ def main():
     action.add_argument("--check-claude-install", action="store_true")
     action.add_argument("--install-claude", action="store_true")
     action.add_argument("--probe-claude", metavar="EXECUTABLE")
+    action.add_argument("--check-kilo-install", action="store_true")
+    action.add_argument("--install-kilo", action="store_true")
+    action.add_argument("--probe-kilo", metavar="EXECUTABLE")
     args = parser.parse_args()
     if args.defer_codex_check and (not args.check or not args.aperture):
         parser.error("--defer-codex-check requires --check --aperture")
@@ -2349,6 +2796,16 @@ def main():
             print(probe_claude(args.probe_claude))
         else:
             install_claude(home)
+        return
+    if args.check_kilo_install or args.install_kilo or args.probe_kilo:
+        if args.aperture:
+            parser.error("Kilo installation/probe actions cannot be combined with --aperture")
+        if args.check_kilo_install:
+            check_kilo_install(home)
+        elif args.probe_kilo:
+            print(probe_kilo(args.probe_kilo))
+        else:
+            install_kilo(home)
         return
     if args.probe_pi:
         if args.aperture:
@@ -2387,12 +2844,14 @@ def main():
         copilot = safe_path(Path(os.environ.get("COPILOT_HOME") or home / ".copilot"))
         codex = safe_path(Path(os.environ.get("CODEX_HOME") or home / ".codex"))
         profiles.append((safe_path(config / "fish/conf.d/dotfiles-aperture.fish"), APERTURE_PROFILE))
+        check_kilo_active_org(home)
     lock = configuration_lock(home) if args.apply else nullcontext()
     with lock:
         pending = []
         opencode_snapshots = []
         pi_snapshots = []
         claude_snapshots = []
+        kilo_snapshots = []
         for path, content in profiles:
             existing = read_file(path)
             if existing is not None and existing != content and not (
@@ -2405,6 +2864,8 @@ def main():
         if args.aperture:
             claude_snapshots, claude_pending = plan_claude(home)
             pending[0:0] = claude_pending
+            kilo_snapshots, kilo_pending = plan_kilo(home, config)
+            pending[0:0] = kilo_pending
             pi_snapshots, pi_pending = plan_pi(home)
             pending[0:0] = pi_pending
             opencode_snapshots, opencode_pending = plan_opencode(config)
@@ -2435,10 +2896,16 @@ def main():
                 pending.insert(0, (path, json.dumps(data, indent=2, ensure_ascii=False) + "\n", existing))
 
         if args.apply:
+            if args.aperture:
+                check_kilo_active_org(home)
             for path, expected in claude_snapshots:
                 safe_path(path)
                 if read_file(path, preserve_newlines=True) != expected:
                     fail(f"Claude Code configuration changed during setup; refusing to write: {path}")
+            for path, expected in kilo_snapshots:
+                safe_path(path)
+                if read_file(path, preserve_newlines=True) != expected:
+                    fail(f"Kilo configuration changed during setup; refusing to write: {path}")
             if args.aperture:
                 check_opencode_agent_files(config, home)
             for path, expected in opencode_snapshots:
