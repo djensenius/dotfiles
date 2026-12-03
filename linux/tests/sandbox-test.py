@@ -587,6 +587,95 @@ else:
                 settings.write_text(json.dumps({"packages": [source]}))
                 self.configure("--check", "--aperture", cwd=self.case, success=False)
 
+    def test_pi_source_diagnostics_do_not_expose_credentials(self):
+        agent = self.home / ".pi/agent"
+        agent.mkdir(parents=True)
+        project = self.case / ".pi"
+        project.mkdir()
+        sentinel = "fixture-secret"
+        url = f"https://user:{sentinel}@example.test/repo?token={sentinel}#{sentinel}"
+        cases = (
+            ({"packages": ["npm:pi-mcp-adapter@" + url]}, "version specifier"),
+            ({"packages": ["npm:pi-mcp-adapter@6.0.0 || " + url]}, "version specifier"),
+            ({"packages": ["npm:pi-mcp-adapter@\n" + url]}, "npm source"),
+            ({"extensions": ["!file://user:" + sentinel + "@example.test/path?token=" + sentinel]},
+             "extension pattern"),
+            ({"extensions": ["!file://[" + sentinel + "]/path"]}, "extension pattern"),
+            ({"extensions": ["!" + sentinel + "{"]}, "extension pattern"),
+            ({"packages": ["file://[" + sentinel + "]/path"]}, "local package source"),
+            ({"packages": ["git:" + url]}, "Git source"),
+        )
+        for scope in ("global", "project"):
+            settings = (agent if scope == "global" else project) / "settings.json"
+            for value, expected in cases:
+                with self.subTest(scope=scope, expected=expected):
+                    content = json.dumps(value)
+                    settings.write_text(content)
+                    for mode in ("--check", "--apply"):
+                        result = subprocess.run(["python3", str(CONFIG), mode, "--aperture"],
+                                                env=self.env, cwd=self.case, text=True, capture_output=True)
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn(expected, result.stderr)
+                        self.assertNotIn(sentinel, result.stdout)
+                        self.assertNotIn(sentinel, result.stderr)
+                        self.assertEqual(settings.read_text(), content)
+                        self.assertFalse((agent / "models.json").exists())
+                        self.assertFalse((agent / "mcp.json").exists())
+                    settings.unlink()
+
+    def test_pi_package_paths_and_json_keys_are_not_in_diagnostics(self):
+        agent = self.home / ".pi/agent"
+        agent.mkdir(parents=True)
+        settings = agent / "settings.json"
+        sentinel = "fixture-secret"
+        package = agent / "git/github.com/example" / sentinel
+        package.mkdir(parents=True)
+        (package / "package.json").write_text('{"name":"pi-mcp-adapter"}')
+        settings.write_text(json.dumps({"packages": ["git:github.com/example/" + sentinel]}))
+        for mode in ("--check", "--apply"):
+            result = self.configure(mode, "--aperture", cwd=self.case, success=False)
+            self.assertIn("pi-mcp-adapter package", result)
+            self.assertNotIn(sentinel, result)
+        loop = agent / sentinel
+        loop.symlink_to(loop)
+        settings.write_text(json.dumps({"packages": [sentinel]}))
+        result = self.configure("--check", "--aperture", cwd=self.case, success=False)
+        self.assertIn("Cannot safely inspect", result)
+        self.assertNotIn(sentinel, result)
+        settings.write_text('{"' + sentinel + '":1,"' + sentinel + '":2}')
+        result = self.configure("--check", "--aperture", cwd=self.case, success=False)
+        self.assertIn("Duplicate JSON key", result)
+        self.assertNotIn(sentinel, result)
+        self.assertFalse((agent / "models.json").exists())
+        self.assertFalse((agent / "mcp.json").exists())
+
+    def test_pi_snapshot_race_does_not_expose_source_path(self):
+        agent = self.home / ".pi/agent"
+        agent.mkdir(parents=True)
+        sentinel = "fixture-secret"
+        manifest = agent / "git/github.com/example" / sentinel / "package.json"
+        manifest.parent.mkdir(parents=True)
+        manifest.write_text('{"name":"ordinary"}')
+        (agent / "settings.json").write_text(json.dumps({
+            "packages": ["git:github.com/example/" + sentinel],
+        }))
+        spec = importlib.util.spec_from_file_location("sandbox_redacted_race", CONFIG)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        original = module.plan_opencode
+        def mutate(config):
+            manifest.write_text('{"name":"pi-mcp-adapter"}')
+            return original(config)
+        with mock.patch.dict(os.environ, self.env, clear=True), \
+             mock.patch.object(module.Path, "cwd", return_value=self.case), \
+             mock.patch.object(sys, "argv", ["sandbox-config.py", "--apply", "--aperture"]), \
+             mock.patch.object(module, "plan_opencode", side_effect=mutate):
+            with self.assertRaisesRegex(ValueError, "Pi configuration changed") as error:
+                module.main()
+        self.assertNotIn(sentinel, str(error.exception))
+        self.assertFalse((agent / "models.json").exists())
+        self.assertFalse((agent / "mcp.json").exists())
+
     def test_pi_non_npm_adapter_sources_fail_closed(self):
         agent = self.home / ".pi/agent"
         agent.mkdir(parents=True)

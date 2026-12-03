@@ -567,7 +567,7 @@ def pi_adapter_version_matches(spec):
     def matches(term):
         match = re.fullmatch(r"(\^|~|>=|<=|>|<|=)?v?(\d+|[xX*])(?:\.(\d+|[xX*]))?(?:\.(\d+|[xX*]))?", term)
         if not match:
-            fail(f"Cannot safely verify Pi MCP adapter npm version specifier {spec!r}; use a compatible version.")
+            fail("Cannot safely verify Pi MCP adapter npm version specifier; use a compatible version.")
         op = match.group(1) or ""
         fields = match.groups()[1:]
         parts = []
@@ -576,7 +576,7 @@ def pi_adapter_version_matches(spec):
             if field is None or field in ("x", "X", "*"):
                 wildcard = True
             elif wildcard:
-                fail(f"Cannot safely verify Pi MCP adapter npm version specifier {spec!r}.")
+                fail("Cannot safely verify Pi MCP adapter npm version specifier; use a compatible version.")
             else:
                 parts.append(int(field))
         if not parts:
@@ -603,7 +603,7 @@ def pi_adapter_version_matches(spec):
     for alternative in alternatives:
         terms = alternative.split()
         if not terms:
-            fail(f"Cannot safely verify Pi MCP adapter npm version specifier {spec!r}.")
+            fail("Cannot safely verify Pi MCP adapter npm version specifier; use a compatible version.")
         results.append(all([matches(term) for term in terms]))
     return any(results)
 
@@ -614,6 +614,13 @@ class PiPathSnapshot:
 
 
 def pi_resource_state(path):
+    try:
+        return pi_resource_state_checked(path)
+    except (OSError, RuntimeError, ValueError):
+        fail("Cannot safely inspect a Pi package resource path; resolve it manually.")
+
+
+def pi_resource_state_checked(path):
     try:
         info = path.lstat()
     except (FileNotFoundError, NotADirectoryError):
@@ -639,6 +646,13 @@ def snapshot_pi_resource(path, snapshots):
 
 
 def check_pi_package_manifest(candidate, snapshots, kind):
+    try:
+        return check_pi_package_manifest_checked(candidate, snapshots, kind)
+    except OSError:
+        fail("Cannot safely inspect a Pi package manifest; resolve it manually.")
+
+
+def check_pi_package_manifest_checked(candidate, snapshots, kind):
     if not snapshot_pi_resource(candidate, snapshots):
         return
     try:
@@ -658,7 +672,7 @@ def check_pi_package_manifest(candidate, snapshots, kind):
     except (OSError, UnicodeError, ValueError):
         return
     if isinstance(manifest, dict) and manifest.get("name") == "pi-mcp-adapter":
-        fail(f"Cannot verify a {kind} pi-mcp-adapter package at {candidate}; use the supported npm package or configure it manually.")
+        fail(f"Cannot verify a {kind} pi-mcp-adapter package; use the supported npm package or configure it manually.")
 
 
 def pi_git_parts(source):
@@ -817,7 +831,10 @@ def check_pi_non_npm_adapter(agent, source, snapshots):
         if re.match(r"(?i)^(?:https?|ssh|git):", source):
             fail("Cannot safely inspect Pi Git source; use a recognizable package URL or resolve it manually.")
         if source.startswith("file://"):
-            parsed = urlsplit(source)
+            try:
+                parsed = urlsplit(source)
+            except ValueError:
+                fail("Cannot safely inspect Pi local package source; resolve it manually.")
             if parsed.netloc not in ("", "localhost"):
                 return
             source = unquote(parsed.path)
@@ -895,10 +912,10 @@ def pi_adapter_active(agent, settings, snapshots, project_packages, *, project=F
             if isinstance(package, dict) and any(key != "source" for key in package):
                 fail("Cannot verify filtered Pi MCP adapter resources; resolve the package configuration manually.")
             if not pi_adapter_version_matches(version):
-                fail(f"Pi MCP adapter source {source!r} does not accept installed version 7.0.1; resolve it manually.")
+                fail("Pi MCP adapter source does not accept installed version 7.0.1; resolve it manually.")
             found = True
         elif npm_spec.startswith("pi-mcp-adapter@"):
-            fail(f"Cannot safely identify Pi MCP adapter npm source {source!r}; resolve it manually.")
+            fail("Cannot safely identify Pi MCP adapter npm source; resolve it manually.")
         elif version and re.match(r"npm:\s*pi-mcp-adapter(?:@|$)", version):
             fail("Cannot verify an npm alias for pi-mcp-adapter; use the supported npm package or configure it manually.")
         elif re.fullmatch(r"(?:@[A-Za-z0-9._~-]+/)?[A-Za-z0-9._~-]+", name) and not any(
@@ -932,19 +949,22 @@ def pi_builtin_mcp_disabled(extensions, base, *, project=False):
             continue
         op, target = pattern[0], pattern[1:]
         if target.startswith("file://"):
-            url = urlsplit(target)
+            try:
+                url = urlsplit(target)
+            except ValueError:
+                fail("Cannot safely verify Pi built-in MCP extension pattern; resolve it manually.")
             if url.netloc not in ("", "localhost") or url.query or url.fragment:
-                fail(f"Cannot safely verify Pi built-in MCP extension pattern {pattern!r}; resolve it manually.")
+                fail("Cannot safely verify Pi built-in MCP extension pattern; resolve it manually.")
             target = unquote(url.path)
         elif target == "~" or target.startswith("~/"):
             target = os.path.expanduser(target)
         normalized = os.path.normpath(target) if op != "!" else target
         if op == "!":
             if normalized.startswith("!"):
-                fail(f"Cannot safely verify Pi built-in MCP extension pattern {pattern!r}; resolve it manually.")
+                fail("Cannot safely verify Pi built-in MCP extension pattern; resolve it manually.")
             if "\\" in normalized:
                 if normalized.endswith("\\"):
-                    fail(f"Cannot safely verify Pi built-in MCP extension pattern {pattern!r}; resolve it manually.")
+                    fail("Cannot safely verify Pi built-in MCP extension pattern; resolve it manually.")
                 normalized = re.sub(r"\\(.)", r"\1", normalized)
             candidates = (path, relative, absolute)
             alternatives = [normalized]
@@ -956,18 +976,18 @@ def pi_builtin_mcp_disabled(extensions, base, *, project=False):
                         expanded.extend(value[:brace.start()] + item + value[brace.end():]
                                         for item in brace.group(1).split(","))
                     elif "{" in value or "}" in value:
-                        fail(f"Cannot safely verify Pi built-in MCP extension pattern {pattern!r}; resolve it manually.")
+                        fail("Cannot safely verify Pi built-in MCP extension pattern; resolve it manually.")
                     else:
                         expanded.append(value)
                 alternatives = expanded
                 if len(alternatives) > 64:
-                    fail(f"Cannot safely verify Pi built-in MCP extension pattern {pattern!r}; resolve it manually.")
+                    fail("Cannot safely verify Pi built-in MCP extension pattern; resolve it manually.")
             if any("(" in value or ")" in value for value in alternatives):
                 broadened = [re.sub(r"[@+?!*]?\([^()]*\)", "*", value) for value in alternatives]
                 if any("(" in value or ")" in value for value in broadened) or any(
                     fnmatch.fnmatchcase(candidate, value) for candidate in candidates for value in broadened
                 ):
-                    fail(f"Cannot safely verify Pi built-in MCP extension pattern {pattern!r}; resolve it manually.")
+                    fail("Cannot safely verify Pi built-in MCP extension pattern; resolve it manually.")
                 matched = False
             else:
                 matched = any(fnmatch.fnmatchcase(candidate, value)
@@ -1167,7 +1187,7 @@ def plan_pi(home):
             fail(f"Expected Pi provider {name} to be an object in {path}")
         for key in provider:
             if key not in ("baseUrl", "api", "apiKey", "models", "name"):
-                fail(f"Conflicting Pi provider field {name}.{key} in {path}; resolve it manually.")
+                fail(f"Conflicting Pi provider field for {name} in {path}; resolve it manually.")
         if "name" in provider and (not isinstance(provider["name"], str) or not provider["name"]):
             fail(f"Invalid Pi provider name for {name} in {path}")
         for key in ("baseUrl", "api", "apiKey"):
@@ -1184,7 +1204,7 @@ def plan_pi(home):
             if not isinstance(model, dict) or not isinstance(model.get("id"), str) or not model["id"]:
                 fail(f"Invalid model entry for {name} in {path}")
             if model["id"] in by_id:
-                fail(f"Duplicate model ID {model['id']} for {name} in {path}")
+                fail(f"Duplicate model ID for {name} in {path}")
             by_id[model["id"]] = model
         for model in desired_provider["models"]:
             model_id = model["id"]
@@ -1238,7 +1258,7 @@ def unique_object(pairs):
     result = {}
     for key, value in pairs:
         if key in result:
-            fail(f"Duplicate JSON key: {key}")
+            fail("Duplicate JSON key")
         result[key] = value
     return result
 
@@ -2248,13 +2268,16 @@ def main():
                 if read_file(path, preserve_newlines=True) != expected:
                     fail(f"OpenCode configuration changed during setup; refusing to write: {path}")
             for path, expected in pi_snapshots:
-                if isinstance(expected, PiPathSnapshot):
-                    changed = pi_resource_state(path) != expected.state
-                else:
-                    safe_path(path)
-                    changed = read_file(path, preserve_newlines=True) != expected
+                try:
+                    if isinstance(expected, PiPathSnapshot):
+                        changed = pi_resource_state(path) != expected.state
+                    else:
+                        safe_path(path)
+                        changed = read_file(path, preserve_newlines=True) != expected
+                except (OSError, RuntimeError, ValueError):
+                    fail("Cannot safely recheck Pi configuration; resolve it manually.")
                 if changed:
-                    fail(f"Pi configuration changed during setup; refusing to write: {path}")
+                    fail("Pi configuration changed during setup; refusing to write.")
             for path, content, expected in pending:
                 write_file(path, content, expected)
                 print(f"Configured {path}")
