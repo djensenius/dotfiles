@@ -349,18 +349,27 @@ def hermes_probe_checkout(executable, managed_target, managed_checkout, *, manag
     if executable is None:
         return managed_checkout, None, []
     snapshots = []
+    not_executable = None
     try:
         launcher = safe_path(Path(executable))
         if managed and launcher == managed_target:
-            content = launcher.read_bytes()
-            if content != managed[1].encode("utf-8"):
-                fail("Hermes launcher changed during the probe; retry setup")
-            snapshots.append((launcher, content))
-            launcher = managed_checkout / ".hermes/bin/hermes"
+            if not os.access(launcher, os.X_OK, effective_ids=True):
+                not_executable = launcher
+            else:
+                content = launcher.read_bytes()
+                if content != managed[1].encode("utf-8"):
+                    fail("Hermes launcher changed during the probe; retry setup")
+                snapshots.append((launcher, content))
+                launcher = managed_checkout / ".hermes/bin/hermes"
         seen = set()
         for _ in range(8):
+            if not_executable is not None:
+                break
             launcher = safe_path(launcher)
             if launcher in seen or not launcher.is_file() or launcher.stat().st_size > 512000:
+                break
+            if not os.access(launcher, os.X_OK, effective_ids=True):
+                not_executable = launcher
                 break
             seen.add(launcher)
             content = launcher.read_bytes()
@@ -404,6 +413,8 @@ def hermes_probe_checkout(executable, managed_target, managed_checkout, *, manag
             break
     except (OSError, UnicodeError, ValueError, SyntaxError):
         pass
+    if not_executable is not None:
+        fail(f"Hermes launcher is not executable: {not_executable}")
     fail("Cannot safely identify the existing Hermes launcher and checkout; preserve it and resolve the conflict")
 
 
@@ -441,7 +452,7 @@ def hermes_probe_environment(home, root, runtime, *, executable=None, owned_stat
             check_hermes_probe_recovery(checkout, state)
         if state.is_dir():
             destination = probe_home / "installs" / key
-            destination.parent.mkdir(parents=True, exist_ok=True)
+            ensure_private_directory(destination.parent)
             if owned_state:
                 os.symlink(state, destination)
             else:
@@ -532,11 +543,12 @@ def install_hermes(home):
             script = root / "install.sh"
             script.write_bytes(installer)
         env = hermes_environment(root, hermes_home, root / "runtime")
-        for stage in ("prerequisites", "repository", "venv", "python-deps"):
-            subprocess.run(["bash", str(script), "--stage", stage, "--commit", HERMES_COMMIT,
-                            "--dir", str(checkout), "--hermes-home", str(hermes_home),
-                            "--non-interactive", "--skip-browser", "--skip-computer-use"],
-                           env=env, cwd=root, check=True, stdin=subprocess.DEVNULL)
+        with private_creation_umask():
+            for stage in ("prerequisites", "repository", "venv", "python-deps"):
+                subprocess.run(["bash", str(script), "--stage", stage, "--commit", HERMES_COMMIT,
+                                "--dir", str(checkout), "--hermes-home", str(hermes_home),
+                                "--non-interactive", "--skip-browser", "--skip-computer-use"],
+                               env=env, cwd=root, check=True, stdin=subprocess.DEVNULL)
         commit = subprocess.run(["git", "-C", str(checkout), "rev-parse", "HEAD"],
                                 env=env, check=True, capture_output=True, text=True).stdout.strip()
         if commit != HERMES_COMMIT:
@@ -3615,11 +3627,13 @@ def main():
                                     encoding="utf-8")
                 launcher.chmod(0o700)
                 for path, content in plan[2]:
-                    if safe_path(path).read_bytes() != content:
+                    if (not os.access(safe_path(path), os.X_OK, effective_ids=True)
+                            or path.read_bytes() != content):
                         fail("Hermes launcher changed during the probe; retry setup")
                 version = probe_hermes(launcher, env=env, cwd=root)
                 for path, content in plan[2]:
-                    if safe_path(path).read_bytes() != content:
+                    if (not os.access(safe_path(path), os.X_OK, effective_ids=True)
+                            or path.read_bytes() != content):
                         fail("Hermes launcher changed during the probe; retry setup")
                 print(version)
         return

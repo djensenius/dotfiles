@@ -4,6 +4,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import pwd
 import shlex
 import subprocess
 import sys
@@ -13,6 +14,7 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 REAL_RUN = subprocess.run
+REAL_GETEUID = os.geteuid
 spec = importlib.util.spec_from_file_location("sandbox_config", ROOT / "linux/sandbox-config.py")
 config = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(config)
@@ -181,6 +183,73 @@ class HermesInstallTest(unittest.TestCase):
         finally:
             os.umask(previous)
 
+    def test_fresh_install_probe_under_restrictive_umask_as_nonroot(self):
+        nobody = pwd.getpwnam("nobody") if REAL_GETEUID() == 0 else None
+        if nobody:
+            for path in (self.base, self.home, self.hermes):
+                os.chown(path, nobody.pw_uid, nobody.pw_gid)
+        code = f"""
+import hashlib, importlib.util, os, subprocess
+from pathlib import Path
+from unittest import mock
+spec = importlib.util.spec_from_file_location('sandbox_config', {str(ROOT / 'linux/sandbox-config.py')!r})
+config = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(config)
+assert os.geteuid() != 0
+installer = {self.script!r}
+config.HERMES_INSTALLER_SHA256 = hashlib.sha256(installer).hexdigest()
+def run(command, **kwargs):
+    if command[0] == 'curl':
+        return subprocess.CompletedProcess(command, 0, stdout=installer)
+    if command[0] == 'git':
+        return subprocess.CompletedProcess(command, 0, stdout=config.HERMES_COMMIT + '\\n')
+    if command[0] == 'bash':
+        mask = os.umask(0o777)
+        os.umask(mask)
+        assert mask == 0o077
+        if command[command.index('--stage') + 1] == 'python-deps':
+            checkout = Path(command[command.index('--dir') + 1])
+            launcher = checkout / '.hermes/bin/hermes'
+            launcher.parent.mkdir(parents=True)
+            launcher.write_text('#!/bin/sh\\n')
+            launcher.chmod(0o755)
+        return subprocess.CompletedProcess(command, 0)
+    probe_home = Path(kwargs['env']['HERMES_HOME'])
+    assert probe_home.stat().st_mode & 0o777 == 0o700
+    assert (probe_home / 'installs').stat().st_mode & 0o777 == 0o700
+    return subprocess.CompletedProcess(command, 0, stdout='Hermes Agent v0.23.6\\n')
+with mock.patch.object(config.subprocess, 'run', side_effect=run), mock.patch.object(config.ctypes, 'CDLL'):
+    config.install_hermes(Path(os.environ['HOME']))
+    mask = os.umask(0o777)
+    os.umask(mask)
+    assert mask == 0o777
+    probe_root = Path(os.environ['TMPDIR']) / 'additional-probe'
+    with config.private_creation_umask():
+        probe_root.mkdir()
+    probe_env = config.hermes_probe_environment(Path(os.environ['HOME']), probe_root,
+                                                 probe_root / 'runtime', owned_state=True)
+    probe_home = Path(probe_env['HERMES_HOME'])
+    assert probe_home.stat().st_mode & 0o777 == 0o700
+    assert (probe_home / 'installs').stat().st_mode & 0o777 == 0o700
+print('non-root restrictive-umask install OK')
+"""
+
+        def nonroot_with_umask():
+            os.umask(0o777)
+            if nobody:
+                os.setgroups([])
+                os.setgid(nobody.pw_gid)
+                os.setuid(nobody.pw_uid)
+
+        env = {"HOME": str(self.home), "HERMES_HOME": str(self.hermes),
+               "PATH": os.defpath, "TMPDIR": str(self.base), "PYTHONDONTWRITEBYTECODE": "1"}
+        result = REAL_RUN([sys.executable, "-c", code], cwd=ROOT, env=env,
+                          text=True, capture_output=True, preexec_fn=nonroot_with_umask)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("non-root restrictive-umask install OK", result.stdout)
+        self.assertTrue((self.home / ".local/bin/hermes").is_file())
+        self.assertEqual((self.hermes / "config.yaml").read_text(), "keep: true\n")
+
     def test_installed_home_is_reused_or_conflicting_change_rejected(self):
         config.install_hermes(self.home)
         target = self.home / ".local/bin/hermes"
@@ -257,6 +326,28 @@ class HermesInstallTest(unittest.TestCase):
         inner.chmod(0o755)
         executable.write_text("#!/bin/sh\nexec " + shlex.quote(str(inner)) + ' "$@"\n')
         executable.chmod(0o755)
+        for path in (executable, inner):
+            with self.subTest(non_executable=path):
+                path.chmod(0o600)
+                try:
+                    with mock.patch.object(config.tempfile, "tempdir", str(self.base)), \
+                         mock.patch("sys.argv", ["sandbox-config.py", "--probe-hermes", str(executable)]):
+                        with self.assertRaisesRegex(ValueError, "not executable"):
+                            config.main()
+                    self.assertFalse((checkout / "__pycache__").exists())
+                    self.assertEqual((state / "marker").read_text(), "unchanged\n")
+                finally:
+                    path.chmod(0o755)
+        intermediate = self.base / "forwarder checkout/.hermes/bin/hermes"
+        intermediate.parent.mkdir(parents=True)
+        intermediate.write_text("#!/bin/sh\nexec " + shlex.quote(str(inner)) + ' "$@"\n')
+        intermediate.chmod(0o600)
+        executable.write_text("#!/bin/sh\nexec " + shlex.quote(str(intermediate)) + ' "$@"\n')
+        with mock.patch.object(config.tempfile, "tempdir", str(self.base)), \
+             mock.patch("sys.argv", ["sandbox-config.py", "--probe-hermes", str(executable)]):
+            with self.assertRaisesRegex(ValueError, "not executable"):
+                config.main()
+        executable.write_text("#!/bin/sh\nexec " + shlex.quote(str(inner)) + ' "$@"\n')
         root = self.base / "probe-external"
         root.mkdir()
         env = config.hermes_probe_environment(self.home, root, root / "runtime", executable=executable)
@@ -297,6 +388,17 @@ class HermesInstallTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "launcher changed"):
                     config.main()
             executable.write_bytes(original)
+
+            def remove_execute(staged, *, env, cwd):
+                inner.chmod(0o600)
+                return "Hermes Agent v0.23.6"
+
+            with mock.patch.object(config, "probe_hermes", side_effect=remove_execute), \
+                 mock.patch.object(config.tempfile, "tempdir", str(self.base)), \
+                 mock.patch("sys.argv", ["sandbox-config.py", "--probe-hermes", str(executable)]):
+                with self.assertRaisesRegex(ValueError, "launcher changed"):
+                    config.main()
+            inner.chmod(0o755)
         self.assertEqual((state / "marker").read_text(), "unchanged\n")
         self.assertEqual(json.loads((state / "facts.json").read_text()), facts)
         self.assertEqual((self.hermes / "config.yaml").read_text(), "keep: true\n")
@@ -356,6 +458,8 @@ class HermesInstallTest(unittest.TestCase):
                 self.assertFalse(sentinel.exists())
         first.write_text("#!/bin/sh\nexec " + shlex.quote(str(second)) + ' "$@"\n')
         second.write_text("#!/bin/sh\nexec " + shlex.quote(str(first)) + ' "$@"\n')
+        first.chmod(0o755)
+        second.chmod(0o755)
         executable.write_text("#!/bin/sh\nexec " + shlex.quote(str(first)) + ' "$@"\n')
         with self.assertRaisesRegex(ValueError, "Cannot safely identify"):
             config.hermes_probe_checkout(executable, executable, self.base, managed=False)
@@ -370,6 +474,7 @@ class HermesInstallTest(unittest.TestCase):
                   f"pathlib.Path({str(sentinel)!r}).touch()\n")
         first.write_text("#!/bin/sh\nexec " +
                          shlex.join([sys.executable, "-I", "-c", script]) + ' "$@"\n')
+        first.chmod(0o755)
         with self.assertRaisesRegex(ValueError, "Cannot safely identify"):
             config.hermes_probe_checkout(executable, executable, self.base, managed=False)
         executable.unlink()
@@ -384,6 +489,16 @@ class HermesInstallTest(unittest.TestCase):
         target.write_text(target.read_text() + "# user edit\n")
         with self.assertRaisesRegex(ValueError, "Cannot safely identify"):
             config.plan_hermes(self.home, defer_yaml=True)
+        self.assertEqual((self.hermes / "config.yaml").read_text(), "keep: true\n")
+
+    def test_non_executable_managed_launcher_is_rejected(self):
+        config.install_hermes(self.home)
+        target = self.home / ".local/bin/hermes"
+        target.chmod(0o600)
+        with mock.patch.object(config.tempfile, "tempdir", str(self.base)), \
+             mock.patch("sys.argv", ["sandbox-config.py", "--probe-hermes", str(target)]):
+            with self.assertRaisesRegex(ValueError, "not executable"):
+                config.main()
         self.assertEqual((self.hermes / "config.yaml").read_text(), "keep: true\n")
 
 

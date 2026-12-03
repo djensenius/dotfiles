@@ -283,7 +283,7 @@ unsupported external symlinks in that state block probing. Probes execute the
 recognized source launcher from a private copy with Python bytecode writes disabled,
 and are not an OS security sandbox;
 use only trusted commands. Unknown launcher formats and symlinked launcher paths
-are rejected rather than executed.
+are rejected rather than executed; every launcher in a forwarding chain must be executable.
 Existing install logs, update receipts, Hermes uv/partial caches, an existing
 tools `facts.json`, or the checkout's install-state directory block installation
 rather than being overwritten or reused. Existing Hermes conveniences in `HERMES_HOME/bin` or
