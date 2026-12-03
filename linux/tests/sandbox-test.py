@@ -520,8 +520,6 @@ assert os.umask(0o777) == 0o777
         paths.append(global_path)
         for path in paths:
             path.parent.mkdir(parents=True, exist_ok=True)
-            if path == global_path:
-                self.env["KILO_PLATFORM"] = "vscode"
             for entry in (
                 {"type": "streamable-http", "url": "https://wrong.example/mcp"},
                 {"type": "sse", "url": SERVER["url"], "headers": {"Authorization": "Bearer secret"}},
@@ -537,7 +535,6 @@ assert os.umask(0o777) == 0o777
                     self.assertFalse(managed.exists())
                     self.assertFalse((self.home / ".copilot").exists())
             path.unlink()
-        del self.env["KILO_PLATFORM"]
         self.env["KILOCODE_FEATURE"] = "daemon"
         global_path.write_text('{"mcpServers":{"aperture":{"command":"other"}}}')
         self.assertIn("legacy aperture MCP", self.configure("--apply", "--aperture", cwd=project, success=False))
@@ -555,11 +552,14 @@ assert os.umask(0o777) == 0o777
         original = module.plan_opencode
         before = managed.read_bytes()
         marker = self.home / ".config/kilo/.bash-permission-migrated"
-        for changed in (paths[1], marker):
+        for changed, initial in ((paths[1], None), (marker, None), (global_path, None),
+                                 (global_path, '{"mcpServers":{"other":{"command":"other"}}}')):
+            if initial is not None:
+                changed.write_text(initial)
             def mutate(config):
                 changed.write_text("{}")
                 return original(config)
-            with self.subTest(changed=changed), \
+            with self.subTest(changed=changed, initial=initial), \
                  mock.patch.dict(os.environ, self.env, clear=True), \
                  mock.patch.object(module.Path, "cwd", return_value=project), \
                  mock.patch.object(sys, "argv", ["sandbox-config.py", "--apply", "--aperture"]), \

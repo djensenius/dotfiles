@@ -706,11 +706,10 @@ def plan_kilo(home, config):
     names = ("kilo.json", "kilo.jsonc", "opencode.json", "opencode.jsonc")
     for directory in (".kilocode", ".kilo"):
         check_kilo_legacy_mcp(project_root / directory / "mcp.json", snapshots)
-    if os.environ.get("KILO_PLATFORM") == "vscode" or os.environ.get("KILOCODE_FEATURE") == "daemon":
-        check_kilo_legacy_mcp(
-            home / ".config/Code/User/globalStorage/kilocode.kilo-code/settings/mcp_settings.json",
-            snapshots,
-        )
+    check_kilo_legacy_mcp(
+        home / ".config/Code/User/globalStorage/kilocode.kilo-code/settings/mcp_settings.json",
+        snapshots,
+    )
     active, primary = kilo_project_roots(project_root)
     roots = [global_root, *(path for parent in active
                             for path in (parent, parent / ".kilocode", parent / ".kilo")),
