@@ -312,10 +312,13 @@ overrides and account databases it cannot safely inspect, including databases
 with journal/WAL files; close Kilo and retry after they are checkpointed.
 It rejects `KILO_AUTH_CONTENT` and remote `wellknown` authentication sources,
 whose fetched configuration cannot be safely validated by setup.
-Hermes `OPENAI_*`, `ANTHROPIC_*`, `HERMES_MODEL`, and `HERMES_PROVIDER`
-environment settings are rejected because they can override routing or
-authentication. Runtime command-line model/provider flags and later edits remain
-higher-precedence inputs and are not controllable by this merge.
+Hermes routing and authentication overrides including `HERMES_MODEL`,
+`HERMES_INFERENCE_MODEL`, `HERMES_PROVIDER`, and `HERMES_TUI_PROVIDER` are
+rejected in the environment and the Hermes home's `.env` and `.op.env`.
+`model.openai_runtime: codex_app_server` and conflicting managed provider
+`api_mode` settings are also rejected. Hermes may additionally load managed or
+project dotenv files and external secret sources; setup does not inspect those
+or control later environment changes and runtime flags.
 Python 3 must already be on PATH for `--aperture` so this check runs before
 package installation. Kilo normalizes newlines in XDG roots and trims HOME;
 setup rejects those ambiguous paths instead of inspecting the wrong location.

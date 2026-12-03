@@ -2129,19 +2129,29 @@ def _hermes_env_conflicts(hermes_home, snapshots):
     names = {
         "OPENAI_API_KEY", "OPENAI_BASE_URL", "ANTHROPIC_API_KEY", "ANTHROPIC_TOKEN",
         "ANTHROPIC_BASE_URL", "HERMES_MODEL", "HERMES_PROVIDER",
+        "HERMES_INFERENCE_MODEL", "HERMES_TUI_PROVIDER",
     }
     for name in names:
         if os.environ.get(name):
             fail(f"{name} can override Hermes Aperture routing or authentication; unset it before --aperture")
-    env_path = safe_path(hermes_home / ".env")
-    content = read_file(env_path, preserve_newlines=True)
-    snapshots.append((env_path, content))
-    if content is None:
-        return
-    for line in content.splitlines():
-        match = re.match(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$", line)
-        if match and match.group(1) in names and match.group(2).strip("'\""):
-            fail(f"{match.group(1)} in {env_path} can override Hermes Aperture routing or authentication")
+    for filename in (".env", ".op.env"):
+        env_path = safe_path(hermes_home / filename)
+        content = read_file(env_path, preserve_newlines=True)
+        snapshots.append((env_path, content))
+        if content is None:
+            continue
+        # Hermes strips a UTF-8 BOM and NUL padding before parsing dotenv.
+        for line in content.lstrip("\ufeff").replace("\0", "").splitlines():
+            match = re.match(
+                r"^[ \t]*(?:export[ \t]+)?(?:'([A-Za-z_][A-Za-z0-9_]*)'|"
+                r"([A-Za-z_][A-Za-z0-9_]*))[ \t]*=(.*)$", line,
+            )
+            if not match:
+                continue
+            name, value = match.group(1) or match.group(2), match.group(3)
+            empty = re.fullmatch(r"[ \t]*(?:''|\"\")?(?:[ \t]+#.*)?[ \t]*", value)
+            if name in names and not empty:
+                fail(f"{name} in {env_path} can override Hermes Aperture routing or authentication")
 
 
 def _hermes_add_mapping(text, path, additions, indent):
@@ -2252,6 +2262,9 @@ def plan_hermes(home, *, defer_yaml=False):
     if "model" in data:
         if not isinstance(model, dict):
             fail(f"Conflicting Hermes model configuration in {path}")
+        runtime = model.get("openai_runtime")
+        if isinstance(runtime, str) and runtime.strip().lower() == "codex_app_server":
+            fail(f"Conflicting Hermes model.openai_runtime in {path}")
         for key, value in desired["model"].items():
             if key in model and model[key] != value:
                 fail(f"Conflicting Hermes model.{key} in {path}")
@@ -2263,6 +2276,19 @@ def plan_hermes(home, *, defer_yaml=False):
             current = providers[name]
             if not isinstance(current, dict):
                 fail(f"Conflicting Hermes providers.{name} in {path}")
+            mode = current.get("api_mode")
+            if mode is not None and mode != "":
+                aliases = {
+                    "anthropic": "anthropic_messages", "anthropic-messages": "anthropic_messages",
+                    "messages": "anthropic_messages", "responses": "codex_responses",
+                    "openai_responses": "codex_responses", "openai-responses": "codex_responses",
+                    "openai": "chat_completions", "openai_chat": "chat_completions",
+                    "openai-chat": "chat_completions", "chat-completions": "chat_completions",
+                    "chatcompletions": "chat_completions",
+                }
+                normalized = mode.strip().lower() if isinstance(mode, str) else ""
+                if aliases.get(normalized, normalized) != provider["transport"]:
+                    fail(f"Conflicting Hermes providers.{name}.api_mode in {path}")
             for key, value in provider.items():
                 if key in current and current[key] != value:
                     fail(f"Conflicting Hermes providers.{name}.{key} in {path}")

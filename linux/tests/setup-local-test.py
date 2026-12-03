@@ -92,6 +92,9 @@ class LocalSetupTest(unittest.TestCase):
         self.env = os.environ.copy()
         for key in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME",
                     "COPILOT_HOME", "CODEX_HOME", "HERMES_HOME", "CODESPACES",
+                    "HERMES_MODEL", "HERMES_PROVIDER", "HERMES_INFERENCE_MODEL", "HERMES_TUI_PROVIDER",
+                    "OPENAI_API_KEY", "OPENAI_BASE_URL", "ANTHROPIC_API_KEY", "ANTHROPIC_TOKEN",
+                    "ANTHROPIC_BASE_URL",
                     "OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR", "OPENCODE_CONFIG_CONTENT",
                     "PI_CODING_AGENT_DIR", "CLAUDE_CONFIG_DIR",
                     "KILO_CONFIG", "KILO_CONFIG_DIR", "KILO_CONFIG_CONTENT", "KILO_DB",
