@@ -2,6 +2,7 @@
 """Install user-owned Fish and optional Aperture configuration."""
 
 import argparse
+import ast
 import copy
 import ctypes
 from contextlib import closing, contextmanager, nullcontext
@@ -237,7 +238,11 @@ def hermes_wrapper(home, hermes_home):
 
 
 def selected_hermes_home(home):
+    if os.environ.get("HERMES_DATA_DIR_SUFFIX", ""):
+        fail("HERMES_DATA_DIR_SUFFIX is not supported during Hermes setup")
     requested = os.environ.get("HERMES_HOME")
+    if requested and (requested != requested.strip() or requested.startswith("~") or "$" in requested):
+        fail("HERMES_HOME must be a literal path without environment expansion")
     selected = safe_path(Path(requested)) if requested else None
     root = home / ".local/share/dotfiles-sandbox/hermes"
     target = home / ".local/bin/hermes"
@@ -276,6 +281,9 @@ def hermes_install_paths(home):
     # A profile's shared root is not necessarily its HERMES_HOME.
     if hermes_home.parent.name == "profiles":
         fail("Hermes profile homes are not supported by this installer; install from the root home")
+    native_home = home / ".hermes"
+    if native_home in hermes_home.parents:
+        fail("Nested Hermes homes under the default home are not supported by this installer")
     root = safe_path(home / ".local/share/dotfiles-sandbox/hermes")
     if hermes_home == root or hermes_home in root.parents or root in hermes_home.parents:
         fail("Hermes home and the reserved installation directory must not overlap")
@@ -337,17 +345,131 @@ def probe_hermes(executable, *, env=None, cwd=None):
     return result.stdout.strip()
 
 
-def hermes_probe_environment(home, root, runtime):
-    hermes_home, _, _, _, key = hermes_install_paths(home)
+def hermes_probe_checkout(executable, managed_target, managed_checkout, *, managed):
+    if executable is None or (managed and Path(executable) == managed_target):
+        return managed_checkout
+    try:
+        launcher = Path(executable).resolve(strict=True)
+        if launcher.parts[-3:-1] == (".hermes", "bin") and launcher.name == "hermes":
+            return launcher.parent.parent.parent
+        if launcher.stat().st_size > 512000:
+            return None
+        tokens = shlex.split(launcher.read_text(encoding="utf-8"), comments=True)
+        if len(tokens) != 6 or tokens[0] != "exec" or tokens[2:4] != ["-I", "-c"] or tokens[5] != "$@":
+            return None
+        script = tokens[4]
+        if not script.startswith("import os, re, sys\nimport contextlib, hashlib, io, pathlib, shutil, subprocess\n"):
+            return None
+        parsed = ast.parse(script)
+        for node in parsed.body:
+            if (isinstance(node, ast.Expr) and isinstance(node.value, ast.Call)
+                    and isinstance(node.value.func, ast.Attribute)
+                    and ast.unparse(node.value.func) == "sys.path.insert"
+                    and len(node.value.args) == 2
+                    and isinstance(node.value.args[0], ast.Constant)
+                    and node.value.args[0].value == 0
+                    and isinstance(node.value.args[1], ast.Constant)
+                    and isinstance(node.value.args[1].value, str)):
+                candidate = Path(node.value.args[1].value)
+                if candidate.is_absolute():
+                    return candidate.resolve(strict=True)
+                return None
+    except (OSError, UnicodeError, ValueError, SyntaxError):
+        return None
+    return None
+
+
+def check_hermes_probe_recovery(checkout, state):
+    git_dir = checkout / ".git"
+    if git_dir.is_file():
+        try:
+            data = git_dir.read_text(encoding="utf-8").strip()
+            if not data.startswith("gitdir: ") or "\n" in data:
+                raise ValueError()
+            git_dir = (checkout / data[len("gitdir: "):]).resolve(strict=True)
+        except (OSError, UnicodeError, ValueError):
+            fail("Cannot safely identify Hermes checkout recovery state")
+    for marker in (checkout / ".update-incomplete", checkout / ".lazy-refresh-incomplete",
+                   checkout / ".hermes-update-zip-swap", git_dir / "hermes-update-pull",
+                   state / ".repair-incomplete", state / "publication.json"):
+        if os.path.lexists(marker):
+            fail("Hermes recovery or dependency publication is pending; resolve it before setup")
+
+
+def hermes_probe_environment(home, root, runtime, *, executable=None, owned_state=False):
+    hermes_home, _, checkout, target, _ = hermes_install_paths(home)
+    _, launcher_snapshot = selected_hermes_home(home)
+    checkout = hermes_probe_checkout(executable, target, checkout, managed=launcher_snapshot is not None)
     probe_home = root / "probe-hermes"
     with private_creation_umask():
         for name in ("home", "tmp", "config", "cache", "data", "state"):
             (root / name).mkdir(mode=0o700, exist_ok=True)
-    state = safe_path(hermes_home / "installs" / key)
-    if state.is_dir():
-        (probe_home / "installs").mkdir(parents=True, exist_ok=True)
-        os.symlink(state, probe_home / "installs" / key)
-    return hermes_environment(root, probe_home, runtime)
+    if checkout is not None:
+        key = hashlib.sha256(str(checkout.resolve()).encode("utf-8")).hexdigest()[:16]
+        state = safe_path(hermes_home / "installs" / key)
+        if not owned_state:
+            check_hermes_probe_recovery(checkout, state)
+        if state.is_dir():
+            destination = probe_home / "installs" / key
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            if owned_state:
+                os.symlink(state, destination)
+            else:
+                rebased_links = []
+                for item in state.rglob("*"):
+                    if not item.is_symlink():
+                        continue
+                    try:
+                        resolved = item.resolve(strict=True)
+                        relative = resolved.relative_to(state.resolve())
+                    except (OSError, RuntimeError, ValueError):
+                        if (item.parent.name == "bin" and re.fullmatch(r"python(?:3(?:\.\d+)?)?", item.name)
+                                and item.is_file()):
+                            continue
+                        fail("Cannot safely copy Hermes dependency state with external or broken symlinks")
+                    rebased_links.append((item.relative_to(state), relative))
+                facts = safe_path(state / "facts.json")
+                before = facts.read_bytes() if facts.exists() else None
+                shutil.copytree(state, destination, symlinks=True)
+                for link, relative in rebased_links:
+                    (destination / link).unlink()
+                    (destination / link).symlink_to(destination / relative)
+                if before is not None:
+                    try:
+                        data = json.loads(before)
+                        venv = data.get("packages", {}).get("venv", {})
+                        environment = venv.get("environment")
+                        if environment is not None:
+                            source_env = Path(environment).resolve()
+                            relative = source_env.relative_to((state / "environments").resolve())
+                            cfg = source_env / "pyvenv.cfg"
+                            if not cfg.is_file():
+                                raise ValueError()
+                            version = None
+                            for line in cfg.read_text(encoding="utf-8-sig").splitlines():
+                                key_name, _, value = line.partition("=")
+                                match = re.match(r"(\d+)\.(\d+)(?:\.|$)", value.strip())
+                                if key_name.strip() in ("version", "version_info") and match:
+                                    version = f"{match[1]}.{match[2]}"
+                                    break
+                            if version is None:
+                                candidates = sorted((source_env / "lib").glob("python3*"))
+                                version = next((p.name.removeprefix("python") for p in candidates
+                                                if re.fullmatch(r"python\d+\.\d+", p.name)), None)
+                            if version is None or not (source_env / "lib" / f"python{version}" / "site-packages").is_dir():
+                                raise ValueError()
+                            venv["environment"] = str(destination / "environments" / relative)
+                        else:
+                            raise ValueError()
+                        (destination / "facts.json").write_text(json.dumps(data), encoding="utf-8")
+                    except (OSError, TypeError, ValueError, AttributeError):
+                        fail("Cannot safely copy Hermes dependency environment")
+                    if facts.read_bytes() != before:
+                        fail("Hermes dependency state changed during the probe; retry setup")
+    env = hermes_environment(root, probe_home, runtime)
+    env["HERMES_DISABLE_LAZY_INSTALLS"] = "1"
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    return env
 
 
 def install_hermes(home):
@@ -392,7 +514,7 @@ def install_hermes(home):
         executable = checkout / ".hermes/bin/hermes"
         if not executable.is_file() or not os.access(executable, os.X_OK):
             fail(f"Hermes launcher is unavailable: {executable}")
-        probe_env = hermes_probe_environment(home, root, root / "runtime")
+        probe_env = hermes_probe_environment(home, root, root / "runtime", owned_state=True)
         probe_hermes(executable, env=probe_env, cwd=root)
         ensure_private_directory(target.parent)
         wrapper = hermes_wrapper(home, hermes_home)
@@ -2261,7 +2383,7 @@ def _hermes_env_conflicts(hermes_home, snapshots):
     names = {
         "OPENAI_API_KEY", "OPENAI_BASE_URL", "ANTHROPIC_API_KEY", "ANTHROPIC_TOKEN",
         "ANTHROPIC_BASE_URL", "HERMES_MODEL", "HERMES_PROVIDER",
-        "HERMES_INFERENCE_MODEL", "HERMES_TUI_PROVIDER",
+        "HERMES_INFERENCE_MODEL", "HERMES_TUI_PROVIDER", "HERMES_DATA_DIR_SUFFIX",
     }
     for name in names:
         if os.environ.get(name):
@@ -2398,7 +2520,8 @@ def plan_hermes(home, *, defer_yaml=False):
             if isinstance(model.get(key), dict) and model[key]:
                 fail(f"Conflicting Hermes model.{key} in {path}")
         runtime = model.get("openai_runtime")
-        if isinstance(runtime, str) and runtime.strip().lower() == "codex_app_server":
+        if isinstance(runtime, str) and (runtime.strip().lower() == "codex_app_server"
+                                         or re.search(r"\$\{[^}]+\}", runtime)):
             fail(f"Conflicting Hermes model.openai_runtime in {path}")
         for key, value in desired["model"].items():
             if key in model and model[key] != value:
@@ -2417,6 +2540,10 @@ def plan_hermes(home, *, defer_yaml=False):
     for key, entry in providers.items():
         if not isinstance(entry, dict):
             continue
+        display_name = entry.get("name")
+        if (_hermes_provider_enabled(entry) and isinstance(display_name, str)
+                and re.search(r"\$\{[^}]+\}", display_name)):
+            fail(f"Conflicting Hermes dynamic provider name in {path}")
         aliases = _hermes_provider_aliases(entry.get("name") or key, key)
         for name in desired["providers"]:
             if key != name and f"custom:{name}" in aliases:
@@ -2426,7 +2553,9 @@ def plan_hermes(home, *, defer_yaml=False):
             current = providers[name]
             if not isinstance(current, dict):
                 fail(f"Conflicting Hermes providers.{name} in {path}")
-            if not _hermes_provider_enabled(current):
+            enabled = current.get("enabled")
+            if (not _hermes_provider_enabled(current) or
+                    isinstance(enabled, str) and re.search(r"\$\{[^}]+\}", enabled)):
                 fail(f"Conflicting Hermes providers.{name}.enabled in {path}")
             if _hermes_tls_conflict(current):
                 fail(f"Conflicting Hermes providers.{name}.ssl_verify in {path}")
@@ -3443,7 +3572,7 @@ def main():
             hermes_install_paths(home)
             with private_creation_umask(), tempfile.TemporaryDirectory(prefix=".hermes-probe-") as directory:
                 root = Path(directory)
-                env = hermes_probe_environment(home, root, root / "runtime")
+                env = hermes_probe_environment(home, root, root / "runtime", executable=args.probe_hermes)
                 env["PATH"] = os.environ.get("PATH", os.defpath)
                 print(probe_hermes(args.probe_hermes, env=env, cwd=root))
         return

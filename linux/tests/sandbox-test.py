@@ -116,7 +116,7 @@ class SandboxTest(unittest.TestCase):
                     "COPILOT_PROVIDER_BASE_URL", "COPILOT_PROVIDER_API_KEY", "COPILOT_OFFLINE",
                     "COPILOT_MODEL", "OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR", "OPENCODE_CONFIG_CONTENT",
                     "OPENCODE_TEST_HOME", "PI_CODING_AGENT_DIR", "CLAUDE_CONFIG_DIR",
-                    "HERMES_HOME", "HERMES_MODEL", "HERMES_PROVIDER", "HERMES_INFERENCE_MODEL",
+                    "HERMES_HOME", "HERMES_DATA_DIR_SUFFIX", "HERMES_MODEL", "HERMES_PROVIDER", "HERMES_INFERENCE_MODEL",
                     "HERMES_TUI_PROVIDER", "OPENAI_API_KEY", "OPENAI_BASE_URL", "ANTHROPIC_API_KEY",
                     "ANTHROPIC_TOKEN", "ANTHROPIC_BASE_URL",
                     "KILO_CONFIG", "KILO_CONFIG_DIR", "KILO_CONFIG_CONTENT", "KILO_DB", "KILO_AUTH_CONTENT",
@@ -1441,7 +1441,7 @@ assert os.umask(0o777) == 0o777
     def test_hermes_tui_environment_and_dotenv_overrides_fail_closed(self):
         root = self.home / ".hermes"
         root.mkdir()
-        for name in ("HERMES_INFERENCE_MODEL", "HERMES_TUI_PROVIDER"):
+        for name in ("HERMES_INFERENCE_MODEL", "HERMES_TUI_PROVIDER", "HERMES_DATA_DIR_SUFFIX"):
             self.env[name] = "wrong-route"
             for action in ("--check", "--apply"):
                 with self.subTest(name=name, action=action, source="environment"):
@@ -1471,7 +1471,15 @@ assert os.umask(0o777) == 0o777
         module = self.hermes_module()
         path = self.home / ".hermes/config.yaml"
         path.parent.mkdir(parents=True)
-        examples = [("model:\n  openai_runtime: ' CODEX_APP_SERVER '\n", "model.openai_runtime")]
+        examples = [("model:\n  openai_runtime: ' CODEX_APP_SERVER '\n", "model.openai_runtime"),
+                    ("model:\n  openai_runtime: '${WIRE_RUNTIME}'\n", "model.openai_runtime"),
+                    ("model:\n  openai_runtime: '${env:WIRE_RUNTIME}'\n", "model.openai_runtime"),
+                    ("providers:\n  other:\n    name: '${env:RELAY_NAME}'\n", "dynamic provider name"),
+                    ("providers:\n  aperture-claude:\n    enabled: '${APERTURE_ENABLED}'\n",
+                     "providers.aperture-claude.enabled"),
+                    ("providers:\n  other:\n    enabled: '${env:RELAY_ENABLED}'\n"
+                     "    api: https://ai.corp.ts.net/v1\n    extra_headers: {Authorization: private-value}\n",
+                     "same-endpoint")]
         for name, mode in (("aperture-claude", "chat_completions"),
                            ("aperture-responses", "anthropic_messages"),
                            ("aperture-completions", "codex_responses"),
@@ -1541,6 +1549,7 @@ assert os.umask(0o777) == 0o777
             "  aliases:\n    other: openai/other-model\n"
             "model_aliases:\n  unrelated:\n    model: other-model\n"
             "providers:\n  dashscope:\n    api: https://example.invalid\n"
+            "  disabled:\n    enabled: false\n    name: '${DISABLED_NAME}'\n"
             "  aperture-claude:\n    extra_body: {temperature: 0.3}\n"
             "fallback_providers:\n  - provider: other\n    model: other-model\n"
         )
@@ -1556,6 +1565,7 @@ assert os.umask(0o777) == 0o777
             for key in ("model_aliases", "fallback_providers"):
                 self.assertEqual(after[key], before[key])
             self.assertEqual(after["providers"]["dashscope"], before["providers"]["dashscope"])
+            self.assertEqual(after["providers"]["disabled"], before["providers"]["disabled"])
             self.assertEqual(after["providers"]["aperture-claude"]["extra_body"],
                              before["providers"]["aperture-claude"]["extra_body"])
             self.assertIsNone(module.plan_hermes(self.home)[1])

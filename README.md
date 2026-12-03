@@ -275,7 +275,12 @@ HOME, XDG and temporary directories for the bootstrap. On rerun, an unset
 `HERMES_HOME` reuses that installed home; a different explicit home is rejected
 before configuration writes. The launcher itself still permits a runtime
 `HERMES_HOME` override, which requires compatible dependency state there.
-Profile homes and overlapping installation/home paths are not supported.
+Profile homes, nested homes under the default `~/.hermes`, expanded home paths,
+`HERMES_DATA_DIR_SUFFIX`, and overlapping installation/home paths are not supported.
+Existing source-launcher probes copy their dependency state into a private
+directory; pending recovery or publication, broken dependency environments, or
+unsupported external symlinks in that state block probing. Probes execute the
+existing command and are not an OS security sandbox; use only trusted commands.
 Existing install logs, update receipts, Hermes uv/partial caches, an existing
 tools `facts.json`, or the checkout's install-state directory block installation
 rather than being overwritten or reused. Existing Hermes conveniences in `HERMES_HOME/bin` or
@@ -318,7 +323,8 @@ whose fetched configuration cannot be safely validated by setup.
 Hermes routing and authentication overrides including `HERMES_MODEL`,
 `HERMES_INFERENCE_MODEL`, `HERMES_PROVIDER`, and `HERMES_TUI_PROVIDER` are
 rejected in the environment and the Hermes home's `.env` and `.op.env`.
-`model.openai_runtime: codex_app_server` and conflicting managed provider
+`model.openai_runtime: codex_app_server` or dynamic runtime values, dynamic
+enabled provider names and dynamic managed provider enablement, and conflicting managed provider
 `api_mode` settings, disabled managed providers, provider alias collisions, and
 managed provider credential pointers, commands, or extra headers are also
 rejected. Setup rejects nonempty model-level header mappings because arbitrary

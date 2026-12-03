@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
 import hashlib
 import importlib.util
+import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
+REAL_RUN = subprocess.run
 spec = importlib.util.spec_from_file_location("sandbox_config", ROOT / "linux/sandbox-config.py")
 config = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(config)
@@ -108,6 +112,15 @@ class HermesInstallTest(unittest.TestCase):
         os.environ["HERMES_HOME"] = str(self.base / "profiles" / "existing")
         with self.assertRaisesRegex(ValueError, "profile homes"):
             config.check_hermes_install(self.home)
+        os.environ["HERMES_HOME"] = str(self.home / ".hermes/team")
+        with self.assertRaisesRegex(ValueError, "Nested Hermes homes"):
+            config.check_hermes_install(self.home)
+        self.assertFalse((self.home / ".hermes").exists())
+        os.environ["HERMES_HOME"] = str(self.hermes)
+        os.environ["HERMES_DATA_DIR_SUFFIX"] = "-other"
+        with self.assertRaisesRegex(ValueError, "HERMES_DATA_DIR_SUFFIX"):
+            config.check_hermes_install(self.home)
+        self.assertFalse(self.commands)
 
     def test_checksum_failure_does_not_reserve_or_modify_home(self):
         config.HERMES_INSTALLER_SHA256 = "bad"
@@ -150,7 +163,8 @@ class HermesInstallTest(unittest.TestCase):
         self.assertEqual((self.hermes / "config.yaml").read_text(), "keep: true\n")
 
     def test_existing_probe_under_restrictive_umask(self):
-        executable = self.base / "hermes"
+        executable = self.home / ".local/bin/hermes"
+        executable.parent.mkdir(parents=True)
         executable.write_text("#!/bin/sh\n")
         executable.chmod(0o755)
         previous = os.umask(0o777)
@@ -180,7 +194,9 @@ class HermesInstallTest(unittest.TestCase):
         probe_root = self.base / "probe"
         probe_root.mkdir()
         env = config.hermes_probe_environment(self.home, probe_root, probe_root / "runtime")
-        self.assertEqual((Path(env["HERMES_HOME"]) / "installs" / state.name).resolve(), state)
+        copied = Path(env["HERMES_HOME"]) / "installs" / state.name
+        self.assertTrue(copied.is_dir())
+        self.assertFalse(copied.is_symlink())
 
         other = self.base / "other-home"
         other.mkdir()
@@ -197,6 +213,79 @@ class HermesInstallTest(unittest.TestCase):
         self.assertEqual((other / "config.yaml").read_text(), "other: unchanged\n")
         self.assertEqual((unrelated / "sentinel").read_text(), "unchanged\n")
         self.assertEqual(target.read_text(), launcher)
+
+    def test_external_official_launcher_uses_its_own_copied_state(self):
+        checkout = self.base / "other checkout"
+        checkout.mkdir()
+        key = hashlib.sha256(str(checkout.resolve()).encode()).hexdigest()[:16]
+        state = self.hermes / "installs" / key
+        state.mkdir(parents=True)
+        (state / "marker").write_text("unchanged\n")
+        generation = state / "environments/gen/venv"
+        generation.mkdir(parents=True)
+        (generation / "pyvenv.cfg").write_text("version = 3.12.0\n")
+        (generation / "lib").mkdir()
+        (generation / "lib/python3.12/site-packages").mkdir(parents=True)
+        (generation / "lib64").symlink_to(generation / "lib", target_is_directory=True)
+        facts = {"packages": {"venv": {"environment": str(generation)}}}
+        (state / "facts.json").write_text(json.dumps(facts))
+        executable = self.home / ".local/bin/hermes"
+        executable.parent.mkdir(parents=True)
+        script = ("import os, re, sys\n"
+                  "import contextlib, hashlib, io, pathlib, shutil, subprocess\n"
+                  f"sys.path.insert(0, {str(checkout)!r})\n"
+                  f"path = pathlib.Path(os.environ['HERMES_HOME']) / 'installs' / '{key}' / 'marker'\n"
+                  "assert path.read_text() == 'unchanged\\n'\n"
+                  "path.write_text('probe mutation\\n')\n"
+                  "print('Hermes Agent v0.23.6')\n")
+        executable.write_text("#!/bin/sh\nexec " +
+                              shlex.join([sys.executable, "-I", "-c", script]) + ' "$@"\n')
+        executable.chmod(0o755)
+        root = self.base / "probe-external"
+        root.mkdir()
+        env = config.hermes_probe_environment(self.home, root, root / "runtime", executable=executable)
+        copied = Path(env["HERMES_HOME"]) / "installs" / key
+        copied_facts = json.loads((copied / "facts.json").read_text())
+        self.assertEqual(copied_facts["packages"]["venv"]["environment"],
+                         str(copied / "environments/gen/venv"))
+        self.assertEqual((copied / "environments/gen/venv/lib64").resolve(),
+                         (copied / "environments/gen/venv/lib").resolve())
+        with mock.patch.object(config.subprocess, "run", wraps=REAL_RUN):
+            self.assertEqual(config.probe_hermes(executable, env=env, cwd=root), "Hermes Agent v0.23.6")
+        self.assertEqual((state / "marker").read_text(), "unchanged\n")
+        self.assertEqual(json.loads((state / "facts.json").read_text()), facts)
+        self.assertEqual((self.hermes / "config.yaml").read_text(), "keep: true\n")
+
+    def test_external_state_pending_publication_is_preserved(self):
+        state = self.hermes / "installs" / config.hermes_install_paths(self.home)[4]
+        state.mkdir(parents=True)
+        (state / "publication.json").write_text("pending\n")
+        root = self.base / "probe-pending"
+        root.mkdir()
+        with self.assertRaisesRegex(ValueError, "publication is pending"):
+            config.hermes_probe_environment(self.home, root, root / "runtime")
+        self.assertEqual((state / "publication.json").read_text(), "pending\n")
+
+    def test_external_state_unsafe_link_and_checkout_recovery_are_preserved(self):
+        _, _, checkout, _, key = config.hermes_install_paths(self.home)
+        checkout.mkdir(parents=True)
+        state = self.hermes / "installs" / key
+        state.mkdir(parents=True)
+        external = self.base / "untouched"
+        external.write_text("unchanged\n")
+        (state / "unsafe").symlink_to(external)
+        root = self.base / "probe-link"
+        root.mkdir()
+        with self.assertRaisesRegex(ValueError, "external or broken symlinks"):
+            config.hermes_probe_environment(self.home, root, root / "runtime")
+        (state / "unsafe").unlink()
+        (checkout / ".update-incomplete").write_text("pending\n")
+        root = self.base / "probe-recovery"
+        root.mkdir()
+        with self.assertRaisesRegex(ValueError, "recovery"):
+            config.hermes_probe_environment(self.home, root, root / "runtime")
+        self.assertEqual(external.read_text(), "unchanged\n")
+        self.assertEqual((checkout / ".update-incomplete").read_text(), "pending\n")
 
     def test_unrecognized_managed_launcher_fails_closed(self):
         config.install_hermes(self.home)

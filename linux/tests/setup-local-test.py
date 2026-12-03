@@ -91,7 +91,7 @@ class LocalSetupTest(unittest.TestCase):
         self.release.write_text('ID=ubuntu\nPRETTY_NAME="Ubuntu"\n')
         self.env = os.environ.copy()
         for key in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME",
-                    "COPILOT_HOME", "CODEX_HOME", "HERMES_HOME", "CODESPACES",
+                    "COPILOT_HOME", "CODEX_HOME", "HERMES_HOME", "HERMES_DATA_DIR_SUFFIX", "CODESPACES",
                     "HERMES_MODEL", "HERMES_PROVIDER", "HERMES_INFERENCE_MODEL", "HERMES_TUI_PROVIDER",
                     "OPENAI_API_KEY", "OPENAI_BASE_URL", "ANTHROPIC_API_KEY", "ANTHROPIC_TOKEN",
                     "ANTHROPIC_BASE_URL",
