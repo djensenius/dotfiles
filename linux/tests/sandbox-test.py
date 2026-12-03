@@ -280,7 +280,7 @@ else:
         settings = agent / "settings.json"
         for entries in (["!builtin:mcp"], ["!builtin:*"], ["!built?n:mcp"],
                         ["!{builtin:mcp,other}"], ["!!other"], [r"!builtin\:mcp"],
-                        ["-" + (self.case / "builtin:mcp").as_uri()],
+                        [r"-.\builtin:mcp"],
                         ["-./builtin:mcp", "+builtin:mcp"]):
             with self.subTest(entries=entries):
                 settings.write_text(json.dumps({"extensions": entries}))
@@ -289,6 +289,7 @@ else:
                 self.assertFalse((agent / "models.json").exists())
         for entries in (["!builtin:codemode"], ["!extensions/*.ts"], ["!{*.ts,*.js}"],
                         ["!extensions/@(foo|bar).ts"], ["-builtin:tool-search"],
+                        ["-" + (self.case / "builtin:mcp").as_uri()],
                         ["!builtin:*", "+builtin:mcp"]):
             with self.subTest(entries=entries):
                 original = json.dumps({"extensions": entries})
@@ -299,6 +300,86 @@ else:
         self.enable_pi_adapter()
         settings.write_text('{"extensions":["!builtin:mcp"],"packages":["npm:pi-mcp-adapter"]}')
         self.configure("--check", "--aperture", cwd=self.case)
+
+    def test_pi_builtin_mcp_ambiguous_minimatch_patterns_fail_closed(self):
+        agent = self.home / ".pi/agent"
+        agent.mkdir(parents=True)
+        project = self.case / ".pi"
+        project.mkdir()
+        global_settings = agent / "settings.json"
+        project_settings = project / "settings.json"
+        patterns = (
+            "!builtin:[[:alpha:]]*", "!builtin:[[:alnum:]]*", "!builtin:[m-z]cp",
+            "!builtin:@(mcp|tool-search)", "!builtin:{a..z}cp", r"!builtin:\mcp",
+            "!builtin:*[[:alpha:]]*",
+        )
+        for scope in ("global", "project"):
+            settings = global_settings if scope == "global" else project_settings
+            for pattern in patterns:
+                with self.subTest(scope=scope, pattern=pattern):
+                    global_settings.write_text('{"extensions":["+builtin:mcp"],"keep":true}')
+                    content = json.dumps({"extensions": [pattern], "keep": True})
+                    settings.write_text(content)
+                    for mode in ("--check", "--apply"):
+                        result = self.configure(mode, "--aperture", cwd=self.case, success=False)
+                        self.assertIn("built-in MCP", result)
+                        self.assertEqual(settings.read_text(), content)
+                        self.assertFalse((agent / "models.json").exists())
+                        self.assertFalse((agent / "mcp.json").exists())
+                    if scope == "project":
+                        project_settings.unlink()
+
+    def test_pi_unrelated_minimatch_patterns_preserved_on_rerun(self):
+        agent = self.home / ".pi/agent"
+        agent.mkdir(parents=True)
+        project = self.case / ".pi"
+        project.mkdir()
+        global_settings = agent / "settings.json"
+        project_settings = project / "settings.json"
+        patterns = ["!extensions/[[:alpha:]]*.ts", "!builtin:tool-[[:alpha:]]*",
+                    "!builtin:[[:digit:]]*.md", "!extensions/@(foo|bar).ts",
+                    "!extensions/{1..9}.ts", "!{*.ts,*.js}"]
+        for scope in ("global", "project"):
+            with self.subTest(scope=scope):
+                settings = global_settings if scope == "global" else project_settings
+                global_settings.write_text('{"extensions":["+builtin:mcp"],"keep":true}')
+                content = json.dumps({"extensions": patterns, "keep": True})
+                settings.write_text(content)
+                self.configure("--check", "--aperture", cwd=self.case)
+                self.assertFalse((agent / "models.json").exists())
+                self.configure("--apply", "--aperture", cwd=self.case)
+                models = (agent / "models.json").read_bytes()
+                mcp = (agent / "mcp.json").read_bytes()
+                self.configure("--apply", "--aperture", cwd=self.case)
+                self.assertEqual(settings.read_text(), content)
+                self.assertEqual((agent / "models.json").read_bytes(), models)
+                self.assertEqual((agent / "mcp.json").read_bytes(), mcp)
+                (agent / "models.json").unlink()
+                (agent / "mcp.json").unlink()
+                if scope == "project":
+                    project_settings.unlink()
+
+    def test_pi_force_include_uses_pi_exact_path_semantics(self):
+        agent = self.home / ".pi/agent"
+        agent.mkdir(parents=True)
+        project = self.case / ".pi"
+        project.mkdir()
+        global_settings = agent / "settings.json"
+        project_settings = project / "settings.json"
+        for scope in ("global", "project"):
+            with self.subTest(scope=scope):
+                global_settings.write_text('{"extensions":["+builtin:mcp"]}')
+                settings = global_settings if scope == "global" else project_settings
+                for include in ("+foo/../builtin:mcp", "+" + str(self.case / "builtin:mcp"),
+                                "+" + (self.case / "builtin:mcp").as_uri()):
+                    content = json.dumps({"extensions": ["!builtin:*", include]})
+                    settings.write_text(content)
+                    for mode in ("--check", "--apply"):
+                        self.assertIn("built-in MCP", self.configure(mode, "--aperture", cwd=self.case, success=False))
+                        self.assertEqual(settings.read_text(), content)
+                        self.assertFalse((agent / "models.json").exists())
+                if scope == "project":
+                    project_settings.unlink()
 
     def test_pi_project_settings_scope_and_adapter_precedence(self):
         agent = self.enable_pi_adapter()
@@ -601,7 +682,7 @@ else:
             ({"extensions": ["!file://user:" + sentinel + "@example.test/path?token=" + sentinel]},
              "extension pattern"),
             ({"extensions": ["!file://[" + sentinel + "]/path"]}, "extension pattern"),
-            ({"extensions": ["!" + sentinel + "{"]}, "extension pattern"),
+            ({"extensions": ["!builtin:{" + sentinel]}, "extension pattern"),
             ({"packages": ["file://[" + sentinel + "]/path"]}, "local package source"),
             ({"packages": ["git:" + url]}, "Git source"),
         )

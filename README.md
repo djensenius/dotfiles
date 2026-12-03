@@ -289,10 +289,13 @@ differently named sources cannot be verified; review trusted plugins and
 runtime package changes separately.
 Setup stops if neither built-in MCP nor the
 supported adapter is available in the current project, including when a
-matching `!` exclusion glob disables built-in MCP. Ambiguous extension
-patterns and npm version expressions that setup cannot verify require manual
-resolution. The configured npm adapter version must accept the installed
-7.0.1: Pi can reinstall a mismatched configured version during startup. An
+matching `!` exclusion glob disables built-in MCP. Patterns using minimatch
+features such as POSIX character classes or extglobs require manual resolution
+when they might match built-in MCP; unrelated patterns are preserved.
+Ambiguous extension patterns and npm version expressions that setup cannot
+verify require manual resolution. The configured npm adapter version must
+accept the installed 7.0.1: Pi can reinstall a mismatched configured version
+during startup. An
 unpinned source or tag may later change on `pi update`; recheck after updates.
 
 Preflight also reads the current directory's `.pi/settings.json`. Pi 1.7.0

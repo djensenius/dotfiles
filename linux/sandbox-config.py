@@ -937,10 +937,51 @@ def pi_adapter_active(agent, settings, snapshots, project_packages, *, project=F
     return True
 
 
+def pi_glob_may_match(pattern, candidates):
+    # Replace minimatch constructs we cannot reproduce with wildcards, which
+    # over-approximate matches (including across path separators).
+    broadened = []
+    uncertain = False
+    index = 0
+    while index < len(pattern):
+        char = pattern[index]
+        if char == "\\":
+            broadened.append("*")
+            uncertain = True
+            break
+        if char in "[{(":
+            if char == "(" and broadened and index and pattern[index - 1] in "@+?!*":
+                broadened.pop()
+            opening, closing = char, {"[": "]", "{": "}", "(": ")"}[char]
+            depth = 1
+            index += 1
+            while index < len(pattern) and depth:
+                if pattern[index] == "\\":
+                    index = len(pattern)
+                    break
+                if pattern[index] == opening:
+                    depth += 1
+                elif pattern[index] == closing:
+                    depth -= 1
+                index += 1
+            broadened.append("*")
+            uncertain = True
+            continue
+        if char in "]})":
+            broadened.append("*")
+            uncertain = True
+        elif char == "?":
+            broadened.append("*")
+            uncertain = True
+        else:
+            broadened.append(char)
+        index += 1
+    return any(fnmatch.fnmatchcase(candidate, "".join(broadened)) for candidate in candidates), uncertain
+
+
 def pi_builtin_mcp_disabled(extensions, base, *, project=False):
     path = "builtin:mcp"
     relative = os.path.relpath(path, base)
-    absolute = os.path.abspath(path)
     enabled = True
     project_override = None
     excluded = included = force_excluded = False
@@ -958,17 +999,14 @@ def pi_builtin_mcp_disabled(extensions, base, *, project=False):
             target = unquote(url.path)
         elif target == "~" or target.startswith("~/"):
             target = os.path.expanduser(target)
-        normalized = os.path.normpath(target) if op != "!" else target
+        normalized = target[2:] if op != "!" and target.startswith(("./", ".\\")) else target
         if op == "!":
             if normalized.startswith("!"):
                 fail("Cannot safely verify Pi built-in MCP extension pattern; resolve it manually.")
-            if "\\" in normalized:
-                if normalized.endswith("\\"):
-                    fail("Cannot safely verify Pi built-in MCP extension pattern; resolve it manually.")
-                normalized = re.sub(r"\\(.)", r"\1", normalized)
-            candidates = (path, relative, absolute)
+            candidates = (path, relative)
             alternatives = [normalized]
-            while any("{" in value or "}" in value for value in alternatives):
+            while (not any(char in normalized for char in "\\[()")
+                   and any("{" in value or "}" in value for value in alternatives)):
                 expanded = []
                 for value in alternatives:
                     brace = re.search(r"\{([^{}]*,[^{}]*)\}", value)
@@ -976,24 +1014,22 @@ def pi_builtin_mcp_disabled(extensions, base, *, project=False):
                         expanded.extend(value[:brace.start()] + item + value[brace.end():]
                                         for item in brace.group(1).split(","))
                     elif "{" in value or "}" in value:
-                        fail("Cannot safely verify Pi built-in MCP extension pattern; resolve it manually.")
+                        expanded.append(value)
                     else:
                         expanded.append(value)
+                if expanded == alternatives:
+                    break
                 alternatives = expanded
                 if len(alternatives) > 64:
                     fail("Cannot safely verify Pi built-in MCP extension pattern; resolve it manually.")
-            if any("(" in value or ")" in value for value in alternatives):
-                broadened = [re.sub(r"[@+?!*]?\([^()]*\)", "*", value) for value in alternatives]
-                if any("(" in value or ")" in value for value in broadened) or any(
-                    fnmatch.fnmatchcase(candidate, value) for candidate in candidates for value in broadened
-                ):
+            matched = False
+            for value in alternatives:
+                could_match, uncertain = pi_glob_may_match(value, candidates)
+                if could_match and uncertain:
                     fail("Cannot safely verify Pi built-in MCP extension pattern; resolve it manually.")
-                matched = False
-            else:
-                matched = any(fnmatch.fnmatchcase(candidate, value)
-                              for candidate in candidates for value in alternatives)
+                matched = matched or could_match
         else:
-            matched = normalized in (path, relative, absolute)
+            matched = normalized in (path, relative)
         if not matched:
             continue
         if project:
