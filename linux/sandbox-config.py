@@ -1890,6 +1890,13 @@ end
 def convert(node, path = [])
   case node
   when Psych::Nodes::Mapping
+    managed_provider = path.length == 2 && path[0] == "providers" &&
+      %w[aperture-claude aperture-responses aperture-completions].include?(path[1])
+    if node.style == Psych::Nodes::Mapping::FLOW &&
+       (path.empty? || %w[model providers mcp_servers].any? { |key| path == [key] } ||
+        managed_provider)
+      raise "unsupported flow-style Hermes mapping at #{path.empty? ? '<root>' : path.join('.')}"
+    end
     result = {}
     seen = {}
     (0...node.children.length).step(2) do |i|
@@ -1914,8 +1921,8 @@ end
 
 begin
   stream = Psych.parse_stream(STDIN.read)
-  raise "expected exactly one YAML document" unless stream.children.length == 1
-  root = stream.children.first.children.first
+  raise "expected at most one YAML document" if stream.children.length > 1
+  root = stream.children.first&.children&.first
   value = root.nil? ? {} : convert(root)
   raise "top-level YAML value must be a mapping" unless value.is_a?(Hash)
   puts JSON.generate(value)
@@ -1968,7 +1975,7 @@ def _hermes_desired():
     }
 
 
-def _hermes_env_conflicts(home, snapshots):
+def _hermes_env_conflicts(hermes_home, snapshots):
     names = {
         "OPENAI_API_KEY", "OPENAI_BASE_URL", "ANTHROPIC_API_KEY", "ANTHROPIC_TOKEN",
         "ANTHROPIC_BASE_URL", "HERMES_MODEL", "HERMES_PROVIDER",
@@ -1976,7 +1983,7 @@ def _hermes_env_conflicts(home, snapshots):
     for name in names:
         if os.environ.get(name):
             fail(f"{name} can override Hermes Aperture routing or authentication; unset it before --aperture")
-    env_path = safe_path(home / ".hermes/.env")
+    env_path = safe_path(hermes_home / ".env")
     content = read_file(env_path, preserve_newlines=True)
     snapshots.append((env_path, content))
     if content is None:
@@ -2011,7 +2018,7 @@ def plan_hermes(home):
     hermes_home = safe_path(Path(os.environ.get("HERMES_HOME") or home / ".hermes"))
     path = safe_path(hermes_home / HERMES_CONFIG)
     snapshots = []
-    _hermes_env_conflicts(home, snapshots)
+    _hermes_env_conflicts(hermes_home, snapshots)
     existing = read_file(path, preserve_newlines=True)
     snapshots.append((path, existing))
     data = {} if existing is None else _hermes_yaml(existing, path)

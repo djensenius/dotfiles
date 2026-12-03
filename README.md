@@ -263,6 +263,9 @@ and `mcp_servers.aperture` into `${HERMES_HOME:-~/.hermes}/config.yaml`.
 Hermes configuration requires Ruby with its standard Psych YAML parser on `PATH`
 only when `--aperture` is used; duplicate keys, aliases, unsupported YAML,
 symlinks, conflicts, and concurrent edits fail closed without a write.
+Flow-style mappings at the document root or in the managed model, provider,
+and MCP sections must be converted to block-style mappings first; unrelated
+flow-style mappings are preserved.
 The managed MCP endpoint disables OAuth, including reuse of saved credentials.
 An existing allowlist there is extended; without one, other providers remain
 available. Higher-precedence config files are inspected and preserved; conflicting

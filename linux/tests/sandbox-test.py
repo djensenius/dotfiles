@@ -1211,6 +1211,9 @@ assert os.umask(0o777) == 0o777
         return result.stdout + result.stderr
 
     def hermes_module(self):
+        ruby = shutil.which("ruby")
+        self.assertIsNotNone(ruby, "Hermes tests require Ruby with Psych")
+        self.env["PATH"] += os.pathsep + str(Path(ruby).parent)
         spec = importlib.util.spec_from_file_location("sandbox_config_hermes", CONFIG)
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
@@ -1247,6 +1250,73 @@ assert os.umask(0o777) == 0o777
             with self.assertRaisesRegex(ValueError, "OPENAI_API_KEY"):
                 module.plan_hermes(self.home)
         self.assertFalse((self.home / ".hermes/config.yaml").exists())
+
+    def test_hermes_custom_home_env_conflict_and_snapshot(self):
+        module = self.hermes_module()
+        custom = self.case / "custom-hermes"
+        custom.mkdir()
+        env_path = custom / ".env"
+        env_path.write_text("OPENAI_API_KEY=secret\n")
+        self.env["HERMES_HOME"] = str(custom)
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            with self.assertRaisesRegex(ValueError, "OPENAI_API_KEY"):
+                module.plan_hermes(self.home)
+            self.assertFalse((custom / "config.yaml").exists())
+            env_path.write_text("# no credentials\n")
+            snapshots, _ = module.plan_hermes(self.home)
+            self.assertIn((env_path, "# no credentials\n"), snapshots)
+            self.assertIn((custom / "config.yaml", None), snapshots)
+
+            original = module.plan_hermes
+            def mutate(home):
+                result = original(home)
+                env_path.write_text("OPENAI_API_KEY=changed\n")
+                return result
+            with mock.patch.object(module.Path, "cwd", return_value=self.case), \
+                 mock.patch.object(sys, "argv", ["sandbox-config.py", "--apply", "--aperture"]), \
+                 mock.patch.object(module, "plan_hermes", side_effect=mutate):
+                with self.assertRaisesRegex(ValueError, "Hermes configuration changed"):
+                    module.main()
+            self.assertFalse((custom / "config.yaml").exists())
+            self.assertFalse((self.home / ".copilot").exists())
+
+    def test_hermes_empty_and_comment_only_yaml(self):
+        module = self.hermes_module()
+        path = self.home / ".hermes/config.yaml"
+        path.parent.mkdir(parents=True)
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            for content in ("", "# preserve comment\n", "  # preserve comment"):
+                with self.subTest(content=content):
+                    path.write_text(content)
+                    _, pending = module.plan_hermes(self.home)
+                    self.assertTrue(pending[1].startswith(content))
+                    path.write_text(pending[1])
+                    self.assertEqual(module._hermes_yaml(path.read_text(), path)["model"]["provider"],
+                                     "custom:aperture-claude")
+                    self.assertIsNone(module.plan_hermes(self.home)[1])
+
+    def test_hermes_managed_flow_mappings_fail_before_writes(self):
+        module = self.hermes_module()
+        path = self.home / ".hermes/config.yaml"
+        path.parent.mkdir(parents=True)
+        examples = (
+            "{}\n",
+            "model: {}\n",
+            "providers: {}\n",
+            "providers:\n  aperture-claude: {api: https://ai.corp.ts.net/v1}\n",
+            "mcp_servers: {}\n",
+        )
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            for content in examples:
+                with self.subTest(content=content):
+                    path.write_text(content)
+                    with self.assertRaisesRegex(ValueError, "unsupported flow-style Hermes mapping"):
+                        module.plan_hermes(self.home)
+                    self.assertEqual(path.read_text(), content)
+            content = "other: {keep: value}\n"
+            path.write_text(content)
+            _, pending = module.plan_hermes(self.home)
+            self.assertTrue(pending[1].startswith(content))
 
     def enable_pi_adapter(self):
         agent = self.home / ".pi/agent"
