@@ -1261,6 +1261,191 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
                 self.assertEqual(second.read_text(), code)
                 self.assertFalse(marker.exists())
 
+    def test_opencode_background_models_conflict_before_installation(self):
+        root = self.home / ".config/opencode"
+        root.mkdir(parents=True)
+        cases = [{"small_model": model} for model in (
+            "openai/gpt-5.4", "aperture-openai/custom/model",
+        )]
+        for section in ("agent", "agents", "mode"):
+            for name in ("title", "compaction"):
+                cases.append({section: {name: {"model": "openai/gpt-5.4"}}})
+        cases.append({"agents": {"title": {"model": {"providerID": "openai", "model": "gpt-5.4"}}}})
+        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+            source = root / filename
+            for case in cases:
+                with self.subTest(filename=filename, case=case):
+                    content = json.dumps(case)
+                    source.write_text(content)
+                    result = self.configure("--check", "--aperture", success=False)
+                    self.assertIn("Conflicting OpenCode", result)
+                    for flags in ((), ("--dry-run",)):
+                        result = self.install("--ai-sandbox", "--aperture", *flags, success=False)
+                        self.assertIn("Conflicting OpenCode", result)
+                    self.assertEqual(source.read_text(), content)
+                    self.assertEqual(list(root.iterdir()), [source])
+                    self.assertFalse(self.log.exists())
+                    self.assertFalse((self.home / ".local").exists())
+                    self.assertFalse((self.home / ".copilot").exists())
+                    self.assertFalse((self.home / ".dotfiles-ai-sandbox.lock").exists())
+                    source.unlink()
+
+    def test_opencode_safe_background_models_and_unrelated_agents_are_preserved(self):
+        root = self.home / ".config/opencode"
+        root.mkdir(parents=True)
+        source = root / "config.json"
+        cases = (
+            {},
+            {"small_model": ""},
+            {"small_model": "aperture-openai/openai/gpt-5.4",
+             "agent": {"title": {"model": "aperture-anthropic/amazon/ergo-1.0"},
+                       "compaction": {"model": "aperture-openai-compatible/openai/gpt-5.4"},
+                       "summary": {"model": "openai/gpt-5.4"},
+                       "plan": {"model": "openai/gpt-5.4"}}},
+            {"agent": {"title": {"disable": True, "model": "openai/gpt-5.4"},
+                       "compaction": {"disable": True, "model": "openai/gpt-5.4"}}},
+            {"agents": {"title": {"disabled": True, "model": "openai/gpt-5.4"},
+                        "compaction": {"model": {"providerID": "aperture-openai", "model": "openai/gpt-5.4",
+                                                "variant": "high"}},
+                        "summary": {"model": "openai/gpt-5.4"}}},
+        )
+        for case in cases:
+            with self.subTest(case=case):
+                content = json.dumps(case)
+                source.write_text(content)
+                self.configure("--check", "--aperture")
+                self.assertEqual(list(root.iterdir()), [source])
+                self.configure("--apply", "--aperture")
+                generated = root / "opencode.jsonc"
+                saved = generated.read_bytes()
+                self.configure("--apply", "--aperture")
+                self.assertEqual(generated.read_bytes(), saved)
+                self.assertEqual(source.read_text(), content)
+                generated.unlink()
+                source.unlink()
+
+    def test_opencode_background_model_precedence_across_layers(self):
+        root = self.home / ".config/opencode"
+        root.mkdir(parents=True)
+        paths = [root / name for name in ("config.json", "opencode.json", "opencode.jsonc")]
+        safe = "aperture-openai/openai/gpt-5.4"
+        bad = "openai/gpt-5.4"
+        for early_index, later_index in ((0, 1), (0, 2), (1, 2)):
+            early, late = paths[early_index], paths[later_index]
+            generated = paths[3 - early_index - later_index]
+            for section, name in (("small_model", None), ("agent", "title"), ("agents", "compaction"),
+                                  ("mode", "title")):
+                for first, second, accepted in ((bad, safe, True), (safe, bad, False)):
+                    with self.subTest(early=early.name, late=late.name, section=section, accepted=accepted):
+                        def layer(value):
+                            return {section: value} if name is None else {section: {name: {"model": value}}}
+                        before, after = json.dumps(layer(first)), json.dumps(layer(second))
+                        early.write_text(before)
+                        late.write_text(after)
+                        result = self.configure("--check", "--aperture", success=accepted)
+                        if accepted:
+                            self.configure("--apply", "--aperture")
+                            saved = generated.read_bytes()
+                            self.configure("--apply", "--aperture")
+                            self.assertEqual(generated.read_bytes(), saved)
+                            generated.unlink()
+                        else:
+                            self.assertIn("Conflicting OpenCode", result)
+                            self.assertFalse(generated.exists())
+                        self.assertEqual(early.read_text(), before)
+                        self.assertEqual(late.read_text(), after)
+                        early.unlink()
+                        late.unlink()
+
+    def test_opencode_background_models_follow_v2_and_mode_normalization(self):
+        root = self.home / ".config/opencode"
+        root.mkdir(parents=True)
+        early, late = root / "config.json", root / "opencode.jsonc"
+        good = "aperture-anthropic/alibaba/qwen3.8-max"
+        bad = "openai/gpt-5.4"
+        cases = (
+            ({"agent": {"title": {"model": bad}}}, {"agents": {"title": {"model": "openai/gpt-5.4#"}}}, False),
+            ({"agent": {"title": {"model": good}}}, {"agents": {"title": {"model": "openai/gpt-5.4#"}}}, True),
+            ({"agent": {"title": {"model": bad}, "compaction": {"model": bad}}},
+             {"mode": {"title": {"model": good}, "compaction": {"model": good}}}, True),
+            ({"mode": {"title": {"model": bad}}}, {"agent": {"title": {"model": good}}}, False),
+            ({"agent": {"title": {"disable": True, "model": bad}}},
+             {"agent": {"title": {"disable": False}}}, False),
+            ({}, {"agent": {"title": {"model": good}}, "agents": {"title": {"model": bad}}}, True),
+            ({}, {"agent": {"title": {"model": bad}}, "agents": {"title": {"model": good}}}, False),
+        )
+        for before, after, accepted in cases:
+            with self.subTest(before=before, after=after):
+                before, after = json.dumps(before), json.dumps(after)
+                early.write_text(before)
+                late.write_text(after)
+                result = self.configure("--check", "--aperture", success=accepted)
+                if accepted:
+                    self.configure("--apply", "--aperture")
+                    generated = root / "opencode.json"
+                    saved = generated.read_bytes()
+                    self.configure("--apply", "--aperture")
+                    self.assertEqual(generated.read_bytes(), saved)
+                    generated.unlink()
+                else:
+                    self.assertIn("Conflicting OpenCode", result)
+                self.assertEqual(early.read_text(), before)
+                self.assertEqual(late.read_text(), after)
+                early.unlink()
+                late.unlink()
+
+    def test_opencode_small_model_types_and_substitutions_fail_closed(self):
+        root = self.home / ".config/opencode"
+        root.mkdir(parents=True)
+        reference = root / "model.txt"
+        reference.write_text("openai/gpt-5.4\n")
+        self.env["SMALL_MODEL"] = "openai/gpt-5.4"
+        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+            source = root / filename
+            for value in (None, False, [], {}, 1, "{env:SMALL_MODEL}", "{file:model.txt}"):
+                with self.subTest(filename=filename, value=value):
+                    content = json.dumps({"small_model": value})
+                    source.write_text(content)
+                    result = self.configure("--check", "--aperture", success=False)
+                    self.assertIn("OpenCode", result)
+                    self.assertEqual(source.read_text(), content)
+                    self.assertEqual(reference.read_text(), "openai/gpt-5.4\n")
+                    self.assertEqual(set(root.iterdir()), {source, reference})
+                    self.assertFalse(self.log.exists())
+                    source.unlink()
+        self.env["INJECT_BACKGROUND"] = '\n"agent":{"title":{"model":"openai/gpt-5.4"}},'
+        source = root / "config.json"
+        content = '{"username":"ok",\n// {env:INJECT_BACKGROUND}\n"theme":"dark"}'
+        source.write_text(content)
+        result = self.configure("--check", "--aperture", success=False)
+        self.assertIn("Conflicting OpenCode title agent model", result)
+        self.assertEqual(source.read_text(), content)
+        self.assertEqual(set(root.iterdir()), {source, reference})
+        self.assertFalse(self.log.exists())
+        self.env["INJECT_BACKGROUND"] = (
+            '\n"agent":{"title":{"model":"aperture-openai/openai/gpt-5.4"}},'
+        )
+        result = self.configure("--check", "--aperture", success=False)
+        self.assertIn("OpenCode environment substitution changes background models", result)
+        self.assertEqual(source.read_text(), content)
+        self.assertEqual(set(root.iterdir()), {source, reference})
+
+    def test_opencode_background_conflict_on_idempotent_complete_config(self):
+        self.configure("--apply", "--aperture")
+        root = self.home / ".config/opencode"
+        managed = root / "opencode.jsonc"
+        saved = managed.read_bytes()
+        first = root / "config.json"
+        first.write_text("{}")
+        second = root / "opencode.json"
+        content = json.dumps({"small_model": "openai/gpt-5.4"})
+        second.write_text(content)
+        result = self.configure("--check", "--aperture", success=False)
+        self.assertIn("Conflicting OpenCode small_model", result)
+        self.assertEqual(managed.read_bytes(), saved)
+        self.assertEqual(first.read_text(), "{}")
+        self.assertEqual(second.read_text(), content)
+
     def test_opencode_active_default_agent_model_conflicts(self):
         root = self.home / ".config/opencode"
         root.mkdir(parents=True)

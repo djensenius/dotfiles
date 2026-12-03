@@ -274,7 +274,12 @@ environment expansion must not add, remove, or change managed settings; later
 environment changes are not monitored. File substitutions in block comments
 are rejected.
 An explicit model on the default global JSON-configured agent must match the
-supplied OpenCode default; non-default JSON agent models are preserved.
+supplied OpenCode default. The `small_model` and enabled `title` and
+`compaction` agent models must use a supplied Aperture provider and catalog
+model: OpenCode can use them for title generation, project-copy naming, and
+automatic or manual compaction. Omitted or empty selections use OpenCode's
+fallbacks. Disabled background agents and other JSON agent models, including
+`summary`, are preserved.
 Setup cannot safely evaluate arbitrary agent frontmatter and refuses global
 `agent` or `agents` Markdown files (including nested files), and top-level
 `mode` or `modes` Markdown files, under the OpenCode config directory or

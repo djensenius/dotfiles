@@ -432,7 +432,7 @@ def check_opencode_substitutions(data, path):
                 if key.lower() in ("authorization", "x-api-key"):
                     reject(value)
 
-    fields(data, ("$schema", "model", "default_agent", "enabled_providers", "disabled_providers"))
+    fields(data, ("$schema", "model", "small_model", "default_agent", "enabled_providers", "disabled_providers"))
     for section in ("agent", "agents", "mode"):
         agents = data.get(section, {})
         fields(agents, ())
@@ -565,6 +565,8 @@ def check_opencode_layer(data, desired, path):
     check_opencode_values(data, desired, str(path))
     if "default_agent" in data and not isinstance(data["default_agent"], str):
         fail(f"Invalid OpenCode default_agent in {path}")
+    if "small_model" in data and not isinstance(data["small_model"], str):
+        fail(f"Invalid OpenCode small_model in {path}")
     for section in ("agent", "mode"):
         entries = data.get(section, {})
         if not isinstance(entries, dict):
@@ -741,7 +743,7 @@ def check_opencode_v2_agent(value, name):
             invalid("request.body")
 
 
-def opencode_default_agent(layers, effective):
+def opencode_agents(layers):
     agents = {}
     modes = {}
     for data in layers:
@@ -776,7 +778,10 @@ def opencode_default_agent(layers, effective):
         if not isinstance(value, dict):
             fail("Invalid OpenCode mode configuration")
         agents = merge_opencode_layers(agents, {name: {**value, "mode": "primary"}})
+    return agents
 
+
+def opencode_default_agent(agents, effective):
     defaults = {
         "build": ("primary", False), "plan": ("primary", False),
         "general": ("subagent", False), "explore": ("subagent", False),
@@ -819,6 +824,25 @@ def opencode_default_agent(layers, effective):
     if model and model != "aperture-anthropic/alibaba/qwen3.8-max":
         fail("Conflicting OpenCode default agent model; resolve it before using --aperture")
     return selected, model
+
+
+def check_opencode_background_models(agents, effective):
+    def check(selection, label):
+        if not selection:
+            return
+        provider, _, model = selection.partition("/")
+        if provider not in OPENCODE_PROVIDERS or model not in OPENCODE_MODELS:
+            fail(f"Conflicting OpenCode {label}; use a supplied Aperture provider and model before using --aperture")
+
+    small_model = effective.get("small_model")
+    check(small_model, "small_model")
+    background = []
+    for name in ("title", "compaction"):
+        config = agents.get(name, {})
+        model = None if config.get("disable", False) else config.get("model")
+        check(model, f"{name} agent model")
+        background.append(model)
+    return small_model, tuple(background)
 
 
 def check_opencode_agent_files(config, home):
@@ -936,8 +960,13 @@ def plan_opencode(config):
     check_opencode_provider_selection(expanded_effective)
     check_opencode_anthropic_auth(effective)
     check_opencode_anthropic_auth(expanded_effective)
-    if opencode_default_agent(layers, effective) != opencode_default_agent(expanded_layers, expanded_effective):
+    agents = opencode_agents(layers)
+    expanded_agents = opencode_agents(expanded_layers)
+    if opencode_default_agent(agents, effective) != opencode_default_agent(expanded_agents, expanded_effective):
         fail("OpenCode environment substitution changes the default agent; resolve it before using --aperture")
+    if (check_opencode_background_models(agents, effective)
+            != check_opencode_background_models(expanded_agents, expanded_effective)):
+        fail("OpenCode environment substitution changes background models; resolve it before using --aperture")
     if (not preserves_opencode_values(effective, expanded_effective, desired)
             or not preserves_opencode_values(expanded_effective, effective, desired)):
         fail("OpenCode environment substitution changes managed settings; resolve it before using --aperture")
