@@ -64,7 +64,7 @@ PATH="$manager_probe_bin:/usr/bin:/bin"
 OUTDATED_POLLER="$TEST_ROOT/old-poller.sh"
 printf '%s\n' '#!/usr/bin/env bash' 'check_npm() { :; }' >"$OUTDATED_POLLER"
 # shellcheck disable=SC2218 # expected_package_managers is sourced before the test-local override below.
-if expected_package_managers | grep -Eq '^(pi|herdr)$'; then
+if expected_package_managers | grep -E '^(pi|herdr)$' >/dev/null; then
     printf '%s\n' 'older poller without pi/herdr support required new cache files' >&2
     exit 1
 fi

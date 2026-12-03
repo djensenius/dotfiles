@@ -1153,7 +1153,7 @@ EOF
     \( -name '.herdr-skill.*' -o -name '.herdr-publish.*' -o \
       -name '.herdr-backup.*' -o -name '.herdr-previous.*' \) \
     -print -quit |
-    grep -q .; then
+    grep . >/dev/null; then
     fail "$name left a staging or backup directory behind"
   fi
 }
