@@ -269,6 +269,97 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
         self.assertEqual(generated.read_bytes(), before)
         self.assertFalse((self.home / ".config/opencode").exists())
 
+    def test_opencode_equivalent_normalized_default_models_are_preserved(self):
+        root = self.home / ".config/opencode"
+        root.mkdir(parents=True)
+        default = "aperture-anthropic/alibaba/qwen3.8-max"
+        selections = [
+            default + "#high",
+            {"providerID": "aperture-anthropic", "model": "alibaba/qwen3.8-max"},
+            {"providerID": "aperture-anthropic", "model": "alibaba/qwen3.8-max", "variant": "high"},
+        ]
+        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+            source = root / filename
+            generated = root / ("opencode.json" if filename == "opencode.jsonc" else "opencode.jsonc")
+            for selection in selections:
+                with self.subTest(filename=filename, selection=selection):
+                    content = json.dumps({"model": selection, "username": "preserved"})
+                    source.write_text(content)
+                    self.configure("--check", "--aperture")
+                    self.assertEqual(list(root.iterdir()), [source])
+                    self.configure("--apply", "--aperture")
+                    self.assertEqual(source.read_text(), content)
+                    before = generated.read_bytes()
+                    self.configure("--apply", "--aperture")
+                    self.assertEqual(generated.read_bytes(), before)
+                    generated.unlink()
+                    source.unlink()
+        for selection in (
+            default + "#", default + "#high#extra",
+            {"providerID": "other", "model": "alibaba/qwen3.8-max"},
+            {"providerID": "aperture-anthropic", "model": "other"},
+            {"providerID": "aperture-anthropic", "model": "alibaba/qwen3.8-max", "variant": None},
+        ):
+            with self.subTest(conflicting=selection):
+                source.write_text(json.dumps({"model": selection}))
+                self.configure("--check", "--aperture", success=False)
+                self.assertEqual(list(root.iterdir()), [source])
+                source.unlink()
+
+        self.configure("--apply", "--aperture")
+        managed = root / "opencode.jsonc"
+        content = json.loads(managed.read_text())
+        content["model"] = selections[1]
+        managed.write_text(json.dumps(content))
+        (root / "config.json").write_text("{}")
+        (root / "opencode.json").write_text("{}")
+        before = managed.read_bytes()
+        self.configure("--apply", "--aperture")
+        self.assertEqual(managed.read_bytes(), before)
+
+    def test_opencode_jsonc_bom_and_carriage_return_comments(self):
+        root = self.home / ".config/opencode"
+        root.mkdir(parents=True)
+        self.env["CR_COMMENT"] = 'ignored\r"disabled_providers":["aperture-openai"],\r'
+        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+            source = root / filename
+            with self.subTest(filename=filename, case="bom"):
+                content = b'\xef\xbb\xbf{"username":"untouched",\r// comment\r"theme":"dark"\r}'
+                source.write_bytes(content)
+                self.configure("--check", "--aperture")
+                self.configure("--apply", "--aperture")
+                self.assertEqual(source.read_bytes(), content)
+                generated = root / ("opencode.json" if filename == "opencode.jsonc" else "opencode.jsonc")
+                generated.unlink()
+                source.unlink()
+            for content in (
+                '{"username":"untouched",\r// ignored\r"disabled_providers":["aperture-openai"]\r}',
+                '{"username":"untouched",\n// {env:CR_COMMENT}\n"theme":"dark"}',
+            ):
+                with self.subTest(filename=filename, case="disabled", content=content):
+                    source.write_bytes(content.encode())
+                    self.configure("--check", "--aperture", success=False)
+                    self.assertEqual(source.read_bytes(), content.encode())
+                    self.assertEqual(list(root.iterdir()), [source])
+                    source.unlink()
+
+    def test_opencode_cr_line_comment_file_reference_fails_before_install(self):
+        root = self.home / ".config/opencode"
+        root.mkdir(parents=True)
+        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+            with self.subTest(filename=filename):
+                source = root / filename
+                content = b'{"username":"untouched",\r// {file:missing.txt}\r"theme":"dark"\r}'
+                source.write_bytes(content)
+                result = self.configure("--check", "--aperture", success=False)
+                self.assertIn("OpenCode file reference", result)
+                result = self.install("--ai-sandbox", "--aperture", success=False)
+                self.assertIn("OpenCode file reference", result)
+                self.assertEqual(source.read_bytes(), content)
+                self.assertEqual(list(root.iterdir()), [source])
+                self.assertFalse(self.log.exists())
+                source.unlink()
+
     def test_opencode_conflicts_before_side_effects(self):
         root = self.home / ".config/opencode"
         root.mkdir(parents=True)
@@ -1051,9 +1142,9 @@ moonshotai/kimi-k3 moonshotai/kimi-k3.1-pro
         real_read = module.read_file
         calls = 0
 
-        def changed(path):
+        def changed(path, **kwargs):
             nonlocal calls
-            result = real_read(path)
+            result = real_read(path, **kwargs)
             if path == source:
                 calls += 1
                 if calls == 2:

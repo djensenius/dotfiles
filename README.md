@@ -266,6 +266,9 @@ supplied OpenCode default; non-default agent models are preserved. A default
 agent defined only in an agent file cannot be verified and must be resolved
 explicitly. Without an explicit default, OpenCode considers visible,
 primary-capable numeric-index agents before `build`.
+Equivalent structured global `model` selections are preserved. OpenCode
+v1.19.6 ignores a variant on the global `model` selection; setup accepts it
+only when the underlying provider and model match the supplied default.
 For reasoning-enabled models on the Anthropic API provider, setup uses supplied
 per-model output limits. For adaptive reasoning models, valid existing output
 limits are preserved instead. OpenCode requires a context value with each

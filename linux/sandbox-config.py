@@ -140,12 +140,13 @@ def safe_path(path):
     return path
 
 
-def read_file(path):
+def read_file(path, *, preserve_newlines=False):
     if not path.exists():
         return None
     if not path.is_file():
         fail(f"Expected a regular file: {path}")
-    return path.read_text(encoding="utf-8")
+    with path.open(encoding="utf-8", newline="" if preserve_newlines else None) as source:
+        return source.read()
 
 
 def codex_install_paths(home):
@@ -267,13 +268,15 @@ def parse_jsonc(text, path):
             index += 1
         elif char == "/" and index + 1 < len(chars) and chars[index + 1] in ("/", "*"):
             block = chars[index + 1] == "*"
-            end = text.find("*/" if block else "\n", index + 2)
-            if end < 0:
-                if block:
+            if block:
+                end = text.find("*/", index + 2)
+                if end < 0:
                     fail(f"Unterminated JSONC comment in {path}")
-                end = len(chars)
-            elif block:
                 end += 2
+            else:
+                end = index + 2
+                while end < len(chars) and text[end] not in "\r\n":
+                    end += 1
             # File contents are substituted before parsing and can close a block comment.
             if block and re.search(r"\{file:[^}]+\}", text[index:end]):
                 fail(f"Resolve OpenCode file substitutions in block comments in {path}")
@@ -342,6 +345,25 @@ def opencode_equal(existing, desired):
     if type(existing) in (int, float) and type(desired) in (int, float):
         return existing == desired
     return type(existing) is type(desired) and existing == desired
+
+
+def normalize_opencode_model(data, desired):
+    model = data.get("model")
+    expected = desired["model"]
+    provider_id, model_id = expected.split("/", 1)
+    if isinstance(model, str):
+        prefix = expected + "#"
+        equivalent = model.startswith(prefix) and model[len(prefix):] and "#" not in model[len(prefix):]
+    elif isinstance(model, dict):
+        variant = model.get("variant")
+        equivalent = (
+            model.get("providerID") == provider_id
+            and model.get("model") == model_id
+            and ("variant" not in model or isinstance(variant, str) and variant and "#" not in variant)
+        )
+    else:
+        equivalent = False
+    return {**data, "model": expected} if equivalent else data
 
 
 def check_opencode_values(existing, desired, location):
@@ -520,6 +542,7 @@ def check_opencode_model_overrides(data, path):
 
 def check_opencode_layer(data, desired, path):
     check_opencode_substitutions(data, path)
+    data = normalize_opencode_model(data, desired)
     check_opencode_values(data, desired, str(path))
     check_opencode_model_overrides(data, path)
     for provider in OPENCODE_PROVIDERS:
@@ -539,6 +562,7 @@ def check_opencode_layer(data, desired, path):
     if (any(key in mcp for key in ("command", "cwd", "environment", "headers"))
             or ("oauth" in mcp and mcp["oauth"] is not False)):
         fail(f"Conflicting OpenCode aperture MCP transport or authentication in {path}")
+    return data
 
 
 def check_opencode_provider_selection(effective):
@@ -644,20 +668,21 @@ def plan_opencode(config):
     layers = []
     expanded_layers = []
     for path in paths:
-        content = read_file(path)
-        data = {} if content is None else parse_jsonc(content, path)
-        check_opencode_layer(data, desired, path)
+        content = read_file(path, preserve_newlines=True)
+        source = None if content is None else content.removeprefix("\ufeff")
+        data = {} if source is None else parse_jsonc(source, path)
+        data = check_opencode_layer(data, desired, path)
         expanded = data
-        if content is not None:
+        if source is not None:
             # OpenCode inserts environment values into raw JSONC before parsing.
-            text = re.sub(r"\{env:([^}]+)\}", lambda match: os.environ.get(match.group(1), ""), content)
+            text = re.sub(r"\{env:([^}]+)\}", lambda match: os.environ.get(match.group(1), ""), source)
             check_opencode_file_references(text, path)
-            if text != content:
+            if text != source:
                 try:
                     expanded = parse_jsonc(text, path)
                 except ValueError:
                     fail(f"OpenCode environment substitution produces invalid or ambiguous JSONC in {path}")
-                check_opencode_layer(expanded, desired, path)
+                expanded = check_opencode_layer(expanded, desired, path)
         snapshots.append((path, content))
         layers.append(data)
         expanded_layers.append(expanded)
@@ -931,7 +956,7 @@ def main():
         if args.apply:
             for path, expected in opencode_snapshots:
                 safe_path(path)
-                if read_file(path) != expected:
+                if read_file(path, preserve_newlines=True) != expected:
                     fail(f"OpenCode configuration changed during setup; refusing to write: {path}")
             for path, content, expected in pending:
                 write_file(path, content, expected)
