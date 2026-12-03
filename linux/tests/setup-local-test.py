@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import os
 import json
+import re
 import configparser
 from pathlib import Path
 import shutil
@@ -78,7 +79,8 @@ class LocalSetupTest(unittest.TestCase):
         self.release.write_text('ID=ubuntu\nPRETTY_NAME="Ubuntu"\n')
         self.env = os.environ.copy()
         for key in ("XDG_CONFIG_HOME", "COPILOT_HOME", "CODEX_HOME", "CODESPACES",
-                    "OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR", "OPENCODE_CONFIG_CONTENT"):
+                    "OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR", "OPENCODE_CONFIG_CONTENT",
+                    "PI_CODING_AGENT_DIR"):
             self.env.pop(key, None)
         self.env.update(HOME=str(self.home), PATH=f"{self.bin}:/usr/bin:/bin",
                         INSTALL_LINUX_OS_RELEASE=str(self.release),
@@ -92,6 +94,7 @@ class LocalSetupTest(unittest.TestCase):
         self.mock("copilot", 'echo 999.0.0')
         self.mock("codex", 'echo codex 1.0')
         self.mock("opencode", 'echo 1.19.6')
+        self.mock("pi", 'echo 1.7.0')
         self.mock("mise", f'if [ "$1" = --version ]; then echo "mise 2026"; exit; fi\n'
                           f'env | sort >>"{self.log}"\nprintf "%s\\n" "$*" >>"{self.log}"')
         self.mock("rustup", 'echo "stable (default)"')
@@ -107,6 +110,12 @@ class LocalSetupTest(unittest.TestCase):
             path.unlink()
         path.write_text("#!/bin/sh\nset -eu\n" + body + "\n")
         path.chmod(0o755)
+        if name == "pi":
+            version = re.search(r"\b\d+\.\d+\.\d+\b", body)
+            (self.bin / "package.json").write_text(json.dumps({
+                "name": "@earendil-works/pi-coding-agent",
+                "version": version.group() if version else "1.7.0", "bin": {"pi": "pi"},
+            }))
 
     def run_setup(self, *args, success=True):
         result = subprocess.run([str(ROOT / "setup-local"), *args, "--yes"],

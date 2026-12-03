@@ -163,7 +163,7 @@ The local setup installs CA certificates, curl, Fish, Python 3, Git and build
 tools through apt or pacman, then sets up Go and Rust through a dedicated mise
 configuration at `~/.local/share/dotfiles-sandbox/mise.toml`. These are the
 only general-purpose toolchains selected; Ruby, Zig, Kubernetes tools and the
-full workstation tool list are not installed. Existing usable mise, Copilot, Codex and OpenCode
+full workstation tool list are not installed. Existing usable mise, Copilot, Codex, OpenCode and Pi
 executables are reused; OpenCode must report exactly `1.19.6`, the version
 verified for this setup. An incompatible or unrecognizable existing OpenCode
 is preserved and setup stops for manual resolution. Otherwise mise is installed user-locally and the
@@ -181,8 +181,20 @@ OpenCode uses the official Linux release archives pinned to `v1.19.6`, with
 SHA-256 verification before extraction. It installs to `~/.local/bin/opencode`
 without modifying shell files or replacing an existing path; x86_64 uses the
 baseline binary, and aarch64 is also supported.
+Pi uses the [official Earendil Works standalone releases](https://github.com/earendil-works/pi/releases/tag/v1.7.0)
+at `v1.7.0`, verified by pinned SHA-256, for Linux x86_64 and aarch64. The
+standalone binary includes its runtime and does not require Node or npm.
+It and its accompanying assets live under
+`~/.local/share/dotfiles-sandbox/pi-1.7.0`, with a `~/.local/bin/pi` symlink.
+An existing usable Pi is reused without replacing it; an incomplete managed
+installation is preserved and must be resolved manually. Version checks run
+with isolated home and Pi directories, bypassing the managed launcher to avoid
+its staging cleanup. Existing standalone, npm and managed layouts must be
+recognizable; other wrappers require manual resolution. Managed Pi requires
+Node on PATH for this check. Setup does not install Pi extensions; its Aperture
+configuration is opt-in as described below.
 None of these CLI installations requires Node. An unusable
-existing `~/.local/bin/copilot`, `~/.local/bin/codex`, `~/.local/bin/opencode` or mise executable is
+existing `~/.local/bin/copilot`, `~/.local/bin/codex`, `~/.local/bin/opencode`, `~/.local/bin/pi` or mise executable is
 preserved and reported as a conflict.
 When no usable Codex is already installed, an existing standalone directory,
 including an incomplete prior installation, is a conflict; inspect and resolve
@@ -229,11 +241,132 @@ unauthenticated HTTP MCP server into `${COPILOT_HOME:-~/.copilot}/mcp-config.jso
 and merges the Aperture provider and MCP server into
 `${CODEX_HOME:-~/.codex}/config.toml`. It also adds OpenCode's three Aperture
 providers, model catalog and remote MCP server under
-`${XDG_CONFIG_HOME:-~/.config}/opencode`. The OpenCode default model is
+`${XDG_CONFIG_HOME:-~/.config}/opencode`. It also merges the supplied Pi
+provider catalog and MCP server into `${PI_CODING_AGENT_DIR:-~/.pi/agent}`.
+The OpenCode default model is
 `aperture-anthropic/alibaba/qwen3.8-max`; the supplied `not-required` API key is
 a public no-auth placeholder, not a credential. The Codex provider uses the Responses API
 at `https://ai.corp.ts.net/v1` and the MCP URL is `https://ai.corp.ts.net/v1/mcp`.
 No Codex model or authentication settings are supplied.
+
+Pi's three providers are `aperture-anthropic`, `aperture-completions`, and
+`aperture-responses`, with 68 owner-supplied models each. The `not-required`
+API keys are public no-auth placeholders. Setup preserves the supplied model
+metadata exactly, including missing costs; Pi defaults omitted `reasoning` to
+false and omitted `input` to text. It does not choose a default Pi provider or
+model or modify `settings.json`; choose the desired provider/model in Pi.
+Existing `enabledModels`, CLI flags, saved sessions and project settings may
+affect selection. Pi credentials in `auth.json` take precedence over the
+placeholder, so setup stops if an Aperture credential is already present;
+resolve it manually without exposing it. It also stops for stored Pi MCP OAuth
+state for the Aperture name and URL (including Pi's legacy URL-only entry),
+which Pi could send to the unauthenticated gateway.
+
+Pi 1.7.0 or newer is required for this opt-in configuration; an older or
+unrecognized existing Pi is preserved and reported before package installation.
+Setup uses Pi's built-in MCP when enabled, adding only the unauthenticated
+`aperture` URL to the user-level `mcp.json`. It does not install `pi-mcp-adapter` or Node: the
+current Pi release includes MCP, and the full AI stack has migrated from the
+adapter to built-in MCP. A normally installed `pi-mcp-adapter` 7.0.1 is also
+supported, including its `-builtin:mcp` setting. Setup adds `auth: false` to its
+global `mcp-adapter.json` Aperture entry to prevent the adapter from using
+stored OAuth tokens; it leaves other settings and packages unchanged. The
+adapter version is identified from its installed package metadata, not verified
+against a package digest; trust the installed package and its extensions. Other
+adapter versions, filtered packages and manually loaded adapter extensions
+require manual resolution. Known Git, local and npm-alias adapter sources,
+including installed packages identified by their manifest in Pi's managed npm
+directories, also stop preflight rather than assuming compatibility; unrelated
+packages are preserved. Missing local source paths and inspected manifests are
+rechecked before writes, including the original path of a symlinked manifest.
+Git package inspection follows Pi's managed global/project locations and
+recognizes hosted shorthands, normalized hosts, and refs. Sources with percent
+encoding or ambiguous Git paths stop preflight without printing their URLs;
+resolve those sources manually before retrying.
+Legacy global npm and custom package-manager
+locations, arbitrary extension code, and uninstalled or unidentifiable
+differently named sources cannot be verified; review trusted plugins and
+runtime package changes separately.
+Setup stops if neither built-in MCP nor the
+supported adapter is available in the current project, including when a
+matching `!` exclusion glob disables built-in MCP. Patterns using minimatch
+features such as globstars, POSIX character classes or extglobs require manual
+resolution when they might match built-in MCP; unrelated patterns are preserved.
+Ambiguous extension patterns and npm version expressions that setup cannot
+verify require manual resolution. The configured npm adapter version must
+accept the installed 7.0.1: Pi can reinstall a mismatched configured version
+during startup. An
+unpinned source or tag may later change on `pi update`; recheck after updates.
+
+Preflight also reads the current directory's `.pi/settings.json`. Pi 1.7.0
+resolves global and trusted project extensions and packages separately:
+an empty project `extensions` array does not remove a global package, but
+project extension overrides can alter built-in MCP and a project package with
+the same identity takes precedence over its global counterpart. Setup checks
+the effective entries in both scopes, without changing project settings:
+for duplicate npm identities the last project entry wins, or the first global
+entry if there is no project entry. A project `autoload: false` entry is a
+delta over the global package, not a replacement, and filtered adapter
+entries require manual resolution. Setup also verifies the global fallback,
+even when a trusted project overrides it: an unsupported global adapter or
+disabled global built-in MCP without a supported global adapter fails
+preflight. Resolve or remove any unsupported global adapter, and enable
+built-in MCP globally or install the supported global adapter before retrying.
+This prevents a project-only configuration from silently leaving untrusted
+launches without MCP, and prevents an unverified
+global adapter from running if project trust is declined. If only a project
+adapter is installed, preflight also requires `+builtin:mcp` in global
+`extensions`: adapter 7.0.1 can disable the implicit built-in at startup.
+
+Pi may use a persisted decision for the project or a parent, ask interactively,
+or run untrusted without a UI; `--approve` and `--no-approve` override trust
+for a run. Preflight does not change or rely on the trust store. Project trust,
+later projects, CLI flags (including `--no-extensions` and `--no-mcp`), and
+extension code can change effective behavior; setup cannot guarantee other Pi
+launches.
+
+For the adapter, setup checks the user-global `.config/mcp/mcp.json`,
+`.agents/mcp.json`, `.agents/mcp/mcp.json`, Pi's `mcp-adapter.json`, and the
+current project's `.mcp.json`, `.pi/mcp.json` and `.pi/mcp-adapter.json` for
+conflicting Aperture entries. Imports, plugin sources, ancestor discovery,
+enabled host discovery, exclusive configuration and external OAuth directory
+settings require manual inspection and are rejected. Later projects, runtime
+options and extensions can change source precedence or traffic; inspect them
+before use. **A project Aperture entry overrides the global adapter server:**
+the adapter blocks it in an untrusted project, even if previously approved,
+and in a trusted project it may require separate server approval. Setup warns
+when it finds such an entry; it does not approve or edit it. If a global adapter
+is installed, preflight fails: Pi suppresses built-in MCP when the adapter
+loads, even if `+builtin:mcp` is set, so an untrusted launch has no fallback.
+Remove the project entry to use the global server, or remove the global
+adapter and explicitly enable built-in MCP globally. A `.mcp.json` alone does
+not trigger Pi's project trust prompt; the adapter's server approval still
+applies. Trust the project and approve the
+server in an interactive Pi session before noninteractive use, or remove the
+project entry to use the global adapter server without project approval.
+Without that action the adapter may not start Aperture; project trust alone
+does not grant server approval. Setup also checks the current project's
+`.pi/mcp.json` when using the built-in MCP: a trusted project can replace or
+disable the global server, so conflicting Aperture entries stop preflight
+without changing that file.
+Changes made later or in other projects remain under user control. With private
+gateway access, use
+`pi --list-models aperture`, select the intended model, and use `/mcp` or
+`pi mcp list`; verify provider and MCP traffic in gateway monitoring. Live
+gateway verification has not been performed.
+
+Pi configuration is merged without replacing unrelated providers, models,
+servers, settings or packages. Existing Pi settings, auth, MCP and model BOMs
+are accepted and retained; Pi 1.7.0 does not accept a BOM before JSON content
+in `mcp-auth.json`. Existing `models.json` comments and line endings are
+preserved; trailing commas are invalid in Pi models. The adapter's JSONC
+comments and trailing commas are preserved as well. Conflicting
+managed provider fields or model IDs, conflicting server definitions,
+duplicate keys/IDs and invalid JSON stop
+setup before CLI installation (and before OS packages when Python is available);
+resolve them explicitly. New files are private,
+and existing file modes are preserved. `PI_CODING_AGENT_DIR` must be an
+absolute non-symlink path without `..`; the same path rules apply to its files.
 The comment-preserving `tomlkit` Python package is installed through the OS
 package manager only for `--aperture`; with `--skip-packages`, install
 `python3-tomlkit` (Debian/Ubuntu) or `python-tomlkit` (Arch) first. If it is
@@ -322,6 +455,8 @@ in gateway monitoring. Setup checks JSONC syntax and managed conflicts, not the
 complete OpenCode or Codex schemas; unrelated invalid settings may still
 prevent either CLI from loading. Malformed managed provider, MCP, and agent
 structures fail preflight with file context.
+Pi preflight likewise does not validate the complete schema of unrelated
+providers, models, packages or extensions; review them if Pi reports errors.
 New configuration files and the sandbox lock are created with mode `0600`,
 and newly created configuration directories with mode `0700`, even under a
 restrictive umask. Existing file and lock modes are preserved.
@@ -330,7 +465,7 @@ malformed TOML, different managed Aperture values, incompatible stdio MCP
 settings or a disabled Aperture MCP server, conflicting managed profiles or
 sandbox mise configuration, and symlinked configuration paths are rejected,
 not silently overwritten. Configuration roots (`HOME`, `XDG_CONFIG_HOME`,
-`COPILOT_HOME` and `CODEX_HOME`) must be absolute and cannot contain `..`
+`COPILOT_HOME`, `CODEX_HOME` and `PI_CODING_AGENT_DIR`) must be absolute and cannot contain `..`
 components; use a direct path instead. The exact immediately previous managed
 sandbox mise Fish profile is migrated on rerun; custom profiles remain conflicts. For example, a Fish
 configuration symlinked to this repository
@@ -339,9 +474,11 @@ conflicts explicitly and rerun; identical configuration is retained. Omitting
 `--aperture` on a later run does not undo an earlier opt-in: remove
 `dotfiles-aperture.fish`, the Copilot `aperture` MCP entry, and the managed
 Codex provider, MCP and `model_provider` settings, and the managed OpenCode
-settings manually to disable it; preserve any later unrelated edits.
+settings, Pi Aperture providers and Pi Aperture MCP server manually to disable
+it; also remove the adapter's Aperture override if present, preserving any
+later unrelated edits.
 
-Stop Codex, OpenCode, other editors and configuration tools before running setup. The
+Stop Codex, OpenCode, Pi, other editors and configuration tools before running setup. The
 sandbox lock coordinates only other sandbox runs using the same `HOME`.
 Setup rechecks file contents and identity immediately before an atomic replace,
 but a non-cooperating writer can still change a file between that check and
@@ -352,7 +489,7 @@ Start a new Fish shell (`fish`) to load the profiles, or source the installed
 `dotfiles-ai-sandbox.fish`, `dotfiles-sandbox-mise.fish` (if installed), and
 `dotfiles-aperture.fish` (if opted in) from the Fish `conf.d` directory in an
 existing shell. Fish startup files can override the resulting PATH or provider
-settings. In that shell, check `command -s copilot`, `command -s codex`, `command -s opencode`, `command -s go`,
+settings. In that shell, check `command -s copilot`, `command -s codex`, `command -s opencode`, `command -s pi`, `command -s go`,
 `command -s rustup`, `command -s cargo` and `command -s rustc` resolve to the
 intended executables. Run `go version`, `rustc --version` and
 `rustup show active-toolchain` in the relevant project to verify the tools and
@@ -372,7 +509,7 @@ in the gateway monitoring as well; its live provider and MCP integration has
 not been verified.
 **Live remote and Aperture end-to-end verification is pending**; it requires
 access to a suitable SSH target and the private Tailscale/gateway network.
-Claude Code, Kilo Code, Hermes and Pi installation and provider configuration
+Claude Code, Kilo Code and Hermes installation and provider configuration
 await separate owner instructions; this is not yet the complete seven-agent
 sandbox.
 
