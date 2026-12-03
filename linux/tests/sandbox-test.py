@@ -1229,6 +1229,101 @@ assert os.umask(0o777) == 0o777
         spec.loader.exec_module(module)
         return module
 
+    def fake_managed_hermes(self, module, hermes_home):
+        root = self.home / ".local/share/dotfiles-sandbox/hermes"
+        checkout = root / "checkout"
+        key = hashlib.sha256(os.fsencode(str(checkout))).hexdigest()[:16]
+        state = hermes_home / "installs" / key
+        state.mkdir(parents=True)
+        (state / "marker").write_text("installed\n")
+        executable = checkout / ".hermes/bin/hermes"
+        executable.parent.mkdir(parents=True)
+        executable.write_text(f'#!/bin/sh\ntest -f "$HERMES_HOME/installs/{key}/marker" || exit 1\n'
+                              'echo "Hermes Agent v0.23.6"\n')
+        executable.chmod(0o755)
+        target = self.home / ".local/bin/hermes"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(module.hermes_wrapper(self.home, hermes_home))
+        target.chmod(0o755)
+        return target
+
+    def test_hermes_installed_custom_home_reruns_and_rejects_different_home(self):
+        module = self.hermes_module()
+        custom = self.case / "custom 'hermes"
+        custom.mkdir()
+        (custom / "config.yaml").write_text("# original custom configuration\n")
+        default = self.home / ".hermes"
+        default.mkdir()
+        (default / "config.yaml").write_text("default: untouched\n")
+        other = self.case / "other-hermes"
+        other.mkdir()
+        (other / "config.yaml").write_text("other: untouched\n")
+        target = self.fake_managed_hermes(module, custom)
+        self.env["HERMES_HOME"] = str(custom)
+        self.install("--ai-sandbox", "--aperture", "--skip-packages")
+        configured = (custom / "config.yaml").read_bytes()
+        self.assertIn(b"custom:aperture-claude", configured)
+
+        del self.env["HERMES_HOME"]
+        self.install("--ai-sandbox", "--aperture", "--skip-packages")
+        self.assertEqual((custom / "config.yaml").read_bytes(), configured)
+        self.assertEqual((default / "config.yaml").read_text(), "default: untouched\n")
+
+        self.env["HERMES_HOME"] = str(other)
+        launcher = target.read_bytes()
+        for flags in (("--ai-sandbox", "--aperture", "--skip-packages"),
+                      ("--ai-sandbox", "--skip-packages"),
+                      ("--ai-sandbox", "--skip-packages", "--dry-run")):
+            with self.subTest(flags=flags):
+                result = self.install(*flags, success=False)
+                self.assertIn("HERMES_HOME conflicts", result)
+                self.assertEqual((custom / "config.yaml").read_bytes(), configured)
+                self.assertEqual((default / "config.yaml").read_text(), "default: untouched\n")
+                self.assertEqual((other / "config.yaml").read_text(), "other: untouched\n")
+                self.assertEqual(target.read_bytes(), launcher)
+                self.assertEqual(sorted(p.name for p in other.iterdir()), ["config.yaml"])
+
+    def test_hermes_launcher_change_fails_before_configuration_writes(self):
+        module = self.hermes_module()
+        custom = self.case / "custom-hermes"
+        custom.mkdir()
+        target = self.fake_managed_hermes(module, custom)
+        self.env["HERMES_HOME"] = str(custom)
+        original = module.plan_hermes
+
+        def mutate(home, **kwargs):
+            result = original(home, **kwargs)
+            target.write_text(target.read_text() + "# user change\n")
+            return result
+
+        with mock.patch.dict(os.environ, self.env, clear=True), \
+             mock.patch.object(module.Path, "cwd", return_value=self.case), \
+             mock.patch.object(sys, "argv", ["sandbox-config.py", "--apply", "--aperture"]), \
+             mock.patch.object(module, "plan_hermes", side_effect=mutate):
+            with self.assertRaisesRegex(ValueError, "Hermes configuration changed"):
+                module.main()
+        self.assertFalse((custom / "config.yaml").exists())
+        self.assertFalse((self.home / ".copilot").exists())
+
+    def test_hermes_conflict_precedes_lock_and_probe_temp_creation(self):
+        module = self.hermes_module()
+        custom = self.case / "custom-hermes"
+        custom.mkdir()
+        sentinel = custom / "config.yaml"
+        sentinel.write_text("custom: untouched\n")
+        target = self.fake_managed_hermes(module, custom)
+        self.env["HERMES_HOME"] = str(self.home)
+        self.env["TMPDIR"] = str(self.home)
+        before = sorted(path.name for path in self.home.iterdir())
+        result = self.configure("--apply", "--aperture", cwd=self.case, success=False)
+        self.assertIn("HERMES_HOME conflicts", result)
+        probe = subprocess.run(["python3", str(CONFIG), "--probe-hermes", str(target)],
+                               env=self.env, cwd=self.case, text=True, capture_output=True)
+        self.assertNotEqual(probe.returncode, 0)
+        self.assertIn("HERMES_HOME conflicts", probe.stderr)
+        self.assertEqual(sorted(path.name for path in self.home.iterdir()), before)
+        self.assertEqual(sentinel.read_text(), "custom: untouched\n")
+
     def test_hermes_merge_preserves_comments_catalog_and_is_repeatable(self):
         module = self.hermes_module()
         path = self.home / ".hermes/config.yaml"

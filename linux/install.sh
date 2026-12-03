@@ -488,6 +488,9 @@ check_hermes_preflight() {
         fi
         return
     fi
+    if [ -n "$SANDBOX_PYTHON" ]; then
+        "$SANDBOX_PYTHON" "$LINUX_DIR/sandbox-config.py" --check-hermes-home
+    fi
     if $DRY_RUN; then
         warn "Existing Hermes at $executable was not version-checked in this dry run; it will be verified before use."
         return

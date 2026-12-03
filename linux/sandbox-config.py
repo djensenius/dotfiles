@@ -226,8 +226,53 @@ def check_codex_install(home):
     return standalone, local_bin, target
 
 
+def hermes_wrapper(home, hermes_home):
+    root = home / ".local/share/dotfiles-sandbox/hermes"
+    executable = root / "checkout/.hermes/bin/hermes"
+    return ("#!/bin/sh\n"
+            f"export HERMES_RUNTIME_DIR={shlex.quote(str(root / 'runtime'))}\n"
+            f"[ -n \"${{HERMES_HOME:-}}\" ] || HERMES_HOME={shlex.quote(str(hermes_home))}\n"
+            "export HERMES_HOME\n"
+            f"exec {shlex.quote(str(executable))} \"$@\"\n")
+
+
+def selected_hermes_home(home):
+    requested = os.environ.get("HERMES_HOME")
+    selected = safe_path(Path(requested)) if requested else None
+    root = home / ".local/share/dotfiles-sandbox/hermes"
+    target = home / ".local/bin/hermes"
+    snapshot = None
+    if os.path.lexists(root) and os.path.lexists(target):
+        safe_path(root)
+        target = safe_path(target)
+        if not target.is_file() or target.stat().st_size > 16384:
+            fail(f"Cannot safely identify the existing managed Hermes launcher: {target}")
+        try:
+            content = read_file(target, preserve_newlines=True)
+            prefix = ("#!/bin/sh\n"
+                      f"export HERMES_RUNTIME_DIR={shlex.quote(str(root / 'runtime'))}\n"
+                      '[ -n "${HERMES_HOME:-}" ] || HERMES_HOME=')
+            suffix = ("\nexport HERMES_HOME\n"
+                      f"exec {shlex.quote(str(root / 'checkout/.hermes/bin/hermes'))} \"$@\"\n")
+            if not content.startswith(prefix) or not content.endswith(suffix):
+                raise ValueError("unrecognized launcher")
+            parts = shlex.split("HERMES_HOME=" + content[len(prefix):-len(suffix)])
+            if len(parts) != 1 or not parts[0].startswith("HERMES_HOME="):
+                raise ValueError("invalid launcher home")
+            installed = safe_path(Path(parts[0][len("HERMES_HOME="):]))
+            if content != hermes_wrapper(home, installed):
+                raise ValueError("noncanonical launcher")
+        except (UnicodeError, ValueError):
+            fail(f"Cannot safely identify the existing managed Hermes launcher: {target}")
+        if requested and selected != installed:
+            fail("HERMES_HOME conflicts with the installed Hermes home; use the installed home or unset it")
+        selected = installed
+        snapshot = (target, content)
+    return selected or safe_path(home / ".hermes"), snapshot
+
+
 def hermes_install_paths(home):
-    hermes_home = safe_path(Path(os.environ.get("HERMES_HOME") or home / ".hermes"))
+    hermes_home, _ = selected_hermes_home(home)
     # A profile's shared root is not necessarily its HERMES_HOME.
     if hermes_home.parent.name == "profiles":
         fail("Hermes profile homes are not supported by this installer; install from the root home")
@@ -350,11 +395,7 @@ def install_hermes(home):
         probe_env = hermes_probe_environment(home, root, root / "runtime")
         probe_hermes(executable, env=probe_env, cwd=root)
         ensure_private_directory(target.parent)
-        wrapper = ("#!/bin/sh\n"
-                   f"export HERMES_RUNTIME_DIR={shlex.quote(str(root / 'runtime'))}\n"
-                   f"[ -n \"${{HERMES_HOME:-}}\" ] || HERMES_HOME={shlex.quote(str(hermes_home))}\n"
-                   "export HERMES_HOME\n"
-                   f"exec {shlex.quote(str(executable))} \"$@\"\n")
+        wrapper = hermes_wrapper(home, hermes_home)
         with target.open("x", encoding="utf-8") as output:
             output.write(wrapper)
         target.chmod(0o755)
@@ -2303,9 +2344,9 @@ def _hermes_validate_merge(content, path, original, desired):
 
 
 def plan_hermes(home, *, defer_yaml=False):
-    hermes_home = safe_path(Path(os.environ.get("HERMES_HOME") or home / ".hermes"))
+    hermes_home, launcher_snapshot = selected_hermes_home(home)
     path = safe_path(hermes_home / HERMES_CONFIG)
-    snapshots = []
+    snapshots = [launcher_snapshot] if launcher_snapshot else []
     _hermes_env_conflicts(hermes_home, snapshots)
     existing = read_file(path, preserve_newlines=True)
     snapshots.append((path, existing))
@@ -3378,6 +3419,7 @@ def main():
     action.add_argument("--probe-kilo", metavar="EXECUTABLE")
     action.add_argument("--check-hermes-install", action="store_true")
     action.add_argument("--install-hermes", action="store_true")
+    action.add_argument("--check-hermes-home", action="store_true")
     action.add_argument("--probe-hermes", metavar="EXECUTABLE")
     args = parser.parse_args()
     if args.defer_codex_check and (not args.check or not args.aperture):
@@ -3388,14 +3430,17 @@ def main():
         parser.error("--defer-hermes-dependencies requires --check-hermes-install")
 
     home = safe_path(Path(os.environ["HOME"]))
-    if args.check_hermes_install or args.install_hermes or args.probe_hermes:
+    if args.check_hermes_install or args.install_hermes or args.check_hermes_home or args.probe_hermes:
         if args.aperture:
             parser.error("Hermes installation/probe actions cannot be combined with --aperture")
         if args.check_hermes_install:
             check_hermes_install(home, defer_dependencies=args.defer_hermes_dependencies)
         elif args.install_hermes:
             install_hermes(home)
+        elif args.check_hermes_home:
+            hermes_install_paths(home)
         else:
+            hermes_install_paths(home)
             with private_creation_umask(), tempfile.TemporaryDirectory(prefix=".hermes-probe-") as directory:
                 root = Path(directory)
                 env = hermes_probe_environment(home, root, root / "runtime")
@@ -3456,6 +3501,7 @@ def main():
     config = safe_path(Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config"))
     profiles = [(safe_path(config / "fish/conf.d/dotfiles-ai-sandbox.fish"), PATH_PROFILE)]
     if args.aperture:
+        selected_hermes_home(home)
         copilot = safe_path(Path(os.environ.get("COPILOT_HOME") or home / ".copilot"))
         codex = safe_path(Path(os.environ.get("CODEX_HOME") or home / ".codex"))
         profiles.append((safe_path(config / "fish/conf.d/dotfiles-aperture.fish"), APERTURE_PROFILE))
@@ -3538,6 +3584,8 @@ def main():
                 safe_path(path)
                 if read_file(path, preserve_newlines=True) != expected:
                     fail(f"Hermes configuration changed during setup; refusing to write: {path}")
+            if args.aperture and selected_hermes_home(home)[0] != hermes_snapshots[-1][0].parent:
+                fail("Hermes home changed during setup; refusing to write configuration")
             for path, expected in pi_snapshots:
                 try:
                     if isinstance(expected, PiPathSnapshot):

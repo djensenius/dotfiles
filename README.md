@@ -271,11 +271,14 @@ during `--dry-run`; actual setup verifies them before use. The checkout and
 runtime remain at `~/.local/share/dotfiles-sandbox/hermes`, and a launcher is
 created at `~/.local/bin/hermes` without replacing an existing command.
 The installer uses the selected `HERMES_HOME` for dependency state and isolated
-HOME, XDG and temporary directories for the bootstrap. Profile homes and
-overlapping installation/home paths are not supported. Existing install logs,
-update receipts, Hermes uv/partial caches, an existing tools `facts.json`, or
-the checkout's install-state directory block installation rather than being
-overwritten or reused. Existing Hermes conveniences in `HERMES_HOME/bin` or
+HOME, XDG and temporary directories for the bootstrap. On rerun, an unset
+`HERMES_HOME` reuses that installed home; a different explicit home is rejected
+before configuration writes. The launcher itself still permits a runtime
+`HERMES_HOME` override, which requires compatible dependency state there.
+Profile homes and overlapping installation/home paths are not supported.
+Existing install logs, update receipts, Hermes uv/partial caches, an existing
+tools `facts.json`, or the checkout's install-state directory block installation
+rather than being overwritten or reused. Existing Hermes conveniences in `HERMES_HOME/bin` or
 `/usr/local/bin` also block installation because upstream may repair them.
 On a partial
 failure, inspect the reported reserved paths and remove only the state belonging

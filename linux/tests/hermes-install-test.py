@@ -21,7 +21,7 @@ class HermesInstallTest(unittest.TestCase):
         self.base = Path(self.tmp.name)
         self.home = self.base / "home"
         self.home.mkdir()
-        self.hermes = self.base / "selected-home"
+        self.hermes = self.base / "selected 'home"
         self.hermes.mkdir()
         (self.hermes / "config.yaml").write_text("keep: true\n")
         self.env = mock.patch.dict(os.environ, {"HOME": str(self.home),
@@ -160,6 +160,51 @@ class HermesInstallTest(unittest.TestCase):
                 config.main()
         finally:
             os.umask(previous)
+
+    def test_installed_home_is_reused_or_conflicting_change_rejected(self):
+        config.install_hermes(self.home)
+        target = self.home / ".local/bin/hermes"
+        launcher = target.read_text()
+        state = self.hermes / "installs" / config.hermes_install_paths(self.home)[4]
+        original = (self.hermes / "config.yaml").read_text()
+
+        unrelated = self.base / "unrelated"
+        unrelated.mkdir()
+        (unrelated / "sentinel").write_text("unchanged\n")
+        (self.home / ".hermes").symlink_to(unrelated)
+        del os.environ["HERMES_HOME"]
+        self.assertEqual(config.hermes_install_paths(self.home)[0], self.hermes)
+        snapshots, _ = config.plan_hermes(self.home, defer_yaml=True)
+        self.assertIn((target, launcher), snapshots)
+        self.assertIn((self.hermes / "config.yaml", original), snapshots)
+        probe_root = self.base / "probe"
+        probe_root.mkdir()
+        env = config.hermes_probe_environment(self.home, probe_root, probe_root / "runtime")
+        self.assertEqual((Path(env["HERMES_HOME"]) / "installs" / state.name).resolve(), state)
+
+        other = self.base / "other-home"
+        other.mkdir()
+        (other / "config.yaml").write_text("other: unchanged\n")
+        os.environ["HERMES_HOME"] = str(other)
+        for action in (lambda: config.hermes_install_paths(self.home),
+                       lambda: config.plan_hermes(self.home, defer_yaml=True),
+                       lambda: config.hermes_probe_environment(self.home, self.base / "probe-conflict",
+                                                               self.base / "runtime")):
+            with self.assertRaisesRegex(ValueError, "HERMES_HOME conflicts"):
+                action()
+        self.assertFalse((self.base / "probe-conflict").exists())
+        self.assertEqual((self.hermes / "config.yaml").read_text(), original)
+        self.assertEqual((other / "config.yaml").read_text(), "other: unchanged\n")
+        self.assertEqual((unrelated / "sentinel").read_text(), "unchanged\n")
+        self.assertEqual(target.read_text(), launcher)
+
+    def test_unrecognized_managed_launcher_fails_closed(self):
+        config.install_hermes(self.home)
+        target = self.home / ".local/bin/hermes"
+        target.write_text(target.read_text() + "# user edit\n")
+        with self.assertRaisesRegex(ValueError, "Cannot safely identify"):
+            config.plan_hermes(self.home, defer_yaml=True)
+        self.assertEqual((self.hermes / "config.yaml").read_text(), "keep: true\n")
 
 
 if __name__ == "__main__":
