@@ -370,6 +370,21 @@ else:
         self.assertIn("Unset CLAUDE_CONFIG_DIR", self.configure("--check", "--aperture", success=False))
         self.assertFalse((self.home / "custom").exists())
 
+    def test_claude_non_directory_ancestor_stops_before_config_writes(self):
+        ancestor = self.home / ".claude"
+        ancestor.write_text("keep")
+        copilot = self.home / ".copilot/mcp-config.json"
+        copilot.parent.mkdir()
+        copilot.write_text("{}")
+        for action in ("--check", "--apply"):
+            with self.subTest(action=action):
+                output = self.configure(action, "--aperture", success=False)
+                self.assertIn(f"Expected a directory: {ancestor}", output)
+                self.assertEqual(ancestor.read_text(), "keep")
+                self.assertEqual(copilot.read_text(), "{}")
+                for path in (".claude.json", ".config", ".codex", ".pi"):
+                    self.assertFalse((self.home / path).exists(), path)
+
     def test_claude_concurrent_config_change_before_any_write(self):
         module = self.claude_module()
         settings = self.home / ".claude/settings.json"

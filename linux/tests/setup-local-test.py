@@ -212,6 +212,20 @@ else:
         self.assertFalse((self.home / ".local").exists())
         self.assertFalse((self.home / ".claude.json").exists())
 
+    def test_claude_non_directory_stops_setup_before_packages(self):
+        ancestor = self.home / ".claude"
+        ancestor.write_text("keep")
+        copilot = self.home / ".copilot/mcp-config.json"
+        copilot.parent.mkdir()
+        copilot.write_text("{}")
+        output = self.run_setup("--aperture", success=False)
+        self.assertIn(f"Expected a directory: {ancestor}", output)
+        self.assertEqual(ancestor.read_text(), "keep")
+        self.assertEqual(copilot.read_text(), "{}")
+        self.assertFalse((self.case / "packages").exists())
+        for path in (".local", ".claude.json", ".config", ".codex", ".pi"):
+            self.assertFalse((self.home / path).exists(), path)
+
     def test_conflicts_before_packages(self):
         target = self.home / ".local/share/dotfiles-sandbox"
         target.mkdir(parents=True)

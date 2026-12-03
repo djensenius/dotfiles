@@ -326,6 +326,9 @@ def plan_claude(home):
         (home / ".claude.json", {"mcpServers": {"aperture": SERVER}}),
     ):
         path = safe_path(path)
+        for parent in path.parents:
+            if parent.exists() and not parent.is_dir():
+                fail(f"Expected a directory: {parent}")
         existing = read_file(path, preserve_newlines=True)
         snapshots.append((path, existing))
         data = {} if existing is None else json.loads(
