@@ -397,15 +397,19 @@ def probe_kilo(executable, *, staging=None):
     executable = Path(executable).resolve(strict=True)
     if not executable.is_file() or not os.access(executable, os.X_OK):
         fail(f"Kilo executable is unavailable: {executable}")
-    root = Path(staging) if staging else Path("/proc/self")
-    env = {
-        "HOME": str(root), "XDG_CONFIG_HOME": str(root), "XDG_DATA_HOME": str(root),
-        "XDG_CACHE_HOME": str(root), "TMPDIR": str(root),
-        "PATH": os.environ.get("PATH", os.defpath),
-        "KILO_DISABLE_AUTO_UPDATE": "1",
-    }
-    result = subprocess.run([str(executable), "--version"], cwd=str(root), env=env,
-                            capture_output=True, text=True, check=True)
+    with private_creation_umask(), tempfile.TemporaryDirectory(
+            prefix=".kilo-probe-", dir=staging) as directory:
+        root = Path(directory).resolve()
+        env = {
+            "HOME": str(root), "XDG_CONFIG_HOME": str(root / "config"),
+            "XDG_DATA_HOME": str(root / "data"), "XDG_CACHE_HOME": str(root / "cache"),
+            "XDG_STATE_HOME": str(root / "state"),
+            "TMPDIR": str(root),
+            "PATH": os.environ.get("PATH", os.defpath),
+            "KILO_DISABLE_AUTOUPDATE": "1",
+        }
+        result = subprocess.run([str(executable), "--version"], cwd=str(root), env=env,
+                                capture_output=True, text=True, check=True)
     version = result.stdout.strip().removeprefix("kilo ")
     if version != KILO_VERSION:
         fail(f"Existing Kilo is unusable or incompatible; expected {KILO_VERSION}. "
@@ -436,32 +440,41 @@ def install_kilo(home):
             names = set()
             total = 0
             for entry in members:
-                parts = Path(entry.name).parts
-                if (not parts or entry.name.startswith("/") or ".." in parts
-                        or entry.name in names or not (entry.isdir() or entry.isfile())):
+                name = entry.name.rstrip("/")
+                parts = name.split("/")
+                if (not name or any(part in ("", ".", "..") for part in parts)
+                        or name == "release.tar.gz" or name in names
+                        or not (entry.isdir() or entry.isfile())
+                        or entry.mode & 0o7000 or entry.size < 0
+                        or (entry.isdir() and entry.size != 0)):
                     fail("Unexpected or unsafe Kilo release archive contents")
-                names.add(entry.name)
+                names.add(name)
                 total += entry.size
                 if total > 1024 * 1024 * 1024:
                     fail("Kilo release archive is too large")
-            candidates = [member for member in release.getmembers() if member.name == "kilo"]
+            candidates = [member for member in members if member.name == "kilo"]
             if len(candidates) != 1 or not candidates[0].isfile():
                 fail("Unexpected Kilo release archive contents")
-            member = candidates[0]
-            if member.name.startswith("/") or ".." in Path(member.name).parts:
-                fail("Unsafe Kilo release archive path")
-            source = release.extractfile(member)
-            if source is None:
-                fail("Kilo release executable is unreadable")
-            with source, binary.open("xb") as destination:
-                shutil.copyfileobj(source, destination)
-        binary.chmod(0o700)
+            for entry in members:
+                destination = release_dir.joinpath(*entry.name.rstrip("/").split("/"))
+                if entry.isdir():
+                    destination.mkdir(mode=0o700, parents=True, exist_ok=True)
+                else:
+                    destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    source = release.extractfile(entry)
+                    if source is None:
+                        fail("Kilo release file is unreadable")
+                    with source, destination.open("xb") as output:
+                        shutil.copyfileobj(source, output)
+                    destination.chmod(0o700 if entry.mode & 0o111 else 0o600)
+        if not os.access(binary, os.X_OK):
+            fail("Kilo release executable is not executable")
         probe_kilo(binary, staging=release_dir)
         safe_path(target)
         if target.exists() or target.is_symlink():
             fail(f"Existing Kilo executable: {target}")
-        os.symlink(binary, target)
         archive.unlink()
+        os.symlink(binary, target)
     except BaseException:
         shutil.rmtree(release_dir)
         raise
@@ -469,8 +482,11 @@ def install_kilo(home):
 
 
 def kilo_desired():
+    _, catalog = pi_json(Path(__file__).with_name("pi-aperture-models.json"))
+    limits = {model["id"]: {"context": model["contextWindow"], "output": model["maxTokens"]}
+              for model in catalog["providers"]["aperture-anthropic"]["models"]}
     models = {
-        model: dict({"name": model, "tool_call": True},
+        model: dict({"name": model, "tool_call": True, "limit": limits[model]},
                     **({} if model in OPENCODE_NO_REASONING else {"reasoning": True}))
         for model in OPENCODE_MODELS
     }
@@ -485,7 +501,6 @@ def kilo_desired():
     return {
         "$schema": "https://app.kilo.ai/config.json",
         "model": "aperture-anthropic/alibaba/qwen3.8-max",
-        "enabled_providers": list(KILO_PROVIDER_IDS),
         "provider": providers,
         "mcp": {"aperture": {"type": "remote", "url": "https://ai.corp.ts.net/v1/mcp"}},
     }
@@ -518,7 +533,75 @@ def check_kilo_schema(data, path):
         fail(f"Kilo V2 configuration is not supported by this integration: {path}")
 
 
+def check_kilo_managed_overrides(data, desired, path):
+    def check_fields(existing, expected, label):
+        if not isinstance(existing, dict):
+            fail(f"Conflicting Kilo setting {label} in {path}")
+        if set(existing) - set(expected):
+            fail(f"Cannot safely preserve Kilo overrides at {label} in {path}")
+        for key in existing.keys() & expected.keys():
+            if isinstance(expected[key], dict):
+                check_fields(existing[key], expected[key], f"{label}.{key}")
+
+    providers = data.get("provider", {})
+    if not isinstance(providers, dict):
+        fail(f"Invalid Kilo provider configuration in {path}")
+    for name in providers.keys() & desired["provider"].keys():
+        existing = providers[name]
+        expected = desired["provider"][name]
+        if not isinstance(existing, dict):
+            fail(f"Invalid Kilo provider {name} in {path}")
+        extra_models = existing.get("models", {})
+        if not isinstance(extra_models, dict):
+            fail(f"Invalid Kilo provider models in {path}")
+        shallow = {key: value for key, value in existing.items() if key != "models"}
+        check_fields(shallow, {key: value for key, value in expected.items() if key != "models"}, name)
+        for model in extra_models.keys() & expected["models"].keys():
+            check_fields(extra_models[model], expected["models"][model], f"{name}.models.{model}")
+    mcp = data.get("mcp", {})
+    if not isinstance(mcp, dict):
+        fail(f"Invalid Kilo MCP configuration in {path}")
+    if "aperture" in mcp:
+        check_fields(mcp["aperture"], desired["mcp"]["aperture"], "mcp.aperture")
+
+
+def kilo_project_roots(project_root):
+    parents = (project_root, *project_root.parents)
+    try:
+        result = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=project_root,
+                                capture_output=True, text=True, check=False)
+    except FileNotFoundError:
+        return list(parents), []
+    if result.returncode:
+        return list(parents), []
+    worktree = Path(result.stdout.strip())
+    if not worktree.is_absolute() or worktree not in parents:
+        fail("Cannot safely inspect Kilo project worktree")
+    active = list(parents[:parents.index(worktree) + 1])
+    listing = subprocess.run(["git", "worktree", "list", "--porcelain", "-z"],
+                             cwd=project_root, capture_output=True, check=False)
+    if listing.returncode:
+        fail("Cannot inspect Kilo primary worktree configuration")
+    fields = listing.stdout.split(b"\0\0", 1)[0].split(b"\0")
+    if b"bare" in fields:
+        return active, []
+    paths = [field[9:] for field in fields if field.startswith(b"worktree ")]
+    if len(paths) != 1:
+        fail("Cannot inspect Kilo primary worktree configuration")
+    primary = Path(os.fsdecode(paths[0]))
+    if primary == worktree:
+        return active, []
+    relative = project_root.relative_to(worktree)
+    mirror = primary / relative
+    return active, [parent for parent in (mirror, *mirror.parents)
+                    if parent == primary or primary in parent.parents]
+
+
 def plan_kilo(home, config):
+    for name in ("KILO_CONFIG", "KILO_CONFIG_DIR", "KILO_CONFIG_CONTENT",
+                 "KILO_TEST_MANAGED_CONFIG_DIR", "KILO_TEST_HOME"):
+        if os.environ.get(name):
+            fail(f"{name} is set; resolve Kilo config precedence before using --aperture")
     root = safe_path(config / "kilo")
     for path in reversed((root, *root.parents)):
         if path.exists() and not path.is_dir():
@@ -527,14 +610,22 @@ def plan_kilo(home, config):
     pending = []
     desired = kilo_desired()
     global_root = root
+    legacy = safe_path(global_root / "config")
+    if legacy.exists():
+        fail(f"Kilo legacy config requires manual inspection: {legacy}")
+    snapshots.append((legacy, None))
     project_root = safe_path(Path.cwd())
-    paths = [
-        *((safe_path(global_root / name), name == "kilo.jsonc")
-          for name in ("config.json", "kilo.json", "kilo.jsonc")),
-        *((safe_path(project_root / name), False)
-          for name in ("config.json", "kilo.json", "kilo.jsonc")),
-    ]
-    for path, writable in paths:
+    names = ("kilo.json", "kilo.jsonc", "opencode.json", "opencode.jsonc")
+    active, primary = kilo_project_roots(project_root)
+    roots = [global_root, *(path for parent in active
+                            for path in (parent, parent / ".kilocode", parent / ".kilo")),
+             *(path for parent in primary for path in (parent / ".kilocode", parent / ".kilo")),
+             home / ".kilocode", home / ".kilo", Path("/etc/kilo")]
+    paths = list(dict.fromkeys([safe_path(global_root / "config.json"),
+                                *(safe_path(root / name) for root in roots for name in names)]))
+    managed = global_root / "kilo.jsonc"
+    for path in paths:
+        writable = path == managed
         content = read_file(path, preserve_newlines=True)
         if content is None:
             if writable:
@@ -544,14 +635,35 @@ def plan_kilo(home, config):
         source = content[1:] if content.startswith("\ufeff") else content
         data = parse_jsonc(source, path, kind="Kilo")
         check_kilo_schema(data, path)
+        check_kilo_managed_overrides(data, desired, path)
+        if re.search(r"\{(?:env|file):", source):
+            fail(f"Kilo substitutions require manual precedence inspection: {path}")
+        disabled = data.get("disabled_providers", [])
+        if not isinstance(disabled, list) or not all(isinstance(item, str) for item in disabled):
+            fail(f"Invalid Kilo disabled_providers in {path}")
+        if set(disabled).intersection(KILO_PROVIDER_IDS):
+            fail(f"Kilo Aperture provider disabled in {path}")
+        enabled = data.get("enabled_providers")
+        if enabled is not None:
+            if not isinstance(enabled, list) or not all(isinstance(item, str) for item in enabled):
+                fail(f"Invalid Kilo enabled_providers in {path}")
+            if writable:
+                desired["enabled_providers"] = list(dict.fromkeys([*enabled, *KILO_PROVIDER_IDS]))
+            elif not set(KILO_PROVIDER_IDS).issubset(enabled):
+                fail(f"Kilo enabled_providers restricts Aperture in {path}; resolve it manually")
         snapshots.append((path, content))
         if writable:
-            merged = merge_kilo_values(data, desired, str(path))
+            base = copy.deepcopy(data)
+            if enabled is not None:
+                base["enabled_providers"] = desired["enabled_providers"]
+            merged = merge_kilo_values(base, desired, str(path))
             if merged != data:
-                bom = "\ufeff" if content.startswith("\ufeff") else ""
-                pending.append((path, bom + json.dumps(merged, indent=2, ensure_ascii=False) + "\n", content))
-        elif path.parent == global_root:
-            merge_kilo_values(data, desired, str(path))
+                pending.append((path, merge_pi_models_text(content, path, data, merged,
+                                                           allow_trailing=True), content))
+        else:
+            for key in ("provider", "mcp"):
+                if key in data:
+                    merge_kilo_values(data[key], desired[key], f"{path}.{key}")
     return snapshots, pending
 
 

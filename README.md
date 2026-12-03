@@ -206,7 +206,7 @@ existing `~/.local/bin/copilot`, `~/.local/bin/codex`, `~/.local/bin/opencode`, 
 preserved and reported as a conflict.
 Kilo uses the official [Kilo CLI v7.8.40 release archives](https://github.com/Kilo-Org/kilocode/releases/tag/v7.8.40),
 verified against `kilo-cli-SHA256SUMS`, for Linux x86_64 and aarch64. The
-standalone `kilo` executable is installed under
+complete release (including its sandbox and console assets) is installed under
 `~/.local/share/dotfiles-sandbox/kilo-7.8.40` and exposed through
 `~/.local/bin/kilo`; existing or unrecognized installations are preserved.
 When no usable Codex is already installed, an existing standalone directory,
@@ -256,11 +256,14 @@ and merges the Aperture provider and MCP server into
 providers, model catalog and remote MCP server under
 `${XDG_CONFIG_HOME:-~/.config}/opencode`. It also merges the supplied Pi
 provider catalog and MCP server into `${PI_CODING_AGENT_DIR:-~/.pi/agent}`.
-It merges the owner-supplied Kilo V1 provider catalog, enabled providers and
-remote MCP server into `${XDG_CONFIG_HOME:-~/.config}/kilo/kilo.jsonc`.
-An existing project-root `kilo.jsonc` is inspected and preserved so its
-project records and MCP entries remain authoritative. Kilo V2-only or mixed
-V1/V2 configuration is rejected rather than migrated or overwritten.
+It merges the owner-supplied Kilo V1 provider catalog, Pi catalog context/output
+limits and remote MCP server into `${XDG_CONFIG_HOME:-~/.config}/kilo/kilo.jsonc`.
+An existing allowlist there is extended; without one, other providers remain
+available. Higher-precedence config files are inspected and preserved; conflicting
+Aperture settings or allowlists must be resolved manually. Project model selection
+remains authoritative. KILO_CONFIG, KILO_CONFIG_DIR and KILO_CONFIG_CONTENT
+overrides, and Kilo V2-only or mixed V1/V2 configuration, are rejected rather
+than migrated or overwritten.
 The OpenCode default model is
 `aperture-anthropic/alibaba/qwen3.8-max`; the supplied `not-required` API key is
 a public no-auth placeholder, not a credential. The Codex provider uses the Responses API

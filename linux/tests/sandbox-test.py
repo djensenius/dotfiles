@@ -301,7 +301,15 @@ else:
         with tarfile.open(archive, "w:gz") as release:
             member = tarfile.TarInfo("kilo")
             member.size = len(script)
+            member.mode = 0o755
             release.addfile(member, io.BytesIO(script))
+            member = tarfile.TarInfo("console/assets/example.js")
+            member.size = 5
+            release.addfile(member, io.BytesIO(b"asset"))
+            member = tarfile.TarInfo("bwrap")
+            member.size = 6
+            member.mode = 0o755
+            release.addfile(member, io.BytesIO(b"worker"))
         digest = hashlib.sha256(archive.read_bytes()).hexdigest()
         real_run = module.subprocess.run
 
@@ -317,9 +325,57 @@ else:
             module.install_kilo(self.home)
         target = self.home / ".local/bin/kilo"
         self.assertEqual(target.resolve().read_bytes(), script)
+        self.assertEqual((target.resolve().parent / "console/assets/example.js").read_bytes(), b"asset")
+        self.assertTrue(os.access(target.resolve().parent / "bwrap", os.X_OK))
         self.assertEqual(module.probe_kilo(target), "7.8.40")
         with self.assertRaisesRegex(ValueError, "symlink"):
             module.install_kilo(self.home)
+
+    def test_kilo_rejects_unsafe_archive_members(self):
+        module = self.claude_module()
+        for index, (name, kind, mode) in enumerate((
+                ("../escape", tarfile.REGTYPE, 0o644),
+                ("console/link", tarfile.SYMTYPE, 0o777),
+                ("a/../escape", tarfile.REGTYPE, 0o644),
+                ("release.tar.gz", tarfile.REGTYPE, 0o644),
+                ("setuid", tarfile.REGTYPE, 0o4755))):
+            with self.subTest(name=name):
+                archive = self.case / f"unsafe-{index}.tar.gz"
+                with tarfile.open(archive, "w:gz") as release:
+                    binary = tarfile.TarInfo("kilo")
+                    binary.size = 2
+                    binary.mode = 0o755
+                    release.addfile(binary, io.BytesIO(b"ok"))
+                    entry = tarfile.TarInfo(name)
+                    entry.type = kind
+                    entry.mode = mode
+                    entry.linkname = "../../escape" if kind == tarfile.SYMTYPE else ""
+                    release.addfile(entry)
+                home = self.case / f"unsafe-home-{index}"
+                home.mkdir()
+                digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+                def download(command, **kwargs):
+                    shutil.copyfile(archive, command[3])
+                    return subprocess.CompletedProcess(command, 0)
+                with mock.patch.dict(module.KILO_ASSETS, {
+                        os.uname().machine: ("fixture", digest)}), \
+                     mock.patch.object(module.subprocess, "run", side_effect=download):
+                    with self.assertRaisesRegex(ValueError, "unsafe"):
+                        module.install_kilo(home)
+                self.assertFalse((home / ".local/bin/kilo").exists())
+                self.assertFalse((home / ".local/share/dotfiles-sandbox/kilo-7.8.40").exists())
+
+    def test_kilo_probe_uses_writable_separate_state(self):
+        module = self.claude_module()
+        executable = self.case / "kilo"
+        executable.write_text(
+            '#!/bin/sh\n'
+            'test "$HOME" != /proc/self && test "$XDG_DATA_HOME/kilo" != "$0" || exit 1\n'
+            'mkdir -p "$XDG_DATA_HOME/kilo" "$XDG_STATE_HOME/kilo" || exit 1\n'
+            'echo 7.8.40\n')
+        executable.chmod(0o700)
+        self.assertEqual(module.probe_kilo(executable, staging=self.case), "7.8.40")
+        self.assertEqual(list(self.case.glob(".kilo-probe-*")), [])
 
     def test_kilo_v1_merge_preserves_project_and_rejects_v2(self):
         project = self.case / "project"
@@ -330,8 +386,7 @@ else:
         config = self.home / ".config/kilo/kilo.jsonc"
         data = json.loads(config.read_text())
         self.assertEqual(data["$schema"], "https://app.kilo.ai/config.json")
-        self.assertEqual(data["enabled_providers"], [
-            "aperture-anthropic", "aperture-openai", "aperture-openai-compatible"])
+        self.assertNotIn("enabled_providers", data)
         self.assertEqual(data["mcp"]["aperture"], {
             "type": "remote", "url": "https://ai.corp.ts.net/v1/mcp"})
         self.assertIn("local", json.loads(project_config.read_text().split("\n", 1)[1])["mcp"])
@@ -340,6 +395,94 @@ else:
         self.assertEqual(config.read_bytes(), before)
         config.write_text('{"providers":{"aperture":{"options":{}}}}\n')
         self.assertIn("V2", self.configure("--check", "--aperture", success=False))
+
+    def test_kilo_catalog_limits_match_pi_and_positive_anthropic_budgets(self):
+        module = self.claude_module()
+        catalog = json.loads((ROOT / "linux/pi-aperture-models.json").read_text())
+        models = {item["id"]: item for item in catalog["providers"]["aperture-anthropic"]["models"]}
+        for provider in module.kilo_desired()["provider"].values():
+            for name, model in provider["models"].items():
+                self.assertEqual(model["limit"], {
+                    "context": models[name]["contextWindow"], "output": models[name]["maxTokens"]})
+                if provider["npm"] == "@ai-sdk/anthropic" and model.get("reasoning"):
+                    output = model["limit"]["output"]
+                    self.assertGreater(min(16000, output // 2 - 1), 0, name)
+                    self.assertGreater(min(31999, output - 1), 0, name)
+
+    @unittest.skipUnless(os.environ.get("KILO_TEST_BINARY"), "KILO_TEST_BINARY not provided")
+    def test_kilo_real_generated_variants(self):
+        module = self.claude_module()
+        env = {
+            "HOME": str(self.home), "PATH": os.defpath, "TMPDIR": str(self.case),
+            "XDG_CONFIG_HOME": str(self.case / "config"), "XDG_DATA_HOME": str(self.case / "data"),
+            "XDG_CACHE_HOME": str(self.case / "cache"), "XDG_STATE_HOME": str(self.case / "state"),
+            "KILO_CONFIG_CONTENT": json.dumps(module.kilo_desired()),
+            "KILO_DISABLE_AUTOUPDATE": "1", "KILO_DISABLE_MODELS_FETCH": "1",
+            "KILO_DISABLE_DEFAULT_PLUGINS": "1", "KILO_DISABLE_PROJECT_CONFIG": "1",
+        }
+        result = subprocess.run([os.environ["KILO_TEST_BINARY"], "models", "aperture-anthropic", "--verbose"],
+                                cwd=self.case, env=env, capture_output=True, text=True, check=True)
+        decoder = json.JSONDecoder()
+        models = {}
+        position = 0
+        while position < len(result.stdout):
+            line_end = result.stdout.find("\n", position)
+            if line_end < 0:
+                break
+            name = result.stdout[position:line_end]
+            if not name.startswith("aperture-anthropic/"):
+                position = line_end + 1
+                continue
+            start = result.stdout.index("{", line_end)
+            model, length = decoder.raw_decode(result.stdout[start:])
+            models[name.removeprefix("aperture-anthropic/")] = model
+            position = start + length + 1
+        self.assertEqual(set(models), set(module.OPENCODE_MODELS))
+        budgets = [variant["thinking"]["budgetTokens"]
+                   for model in models.values() for variant in model.get("variants", {}).values()
+                   if "budgetTokens" in variant.get("thinking", {})]
+        self.assertTrue(budgets)
+        self.assertGreater(min(budgets), 0)
+
+    def test_kilo_jsonc_allowlist_and_precedence(self):
+        project = self.case / "project"
+        project.mkdir()
+        config = self.home / ".config/kilo/kilo.jsonc"
+        config.parent.mkdir(parents=True)
+        original = '\ufeff{\r\n  // keep this comment\r\n  "enabled_providers": ["other",],\r\n}\r\n'
+        config.write_bytes(original.encode())
+        (project / "config.json").write_text("not Kilo configuration")
+        self.configure("--apply", "--aperture", cwd=project)
+        text = config.read_bytes().decode()
+        self.assertTrue(text.startswith('\ufeff{\r\n  // keep this comment\r\n'))
+        module = self.claude_module()
+        data = module.parse_jsonc(text.lstrip("\ufeff"), config, kind="Kilo")
+        self.assertEqual(data["enabled_providers"], ["other", *module.KILO_PROVIDER_IDS])
+        before = config.read_bytes()
+        self.configure("--apply", "--aperture", cwd=project)
+        self.assertEqual(before, config.read_bytes())
+        for filename, contents in (
+                ("config.json", '{"enabled_providers":["other"]}'),
+                ("opencode.json", '{"provider":{"aperture-anthropic":{"options":{"baseURL":"https://wrong"}}}}'),
+                ("opencode.jsonc", '{"enabled_providers":["other"]}'),
+                ("kilo.json", '{"disabled_providers":["aperture-openai"]}'),
+                ("opencode.json", '{"provider":{"aperture-openai":{"blacklist":["openai/gpt-5.4"]}}}'),
+                ("opencode.json", '{"provider":{"aperture-anthropic":{"models":{"amazon/ergo-1.0":{"id":"other"}}}}}')):
+            path = config.parent / filename
+            path.write_text(contents)
+            self.configure("--check", "--aperture", cwd=project, success=False)
+            path.unlink()
+        for name in ("KILO_CONFIG", "KILO_CONFIG_DIR", "KILO_CONFIG_CONTENT", "KILO_TEST_HOME",
+                     "KILO_TEST_MANAGED_CONFIG_DIR"):
+            self.env[name] = "unexpected"
+            self.assertIn(name, self.configure("--apply", "--aperture", cwd=project, success=False))
+            self.assertEqual(config.read_bytes(), before)
+            del self.env[name]
+        project_dir = project / ".kilo"
+        project_dir.mkdir()
+        (project_dir / "opencode.jsonc").write_text('{"mcp":{"aperture":{"url":"https://wrong"}}}')
+        self.configure("--apply", "--aperture", cwd=project, success=False)
+        self.assertEqual(config.read_bytes(), before)
 
     def test_claude_concurrent_executable_is_preserved(self):
         module = self.claude_module()
