@@ -321,6 +321,45 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
                     self.assertFalse((self.home / ".copilot").exists())
             source.unlink()
 
+    def test_opencode_config_directory_files_fail_before_installation(self):
+        (self.bin / "opencode").unlink()
+        self.mock("copilot", 'echo "copilot 1.0"')
+        self.mock_opencode_download()
+        cases = (
+            ("default-opencode", None, ".config/opencode"),
+            ("default-config", None, ".config"),
+            ("custom-opencode", "custom/nested", "custom/nested/opencode"),
+            ("custom-config", "custom/nested", "custom/nested"),
+            ("custom-parent", "custom/nested", "custom"),
+        )
+        for name, config, blocked in cases:
+            with self.subTest(case=name):
+                home = self.case / name
+                home.mkdir()
+                self.env["HOME"] = str(home)
+                self.env.pop("XDG_CONFIG_HOME", None)
+                if config:
+                    self.env["XDG_CONFIG_HOME"] = str(home / config)
+                obstruction = home / blocked
+                obstruction.parent.mkdir(parents=True, exist_ok=True)
+                obstruction.write_text("keep this file\n")
+                def home_state():
+                    return {path.relative_to(home): path.read_bytes() if path.is_file() else None
+                            for path in home.rglob("*")}
+                snapshot = home_state()
+                result = self.configure("--check", "--aperture", success=False)
+                self.assertIn("Expected a directory", result)
+                self.assertEqual(home_state(), snapshot)
+                for flags in ((), ("--dry-run",)):
+                    result = self.install("--ai-sandbox", "--aperture", *flags, success=False)
+                    self.assertIn("Expected a directory", result)
+                    self.assertEqual(home_state(), snapshot)
+                self.assertFalse(self.log.exists())
+                self.assertFalse((home / ".local").exists())
+                self.assertFalse((home / ".copilot").exists())
+                self.assertFalse((home / ".codex").exists())
+                self.assertFalse((home / ".dotfiles-ai-sandbox.lock").exists())
+
     def test_opencode_false_reasoning_and_oauth_are_preserved(self):
         spec = importlib.util.spec_from_file_location("sandbox_false_values", CONFIG)
         module = importlib.util.module_from_spec(spec)

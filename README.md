@@ -247,7 +247,9 @@ merging later files over earlier ones. Setup preserves existing JSON/JSONC files
 and comments by adding a separate, unused global filename; if all three exist
 and the requested settings are not already present, it stops for manual
 merging. A legacy `opencode/config` must be migrated manually first. Setup
-rejects conflicting values, disabled Aperture providers or MCP, and
+rejects non-directory components in the OpenCode config path before CLI
+installation, and before package installation when Python is available.
+It also rejects conflicting values, disabled Aperture providers or MCP, and
 an existing `enabled_providers` allowlist that omits an Aperture provider:
 extend that list explicitly, retaining your other providers, before retrying.
 Provider model whitelists must include every supplied model and blacklists must

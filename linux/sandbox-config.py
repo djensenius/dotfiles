@@ -527,6 +527,9 @@ def plan_opencode(config):
         if os.environ.get(name):
             fail(f"{name} is set; resolve the OpenCode config precedence before using --aperture")
     root = safe_path(config / "opencode")
+    for path in reversed((root, *root.parents)):
+        if path.exists() and not path.is_dir():
+            fail(f"Expected a directory: {path}")
     paths = [safe_path(root / name) for name in ("config.json", "opencode.json", "opencode.jsonc")]
     legacy = safe_path(root / "config")
     if legacy.exists():
