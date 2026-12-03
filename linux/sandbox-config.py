@@ -394,8 +394,8 @@ def probe_pi(executable):
     print(version)
 
 
-def pi_json(path, *, allow_bom=False):
-    existing = read_file(path)
+def pi_json(path, *, allow_bom=True):
+    existing = read_file(path, preserve_newlines=True)
     if existing is None:
         return None, {}
     try:
@@ -608,6 +608,66 @@ def pi_adapter_version_matches(spec):
     return any(results)
 
 
+def check_pi_non_npm_adapter(agent, source, snapshots):
+    source = source.strip()
+    remote = source.startswith("git:") or re.match(r"^(?:https?|ssh|git)://", source)
+    if remote:
+        value = source[4:].strip() if source.startswith("git:") else source
+        value = unquote(value).split("#", 1)[0].rstrip("/")
+        if "://" in value:
+            parsed = urlsplit(value)
+            host, path = parsed.hostname, parsed.path.lstrip("/")
+        elif value.startswith("git@") and ":" in value:
+            host, path = value[4:].split(":", 1)
+        elif ":" in value and value.split(":", 1)[0] in ("github", "gitlab", "bitbucket"):
+            service, path = value.split(":", 1)
+            host = {"github": "github.com", "gitlab": "gitlab.com", "bitbucket": "bitbucket.org"}[service]
+        elif "/" in value:
+            host, path = value.split("/", 1)
+        else:
+            host, path = None, value
+        path = path.split("@", 1)[0].removesuffix(".git").rstrip("/")
+        if path.rsplit("/", 1)[-1].lower() == "pi-mcp-adapter":
+            fail("Cannot verify a Git pi-mcp-adapter source; use the supported npm package or configure it manually.")
+        if not host or not path or any(part in ("", ".", "..") for part in path.split("/")):
+            return
+        candidate = agent / "git" / host.lower() / path / "package.json"
+    else:
+        if source.startswith("file://"):
+            parsed = urlsplit(source)
+            if parsed.netloc not in ("", "localhost"):
+                return
+            source = unquote(parsed.path)
+        source = os.path.expanduser(source)
+        path = Path(source)
+        candidate_path = path if path.is_absolute() else agent / path
+        if candidate_path.name.lower() == "pi-mcp-adapter":
+            fail("Cannot verify a local pi-mcp-adapter source; use the supported npm package or configure it manually.")
+        try:
+            candidate_path = candidate_path.resolve()
+        except (OSError, RuntimeError):
+            return
+        if candidate_path.name.lower() == "pi-mcp-adapter":
+            fail("Cannot verify a local pi-mcp-adapter source; use the supported npm package or configure it manually.")
+        candidate = (candidate_path if candidate_path.is_dir() else candidate_path.parent) / "package.json"
+    try:
+        candidate = candidate.resolve()
+    except (OSError, RuntimeError):
+        return
+    if not candidate.is_file():
+        return
+    try:
+        content = read_file(candidate, preserve_newlines=True)
+        if content is None:
+            return
+        manifest = json.loads(content.removeprefix("\ufeff"))
+    except (OSError, UnicodeError, ValueError):
+        return
+    snapshots.append((candidate, content))
+    if isinstance(manifest, dict) and manifest.get("name") == "pi-mcp-adapter":
+        fail(f"Cannot verify a non-npm pi-mcp-adapter package at {candidate}; use the supported npm package or configure it manually.")
+
+
 def pi_adapter_active(agent, settings, snapshots):
     packages = settings.get("packages", [])
     if not isinstance(packages, list):
@@ -618,6 +678,7 @@ def pi_adapter_active(agent, settings, snapshots):
         if not isinstance(source, str):
             continue
         if not source.startswith("npm:"):
+            check_pi_non_npm_adapter(agent, source, snapshots)
             continue
         npm_spec = source[len("npm:"):].strip()
         match = re.fullmatch(r"(@?[^@]+(?:/[^@]+)?)(?:@(.+))?", npm_spec)
@@ -631,6 +692,8 @@ def pi_adapter_active(agent, settings, snapshots):
             found = True
         elif npm_spec.startswith("pi-mcp-adapter@"):
             fail(f"Cannot safely identify Pi MCP adapter npm source {source!r}; resolve it manually.")
+        elif version and re.match(r"npm:\s*pi-mcp-adapter(?:@|$)", version):
+            fail("Cannot verify an npm alias for pi-mcp-adapter; use the supported npm package or configure it manually.")
     extensions = settings.get("extensions", [])
     if any("pi-mcp-adapter" in entry for entry in extensions):
         fail("Cannot verify a manually loaded Pi MCP adapter extension; configure Aperture manually.")
@@ -731,7 +794,7 @@ def check_pi_adapter_sources(home, agent, snapshots):
     )
     for candidate in paths:
         path = safe_path(candidate)
-        content = read_file(path)
+        content = read_file(path, preserve_newlines=True)
         snapshots.append((path, content))
         if content is None:
             continue
@@ -771,13 +834,14 @@ def plan_pi(home):
     for filename in ("settings.json", "auth.json", "mcp-auth.json", "mcp-adapter.json"):
         path = safe_path(agent / filename)
         if filename == "mcp-adapter.json":
-            content = read_file(path)
+            content = read_file(path, preserve_newlines=True)
             data = {} if content is None else parse_jsonc(content, path, kind="Pi adapter")
             if not isinstance(data, dict):
                 fail(f"Expected a JSON object in {path}")
         elif filename == "mcp-auth.json":
-            content = read_file(path)
-            data = {} if content is None or not content.strip() else pi_json(path)[1]
+            content = read_file(path, preserve_newlines=True)
+            data = ({} if content is None or all(char.isspace() or char == "\ufeff" for char in content)
+                    else pi_json(path, allow_bom=False)[1])
         else:
             content, data = pi_json(path)
         snapshots.append((path, content))
@@ -836,6 +900,7 @@ def plan_pi(home):
 
     path = safe_path(agent / "models.json")
     existing = read_file(path, preserve_newlines=True)
+    snapshots.append((path, existing))
     data = {} if existing is None else pi_models_jsonc(existing, path)[1]
     original = copy.deepcopy(data)
     providers = data.get("providers", {})
@@ -905,6 +970,7 @@ def plan_pi(home):
 
     path = safe_path(agent / "mcp.json")
     existing, data = pi_json(path)
+    snapshots.append((path, existing))
     servers = data.get("mcpServers", {})
     if not isinstance(servers, dict):
         fail(f"Expected mcpServers to be an object in {path}")
@@ -913,7 +979,8 @@ def plan_pi(home):
     if "aperture" not in servers:
         servers["aperture"] = PI_MCP_SERVER
         data["mcpServers"] = servers
-        pending.append((path, json.dumps(data, indent=2, ensure_ascii=False) + "\n", existing))
+        bom = "\ufeff" if existing and existing.startswith("\ufeff") else ""
+        pending.append((path, bom + json.dumps(data, indent=2, ensure_ascii=False) + "\n", existing))
     return snapshots, pending
 
 
@@ -1932,7 +1999,7 @@ def main():
                     fail(f"OpenCode configuration changed during setup; refusing to write: {path}")
             for path, expected in pi_snapshots:
                 safe_path(path)
-                if read_file(path) != expected:
+                if read_file(path, preserve_newlines=True) != expected:
                     fail(f"Pi configuration changed during setup; refusing to write: {path}")
             for path, content, expected in pending:
                 write_file(path, content, expected)

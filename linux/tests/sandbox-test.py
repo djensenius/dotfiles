@@ -361,10 +361,108 @@ else:
                 adapter.unlink()
         for source in ("npm: pi-mcp-adapter@6.0.0", "npm: pi-mcp-adapter@ 6.0.0 ",
                        "npm: pi-mcp-adapter@",
-                       "npm: pi-mcp-adapter@tag/path", "npm: pi-mcp-adapter@6@7"):
+                       "npm: pi-mcp-adapter@tag/path", "npm: pi-mcp-adapter@6@7",
+                       "npm:adapter-alias@npm:pi-mcp-adapter@7.0.1"):
             with self.subTest(source=source):
                 settings.write_text(json.dumps({"packages": [source]}))
                 self.configure("--check", "--aperture", cwd=self.case, success=False)
+
+    def test_pi_non_npm_adapter_sources_fail_closed(self):
+        agent = self.home / ".pi/agent"
+        agent.mkdir(parents=True)
+        settings = agent / "settings.json"
+        local = agent / "renamed-adapter"
+        local.mkdir()
+        (local / "package.json").write_text('{"name":"pi-mcp-adapter","version":"7.0.1"}')
+        git = agent / "git/github.com/example/renamed"
+        git.mkdir(parents=True)
+        (git / "package.json").write_text('{"name":"pi-mcp-adapter","version":"7.0.1"}')
+        sources = ("git:github.com/nicobailon/pi-mcp-adapter",
+                   "git:github:nicobailon/pi-mcp-adapter.git@v7.0.1",
+                   "git:git@github.com:nicobailon/pi-mcp-adapter",
+                   "https://github.com/nicobailon/pi%2Dmcp%2Dadapter.git",
+                   "git:github.com/example/renamed", "git:github:example/renamed",
+                   "renamed-adapter",
+                   str(local), (local / "index.ts").as_uri())
+        for source in sources:
+            with self.subTest(source=source):
+                settings.write_text(json.dumps({"packages": [source]}))
+                result = self.configure("--check", "--aperture", cwd=self.case, success=False)
+                self.assertIn("pi-mcp-adapter", result)
+                self.assertIn("Cannot verify", result)
+                self.assertFalse((agent / "models.json").exists())
+                self.assertFalse((agent / "mcp-adapter.json").exists())
+        (local / "package.json").write_text('{"name":"unrelated","name":"pi-mcp-adapter"}')
+        settings.write_text('{"packages":["renamed-adapter"]}')
+        self.assertIn("Cannot verify", self.configure("--check", "--aperture", cwd=self.case, success=False))
+        unrelated = agent / "ordinary"
+        unrelated.mkdir()
+        (unrelated / "package.json").write_text('{"name":"other","version":"1"}')
+        content = json.dumps({"packages": ["ordinary", "git:github.com/example/pi-mcp-adapter-theme"]})
+        settings.write_text(content)
+        self.configure("--check", "--aperture", cwd=self.case)
+        self.assertEqual(settings.read_text(), content)
+        project = self.case / ".pi"
+        project_package = project / "renamed-adapter"
+        project_package.mkdir(parents=True)
+        (project_package / "package.json").write_text('{"name":"pi-mcp-adapter","version":"7.0.1"}')
+        (project / "settings.json").write_text('{"packages":["renamed-adapter"]}')
+        self.assertIn("Cannot verify", self.configure("--check", "--aperture", cwd=self.case, success=False))
+
+    def test_pi_bom_supported_files_and_strict_mcp_oauth(self):
+        agent = self.home / ".pi/agent"
+        agent.mkdir(parents=True)
+        (agent / "settings.json").write_text('\ufeff{"extensions":[],"keep":true}')
+        (agent / "auth.json").write_text('\ufeff{"other":{"type":"api_key","key":"keep"}}')
+        (agent / "models.json").write_text('\ufeff{"providers":{"other":{}}}')
+        (agent / "mcp.json").write_text('\ufeff{"mcpServers":{"other":{"command":"keep"}}}')
+        project = self.case / ".pi"
+        project.mkdir()
+        (project / "settings.json").write_text('\ufeff{"extensions":[]}')
+        self.configure("--check", "--aperture", cwd=self.case)
+        self.configure("--apply", "--aperture", cwd=self.case)
+        for filename in ("settings.json", "auth.json", "models.json", "mcp.json"):
+            self.assertTrue((agent / filename).read_text().startswith("\ufeff"), filename)
+        servers = json.loads((agent / "mcp.json").read_text(encoding="utf-8-sig"))["mcpServers"]
+        self.assertEqual(servers["other"], {"command": "keep"})
+        self.assertEqual(servers["aperture"], {"url": "https://ai.corp.ts.net/v1/mcp"})
+        self.assertTrue((project / "settings.json").read_text().startswith("\ufeff"))
+        self.configure("--check", "--aperture", cwd=self.case)
+        (agent / "auth.json").write_text('\ufeff{"aperture-anthropic":{"type":"api_key","key":"private"}}')
+        result = self.configure("--check", "--aperture", cwd=self.case, success=False)
+        self.assertIn("credentials", result)
+        self.assertNotIn("private", result)
+        (agent / "auth.json").write_text('\ufeff{}')
+        (agent / "mcp-auth.json").write_text('\ufeff{}')
+        self.assertIn("Invalid JSON", self.configure("--check", "--aperture", cwd=self.case, success=False))
+        (agent / "mcp-auth.json").write_text('\ufeff')
+        self.configure("--check", "--aperture", cwd=self.case)
+
+    def test_pi_existing_models_and_mcp_changes_fail_closed(self):
+        self.configure("--apply", "--aperture", cwd=self.case)
+        agent = self.home / ".pi/agent"
+        models, mcp = agent / "models.json", agent / "mcp.json"
+        models.write_bytes(models.read_bytes().replace(b"\n", b"\r\n"))
+        for path in (models, mcp):
+            with self.subTest(path=path):
+                spec = importlib.util.spec_from_file_location("sandbox_existing_pi_snapshot", CONFIG)
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+                before = path.read_bytes()
+                original = module.plan_opencode
+                def mutate(config):
+                    if path == models:
+                        path.write_bytes(before.replace(b"\r\n", b"\n"))
+                    else:
+                        path.write_text('{"mcpServers":{"aperture":{"url":"https://other.invalid"}}}')
+                    return original(config)
+                with mock.patch.dict(os.environ, self.env, clear=True), \
+                     mock.patch.object(module.Path, "cwd", return_value=self.case), \
+                     mock.patch.object(sys, "argv", ["sandbox-config.py", "--apply", "--aperture"]), \
+                     mock.patch.object(module, "plan_opencode", side_effect=mutate):
+                    with self.assertRaisesRegex(ValueError, "Pi configuration changed"):
+                        module.main()
+                path.write_bytes(before)
 
     def test_pi_builtin_project_mcp_conflicts_and_preservation(self):
         project = self.case / ".pi"

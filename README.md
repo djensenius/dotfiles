@@ -274,7 +274,11 @@ stored OAuth tokens; it leaves other settings and packages unchanged. The
 adapter version is identified from its installed package metadata, not verified
 against a package digest; trust the installed package and its extensions. Other
 adapter versions, filtered packages and manually loaded adapter extensions
-require manual resolution. Setup stops if neither built-in MCP nor the
+require manual resolution. Known Git, local and npm-alias adapter sources, including
+installed packages identified by their manifest, also stop preflight rather
+than assuming compatibility; unrelated packages are preserved. Arbitrary
+extension code and uninstalled, differently named sources are not inspected.
+Setup stops if neither built-in MCP nor the
 supported adapter is available in the current project, including when a
 matching `!` exclusion glob disables built-in MCP. Ambiguous extension
 patterns and npm version expressions that setup cannot verify require manual
@@ -311,9 +315,11 @@ gateway access, use
 gateway verification has not been performed.
 
 Pi configuration is merged without replacing unrelated providers, models,
-servers, settings or packages. Existing Pi `models.json` comments, BOM and
-line endings are preserved; trailing commas are invalid in Pi models. The
-adapter's JSONC comments and trailing commas are preserved as well. Conflicting
+servers, settings or packages. Existing Pi settings, auth, MCP and model BOMs
+are accepted and retained; Pi 1.7.0 does not accept a BOM before JSON content
+in `mcp-auth.json`. Existing `models.json` comments and line endings are
+preserved; trailing commas are invalid in Pi models. The adapter's JSONC
+comments and trailing commas are preserved as well. Conflicting
 managed provider fields or model IDs, conflicting server definitions,
 duplicate keys/IDs and invalid JSON stop
 setup before CLI installation (and before OS packages when Python is available);
