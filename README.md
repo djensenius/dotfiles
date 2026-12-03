@@ -265,9 +265,10 @@ block comments are rejected.
 An explicit model on the default global JSON-configured agent must match the
 supplied OpenCode default; non-default agent models are preserved. A default
 agent defined only in an agent file cannot be verified and must be resolved
-explicitly. A default agent's `name` must match its configuration key:
-renaming it can break OpenCode's prompt lookup. Non-default agent names are
-preserved. Without an explicit default, OpenCode considers visible,
+explicitly. A legacy `agent` or `mode` default agent's `name` must match its
+configuration key: renaming it can break OpenCode's prompt lookup. OpenCode
+drops `name` from V2 `agents` entries. Non-default agent names are preserved.
+Without an explicit default, OpenCode considers visible,
 primary-capable numeric-index agents before `build`.
 Explicit null `default_agent` and legacy `agent` or `mode` model values are
 invalid, even in an earlier global config layer, and are rejected. OpenCode

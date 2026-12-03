@@ -1079,6 +1079,77 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
         self.configure("--apply", "--aperture")
         self.assertEqual((root / "opencode.json").read_bytes(), before)
 
+    def test_opencode_v2_default_agent_name_is_ignored(self):
+        root = self.home / ".config/opencode"
+        root.mkdir(parents=True)
+        default = "aperture-anthropic/alibaba/qwen3.8-max"
+        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+            source = root / filename
+            generated = root / ("opencode.json" if filename == "opencode.jsonc" else "opencode.jsonc")
+            for rename in ("plan", "missing", {"unsupported": True}):
+                with self.subTest(filename=filename, rename=rename):
+                    content = json.dumps({"default_agent": "build", "agents": {
+                        "build": {"model": default, "name": rename}}})
+                    source.write_text(content)
+                    self.configure("--check", "--aperture")
+                    self.assertEqual(list(root.iterdir()), [source])
+                    self.configure("--apply", "--aperture")
+                    self.assertEqual(source.read_text(), content)
+                    before = generated.read_bytes()
+                    self.configure("--apply", "--aperture")
+                    self.assertEqual(source.read_text(), content)
+                    self.assertEqual(generated.read_bytes(), before)
+                    generated.unlink()
+                    source.unlink()
+
+    def test_opencode_v2_name_cannot_override_earlier_legacy_name(self):
+        root = self.home / ".config/opencode"
+        root.mkdir(parents=True)
+        default = "aperture-anthropic/alibaba/qwen3.8-max"
+        layers = ("config.json", "opencode.json", "opencode.jsonc")
+        for filename in layers:
+            with self.subTest(filename=filename, case="same-layer"):
+                source = root / filename
+                content = json.dumps({"default_agent": "build", "agent": {"build": {"name": "missing"}},
+                                      "agents": {"build": {"model": default, "name": "build"}}})
+                source.write_text(content)
+                result = self.configure("--check", "--aperture", success=False)
+                self.assertIn("Conflicting OpenCode default agent name", result)
+                self.assertEqual(source.read_text(), content)
+                self.assertEqual(list(root.iterdir()), [source])
+                source.unlink()
+        for early_index, later_index in ((0, 1), (0, 2), (1, 2)):
+            early = root / layers[early_index]
+            late = root / layers[later_index]
+            generated = root / layers[3 - early_index - later_index]
+            with self.subTest(early=early.name, late=late.name, case="conflict"):
+                early_content = '{"agent":{"build":{"name":"missing"}}}'
+                later_content = json.dumps({"default_agent": "build", "agents": {
+                    "build": {"model": default, "name": "build"}}})
+                early.write_text(early_content)
+                late.write_text(later_content)
+                result = self.configure("--check", "--aperture", success=False)
+                self.assertIn("Conflicting OpenCode default agent name", result)
+                self.assertEqual(early.read_text(), early_content)
+                self.assertEqual(late.read_text(), later_content)
+                self.assertFalse(generated.exists())
+            with self.subTest(early=early.name, late=late.name, case="safe"):
+                early_content = '{"agent":{"build":{"name":"build"}}}'
+                later_content = json.dumps({"default_agent": "build", "agents": {
+                    "build": {"model": default, "name": "missing"}}})
+                early.write_text(early_content)
+                late.write_text(later_content)
+                self.configure("--check", "--aperture")
+                self.configure("--apply", "--aperture")
+                self.assertEqual(early.read_text(), early_content)
+                self.assertEqual(late.read_text(), later_content)
+                before = generated.read_bytes()
+                self.configure("--apply", "--aperture")
+                self.assertEqual(generated.read_bytes(), before)
+                generated.unlink()
+            early.unlink()
+            late.unlink()
+
     def test_opencode_default_agent_name_substitutions_fail_before_changes(self):
         root = self.home / ".config/opencode"
         root.mkdir(parents=True)

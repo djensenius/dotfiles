@@ -676,6 +676,7 @@ def opencode_default_agent(layers, effective):
                 if selection is None:
                     continue
             check_opencode_v2_agent(value, name)
+            # V2 lowerAgent omits "name"; a legacy name from another layer remains.
             item = {key: value[key] for key in ("model", "hidden", "mode") if key in value}
             if "disabled" in value:
                 item["disable"] = value["disabled"]
