@@ -51,6 +51,7 @@ PI_ASSETS = {
     "x86_64": ("pi-linux-x64.tar.gz", "42f7ed67e83f727fe51dd2746d50dc45c7d1784159a9518296a282402ac68f4a"),
     "aarch64": ("pi-linux-arm64.tar.gz", "cd209cfc90fb94fb4b00ccd785a8d64a4a154f924e52f88febeb6cf36d5c9a24"),
 }
+PI_MCP_SERVER = {"url": "https://ai.corp.ts.net/v1/mcp"}
 OPENCODE_MODELS = """
 alibaba/qwen3.8-max amazon/ergo-1.0 anthropic/claude-haiku-4.5 anthropic/claude-haiku-5.5
 anthropic/claude-opus-4.5 anthropic/claude-opus-4.6 anthropic/claude-opus-4.7
@@ -316,6 +317,129 @@ def install_pi_private(home):
         shutil.rmtree(release_dir)
         raise
     print(f"Installed Pi {PI_VERSION} to {target}")
+
+
+def pi_json(path):
+    existing = read_file(path)
+    if existing is None:
+        return None, {}
+    try:
+        value = json.loads(existing, object_pairs_hook=unique_object,
+                           parse_constant=lambda value: fail(f"Invalid JSON constant: {value}"))
+    except ValueError as error:
+        fail(f"Invalid JSON in {path}: {error}")
+    if not isinstance(value, dict):
+        fail(f"Expected a JSON object in {path}")
+    return existing, value
+
+
+def plan_pi(home):
+    agent = safe_path(Path(os.environ.get("PI_CODING_AGENT_DIR") or home / ".pi/agent"))
+    for path in (agent, *agent.parents):
+        if path.exists() and not path.is_dir():
+            fail(f"Expected a directory in Pi agent path: {path}")
+
+    desired_path = Path(__file__).with_name("pi-aperture-models.json")
+    _, desired = pi_json(desired_path)
+    expected_providers = desired["providers"]
+    snapshots = []
+    for filename in ("settings.json", "auth.json", "mcp-auth.json", "mcp-adapter.json"):
+        path = safe_path(agent / filename)
+        if filename == "mcp-adapter.json":
+            content = read_file(path)
+            data = {} if content is None else parse_jsonc(content, path)
+            if not isinstance(data, dict):
+                fail(f"Expected a JSON object in {path}")
+        elif filename == "mcp-auth.json":
+            content = read_file(path)
+            data = {} if content is None or not content.strip() else pi_json(path)[1]
+        else:
+            content, data = pi_json(path)
+        snapshots.append((path, content))
+        if filename == "settings.json":
+            extensions = data.get("extensions", [])
+            if not isinstance(extensions, list) or not all(isinstance(item, str) for item in extensions):
+                fail(f"Expected extensions to be a list of strings in {path}")
+            if "-builtin:mcp" in extensions:
+                fail(f"Pi built-in MCP is disabled in {path}; enable it or configure Aperture manually with your adapter.")
+        elif filename == "auth.json":
+            if any(name in data for name in expected_providers):
+                fail(f"Existing Pi Aperture credentials in {path} override the supplied no-auth placeholder; resolve them manually.")
+        elif filename == "mcp-auth.json":
+            url = PI_MCP_SERVER["url"]
+            if url in data or f"mcp__aperture|{url}" in data:
+                fail(f"Existing Pi Aperture MCP credentials in {path} could be sent to the gateway; resolve them manually.")
+        else:
+            for key in ("mcpServers", "mcp-servers"):
+                servers = data.get(key, {})
+                if not isinstance(servers, dict):
+                    fail(f"Expected {key} to be an object in {path}")
+                if "aperture" in servers and servers["aperture"] != PI_MCP_SERVER:
+                    fail(f"Conflicting Aperture adapter override in {path}; resolve it manually.")
+
+    path = safe_path(agent / "models.json")
+    existing, data = pi_json(path)
+    providers = data.get("providers", {})
+    if not isinstance(providers, dict):
+        fail(f"Expected providers to be an object in {path}")
+    changed = False
+    for name, desired_provider in expected_providers.items():
+        if name not in providers:
+            providers[name] = desired_provider
+            changed = True
+            continue
+        provider = providers[name]
+        if not isinstance(provider, dict):
+            fail(f"Expected Pi provider {name} to be an object in {path}")
+        for key in provider:
+            if key not in ("baseUrl", "api", "apiKey", "models", "name"):
+                fail(f"Conflicting Pi provider field {name}.{key} in {path}; resolve it manually.")
+        if "name" in provider and (not isinstance(provider["name"], str) or not provider["name"]):
+            fail(f"Invalid Pi provider name for {name} in {path}")
+        for key in ("baseUrl", "api", "apiKey"):
+            if key in provider and provider[key] != desired_provider[key]:
+                fail(f"Conflicting Pi provider field {name}.{key} in {path}; resolve it manually.")
+            if key not in provider:
+                provider[key] = desired_provider[key]
+                changed = True
+        models = provider.get("models", [])
+        if not isinstance(models, list):
+            fail(f"Expected models to be a list for {name} in {path}")
+        by_id = {}
+        for model in models:
+            if not isinstance(model, dict) or not isinstance(model.get("id"), str) or not model["id"]:
+                fail(f"Invalid model entry for {name} in {path}")
+            if model["id"] in by_id:
+                fail(f"Duplicate model ID {model['id']} for {name} in {path}")
+            by_id[model["id"]] = model
+        for model in desired_provider["models"]:
+            model_id = model["id"]
+            if model_id in by_id:
+                if json.dumps(by_id[model_id], sort_keys=True) != json.dumps(model, sort_keys=True):
+                    fail(f"Conflicting Pi model {name}/{model_id} in {path}; resolve it manually.")
+            else:
+                models.append(model)
+                changed = True
+        if "models" not in provider:
+            provider["models"] = models
+            changed = True
+    pending = []
+    if changed:
+        data["providers"] = providers
+        pending.append((path, json.dumps(data, indent=2, ensure_ascii=False) + "\n", existing))
+
+    path = safe_path(agent / "mcp.json")
+    existing, data = pi_json(path)
+    servers = data.get("mcpServers", {})
+    if not isinstance(servers, dict):
+        fail(f"Expected mcpServers to be an object in {path}")
+    if "aperture" in servers and servers["aperture"] != PI_MCP_SERVER:
+        fail(f"Conflicting Pi Aperture MCP server in {path}; resolve it manually.")
+    if "aperture" not in servers:
+        servers["aperture"] = PI_MCP_SERVER
+        data["mcpServers"] = servers
+        pending.append((path, json.dumps(data, indent=2, ensure_ascii=False) + "\n", existing))
+    return snapshots, pending
 
 
 def unique_object(pairs):
@@ -1275,6 +1399,7 @@ def main():
     with lock:
         pending = []
         opencode_snapshots = []
+        pi_snapshots = []
         for path, content in profiles:
             existing = read_file(path)
             if existing is not None and existing != content and not (
@@ -1285,6 +1410,8 @@ def main():
                 pending.append((path, content, existing))
 
         if args.aperture:
+            pi_snapshots, pi_pending = plan_pi(home)
+            pending[0:0] = pi_pending
             opencode_snapshots, opencode_pending = plan_opencode(config)
             if opencode_pending is not None:
                 pending.insert(0, opencode_pending)
@@ -1319,6 +1446,10 @@ def main():
                 safe_path(path)
                 if read_file(path, preserve_newlines=True) != expected:
                     fail(f"OpenCode configuration changed during setup; refusing to write: {path}")
+            for path, expected in pi_snapshots:
+                safe_path(path)
+                if read_file(path) != expected:
+                    fail(f"Pi configuration changed during setup; refusing to write: {path}")
             for path, content, expected in pending:
                 write_file(path, content, expected)
                 print(f"Configured {path}")

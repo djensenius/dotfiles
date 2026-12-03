@@ -101,7 +101,7 @@ class SandboxTest(unittest.TestCase):
         for key in ("XDG_CONFIG_HOME", "COPILOT_HOME", "CODEX_HOME", "CODESPACES", "COPILOT_PROVIDER_TYPE",
                     "COPILOT_PROVIDER_BASE_URL", "COPILOT_PROVIDER_API_KEY", "COPILOT_OFFLINE",
                     "COPILOT_MODEL", "OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR", "OPENCODE_CONFIG_CONTENT",
-                    "OPENCODE_TEST_HOME"):
+                    "OPENCODE_TEST_HOME", "PI_CODING_AGENT_DIR"):
             self.env.pop(key, None)
         self.env.update(HOME=str(self.home), PATH=f"{self.bin}:/usr/bin:/bin",
                         INSTALL_LINUX_OS_RELEASE=str(self.release), LOG=str(self.log))
@@ -112,7 +112,7 @@ class SandboxTest(unittest.TestCase):
         self.mock("mise", 'echo "mise:$*" >>"$LOG"; exit 1')
         self.mock("codex", 'echo "codex 1.0"')
         self.mock("opencode", 'echo "1.19.6"')
-        self.mock("pi", 'echo "user-installed pi"')
+        self.mock("pi", 'echo "1.7.0"')
         self.mock("curl", """echo "curl:$* HOME=$HOME" >>"$LOG"
 cat <<'EOF'
 echo "installer:VERSION=$VERSION PREFIX=$PREFIX HOME=$HOME" >>"$LOG"
@@ -183,6 +183,138 @@ else:
                                 text=True, capture_output=True)
         self.assertEqual(result.returncode == 0, success, result.stdout + result.stderr)
         return result.stdout + result.stderr
+
+    def test_pi_aperture_catalog_exact_and_idempotent(self):
+        agent = self.home / ".pi/agent"
+        agent.mkdir(parents=True)
+        settings = agent / "settings.json"
+        settings.write_text('{"defaultProvider":"other","defaultModel":"model","packages":["npm:other"]}\n')
+        (agent / "models.json").write_text(json.dumps({
+            "other": 1, "providers": {"custom": {"baseUrl": "https://example.test"},
+            "aperture-anthropic": {"name": "Custom display", "models": [{"id": "extra"}]}}}))
+        (agent / "mcp.json").write_text('{"mcpServers":{"other":{"command":"keep"}}}\n')
+        (agent / "models.json").chmod(0o640)
+        (agent / "mcp.json").chmod(0o640)
+        (agent / "mcp-auth.json").write_text("")
+        self.configure("--apply", "--aperture")
+        models = json.loads((agent / "models.json").read_text())
+        self.assertEqual(models["other"], 1)
+        self.assertEqual(models["providers"]["custom"], {"baseUrl": "https://example.test"})
+        self.assertEqual(models["providers"]["aperture-anthropic"]["models"][0], {"id": "extra"})
+        catalog = json.loads((ROOT / "linux/pi-aperture-models.json").read_text())
+        canonical = json.dumps(catalog, sort_keys=True, separators=(",", ":")).encode()
+        self.assertEqual(hashlib.sha256(canonical).hexdigest(),
+                         "89d49887c9f664e94b67c4bb90c0eff560bbebfd0bcab2c654b2fd0bc9363867")
+        self.assertEqual(set(catalog["providers"]),
+                         {"aperture-anthropic", "aperture-completions", "aperture-responses"})
+        for name, provider in catalog["providers"].items():
+            self.assertEqual(provider["apiKey"], "not-required")
+            self.assertEqual(len(provider["models"]), 68)
+            actual = models["providers"][name]
+            self.assertEqual(actual["models"][-68:], provider["models"])
+            for key in ("baseUrl", "api", "apiKey"):
+                self.assertEqual(actual[key], provider[key])
+            self.assertNotIn("cost", next(m for m in provider["models"] if m["id"] == "zai/glm-5.4"))
+        self.assertEqual(json.loads((agent / "mcp.json").read_text()), {
+            "mcpServers": {"other": {"command": "keep"},
+                           "aperture": {"url": "https://ai.corp.ts.net/v1/mcp"}}})
+        self.assertEqual(settings.read_text(),
+                         '{"defaultProvider":"other","defaultModel":"model","packages":["npm:other"]}\n')
+        self.assertEqual((agent / "mcp-auth.json").read_text(), "")
+        before = {p: p.read_bytes() for p in (agent / "models.json", agent / "mcp.json", settings)}
+        self.configure("--check", "--aperture")
+        self.configure("--apply", "--aperture")
+        self.assertEqual({p: p.read_bytes() for p in before}, before)
+        self.assertEqual((agent / "models.json").stat().st_mode & 0o777, 0o640)
+        self.assertEqual((agent / "mcp.json").stat().st_mode & 0o777, 0o640)
+
+    def test_pi_custom_agent_dir_opt_in_and_private_modes(self):
+        agent = self.home / "custom pi agent"
+        self.env["PI_CODING_AGENT_DIR"] = str(agent)
+        self.configure("--check", "--aperture")
+        self.assertEqual(list(self.home.iterdir()), [])
+        self.configure("--apply")
+        self.assertFalse(agent.exists())
+        result = subprocess.run(["python3", str(CONFIG), "--apply", "--aperture"], env=self.env,
+                                text=True, capture_output=True, preexec_fn=lambda: os.umask(0o777))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse((self.home / ".pi").exists())
+        for filename in ("models.json", "mcp.json"):
+            self.assertEqual((agent / filename).stat().st_mode & 0o777, 0o600)
+        self.assertEqual(agent.stat().st_mode & 0o777, 0o700)
+
+    def test_pi_aperture_conflicts_fail_before_any_writes(self):
+        agent = self.home / ".pi/agent"
+        agent.mkdir(parents=True)
+        cases = [
+            ("models.json", '{"providers":{"aperture-responses":{"apiKey":"other"}}}', "apiKey"),
+            ("models.json", '{"providers":{"aperture-anthropic":{"models":[{"id":"alibaba/qwen3.8-max"}]}}}', "Conflicting Pi model"),
+            ("models.json", '{"providers":{"aperture-completions":{"models":[{"id":"x"},{"id":"x"}]}}}', "Duplicate model ID"),
+            ("models.json", '{"providers":{"aperture-anthropic":{"headers":{"Authorization":"other"}}}}', "provider field"),
+            ("models.json", '{"providers":{"aperture-anthropic":{"name":false}}}', "Invalid Pi provider name"),
+            ("models.json", '{"providers":{"aperture-completions":{"models":null}}}', "models to be a list"),
+            ("models.json", '{"providers":{},"providers":{}}', "Duplicate JSON key"),
+            ("mcp.json", "{invalid", "Invalid JSON"),
+            ("mcp.json", '{"mcpServers":{"aperture":{"url":"https://other"}}}', "Pi Aperture MCP"),
+            ("mcp-adapter.json", '{"mcpServers":{"aperture":{"disabled":true}}}', "adapter override"),
+            ("mcp-adapter.json", '{"mcp-servers":{"aperture":{"url":"https://other"}}}', "adapter override"),
+            ("settings.json", '{"extensions":["-builtin:mcp"]}', "built-in MCP is disabled"),
+            ("auth.json", '{"aperture-anthropic":{"type":"api_key","key":"keep"}}', "credentials"),
+            ("mcp-auth.json", '{"mcp__aperture|https://ai.corp.ts.net/v1/mcp":{"tokens":{}}}', "MCP credentials"),
+            ("mcp-auth.json", '{"https://ai.corp.ts.net/v1/mcp":{"tokens":{}}}', "MCP credentials"),
+        ]
+        for filename, text, message in cases:
+            with self.subTest(filename=filename, message=message):
+                path = agent / filename
+                path.write_text(text)
+                output = self.configure("--check", "--aperture", success=False)
+                self.assertIn(message, output)
+                self.assertEqual(path.read_text(), text)
+                self.assertFalse((self.home / ".config").exists())
+                self.assertFalse((self.home / ".dotfiles-ai-sandbox.lock").exists())
+                path.unlink()
+
+    def test_pi_aperture_path_and_version_preflight(self):
+        self.env["PI_CODING_AGENT_DIR"] = "relative"
+        self.assertIn("Path must be absolute", self.configure("--check", "--aperture", success=False))
+        outside = self.case / "outside"
+        (self.home / "link").symlink_to(outside, target_is_directory=True)
+        self.env["PI_CODING_AGENT_DIR"] = str(self.home / "link/agent")
+        self.assertIn("symlink", self.configure("--check", "--aperture", success=False))
+        self.assertFalse(outside.exists())
+        agent = self.home / "agent"
+        agent.mkdir()
+        (agent / "models.json").symlink_to(outside)
+        self.env["PI_CODING_AGENT_DIR"] = str(agent)
+        self.assertIn("symlink", self.configure("--check", "--aperture", success=False))
+        self.assertFalse(outside.exists())
+        self.env.pop("PI_CODING_AGENT_DIR")
+        self.mock("pi", 'echo 0.99.0')
+        output = self.install("--ai-sandbox", "--aperture", success=False)
+        self.assertIn("Pi 1.7.0 or newer", output)
+        self.assertFalse(self.log.exists())
+        self.assertFalse((self.home / ".pi").exists())
+        self.mock("copilot", "echo 1")
+        self.install("--ai-sandbox", "--skip-packages")
+        self.assertFalse((self.home / ".pi").exists())
+
+    def test_pi_settings_change_before_writes_fails_closed(self):
+        spec = importlib.util.spec_from_file_location("sandbox_config_pi_snapshots", CONFIG)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        path = self.home / ".pi/agent/auth.json"
+        original = module.plan_opencode
+        def mutate(config):
+            path.parent.mkdir(parents=True)
+            path.write_text("{}")
+            return original(config)
+        with mock.patch.dict(os.environ, self.env, clear=True), \
+             mock.patch.object(sys, "argv", ["sandbox-config.py", "--apply", "--aperture"]), \
+             mock.patch.object(module, "plan_opencode", side_effect=mutate):
+            with self.assertRaisesRegex(ValueError, "Pi configuration changed"):
+                module.main()
+        self.assertFalse((path.parent / "models.json").exists())
+        self.assertFalse((self.home / ".config").exists())
 
     def test_opencode_aperture_catalog_and_opt_out(self):
         self.configure("--apply")

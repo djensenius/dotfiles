@@ -513,7 +513,7 @@ check_opencode_preflight() {
 }
 
 check_pi_preflight() {
-    local executable
+    local executable version major minor
     if [ -e "$HOME/.local/bin/pi" ] || [ -L "$HOME/.local/bin/pi" ]; then
         executable="$HOME/.local/bin/pi"
     elif have pi; then
@@ -530,8 +530,18 @@ check_pi_preflight() {
         fi
         return
     fi
-    if [ ! -x "$executable" ] || ! "$executable" --version >/dev/null 2>&1; then
+    if [ ! -x "$executable" ] || ! version="$("$executable" --version 2>/dev/null)"; then
         die "Existing Pi at $executable is unusable; preserving it. Resolve the conflict before installing."
+    fi
+    if $APERTURE; then
+        if [[ ! "$version" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]]; then
+            die "Cannot verify Pi version at $executable for Aperture; Pi 1.7.0 or newer is required. Existing installation preserved."
+        fi
+        major=$((10#${BASH_REMATCH[1]}))
+        minor=$((10#${BASH_REMATCH[2]}))
+        if (( major < 1 || (major == 1 && minor < 7) )); then
+            die "Pi 1.7.0 or newer is required for Aperture; existing Pi at $executable is preserved."
+        fi
     fi
 }
 
