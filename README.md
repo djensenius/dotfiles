@@ -268,8 +268,9 @@ explicitly. Without an explicit default, OpenCode considers visible,
 primary-capable numeric-index agents before `build`.
 Explicit null `default_agent` and legacy `agent` or `mode` model values are
 invalid, even in an earlier global config layer, and are rejected. OpenCode
-ignores a V2 `agents` entry whose model is null; setup follows that behavior
-when determining the default agent.
+ignores a V2 `agents` entry with an invalid model selection; setup follows
+that behavior when determining the default agent. For other V2 agent entries,
+invalid fields are rejected before setup.
 Equivalent structured global `model` selections are preserved. OpenCode
 v1.19.6 ignores a variant on the global `model` selection; setup accepts it
 only when the underlying provider and model match the supplied default.

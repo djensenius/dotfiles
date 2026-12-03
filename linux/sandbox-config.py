@@ -594,6 +594,66 @@ def check_opencode_provider_selection(effective):
         fail("OpenCode disabled_providers disables an Aperture provider")
 
 
+def opencode_v2_selection(selection):
+    if isinstance(selection, str):
+        if re.fullmatch(r"[^/#]+/[^#]+(?:#[^#]+)?", selection):
+            return selection.split("#", 1)[0]
+    elif isinstance(selection, dict):
+        provider = selection.get("providerID")
+        model = selection.get("model")
+        variant = selection.get("variant")
+        if (isinstance(provider, str) and re.fullmatch(r"[^/#]+", provider)
+                and isinstance(model, str) and re.fullmatch(r"[^#]+", model)
+                and ("variant" not in selection
+                     or isinstance(variant, str) and re.fullmatch(r"[^#]+", variant))):
+            return provider + "/" + model
+    return None
+
+
+def check_opencode_v2_agent(value, name):
+    def valid_json(item):
+        if item is None or isinstance(item, (str, bool)):
+            return True
+        if type(item) is int:
+            return abs(item) <= sys.float_info.max
+        if type(item) is float:
+            return math.isfinite(item)
+        if isinstance(item, list):
+            return all(valid_json(entry) for entry in item)
+        return isinstance(item, dict) and all(valid_json(entry) for entry in item.values())
+
+    def invalid(field):
+        fail(f"Invalid OpenCode V2 agent {name}.{field}; resolve it before using --aperture")
+
+    for field in ("system", "description"):
+        if field in value and not isinstance(value[field], str):
+            invalid(field)
+    if "mode" in value and value["mode"] not in ("primary", "subagent", "all"):
+        invalid("mode")
+    for field in ("hidden", "disabled"):
+        if field in value and type(value[field]) is not bool:
+            invalid(field)
+    if "color" in value and (not isinstance(value["color"], str)
+                             or not re.fullmatch(r"#[0-9a-fA-F]{6}", value["color"])):
+        invalid("color")
+    if "steps" in value:
+        steps = value["steps"]
+        if (type(steps) not in (int, float) or steps <= 0 or steps > sys.float_info.max
+                or (type(steps) is float and (not math.isfinite(steps) or not steps.is_integer()))):
+            invalid("steps")
+    if "request" in value:
+        request = value["request"]
+        if not isinstance(request, dict):
+            invalid("request")
+        if "headers" in request and (
+                not isinstance(request["headers"], dict)
+                or any(not isinstance(item, str) for item in request["headers"].values())):
+            invalid("request.headers")
+        if "body" in request and (not isinstance(request["body"], dict)
+                                  or not valid_json(request["body"])):
+            invalid("request.body")
+
+
 def opencode_default_agent(layers, effective):
     agents = {}
     modes = {}
@@ -609,18 +669,18 @@ def opencode_default_agent(layers, effective):
                 continue
             if not isinstance(value, dict):
                 fail("Invalid OpenCode agent configuration")
-            # V2 compatibility drops an entire agent entry when its model is null.
-            if "model" in value and value["model"] is None:
-                continue
+            selection = None
+            if "model" in value:
+                selection = opencode_v2_selection(value["model"])
+                # V2 compatibility drops the entire entry on an invalid selection.
+                if selection is None:
+                    continue
+            check_opencode_v2_agent(value, name)
             item = {key: value[key] for key in ("model", "hidden", "mode") if key in value}
             if "disabled" in value:
                 item["disable"] = value["disabled"]
-            selection = item.get("model")
-            if isinstance(selection, dict):
-                if isinstance(selection.get("providerID"), str) and isinstance(selection.get("model"), str):
-                    item["model"] = selection["providerID"] + "/" + selection["model"]
-            elif isinstance(selection, str):
-                item["model"] = selection.split("#", 1)[0]
+            if selection is not None:
+                item["model"] = selection
             layer[name] = item
         agents = merge_opencode_layers(agents, layer)
         modes = merge_opencode_layers(modes, mode)

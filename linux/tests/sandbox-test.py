@@ -804,6 +804,154 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
         self.assertEqual(source.read_text(), later_content)
         self.assertEqual({p.name for p in root.iterdir()}, {"config.json", "opencode.jsonc"})
 
+    def test_opencode_invalid_v2_selections_cannot_mask_prior_agent_models(self):
+        root = self.home / ".config/opencode"
+        root.mkdir(parents=True)
+        default = "aperture-anthropic/alibaba/qwen3.8-max"
+        provider = "aperture-anthropic"
+        model = "alibaba/qwen3.8-max"
+        selections = (
+            default + "#", default + "##high", default + "#high#extra", "", "model-only",
+            {"providerID": provider, "model": model, "variant": ""},
+            {"providerID": provider, "model": model, "variant": None},
+            {"providerID": provider, "model": model, "variant": "high#extra"},
+            {"providerID": provider, "model": model + "#"},
+            {"providerID": provider, "model": ""},
+            {"providerID": provider + "/", "model": model},
+            {"providerID": provider + "#", "model": model},
+            {"model": model},
+        )
+        layers = ("config.json", "opencode.json", "opencode.jsonc")
+        for earlier, later in ((0, 1), (0, 2), (1, 2)):
+            early = root / layers[earlier]
+            late = root / layers[later]
+            for name in ("build", "0"):
+                early_content = json.dumps({"agent": {name: {"model": "openai/gpt-5.4"}}})
+                early.write_text(early_content)
+                for selection in selections:
+                    with self.subTest(earlier=early.name, later=late.name, name=name, selection=selection):
+                        later_content = json.dumps({"agents": {name: {"model": selection}}})
+                        late.write_text(later_content)
+                        result = self.configure("--check", "--aperture", success=False)
+                        self.assertIn("Conflicting OpenCode default agent model", result)
+                        if selection == selections[0] and name == "build":
+                            result = self.install("--ai-sandbox", "--aperture", success=False)
+                            self.assertIn("Conflicting OpenCode default agent model", result)
+                        self.assertEqual(early.read_text(), early_content)
+                        self.assertEqual(late.read_text(), later_content)
+                        self.assertEqual({path.name for path in root.iterdir()}, {early.name, late.name})
+                        self.assertFalse(self.log.exists())
+                        self.assertFalse((self.home / ".dotfiles-ai-sandbox.lock").exists())
+                        self.assertFalse((self.home / ".local").exists())
+                        late.unlink()
+                early.unlink()
+
+    def test_opencode_v2_selection_normalization_preserves_valid_entries(self):
+        root = self.home / ".config/opencode"
+        root.mkdir(parents=True)
+        default = "aperture-anthropic/alibaba/qwen3.8-max"
+        selections = (
+            default, default + "#high",
+            {"providerID": "aperture-anthropic", "model": "alibaba/qwen3.8-max"},
+            {"providerID": "aperture-anthropic", "model": "alibaba/qwen3.8-max", "variant": "high"},
+        )
+        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+            source = root / filename
+            generated = root / ("opencode.json" if filename == "opencode.jsonc" else "opencode.jsonc")
+            for selection in selections:
+                with self.subTest(filename=filename, selection=selection):
+                    entry = {"model": selection, "mode": "primary", "hidden": False, "disabled": False,
+                             "system": "prompt", "description": "preserve", "color": "#aabbCC", "steps": 2,
+                             "request": {"headers": {"X-Test": "ok"}, "body": {"nested": [None, 1, True]}},
+                             "unrelated": "preserve"}
+                    content = json.dumps({"agents": {"build": entry}})
+                    source.write_text(content)
+                    self.configure("--check", "--aperture")
+                    self.assertEqual(list(root.iterdir()), [source])
+                    self.configure("--apply", "--aperture")
+                    self.assertEqual(source.read_text(), content)
+                    before = generated.read_bytes()
+                    self.configure("--apply", "--aperture")
+                    self.assertEqual(generated.read_bytes(), before)
+                    generated.unlink()
+                    source.unlink()
+
+        source = root / "opencode.jsonc"
+        content = json.dumps({"agents": {"build": {"model": default + "#", "disabled": True}}})
+        source.write_text(content)
+        self.configure("--apply", "--aperture")
+        generated = root / "opencode.json"
+        before = generated.read_bytes()
+        self.configure("--apply", "--aperture")
+        self.assertEqual(source.read_text(), content)
+        self.assertEqual(generated.read_bytes(), before)
+
+    def test_opencode_valid_v2_selection_overrides_prior_agent_model(self):
+        root = self.home / ".config/opencode"
+        root.mkdir(parents=True)
+        early = root / "config.json"
+        late = root / "opencode.jsonc"
+        early_content = '{"agent":{"build":{"model":"openai/gpt-5.4"}}}'
+        early.write_text(early_content)
+        for selection in ("aperture-anthropic/alibaba/qwen3.8-max#high",
+                          {"providerID": "aperture-anthropic", "model": "alibaba/qwen3.8-max",
+                           "variant": "high"}):
+            with self.subTest(selection=selection):
+                later_content = json.dumps({"agents": {"build": {"model": selection}}})
+                late.write_text(later_content)
+                self.configure("--check", "--aperture")
+                self.configure("--apply", "--aperture")
+                generated = root / "opencode.json"
+                before = generated.read_bytes()
+                self.configure("--apply", "--aperture")
+                self.assertEqual(generated.read_bytes(), before)
+                self.assertEqual(early.read_text(), early_content)
+                self.assertEqual(late.read_text(), later_content)
+                generated.unlink()
+
+    def test_opencode_invalid_v2_agent_fields_fail_before_changes(self):
+        root = self.home / ".config/opencode"
+        root.mkdir(parents=True)
+        default = "aperture-anthropic/alibaba/qwen3.8-max"
+        invalid = (
+            ("description", None), ("system", 3), ("mode", None), ("hidden", 0), ("disabled", None),
+            ("color", "#123"), ("steps", False), ("steps", 0), ("steps", 1.5),
+            ("request", None), ("request", {"headers": {"x": None}}), ("request", {"body": []}),
+        )
+        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+            source = root / filename
+            for field, value in invalid:
+                with self.subTest(filename=filename, field=field, value=value):
+                    content = json.dumps({"agents": {"build": {"model": default, field: value}}})
+                    source.write_text(content)
+                    result = self.configure("--check", "--aperture", success=False)
+                    self.assertIn("Invalid OpenCode V2 agent", result)
+                    self.configure("--apply", "--aperture", success=False)
+                    self.assertEqual(source.read_text(), content)
+                    self.assertEqual(list(root.iterdir()), [source])
+                    self.assertFalse((self.home / ".copilot").exists())
+                    self.assertFalse(self.log.exists())
+                    source.unlink()
+
+    def test_opencode_expansion_cannot_invalidate_v2_agent(self):
+        root = self.home / ".config/opencode"
+        root.mkdir(parents=True)
+        self.env["INVALID_AGENT"] = '\n"description":null,'
+        content = '''{"agents":{"build":{
+// {env:INVALID_AGENT}
+"model":"aperture-anthropic/alibaba/qwen3.8-max"
+}}}'''
+        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+            with self.subTest(filename=filename):
+                source = root / filename
+                source.write_text(content)
+                result = self.configure("--check", "--aperture", success=False)
+                self.assertIn("Invalid OpenCode V2 agent", result)
+                self.assertEqual(source.read_text(), content)
+                self.assertEqual(list(root.iterdir()), [source])
+                self.assertFalse(self.log.exists())
+                source.unlink()
+
     def test_opencode_active_default_agent_model_conflicts(self):
         root = self.home / ".config/opencode"
         root.mkdir(parents=True)
