@@ -1287,6 +1287,18 @@ assert os.umask(0o777) == 0o777
                 module.plan_hermes(self.home)
         self.assertFalse((self.home / ".hermes").exists())
 
+    def test_deferred_hermes_check_still_checks_env_and_paths(self):
+        module = self.hermes_module()
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            with mock.patch.dict(os.environ, {"HERMES_MODEL": "other"}):
+                with self.assertRaisesRegex(ValueError, "HERMES_MODEL"):
+                    module.plan_hermes(self.home, defer_yaml=True)
+            path = self.home / ".hermes/config.yaml"
+            path.parent.mkdir()
+            path.symlink_to(self.case / "missing")
+            with self.assertRaisesRegex(ValueError, "symlink"):
+                module.plan_hermes(self.home, defer_yaml=True)
+
     def test_hermes_custom_home_env_conflict_and_snapshot(self):
         module = self.hermes_module()
         custom = self.case / "custom-hermes"

@@ -265,8 +265,8 @@ install_packages() {
     local -a toml_package=()
     if $AI_SANDBOX && $APERTURE; then
         case "$DISTRO_FAMILY" in
-            debian) toml_package=(python3-tomlkit) ;;
-            arch) toml_package=(python-tomlkit) ;;
+            debian) toml_package=(python3-tomlkit ruby ruby-psych) ;;
+            arch) toml_package=(python-tomlkit ruby) ;;
         esac
     fi
     case "$DISTRO_FAMILY" in
@@ -1107,6 +1107,14 @@ main() {
                 else
                     die "python3 tomlkit is required for --aperture: neither PATH python3 nor /usr/bin/python3 can import it"
                 fi
+                if ! ruby -rpsych -rjson -e 'exit' >/dev/null 2>&1; then
+                    if $DO_PACKAGES; then
+                        warn "Ruby with Psych and JSON is unavailable; Hermes YAML checks require package installation."
+                        config_args+=(--defer-hermes-check)
+                    else
+                        die "Ruby with Psych and JSON is required for --aperture"
+                    fi
+                fi
             fi
             "$SANDBOX_PYTHON" "$LINUX_DIR/sandbox-config.py" "${config_args[@]}"
         fi
@@ -1132,6 +1140,14 @@ main() {
                     config_args+=(--aperture --defer-codex-check)
                 else
                     die "python3 tomlkit is required for Aperture: neither PATH python3 nor /usr/bin/python3 can import it; resolve the interpreter or package installation before installing agents"
+                fi
+                if ! ruby -rpsych -rjson -e 'exit' >/dev/null 2>&1; then
+                    if $DRY_RUN && $DO_PACKAGES; then
+                        warn "Ruby with Psych and JSON is unavailable; Hermes YAML checks cannot run in this dry run."
+                        config_args+=(--defer-hermes-check)
+                    else
+                        die "Ruby with Psych and JSON is required for --aperture before installing agents"
+                    fi
                 fi
             fi
             "$SANDBOX_PYTHON" "$LINUX_DIR/sandbox-config.py" "${config_args[@]}"

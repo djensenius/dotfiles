@@ -2020,13 +2020,15 @@ def _hermes_add_mapping(text, path, additions, indent):
     return "".join(lines)
 
 
-def plan_hermes(home):
+def plan_hermes(home, *, defer_yaml=False):
     hermes_home = safe_path(Path(os.environ.get("HERMES_HOME") or home / ".hermes"))
     path = safe_path(hermes_home / HERMES_CONFIG)
     snapshots = []
     _hermes_env_conflicts(hermes_home, snapshots)
     existing = read_file(path, preserve_newlines=True)
     snapshots.append((path, existing))
+    if defer_yaml:
+        return snapshots, None
     data = _hermes_yaml(existing if existing is not None else "", path)
     desired = _hermes_desired()
     if existing is None:
@@ -3027,6 +3029,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--aperture", action="store_true")
     parser.add_argument("--defer-codex-check", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--defer-hermes-check", action="store_true", help=argparse.SUPPRESS)
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument("--check", action="store_true")
     action.add_argument("--apply", action="store_true")
@@ -3047,6 +3050,8 @@ def main():
     args = parser.parse_args()
     if args.defer_codex_check and (not args.check or not args.aperture):
         parser.error("--defer-codex-check requires --check --aperture")
+    if args.defer_hermes_check and (not args.check or not args.aperture):
+        parser.error("--defer-hermes-check requires --check --aperture")
 
     home = safe_path(Path(os.environ["HOME"]))
     if args.check_claude_install or args.install_claude or args.probe_claude:
@@ -3134,7 +3139,10 @@ def main():
             opencode_snapshots, opencode_pending = plan_opencode(config)
             if opencode_pending is not None:
                 pending.insert(0, opencode_pending)
-            hermes_snapshots, hermes_pending = plan_hermes(home)
+            if args.defer_hermes_check:
+                hermes_snapshots, hermes_pending = plan_hermes(home, defer_yaml=True)
+            else:
+                hermes_snapshots, hermes_pending = plan_hermes(home)
             if hermes_pending is not None:
                 pending.insert(0, hermes_pending)
             if not args.defer_codex_check:

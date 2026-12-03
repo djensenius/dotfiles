@@ -148,6 +148,7 @@ class LocalSetupTest(unittest.TestCase):
         package_cmd = (self.case / "packages").read_text()
         self.assertIn("ca-certificates curl fish python3 git build-essential", package_cmd)
         self.assertIn("python3-tomlkit", package_cmd)
+        self.assertIn("ruby ruby-psych", package_cmd)
         self.assertNotIn("node", package_cmd)
         env = self.log.read_text()
         sandbox = self.home / ".local/share/dotfiles-sandbox"
@@ -171,6 +172,23 @@ class LocalSetupTest(unittest.TestCase):
         self.assertFalse(data.getboolean("settings", "not_found_auto_install"))
         self.assertTrue((self.home / ".copilot/mcp-config.json").is_file())
         self.assertFalse((self.home / ".config/mise").exists())
+
+    def test_missing_ruby_deferred_and_rechecked_before_agents(self):
+        self.mock("ruby", "exit 1")
+        output = self.run_setup("--aperture", "--skip-mise", success=False)
+        self.assertIn("Hermes YAML checks require package installation", output)
+        self.assertIn("required for --aperture before installing agents", output)
+        self.assertTrue((self.case / "packages").exists())
+        self.assertFalse((self.home / ".hermes").exists())
+
+    def test_missing_ruby_skip_packages_or_dry_run(self):
+        self.mock("ruby", "exit 1")
+        output = self.run_setup("--aperture", "--skip-packages", "--skip-mise", success=False)
+        self.assertIn("Ruby with Psych and JSON is required", output)
+        output = self.run_setup("--aperture", "--dry-run", "--skip-mise")
+        self.assertIn("Hermes YAML checks cannot run in this dry run", output)
+        self.assertFalse((self.case / "packages").exists())
+        self.assertFalse((self.home / ".hermes").exists())
 
     def test_claude_standalone_install_aperture_and_rerun(self):
         (self.bin / "claude").unlink()
