@@ -1239,6 +1239,63 @@ assert os.umask(0o777) == 0o777
         self.assertEqual(len(data["providers"]["aperture-claude"]["models"]), 68)
         self.assertEqual(module.plan_hermes(self.home)[1], None)
 
+    def test_hermes_merge_targets_full_nested_provider_path(self):
+        module = self.hermes_module()
+        path = self.home / ".hermes/config.yaml"
+        path.parent.mkdir(parents=True)
+        path.write_text(
+            "other:\n  aperture-claude:\n    keep: original\n"
+            "providers:\n  aperture-claude:\n    api: https://ai.corp.ts.net/v1\n")
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            _, pending = module.plan_hermes(self.home)
+            path.write_text(pending[1])
+            data = module._hermes_yaml(path.read_text(), path)
+            self.assertEqual(data["other"], {"aperture-claude": {"keep": "original"}})
+            self.assertEqual(data["providers"], module._hermes_desired()["providers"])
+            self.assertIsNone(module.plan_hermes(self.home)[1])
+
+    def test_hermes_merge_preserves_final_comment_without_newline(self):
+        module = self.hermes_module()
+        path = self.home / ".hermes/config.yaml"
+        path.parent.mkdir(parents=True)
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            for newline in ("\n", "\r\n"):
+                with self.subTest(newline=repr(newline)):
+                    path.write_bytes(("model:" + newline + "  default: alibaba/qwen3.8-max" +
+                                      newline + "  # preserve this comment").encode())
+                    _, pending = module.plan_hermes(self.home)
+                    self.assertIn("  # preserve this comment" + newline + "  provider:", pending[1])
+                    path.write_bytes(pending[1].encode())
+                    data = module._hermes_yaml(path.read_text(), path)
+                    self.assertEqual(data["model"], module._hermes_desired()["model"])
+                    self.assertIsNone(module.plan_hermes(self.home)[1])
+
+    def test_hermes_merge_rejects_missing_managed_values_after_insertion(self):
+        module = self.hermes_module()
+        path = self.home / ".hermes/config.yaml"
+        path.parent.mkdir(parents=True)
+        original = "model:\n  default: alibaba/qwen3.8-max\n"
+        path.write_text(original)
+        with mock.patch.dict(os.environ, self.env, clear=True), \
+             mock.patch.object(module, "_hermes_add_mapping", side_effect=lambda text, *args: text):
+            with self.assertRaisesRegex(ValueError, "Hermes.*merge"):
+                module.plan_hermes(self.home)
+        self.assertEqual(path.read_text(), original)
+        insert = module._hermes_add_mapping
+
+        def unexpected_setting(text, mapping_path, additions, indent):
+            result = insert(text, mapping_path, additions, indent)
+            if mapping_path == ("model",):
+                result = result.replace("  provider: custom:aperture-claude\n",
+                                        "  provider: custom:aperture-claude\n  extra: changed\n")
+            return result
+
+        with mock.patch.dict(os.environ, self.env, clear=True), \
+             mock.patch.object(module, "_hermes_add_mapping", side_effect=unexpected_setting):
+            with self.assertRaisesRegex(ValueError, "Hermes.*merge"):
+                module.plan_hermes(self.home)
+        self.assertEqual(path.read_text(), original)
+
     def test_hermes_duplicate_yaml_fails_without_mutation(self):
         module = self.hermes_module()
         path = self.home / ".hermes/config.yaml"

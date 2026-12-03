@@ -2003,21 +2003,58 @@ def _hermes_env_conflicts(hermes_home, snapshots):
 def _hermes_add_mapping(text, path, additions, indent):
     """Append YAML mapping entries without reserializing user comments or settings."""
     lines = text.splitlines(keepends=True)
-    pattern = re.compile(r"^" + re.escape(" " * indent) + re.escape(path[-1]) + r"\s*:")
-    start = next((i for i, line in enumerate(lines) if pattern.match(line)), None)
-    if start is None:
-        fail(f"Cannot safely locate Hermes YAML mapping {'.'.join(path)}")
-    end = len(lines)
-    for i in range(start + 1, len(lines)):
-        if re.match(r"^ {0,}" + r"[^\s#][^:]*\s*:".format(indent), lines[i]):
-            actual = len(lines[i]) - len(lines[i].lstrip(" "))
-            if actual <= indent:
+    region_start, end = 0, len(lines)
+    for depth, key in enumerate(path):
+        level = 0 if depth == 0 else indent
+        pattern = re.compile(r"^" + " " * level + re.escape(key) + r"\s*:")
+        start = next((i for i in range(region_start, end) if pattern.match(lines[i])), None)
+        if start is None:
+            fail(f"Cannot safely locate Hermes YAML mapping {'.'.join(path)}")
+        for i in range(start + 1, end):
+            stripped = lines[i].lstrip(" ")
+            actual = len(lines[i]) - len(stripped)
+            if stripped.strip() and not stripped.startswith("#") and actual <= level:
                 end = i
                 break
+        region_start = start + 1
+    newline = "\r\n" if "\r\n" in text else "\n"
+    if end and not lines[end - 1].endswith(("\n", "\r")):
+        lines[end - 1] += newline
     prefix = " " * (indent + 2)
-    body = "".join(prefix + line + "\n" for line in additions)
+    body = "".join(prefix + line + newline for line in additions)
     lines.insert(end, body)
     return "".join(lines)
+
+
+def _hermes_validate_merge(content, path, original, desired):
+    expected = copy.deepcopy(original)
+
+    def merge(current, managed):
+        for key, value in managed.items():
+            if key not in current:
+                current[key] = copy.deepcopy(value)
+            elif isinstance(current[key], dict) and isinstance(value, dict):
+                merge(current[key], value)
+            elif type(current[key]) is not type(value) or current[key] != value:
+                fail(f"Conflicting Hermes YAML merge setting in {path}")
+
+    def equal(actual, wanted):
+        if type(actual) is not type(wanted):
+            return False
+        if isinstance(wanted, dict):
+            return actual.keys() == wanted.keys() and all(
+                equal(actual[key], value) for key, value in wanted.items()
+            )
+        if isinstance(wanted, list):
+            return len(actual) == len(wanted) and all(
+                equal(left, right) for left, right in zip(actual, wanted)
+            )
+        return actual == wanted
+
+    merge(expected, desired)
+    parsed = _hermes_yaml(content, path)
+    if not equal(parsed, expected):
+        fail(f"Hermes YAML merge would change existing settings or omit managed values in {path}")
 
 
 def plan_hermes(home, *, defer_yaml=False):
@@ -2036,7 +2073,7 @@ def plan_hermes(home, *, defer_yaml=False):
             return "".join("  " + line if line.strip() else line
                            for line in block.splitlines(keepends=True))
 
-        return snapshots, (path, textwrap.dedent("""\
+        content = (textwrap.dedent("""\
             model:
               default: alibaba/qwen3.8-max
               provider: custom:aperture-claude
@@ -2064,7 +2101,9 @@ def plan_hermes(home, *, defer_yaml=False):
                 transport: chat_completions
                 models:
         """) + "".join(f"      - {model}\n" for model in HERMES_MODELS)) +
-            "mcp_servers:\n  aperture:\n    url: https://ai.corp.ts.net/v1/mcp\n", None)
+            "mcp_servers:\n  aperture:\n    url: https://ai.corp.ts.net/v1/mcp\n")
+        _hermes_validate_merge(content, path, data, desired)
+        return snapshots, (path, content, None)
     model = data.get("model")
     if model is not None:
         if not isinstance(model, dict):
@@ -2123,9 +2162,9 @@ def plan_hermes(home, *, defer_yaml=False):
         content = _hermes_add_mapping(
             content, ("mcp_servers",), ["aperture:", f"  url: {HERMES_MCP_URL}"], 0,
         )
+    _hermes_validate_merge(content, path, data, desired)
     if content == existing:
         return snapshots, None
-    _hermes_yaml(content, path)
     return snapshots, (path, content, existing)
 
 
