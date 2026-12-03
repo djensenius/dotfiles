@@ -46,6 +46,11 @@ OPENCODE_ASSETS = {
     "aarch64": ("opencode-linux-arm64.tar.gz",
                 "5b68c1f4c5e75b4134e664cc8f36d634d64208d4fcfe5bcf3b48bab699c2dbac"),
 }
+PI_VERSION = "1.7.0"
+PI_ASSETS = {
+    "x86_64": ("pi-linux-x64.tar.gz", "42f7ed67e83f727fe51dd2746d50dc45c7d1784159a9518296a282402ac68f4a"),
+    "aarch64": ("pi-linux-arm64.tar.gz", "cd209cfc90fb94fb4b00ccd785a8d64a4a154f924e52f88febeb6cf36d5c9a24"),
+}
 OPENCODE_MODELS = """
 alibaba/qwen3.8-max amazon/ergo-1.0 anthropic/claude-haiku-4.5 anthropic/claude-haiku-5.5
 anthropic/claude-opus-4.5 anthropic/claude-opus-4.6 anthropic/claude-opus-4.7
@@ -236,6 +241,81 @@ def install_opencode(home):
         check_opencode_install(home)
         os.link(binary, target)
     print(f"Installed OpenCode {OPENCODE_VERSION} to {target}")
+
+
+def check_pi_install(home):
+    local_bin = safe_path(home / ".local/bin")
+    target = safe_path(local_bin / "pi")
+    release_dir = safe_path(home / ".local/share/dotfiles-sandbox" / f"pi-{PI_VERSION}")
+    for path in (local_bin, release_dir.parent, *release_dir.parents):
+        if path.exists() and not path.is_dir():
+            fail(f"Expected a directory: {path}")
+    if target.exists() or release_dir.exists():
+        fail(f"Existing Pi executable or incomplete installation: {target}, {release_dir}")
+    if os.uname().machine not in PI_ASSETS:
+        fail("Pi requires Linux x86_64 or aarch64")
+    return local_bin, target, release_dir
+
+
+def install_pi(home):
+    with private_creation_umask():
+        install_pi_private(home)
+
+
+def install_pi_private(home):
+    local_bin, target, release_dir = check_pi_install(home)
+    asset, expected = PI_ASSETS[os.uname().machine]
+    ensure_private_directory(release_dir.parent)
+    ensure_private_directory(local_bin)
+    with private_creation_umask():
+        release_dir.mkdir(mode=0o700)
+    try:
+        archive = release_dir / "release.tar.gz"
+        url = f"https://github.com/earendil-works/pi/releases/download/v{PI_VERSION}/{asset}"
+        subprocess.run(["curl", "-fsSL", "--output", str(archive), url], check=True)
+        digest = hashlib.sha256()
+        with archive.open("rb") as source:
+            for block in iter(lambda: source.read(1024 * 1024), b""):
+                digest.update(block)
+        if digest.hexdigest() != expected:
+            fail("Pi release checksum mismatch; refusing to install")
+        with tarfile.open(archive, "r:gz") as release:
+            members = release.getmembers()
+            names = set()
+            total = 0
+            for member in members:
+                parts = Path(member.name).parts
+                if (not parts or parts[0] != "pi" or member.name.startswith("/")
+                        or ".." in parts or member.name in names
+                        or not (member.isdir() or member.isfile())):
+                    fail("Unexpected Pi release archive contents")
+                names.add(member.name)
+                total += member.size
+                if total > 512 * 1024 * 1024:
+                    fail("Pi release archive is too large")
+            for member in members:
+                destination = release_dir.joinpath(*Path(member.name).parts)
+                if member.isdir():
+                    destination.mkdir(mode=0o700, parents=True, exist_ok=True)
+                else:
+                    destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    with release.extractfile(member) as source, destination.open("xb") as output:
+                        shutil.copyfileobj(source, output)
+                    destination.chmod(0o700 if member.mode & 0o111 else 0o600)
+        archive.unlink()
+        binary = release_dir / "pi/pi"
+        if not binary.is_file() or not os.access(binary, os.X_OK):
+            fail("Pi release does not contain an executable")
+        result = subprocess.run([str(binary), "--version"], check=True, capture_output=True,
+                                text=True, env={"HOME": str(release_dir), "TMPDIR": str(release_dir),
+                                                "PATH": os.defpath})
+        if result.stdout.strip() != PI_VERSION:
+            fail("Installed Pi reports an unexpected version")
+        os.symlink(binary, target)
+    except BaseException:
+        shutil.rmtree(release_dir)
+        raise
+    print(f"Installed Pi {PI_VERSION} to {target}")
 
 
 def unique_object(pairs):
@@ -1152,11 +1232,21 @@ def main():
     action.add_argument("--publish-codex-install", action="store_true")
     action.add_argument("--check-opencode-install", action="store_true")
     action.add_argument("--install-opencode", action="store_true")
+    action.add_argument("--check-pi-install", action="store_true")
+    action.add_argument("--install-pi", action="store_true")
     args = parser.parse_args()
     if args.defer_codex_check and (not args.check or not args.aperture):
         parser.error("--defer-codex-check requires --check --aperture")
 
     home = safe_path(Path(os.environ["HOME"]))
+    if args.check_pi_install or args.install_pi:
+        if args.aperture:
+            parser.error("Pi installation actions cannot be combined with --aperture")
+        if args.check_pi_install:
+            check_pi_install(home)
+        else:
+            install_pi(home)
+        return
     if args.check_opencode_install or args.install_opencode:
         if args.aperture:
             parser.error("OpenCode installation actions cannot be combined with --aperture")

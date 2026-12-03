@@ -114,7 +114,7 @@ setup-local — opt in to a minimal non-Codespaces Linux AI sandbox
 Usage: ./setup-local [--aperture] [--skip-packages] [--skip-mise]
                      [--skip-mise-tools] [--dry-run] [--yes]
 
-Installs Copilot, Codex and OpenCode CLIs and an isolated mise profile with Go and Rust.
+Installs Copilot, Codex, OpenCode and Pi CLIs and an isolated mise profile with Go and Rust.
 --aperture explicitly enables the private providers and MCP servers.
 --skip-mise-tools installs mise without installing Go and Rust.
 --help shows this help.
@@ -512,6 +512,29 @@ check_opencode_preflight() {
     fi
 }
 
+check_pi_preflight() {
+    local executable
+    if [ -e "$HOME/.local/bin/pi" ] || [ -L "$HOME/.local/bin/pi" ]; then
+        executable="$HOME/.local/bin/pi"
+    elif have pi; then
+        executable="$(command -v pi)"
+    else
+        case "$(uname -m)" in
+            x86_64|aarch64) ;;
+            *) die "Pi requires Linux x86_64 or aarch64" ;;
+        esac
+        if [ -n "$SANDBOX_PYTHON" ]; then
+            "$SANDBOX_PYTHON" "$LINUX_DIR/sandbox-config.py" --check-pi-install
+        else
+            warn "python3 is not installed; Pi installation paths will be checked before CLI installation."
+        fi
+        return
+    fi
+    if [ ! -x "$executable" ] || ! "$executable" --version >/dev/null 2>&1; then
+        die "Existing Pi at $executable is unusable; preserving it. Resolve the conflict before installing."
+    fi
+}
+
 install_sandbox() {
     step "Installing Copilot CLI ($COPILOT_VERSION)"
     if [ -e "$HOME/.local/bin/copilot" ] || [ -L "$HOME/.local/bin/copilot" ]; then
@@ -583,6 +606,19 @@ install_sandbox() {
     else
         have curl || die "curl is required for the OpenCode CLI"
         "$SANDBOX_PYTHON" "$LINUX_DIR/sandbox-config.py" --install-opencode
+    fi
+    step "Installing Pi CLI"
+    check_pi_preflight
+    if [ -e "$HOME/.local/bin/pi" ] || [ -L "$HOME/.local/bin/pi" ]; then
+        skip "Using existing Pi CLI in ~/.local/bin"
+    elif have pi; then
+        skip "Using Pi CLI from PATH ($(command -v pi))"
+    elif $DRY_RUN; then
+        log "[dry-run] Download and verify the pinned Pi release"
+    else
+        have curl || die "curl is required for the Pi CLI"
+        "$SANDBOX_PYTHON" "$LINUX_DIR/sandbox-config.py" --install-pi
+        "$HOME/.local/bin/pi" --version >/dev/null 2>&1 || die "Installed Pi CLI is not usable"
     fi
     local -a config_args=(--apply)
     $APERTURE && config_args+=(--aperture)
@@ -979,6 +1015,7 @@ main() {
         fi
         check_codex_preflight
         check_opencode_preflight
+        check_pi_preflight
         if $SANDBOX_MISE && $DO_MISE; then
             check_sandbox_mise
         fi
@@ -1005,6 +1042,7 @@ main() {
             die "python3 is required for sandbox configuration"
         fi
         check_opencode_preflight
+        check_pi_preflight
         install_sandbox
         if $SANDBOX_MISE; then
             install_sandbox_mise

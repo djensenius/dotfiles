@@ -163,7 +163,7 @@ The local setup installs CA certificates, curl, Fish, Python 3, Git and build
 tools through apt or pacman, then sets up Go and Rust through a dedicated mise
 configuration at `~/.local/share/dotfiles-sandbox/mise.toml`. These are the
 only general-purpose toolchains selected; Ruby, Zig, Kubernetes tools and the
-full workstation tool list are not installed. Existing usable mise, Copilot, Codex and OpenCode
+full workstation tool list are not installed. Existing usable mise, Copilot, Codex, OpenCode and Pi
 executables are reused; OpenCode must report exactly `1.19.6`, the version
 verified for this setup. An incompatible or unrecognizable existing OpenCode
 is preserved and setup stops for manual resolution. Otherwise mise is installed user-locally and the
@@ -181,8 +181,16 @@ OpenCode uses the official Linux release archives pinned to `v1.19.6`, with
 SHA-256 verification before extraction. It installs to `~/.local/bin/opencode`
 without modifying shell files or replacing an existing path; x86_64 uses the
 baseline binary, and aarch64 is also supported.
+Pi uses the [official Earendil Works standalone releases](https://github.com/earendil-works/pi/releases/tag/v1.7.0)
+at `v1.7.0`, verified by pinned SHA-256, for Linux x86_64 and aarch64. The
+standalone binary includes its runtime and does not require Node or npm.
+It and its accompanying assets live under
+`~/.local/share/dotfiles-sandbox/pi-1.7.0`, with a `~/.local/bin/pi` symlink.
+An existing usable Pi is reused without replacing it; an incomplete managed
+installation is preserved and must be resolved manually. Setup does not install
+Pi extensions or configure its providers or MCP, including with `--aperture`.
 None of these CLI installations requires Node. An unusable
-existing `~/.local/bin/copilot`, `~/.local/bin/codex`, `~/.local/bin/opencode` or mise executable is
+existing `~/.local/bin/copilot`, `~/.local/bin/codex`, `~/.local/bin/opencode`, `~/.local/bin/pi` or mise executable is
 preserved and reported as a conflict.
 When no usable Codex is already installed, an existing standalone directory,
 including an incomplete prior installation, is a conflict; inspect and resolve

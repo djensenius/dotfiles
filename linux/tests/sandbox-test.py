@@ -112,6 +112,7 @@ class SandboxTest(unittest.TestCase):
         self.mock("mise", 'echo "mise:$*" >>"$LOG"; exit 1')
         self.mock("codex", 'echo "codex 1.0"')
         self.mock("opencode", 'echo "1.19.6"')
+        self.mock("pi", 'echo "user-installed pi"')
         self.mock("curl", """echo "curl:$* HOME=$HOME" >>"$LOG"
 cat <<'EOF'
 echo "installer:VERSION=$VERSION PREFIX=$PREFIX HOME=$HOME" >>"$LOG"
@@ -2749,6 +2750,109 @@ moonshotai/kimi-k3 moonshotai/kimi-k3.1-pro
         (self.bin / "opencode").unlink()
         self.install("--ai-sandbox", "--skip-packages")
         self.assertEqual(target.read_bytes(), script)
+
+    def test_pi_install_and_setup_local_rerun(self):
+        (self.bin / "pi").unlink()
+        self.mock("copilot", "echo 1")
+        fixture = self.case / "pi.tar.gz"
+        script = b'#!/bin/sh\nprintf "1.7.0\\n"\n'
+        with tarfile.open(fixture, "w:gz") as archive:
+            for name, data, mode in (("pi/pi", script, 0o755),
+                                     ("pi/docs/models.md", b"docs", 0o644)):
+                member = tarfile.TarInfo(name)
+                member.size, member.mode = len(data), mode
+                archive.addfile(member, io.BytesIO(data))
+        digest = hashlib.sha256(fixture.read_bytes()).hexdigest()
+        wrapper = self.bin / "python3"
+        wrapper.write_text(f"""#!/usr/bin/python3
+import os, runpy, sys
+if len(sys.argv) > 2 and sys.argv[2] == "--install-pi":
+    module = runpy.run_path(sys.argv[1])
+    module["PI_ASSETS"][os.uname().machine] = ("fixture.tar.gz", "{digest}")
+    sys.argv = sys.argv[1:]
+    module["main"]()
+else:
+    os.execv("/usr/bin/python3", ["/usr/bin/python3", *sys.argv[1:]])
+""")
+        wrapper.chmod(0o755)
+        self.mock("curl", f'echo download >>"$LOG"\ncp "{fixture}" "$3"')
+        config = self.home / ".pi/agent/settings.json"
+        config.parent.mkdir(parents=True)
+        config.write_text('{"keep":true}\n')
+        args = [str(ROOT / "setup-local"), "--skip-packages", "--skip-mise", "--yes"]
+        for _ in range(2):
+            result = subprocess.run(args, env=self.env, text=True, capture_output=True,
+                                    preexec_fn=lambda: os.umask(0o777))
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        target = self.home / ".local/bin/pi"
+        self.assertTrue(target.is_symlink())
+        self.assertEqual(subprocess.check_output([target, "--version"], text=True).strip(), "1.7.0")
+        self.assertEqual(self.log.read_text().count("download"), 1)
+        self.assertEqual(config.read_text(), '{"keep":true}\n')
+        self.assertEqual((target.resolve().parent / "docs/models.md").read_text(), "docs")
+        self.assertEqual(target.resolve().parent.stat().st_mode & 0o777, 0o700)
+
+    def test_pi_preflight_preserves_conflicts_and_check_is_read_only(self):
+        (self.bin / "pi").unlink()
+        self.configure("--check-pi-install")
+        self.assertEqual(list(self.home.iterdir()), [])
+        target = self.home / ".local/bin/pi"
+        target.parent.mkdir(parents=True)
+        target.write_text("keep")
+        output = self.install("--ai-sandbox", success=False)
+        self.assertIn("Existing Pi", output)
+        self.assertEqual(target.read_text(), "keep")
+        self.assertFalse(self.log.exists())
+        target.unlink()
+        partial = self.home / ".local/share/dotfiles-sandbox/pi-1.7.0"
+        partial.mkdir(parents=True)
+        output = self.install("--ai-sandbox", success=False)
+        self.assertIn("incomplete installation", output)
+        self.assertFalse(self.log.exists())
+
+    def test_pi_checksum_and_archive_rejection(self):
+        spec = importlib.util.spec_from_file_location("sandbox_config_pi", CONFIG)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        fixture = self.case / "pi.tar.gz"
+        with tarfile.open(fixture, "w:gz") as archive:
+            member = tarfile.TarInfo("pi/../../escape")
+            member.size = 1
+            archive.addfile(member, io.BytesIO(b"x"))
+        digest = hashlib.sha256(fixture.read_bytes()).hexdigest()
+        machine = os.uname().machine
+        def download(command, **kwargs):
+            shutil.copyfile(fixture, command[command.index("--output") + 1])
+            return subprocess.CompletedProcess(command, 0)
+        for checksum, message in (("0" * 64, "checksum mismatch"), (digest, "archive contents")):
+            with mock.patch.dict(module.PI_ASSETS, {machine: ("fixture.tar.gz", checksum)}), \
+                 mock.patch.object(module.subprocess, "run", side_effect=download):
+                with self.assertRaisesRegex(ValueError, message):
+                    module.install_pi(self.home)
+            self.assertFalse((self.home / ".local/bin/pi").exists())
+            self.assertFalse((self.home / ".local/share/dotfiles-sandbox/pi-1.7.0").exists())
+            self.assertFalse((self.home / "escape").exists())
+
+    def test_pi_check_rejects_unsupported_arch_and_symlink_paths(self):
+        spec = importlib.util.spec_from_file_location("sandbox_config_pi_check", CONFIG)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        with mock.patch.object(module.os, "uname", return_value=mock.Mock(machine="unsupported")):
+            with self.assertRaisesRegex(ValueError, "x86_64 or aarch64"):
+                module.check_pi_install(self.home)
+        self.assertEqual(list(self.home.iterdir()), [])
+        (self.home / ".local").symlink_to(self.case / "elsewhere")
+        with self.assertRaisesRegex(ValueError, "symlink"):
+            module.check_pi_install(self.home)
+        self.assertFalse((self.case / "elsewhere").exists())
+
+    def test_pi_dry_run_does_not_download_or_create_files(self):
+        (self.bin / "pi").unlink()
+        self.mock("copilot", "echo 1")
+        output = self.install("--ai-sandbox", "--skip-packages", "--dry-run")
+        self.assertIn("[dry-run] Download and verify the pinned Pi release", output)
+        self.assertEqual(list(self.home.iterdir()), [])
+        self.assertFalse(self.log.exists())
 
     def test_setup_local_installs_fixture_opencode(self):
         (self.bin / "opencode").unlink()
