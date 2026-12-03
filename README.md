@@ -258,10 +258,13 @@ overrides that conflict with the supplied catalog are rejected.
 A truthy effective `provider.aperture-anthropic.options.authToken` conflicts
 with the supplied API key and must be cleared or removed; `null`, `false`,
 zero, and an empty string are preserved. Model-level options do not configure
-SDK authentication.
+SDK authentication. For all three Aperture protocols, provider and model
+`Authorization` and `x-api-key` headers must not change the supplied no-auth
+placeholder or add the other authentication scheme. Header names are
+case-insensitive; unrelated headers are preserved.
 Resolve `{env:...}` and `{file:...}` substitutions in managed settings,
-provider/model/MCP keys, provider filters, and global agent model selections
-before setup; unrelated
+provider/model/MCP keys, provider filters, global agent model selections, and
+Aperture authentication header names or values before setup; unrelated
 substitutions are preserved, but referenced files must be readable regular
 files. Current environment expansion must not add, remove, or change managed
 settings; later environment changes are not monitored. File substitutions in

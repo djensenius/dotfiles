@@ -423,6 +423,13 @@ def check_opencode_substitutions(data, path):
             if key in obj:
                 reject(obj[key])
 
+    def auth_headers(headers):
+        fields(headers, ())
+        if isinstance(headers, dict):
+            for key, value in headers.items():
+                if key.lower() in ("authorization", "x-api-key"):
+                    reject(value)
+
     fields(data, ("$schema", "model", "default_agent", "enabled_providers", "disabled_providers"))
     for section in ("agent", "agents", "mode"):
         agents = data.get(section, {})
@@ -442,6 +449,8 @@ def check_opencode_substitutions(data, path):
             if provider == "aperture-anthropic":
                 option_fields += ("authToken",)
             fields(config.get("options"), option_fields)
+            if isinstance(config.get("options"), dict):
+                auth_headers(config["options"].get("headers"))
             models = config.get("models", {})
             fields(models, ())
             if not isinstance(models, dict):
@@ -450,6 +459,7 @@ def check_opencode_substitutions(data, path):
                 value = models.get(model, {})
                 fields(value, ("id", "name", "status", "reasoning", "tool_call", "limit"))
                 if isinstance(value, dict):
+                    auth_headers(value.get("headers"))
                     fields(value.get("provider"), ("npm", "api"))
                     fields(value.get("options"), ("baseURL", "apiKey"))
     mcp = data.get("mcp", {})
@@ -512,6 +522,10 @@ def check_opencode_model_overrides(data, path):
         for model, value in config.get("models", {}).items():
             if model not in required:
                 continue
+            if "headers" in value and (
+                    not isinstance(value["headers"], dict)
+                    or any(not isinstance(item, str) for item in value["headers"].values())):
+                fail(f"Invalid OpenCode model headers for {provider}/{model} in {path}")
             if (provider == "aperture-anthropic"
                     and model in (OPENCODE_OUTPUT_LIMIT_MODELS.keys() | OPENCODE_ADAPTIVE_OUTPUT_LIMIT_MODELS.keys())
                     and "limit" in value):
@@ -610,6 +624,44 @@ def check_opencode_anthropic_auth(effective):
             or type(token) in (int, float) and token == 0
             or isinstance(token, str) and token == ""):
         fail("Conflicting OpenCode aperture-anthropic authToken; remove it before using --aperture")
+
+
+def check_opencode_auth_headers(effective):
+    for provider in OPENCODE_PROVIDERS:
+        config = effective.get("provider", {}).get(provider, {})
+        options = config.get("options", {})
+        headers = options.get("headers", {})
+        if not isinstance(headers, dict):
+            headers = {}
+        native = "x-api-key" if provider == "aperture-anthropic" else "Authorization"
+        expected = "not-required" if provider == "aperture-anthropic" else "Bearer not-required"
+
+        def normalize(values):
+            result = {}
+            for key, value in values.items():
+                if value is not None:
+                    result[key.lower()] = value
+            return result
+
+        for model in OPENCODE_MODELS:
+            model_config = config.get("models", {}).get(model, {})
+            model_headers = model_config.get("headers", {})
+            if not isinstance(model_headers, dict) or any(
+                    not isinstance(value, str) for value in model_headers.values()):
+                fail(f"Invalid OpenCode model headers for {provider}/{model}")
+            # The SDK normalizes its headers first, then OpenCode adds the model
+            # headers again at request level.
+            sdk_headers = {native: expected}
+            sdk_headers.update(headers)
+            sdk_headers.update(model_headers)
+            request_headers = normalize(sdk_headers)
+            request_headers.update(model_headers)
+            request_headers = normalize(request_headers)
+            native_key = native.lower()
+            other_key = "authorization" if native_key == "x-api-key" else "x-api-key"
+            if request_headers.get(native_key) != expected or other_key in request_headers:
+                fail(f"Conflicting OpenCode authentication headers for {provider}/{model}; "
+                     "remove them before using --aperture")
 
 
 def opencode_v2_selection(selection):
@@ -814,6 +866,7 @@ def plan_opencode(config):
     if contains_opencode_values(effective, desired):
         if not contains_opencode_values(expanded_effective, desired):
             fail("OpenCode environment substitution changes managed settings; resolve it before using --aperture")
+        check_opencode_auth_headers(expanded_effective)
         return snapshots, None
     for index in reversed(range(len(paths))):
         path, content = snapshots[index + 1]
@@ -822,6 +875,7 @@ def plan_opencode(config):
             for layer_index, layer in enumerate(expanded_layers):
                 prospective = merge_opencode_layers(prospective, desired if layer_index == index else layer)
             check_opencode_anthropic_auth(prospective)
+            check_opencode_auth_headers(prospective)
             if not contains_opencode_values(prospective, desired):
                 fail("OpenCode environment substitution changes managed settings; resolve it before using --aperture")
             return snapshots, (path, json.dumps(desired, indent=2, ensure_ascii=False) + "\n", None)

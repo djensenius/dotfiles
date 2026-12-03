@@ -1795,6 +1795,217 @@ moonshotai/kimi-k3 moonshotai/kimi-k3.1-pro
                     early.unlink()
                     late.unlink()
 
+    def test_opencode_auth_header_conflicts_before_installation(self):
+        root = self.home / ".config/opencode"
+        root.mkdir(parents=True)
+        model = "alibaba/qwen3.8-max"
+        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+            source = root / filename
+            for provider in ("aperture-anthropic", "aperture-openai", "aperture-openai-compatible"):
+                native = "x-api-key" if provider == "aperture-anthropic" else "Authorization"
+                other = "Authorization" if provider == "aperture-anthropic" else "x-api-key"
+                for location, key, value in (
+                    ("options", native, "fixture-secret"),
+                    ("options", native.swapcase(), "fixture-secret"),
+                    ("options", native, None),
+                    ("options", other, "fixture-secret"),
+                    ("model", native, "fixture-secret"),
+                    ("model", other.swapcase(), "fixture-secret"),
+                ):
+                    with self.subTest(filename=filename, provider=provider, location=location, key=key):
+                        entry = ({"options": {"headers": {key: value}}} if location == "options" else
+                                 {"models": {model: {"headers": {key: value}}}})
+                        content = json.dumps({"provider": {provider: entry}})
+                        source.write_text(content)
+                        result = self.configure("--check", "--aperture", success=False)
+                        self.assertIn("OpenCode", result)
+                        self.assertNotIn("fixture-secret", result)
+                        self.assertEqual(source.read_text(), content)
+                        self.assertEqual(list(root.iterdir()), [source])
+                        self.assertFalse(self.log.exists())
+                        source.unlink()
+                for headers in (None, [], {"X-Other": None}):
+                    with self.subTest(filename=filename, provider=provider, invalid_headers=headers):
+                        content = json.dumps({"provider": {provider: {"models": {
+                            model: {"headers": headers}}}}})
+                        source.write_text(content)
+                        result = self.configure("--check", "--aperture", success=False)
+                        self.assertIn("Invalid OpenCode model headers", result)
+                        self.assertEqual(source.read_text(), content)
+                        source.unlink()
+        source.write_text(json.dumps({"provider": {"aperture-openai": {
+            "options": {"headers": {"authorization": "fixture-secret"}}}}}))
+        before = source.read_bytes()
+        result = self.install("--ai-sandbox", "--aperture", success=False)
+        self.assertIn("Conflicting OpenCode authentication headers", result)
+        self.assertNotIn("fixture-secret", result)
+        self.assertEqual(source.read_bytes(), before)
+        self.assertEqual(list(root.iterdir()), [source])
+        self.assertFalse(self.log.exists())
+        self.assertFalse((self.home / ".local").exists())
+        self.assertFalse((self.home / ".copilot").exists())
+        self.assertFalse((self.home / ".dotfiles-ai-sandbox.lock").exists())
+
+    def test_opencode_auth_header_substitutions_and_injection(self):
+        root = self.home / ".config/opencode"
+        root.mkdir(parents=True)
+        reference = root / "header.txt"
+        reference.write_text("fixture-secret")
+        self.env["HEADER"] = "fixture-secret"
+        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+            source = root / filename
+            for provider in ("aperture-anthropic", "aperture-openai", "aperture-openai-compatible"):
+                for location in ("options", "model"):
+                    for value in ("{env:HEADER}", "{file:header.txt}"):
+                        with self.subTest(filename=filename, provider=provider, location=location, value=value):
+                            headers = {"aUtHoRiZaTiOn": value}
+                            entry = ({"options": {"headers": headers}} if location == "options" else
+                                     {"models": {"alibaba/qwen3.8-max": {"headers": headers}}})
+                            content = json.dumps({"provider": {provider: entry}})
+                            source.write_text(content)
+                            result = self.configure("--check", "--aperture", success=False)
+                            self.assertIn("Resolve OpenCode substitutions", result)
+                            self.assertNotIn("fixture-secret", result)
+                            self.assertEqual(source.read_text(), content)
+                            self.assertEqual(set(root.iterdir()), {source, reference})
+                            source.unlink()
+            content = '{"provider":{"aperture-anthropic":{"options":{"headers":{"{env:HEADER}":"x"}}}}}'
+            source.write_text(content)
+            self.configure("--check", "--aperture", success=False)
+            source.unlink()
+            self.env["INJECT_HEADER"] = (
+                '\n"provider":{"aperture-anthropic":{"options":{"headers":{"x-api-key":"bad"}}}},'
+            )
+            content = '{"username":"ok",\n// {env:INJECT_HEADER}\n"theme":"dark"}'
+            source.write_text(content)
+            result = self.configure("--check", "--aperture", success=False)
+            self.assertIn("OpenCode environment substitution changes managed settings", result)
+            self.assertEqual(source.read_text(), content)
+            source.unlink()
+        self.assertFalse(self.log.exists())
+
+    def test_opencode_auth_headers_layer_and_model_precedence(self):
+        root = self.home / ".config/opencode"
+        root.mkdir(parents=True)
+        paths = [root / name for name in ("config.json", "opencode.json", "opencode.jsonc")]
+        model = "alibaba/qwen3.8-max"
+        for early_index, later_index in ((0, 1), (0, 2), (1, 2)):
+            early, late = paths[early_index], paths[later_index]
+            generated = paths[3 - early_index - later_index]
+            for provider in ("aperture-anthropic", "aperture-openai", "aperture-openai-compatible"):
+                native = "x-api-key" if provider == "aperture-anthropic" else "Authorization"
+                expected = "not-required" if provider == "aperture-anthropic" else "Bearer not-required"
+                for first, second, safe in (
+                    ("fixture-secret", expected, True),
+                    (expected, "fixture-secret", False),
+                ):
+                    with self.subTest(early=early.name, late=late.name, provider=provider, safe=safe):
+                        before = json.dumps({"provider": {provider: {"options": {"headers": {native: first}}}}})
+                        after = json.dumps({"provider": {provider: {"options": {"headers": {native: second}}}}})
+                        early.write_text(before)
+                        late.write_text(after)
+                        result = self.configure("--check", "--aperture", success=safe)
+                        if safe:
+                            self.configure("--apply", "--aperture")
+                            saved = generated.read_bytes()
+                            self.configure("--apply", "--aperture")
+                            self.assertEqual(generated.read_bytes(), saved)
+                            generated.unlink()
+                        else:
+                            self.assertIn("Conflicting OpenCode authentication headers", result)
+                            self.assertFalse(generated.exists())
+                        self.assertEqual(early.read_text(), before)
+                        self.assertEqual(late.read_text(), after)
+                        early.unlink()
+                        late.unlink()
+
+        # A request-level model header overrides the provider's differently
+        # cased header after the SDK's case-insensitive normalization.
+        source = paths[0]
+        content = json.dumps({"provider": {"aperture-anthropic": {
+            "options": {"headers": {"X-Api-Key": "fixture-secret"}},
+            "models": {model: {"headers": {"x-api-key": "not-required"}}}}}})
+        source.write_text(content)
+        # Other supplied models still inherit the conflicting provider header.
+        self.configure("--check", "--aperture", success=False)
+        source.unlink()
+
+    def test_opencode_safe_auth_headers_and_unrelated_settings_are_preserved(self):
+        root = self.home / ".config/opencode"
+        root.mkdir(parents=True)
+        source = root / "config.json"
+        content = json.dumps({"provider": {
+            "aperture-anthropic": {
+                "options": {"headers": {"x-api-key": "not-required", "X-Custom": "{env:CUSTOM}"}},
+                "models": {"alibaba/qwen3.8-max": {
+                    "headers": {"X-Api-Key": "not-required", "X-Model": "keep"},
+                    "options": {"headers": {"x-api-key": "fixture-secret"}}}}},
+            "aperture-openai": {"options": {"headers": {"authorization": "Bearer not-required"}}},
+            "aperture-openai-compatible": {"options": {"headers": {"Authorization": "Bearer not-required"}}},
+            "unrelated": {"options": {"headers": {"Authorization": "{env:CUSTOM}"}}},
+        }})
+        self.env["CUSTOM"] = "keep"
+        source.write_text(content)
+        self.configure("--check", "--aperture")
+        self.assertEqual(list(root.iterdir()), [source])
+        self.configure("--apply", "--aperture")
+        generated = root / "opencode.jsonc"
+        saved = generated.read_bytes()
+        self.configure("--apply", "--aperture")
+        self.assertEqual(generated.read_bytes(), saved)
+        self.assertEqual(source.read_text(), content)
+
+    def test_opencode_model_headers_override_provider_at_request_time(self):
+        spec = importlib.util.spec_from_file_location("sandbox_header_precedence", CONFIG)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        for provider in module.OPENCODE_PROVIDERS:
+            config = module.opencode_desired()
+            entry = config["provider"][provider]
+            native = "x-api-key" if provider == "aperture-anthropic" else "Authorization"
+            expected = "not-required" if provider == "aperture-anthropic" else "Bearer not-required"
+            entry["options"]["headers"] = {native.swapcase(): "fixture-secret"}
+            for model in entry["models"].values():
+                model["headers"] = {native: expected}
+            with self.subTest(provider=provider):
+                module.check_opencode_auth_headers(config)
+                entry["models"]["alibaba/qwen3.8-max"]["headers"][native] = "fixture-secret"
+                with self.assertRaisesRegex(ValueError, "Conflicting OpenCode authentication headers"):
+                    module.check_opencode_auth_headers(config)
+
+    def test_opencode_header_case_order_and_existing_complete_config(self):
+        spec = importlib.util.spec_from_file_location("sandbox_header_case_order", CONFIG)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        config = module.opencode_desired()
+        options = config["provider"]["aperture-anthropic"]["options"]
+        options["headers"] = {"X-Api-Key": "fixture-secret", "x-api-key": "not-required"}
+        # The native lower-case SDK key was inserted first, so the differently
+        # cased entry wins even though it appears earlier in the user object.
+        with self.assertRaisesRegex(ValueError, "Conflicting OpenCode authentication headers"):
+            module.check_opencode_auth_headers(config)
+        options["headers"] = {"X-Api-Key": "not-required", "x-api-key": "fixture-secret"}
+        module.check_opencode_auth_headers(config)
+        options["headers"] = {"Authorization": None}
+        module.check_opencode_auth_headers(config)
+
+        self.configure("--apply", "--aperture")
+        root = self.home / ".config/opencode"
+        managed = root / "opencode.jsonc"
+        before = managed.read_bytes()
+        first = root / "config.json"
+        first.write_text("{}")
+        second = root / "opencode.json"
+        second.write_text(json.dumps({"provider": {"aperture-openai": {
+            "options": {"headers": {"authorization": "fixture-secret"}}}}}))
+        saved = second.read_bytes()
+        result = self.configure("--check", "--aperture", success=False)
+        self.assertIn("Conflicting OpenCode authentication headers", result)
+        self.assertNotIn("fixture-secret", result)
+        self.assertEqual(managed.read_bytes(), before)
+        self.assertEqual(first.read_text(), "{}")
+        self.assertEqual(second.read_bytes(), saved)
+
     def test_opencode_environment_cannot_inject_anthropic_auth_token(self):
         root = self.home / ".config/opencode"
         root.mkdir(parents=True)
