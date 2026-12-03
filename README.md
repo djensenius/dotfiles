@@ -256,7 +256,8 @@ Provider model whitelists must include every supplied model and blacklists must
 exclude them; provider API and model ID, status, protocol and endpoint
 overrides that conflict with the supplied catalog are rejected.
 Resolve `{env:...}` and `{file:...}` substitutions in managed settings,
-provider/model/MCP keys, and provider filters before setup; unrelated
+provider/model/MCP keys, provider filters, and global agent model selections
+before setup; unrelated
 substitutions are preserved, but referenced files must be readable regular
 files. Current environment expansion must not add, remove, or change managed
 settings; later environment changes are not monitored. File substitutions in
@@ -264,7 +265,9 @@ block comments are rejected.
 An explicit model on the default global JSON-configured agent must match the
 supplied OpenCode default; non-default agent models are preserved. A default
 agent defined only in an agent file cannot be verified and must be resolved
-explicitly. Without an explicit default, OpenCode considers visible,
+explicitly. A default agent's `name` must match its configuration key:
+renaming it can break OpenCode's prompt lookup. Non-default agent names are
+preserved. Without an explicit default, OpenCode considers visible,
 primary-capable numeric-index agents before `build`.
 Explicit null `default_agent` and legacy `agent` or `mode` model values are
 invalid, even in an earlier global config layer, and are rejected. OpenCode

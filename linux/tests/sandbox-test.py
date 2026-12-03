@@ -633,6 +633,39 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
                         self.assertFalse(self.log.exists())
             source.unlink()
 
+    def test_opencode_agent_model_substitutions_fail_before_installation(self):
+        root = self.home / ".config/opencode"
+        root.mkdir(parents=True)
+        reference = root / "model.txt"
+        reference.write_text("openai/gpt-5.4\n")
+        self.env["AGENT_MODEL"] = "openai/gpt-5.4"
+        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+            source = root / filename
+            for token in ("{file:model.txt}", "{env:AGENT_MODEL}"):
+                cases = [
+                    {section: {"build": {"model": token}}} for section in ("agent", "agents", "mode")
+                ]
+                cases.extend({"agents": {"build": {"model": selection}}} for selection in (
+                    {"providerID": token, "model": "alibaba/qwen3.8-max"},
+                    {"providerID": "aperture-anthropic", "model": token},
+                    {"providerID": "aperture-anthropic", "model": "alibaba/qwen3.8-max", "variant": token},
+                ))
+                for case in cases:
+                    with self.subTest(filename=filename, token=token, case=case):
+                        content = json.dumps(case)
+                        source.write_text(content)
+                        result = self.configure("--check", "--aperture", success=False)
+                        self.assertIn("Resolve OpenCode substitutions", result)
+                        result = self.install("--ai-sandbox", "--aperture", success=False)
+                        self.assertIn("Resolve OpenCode substitutions", result)
+                        self.assertEqual(source.read_text(), content)
+                        self.assertEqual(reference.read_text(), "openai/gpt-5.4\n")
+                        self.assertEqual(set(root.iterdir()), {source, reference})
+                        self.assertFalse(self.log.exists())
+                        self.assertFalse((self.home / ".local").exists())
+                        self.assertFalse((self.home / ".dotfiles-ai-sandbox.lock").exists())
+                source.unlink()
+
     def test_opencode_environment_injection_and_block_comment_file_fail_closed(self):
         root = self.home / ".config/opencode"
         root.mkdir(parents=True)
@@ -982,6 +1015,93 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
                     self.assertFalse((self.home / ".local").exists())
                     self.assertFalse((self.home / ".copilot").exists())
             source.unlink()
+
+    def test_opencode_selected_agent_renames_fail_before_installation(self):
+        root = self.home / ".config/opencode"
+        root.mkdir(parents=True)
+        self.env["AGENT_NAME"] = "build"
+        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+            source = root / filename
+            for section in ("agent", "mode"):
+                for name, rename in (("build", "missing"), ("build", "plan"), ("build", ""),
+                                     ("build", 1), ("build", "{env:AGENT_NAME}"),
+                                     ("0", "build"), ("plan", "missing")):
+                    with self.subTest(filename=filename, section=section, name=name, rename=rename):
+                        case = {section: {name: {"name": rename}}}
+                        if name == "plan":
+                            case["default_agent"] = "plan"
+                        content = json.dumps(case)
+                        source.write_text(content)
+                        result = self.configure("--check", "--aperture", success=False)
+                        self.assertIn("Conflicting OpenCode default agent name", result)
+                        result = self.install("--ai-sandbox", "--aperture", success=False)
+                        self.assertIn("Conflicting OpenCode default agent name", result)
+                        self.assertEqual(source.read_text(), content)
+                        self.assertEqual(list(root.iterdir()), [source])
+                        self.assertFalse(self.log.exists())
+                        self.assertFalse((self.home / ".local").exists())
+                        self.assertFalse((self.home / ".dotfiles-ai-sandbox.lock").exists())
+                source.unlink()
+
+    def test_opencode_safe_and_unrelated_agent_names_are_preserved(self):
+        root = self.home / ".config/opencode"
+        root.mkdir(parents=True)
+        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+            source = root / filename
+            generated = root / ("opencode.json" if filename == "opencode.jsonc" else "opencode.jsonc")
+            for selected_name in ("build", None):
+                with self.subTest(filename=filename, selected_name=selected_name):
+                    content = json.dumps({"agent": {"build": {"name": selected_name},
+                                                   "explore": {"name": "other"}},
+                                          "agents": {"plan": {"name": "ignored-by-v2"}}})
+                    source.write_text(content)
+                    self.configure("--check", "--aperture")
+                    self.assertEqual(list(root.iterdir()), [source])
+                    self.configure("--apply", "--aperture")
+                    self.assertEqual(source.read_text(), content)
+                    before = generated.read_bytes()
+                    self.configure("--apply", "--aperture")
+                    self.assertEqual(generated.read_bytes(), before)
+                    generated.unlink()
+                    source.unlink()
+
+        early = root / "config.json"
+        late = root / "opencode.jsonc"
+        early_content = '{"agent":{"build":{"name":"missing"}}}'
+        later_content = '{"agent":{"build":{"name":"build"}}}'
+        early.write_text(early_content)
+        late.write_text(later_content)
+        self.configure("--check", "--aperture")
+        self.configure("--apply", "--aperture")
+        self.assertEqual(early.read_text(), early_content)
+        self.assertEqual(late.read_text(), later_content)
+        before = (root / "opencode.json").read_bytes()
+        self.configure("--apply", "--aperture")
+        self.assertEqual((root / "opencode.json").read_bytes(), before)
+
+    def test_opencode_default_agent_name_substitutions_fail_before_changes(self):
+        root = self.home / ".config/opencode"
+        root.mkdir(parents=True)
+        reference = root / "name.txt"
+        reference.write_text("build\n")
+        self.env["RENAME"] = '\n"name":"missing"'
+        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+            source = root / filename
+            for content in (
+                '{"agent":{"build":{"name":"{file:name.txt}"}}}',
+                '{"mode":{"build":{"name":"{file:name.txt}"}}}',
+                '{"agent":{"build":{\n// {env:RENAME}\n}}}',
+            ):
+                with self.subTest(filename=filename, content=content):
+                    source.write_text(content)
+                    result = self.configure("--check", "--aperture", success=False)
+                    self.assertIn("Conflicting OpenCode default agent name", result)
+                    self.assertEqual(source.read_text(), content)
+                    self.assertEqual(reference.read_text(), "build\n")
+                    self.assertEqual(set(root.iterdir()), {source, reference})
+                    self.assertFalse(self.log.exists())
+                    self.assertFalse((self.home / ".dotfiles-ai-sandbox.lock").exists())
+                    source.unlink()
 
     def test_opencode_default_agent_preserves_unrelated_agents(self):
         root = self.home / ".config/opencode"

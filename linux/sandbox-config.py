@@ -429,7 +429,7 @@ def check_opencode_substitutions(data, path):
         fields(agents, ())
         if isinstance(agents, dict):
             for value in agents.values():
-                fields(value, ("disable", "disabled", "hidden", "mode"))
+                fields(value, ("model", "disable", "disabled", "hidden", "mode"))
     providers = data.get("provider", {})
     fields(providers, ())
     if isinstance(providers, dict):
@@ -713,15 +713,18 @@ def opencode_default_agent(layers, effective):
         if mode not in ("primary", "subagent", "all"):
             fail("Invalid OpenCode default agent mode")
         if not value.get("disable", False):
-            candidates[name] = (mode, hidden, value.get("model"))
+            candidates[name] = (mode, hidden, value.get("model"), value.get("name"))
     selected = effective.get("default_agent")
     if selected is not None and not isinstance(selected, str):
         fail("Invalid OpenCode default_agent")
     if not selected:
-        selected = next((name for name, (mode, hidden, _) in candidates.items()
+        selected = next((name for name, (mode, hidden, _, _) in candidates.items()
                          if mode != "subagent" and not hidden), None)
     if selected not in candidates or candidates[selected][0] == "subagent" or candidates[selected][1]:
         fail("Cannot verify OpenCode default agent; resolve its global configuration before using --aperture")
+    agent_name = candidates[selected][3]
+    if agent_name is not None and agent_name != selected:
+        fail("Conflicting OpenCode default agent name; remove its rename before using --aperture")
     model = candidates[selected][2]
     if model is not None and not isinstance(model, str):
         fail("Invalid OpenCode default agent model")
