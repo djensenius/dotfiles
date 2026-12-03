@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import pwd
 import re
+import shlex
 import shutil
 import sqlite3
 import subprocess
@@ -91,6 +92,14 @@ class SandboxTest(unittest.TestCase):
         cls.fixture = tempfile.TemporaryDirectory()
         cls.addClassCleanup(cls.fixture.cleanup)
         cls.fixture_path = Path(cls.fixture.name)
+        ruby = shutil.which("ruby")
+        if not ruby:
+            raise RuntimeError("Sandbox tests require Ruby with Psych and JSON")
+        result = subprocess.run(
+            [ruby, "-rpsych", "-rjson", "-e", "print RbConfig.ruby"], check=True,
+            capture_output=True, text=True, env={"HOME": str(cls.fixture_path), "PATH": os.defpath},
+        )
+        cls.ruby = Path(result.stdout).resolve(strict=True)
 
     def setUp(self):
         self.case = self.fixture_path / self._testMethodName
@@ -98,6 +107,7 @@ class SandboxTest(unittest.TestCase):
         self.bin = self.case / "bin"
         self.home.mkdir(parents=True)
         self.bin.mkdir()
+        (self.bin / "ruby").symlink_to(self.ruby)
         self.log = self.case / "commands"
         self.release = self.case / "os-release"
         self.release.write_text('ID=ubuntu\nID_LIKE=debian\nPRETTY_NAME="Ubuntu"\n')
@@ -107,6 +117,9 @@ class SandboxTest(unittest.TestCase):
                     "COPILOT_PROVIDER_BASE_URL", "COPILOT_PROVIDER_API_KEY", "COPILOT_OFFLINE",
                     "COPILOT_MODEL", "OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR", "OPENCODE_CONFIG_CONTENT",
                     "OPENCODE_TEST_HOME", "PI_CODING_AGENT_DIR", "CLAUDE_CONFIG_DIR",
+                    "HERMES_HOME", "HERMES_DATA_DIR_SUFFIX", "HERMES_MODEL", "HERMES_PROVIDER", "HERMES_INFERENCE_MODEL",
+                    "HERMES_TUI_PROVIDER", "OPENAI_API_KEY", "OPENAI_BASE_URL", "ANTHROPIC_API_KEY",
+                    "ANTHROPIC_TOKEN", "ANTHROPIC_BASE_URL",
                     "KILO_CONFIG", "KILO_CONFIG_DIR", "KILO_CONFIG_CONTENT", "KILO_DB", "KILO_AUTH_CONTENT",
                     "KILO_TEST_HOME", "KILO_TEST_MANAGED_CONFIG_DIR", "KILO_PLATFORM", "KILOCODE_FEATURE"):
             self.env.pop(key, None)
@@ -122,6 +135,7 @@ class SandboxTest(unittest.TestCase):
         self.mock("pi", 'echo "1.7.0"')
         self.mock("claude", 'echo "2.1.335 (Claude Code)"')
         self.mock("kilo", 'echo "7.8.40"')
+        self.fake_hermes()
         self.mock("curl", """echo "curl:$* HOME=$HOME" >>"$LOG"
 cat <<'EOF'
 echo "installer:VERSION=$VERSION PREFIX=$PREFIX HOME=$HOME" >>"$LOG"
@@ -140,6 +154,20 @@ EOF""")
                 "name": "@earendil-works/pi-coding-agent",
                 "version": version.group() if version else "1.7.0", "bin": {"pi": "pi"},
             }))
+
+    def fake_hermes(self):
+        checkout = self.case / "existing-hermes"
+        inner = checkout / ".hermes/bin/hermes"
+        inner.parent.mkdir(parents=True, exist_ok=True)
+        script = ("import os, re, sys\nimport contextlib, hashlib, io, pathlib, shutil, subprocess\n"
+                  "os.environ.pop('PYTHONHOME', None)\nos.environ.pop('PYTHONPATH', None)\n"
+                  f"sys.path.insert(0, {str(checkout)!r})\nprint('Hermes Agent v0.23.6')\n")
+        inner.write_text("#!/bin/sh\nexec " +
+                         shlex.join([sys.executable, "-I", "-c", script]) + ' "$@"\n')
+        inner.chmod(0o755)
+        path = self.bin / "hermes"
+        path.write_text("#!/bin/sh\nexec " + shlex.quote(str(inner)) + ' "$@"\n')
+        path.chmod(0o755)
 
     def mock_codex_installer(self):
         self.mock("sha256sum", '''cat >/dev/null
@@ -1209,6 +1237,641 @@ assert os.umask(0o777) == 0o777
                                 cwd=cwd, text=True, capture_output=True)
         self.assertEqual(result.returncode == 0, success, result.stdout + result.stderr)
         return result.stdout + result.stderr
+
+    def hermes_module(self):
+        spec = importlib.util.spec_from_file_location("sandbox_config_hermes", CONFIG)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def fake_managed_hermes(self, module, hermes_home):
+        root = self.home / ".local/share/dotfiles-sandbox/hermes"
+        checkout = root / "checkout"
+        key = hashlib.sha256(os.fsencode(str(checkout))).hexdigest()[:16]
+        state = hermes_home / "installs" / key
+        state.mkdir(parents=True)
+        (state / "marker").write_text("installed\n")
+        executable = checkout / ".hermes/bin/hermes"
+        executable.parent.mkdir(parents=True)
+        script = ("import os, re, sys\nimport contextlib, hashlib, io, pathlib, shutil, subprocess\n"
+                  "os.environ.pop('PYTHONHOME', None)\nos.environ.pop('PYTHONPATH', None)\n"
+                  f"sys.path.insert(0, {str(checkout)!r})\n"
+                  f"assert (pathlib.Path(os.environ['HERMES_HOME']) / 'installs' / '{key}' / 'marker').is_file()\n"
+                  "print('Hermes Agent v0.23.6')\n")
+        executable.write_text("#!/bin/sh\nexec " +
+                              shlex.join([sys.executable, "-I", "-c", script]) + ' "$@"\n')
+        executable.chmod(0o755)
+        target = self.home / ".local/bin/hermes"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(module.hermes_wrapper(self.home, hermes_home))
+        target.chmod(0o755)
+        return target
+
+    def test_hermes_installed_custom_home_reruns_and_rejects_different_home(self):
+        module = self.hermes_module()
+        custom = self.case / "custom 'hermes"
+        custom.mkdir()
+        (custom / "config.yaml").write_text("# original custom configuration\n")
+        default = self.home / ".hermes"
+        default.mkdir()
+        (default / "config.yaml").write_text("default: untouched\n")
+        other = self.case / "other-hermes"
+        other.mkdir()
+        (other / "config.yaml").write_text("other: untouched\n")
+        target = self.fake_managed_hermes(module, custom)
+        self.env["HERMES_HOME"] = str(custom)
+        self.install("--ai-sandbox", "--aperture", "--skip-packages")
+        configured = (custom / "config.yaml").read_bytes()
+        self.assertIn(b"custom:aperture-claude", configured)
+
+        del self.env["HERMES_HOME"]
+        self.install("--ai-sandbox", "--aperture", "--skip-packages")
+        self.assertEqual((custom / "config.yaml").read_bytes(), configured)
+        self.assertEqual((default / "config.yaml").read_text(), "default: untouched\n")
+
+        self.env["HERMES_HOME"] = str(other)
+        launcher = target.read_bytes()
+        for flags in (("--ai-sandbox", "--aperture", "--skip-packages"),
+                      ("--ai-sandbox", "--skip-packages"),
+                      ("--ai-sandbox", "--skip-packages", "--dry-run")):
+            with self.subTest(flags=flags):
+                result = self.install(*flags, success=False)
+                self.assertIn("HERMES_HOME conflicts", result)
+                self.assertEqual((custom / "config.yaml").read_bytes(), configured)
+                self.assertEqual((default / "config.yaml").read_text(), "default: untouched\n")
+                self.assertEqual((other / "config.yaml").read_text(), "other: untouched\n")
+                self.assertEqual(target.read_bytes(), launcher)
+                self.assertEqual(sorted(p.name for p in other.iterdir()), ["config.yaml"])
+
+    def test_hermes_launcher_change_fails_before_configuration_writes(self):
+        module = self.hermes_module()
+        custom = self.case / "custom-hermes"
+        custom.mkdir()
+        target = self.fake_managed_hermes(module, custom)
+        self.env["HERMES_HOME"] = str(custom)
+        original = module.plan_hermes
+
+        def mutate(home, **kwargs):
+            result = original(home, **kwargs)
+            target.write_text(target.read_text() + "# user change\n")
+            return result
+
+        with mock.patch.dict(os.environ, self.env, clear=True), \
+             mock.patch.object(module.Path, "cwd", return_value=self.case), \
+             mock.patch.object(sys, "argv", ["sandbox-config.py", "--apply", "--aperture"]), \
+             mock.patch.object(module, "plan_hermes", side_effect=mutate):
+            with self.assertRaisesRegex(ValueError, "Hermes configuration changed"):
+                module.main()
+        self.assertFalse((custom / "config.yaml").exists())
+        self.assertFalse((self.home / ".copilot").exists())
+
+    def test_hermes_conflict_precedes_lock_and_probe_temp_creation(self):
+        module = self.hermes_module()
+        custom = self.case / "custom-hermes"
+        custom.mkdir()
+        sentinel = custom / "config.yaml"
+        sentinel.write_text("custom: untouched\n")
+        target = self.fake_managed_hermes(module, custom)
+        self.env["HERMES_HOME"] = str(self.home)
+        self.env["TMPDIR"] = str(self.home)
+        before = sorted(path.name for path in self.home.iterdir())
+        result = self.configure("--apply", "--aperture", cwd=self.case, success=False)
+        self.assertIn("HERMES_HOME conflicts", result)
+        probe = subprocess.run(["python3", str(CONFIG), "--probe-hermes", str(target)],
+                               env=self.env, cwd=self.case, text=True, capture_output=True)
+        self.assertNotEqual(probe.returncode, 0)
+        self.assertIn("HERMES_HOME conflicts", probe.stderr)
+        self.assertEqual(sorted(path.name for path in self.home.iterdir()), before)
+        self.assertEqual(sentinel.read_text(), "custom: untouched\n")
+
+    def test_hermes_merge_preserves_comments_catalog_and_is_repeatable(self):
+        module = self.hermes_module()
+        path = self.home / ".hermes/config.yaml"
+        path.parent.mkdir(parents=True)
+        path.write_text("# keep this comment\nother:\n  value: keep\nmodel:\n  default: alibaba/qwen3.8-max\n")
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            snapshots, pending = module.plan_hermes(self.home)
+            self.assertIsNotNone(pending)
+            path.write_text(pending[1])
+            self.assertIn("# keep this comment", path.read_text())
+            data = module._hermes_yaml(path.read_text(), path)
+            self.assertEqual(data["model"]["provider"], "custom:aperture-claude")
+            self.assertEqual(len(data["providers"]["aperture-claude"]["models"]), 68)
+            self.assertEqual(module.plan_hermes(self.home)[1], None)
+
+    def test_hermes_merge_targets_full_nested_provider_path(self):
+        module = self.hermes_module()
+        path = self.home / ".hermes/config.yaml"
+        path.parent.mkdir(parents=True)
+        path.write_text(
+            "other:\n  aperture-claude:\n    keep: original\n"
+            "providers:\n  aperture-claude:\n    api: https://ai.corp.ts.net/v1\n")
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            _, pending = module.plan_hermes(self.home)
+            path.write_text(pending[1])
+            data = module._hermes_yaml(path.read_text(), path)
+            self.assertEqual(data["other"], {"aperture-claude": {"keep": "original"}})
+            self.assertEqual(data["providers"], module._hermes_desired()["providers"])
+            self.assertIsNone(module.plan_hermes(self.home)[1])
+
+    def test_hermes_merge_preserves_final_comment_without_newline(self):
+        module = self.hermes_module()
+        path = self.home / ".hermes/config.yaml"
+        path.parent.mkdir(parents=True)
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            for newline in ("\n", "\r\n"):
+                with self.subTest(newline=repr(newline)):
+                    path.write_bytes(("model:" + newline + "  default: alibaba/qwen3.8-max" +
+                                      newline + "  # preserve this comment").encode())
+                    _, pending = module.plan_hermes(self.home)
+                    self.assertIn("  # preserve this comment" + newline + "  provider:", pending[1])
+                    path.write_bytes(pending[1].encode())
+                    data = module._hermes_yaml(path.read_text(), path)
+                    self.assertEqual(data["model"], module._hermes_desired()["model"])
+                    self.assertIsNone(module.plan_hermes(self.home)[1])
+
+    def test_hermes_merge_rejects_missing_managed_values_after_insertion(self):
+        module = self.hermes_module()
+        path = self.home / ".hermes/config.yaml"
+        path.parent.mkdir(parents=True)
+        original = "model:\n  default: alibaba/qwen3.8-max\n"
+        path.write_text(original)
+        with mock.patch.dict(os.environ, self.env, clear=True), \
+             mock.patch.object(module, "_hermes_add_mapping", side_effect=lambda text, *args: text):
+            with self.assertRaisesRegex(ValueError, "Hermes.*merge"):
+                module.plan_hermes(self.home)
+        self.assertEqual(path.read_text(), original)
+        insert = module._hermes_add_mapping
+
+        def unexpected_setting(text, mapping_path, additions, indent):
+            result = insert(text, mapping_path, additions, indent)
+            if mapping_path == ("model",):
+                result = result.replace("  provider: custom:aperture-claude\n",
+                                        "  provider: custom:aperture-claude\n  extra: changed\n")
+            return result
+
+        with mock.patch.dict(os.environ, self.env, clear=True), \
+             mock.patch.object(module, "_hermes_add_mapping", side_effect=unexpected_setting):
+            with self.assertRaisesRegex(ValueError, "Hermes.*merge"):
+                module.plan_hermes(self.home)
+        self.assertEqual(path.read_text(), original)
+
+    def test_hermes_duplicate_yaml_fails_without_mutation(self):
+        module = self.hermes_module()
+        path = self.home / ".hermes/config.yaml"
+        path.parent.mkdir(parents=True)
+        original = "model:\n  default: one\nmodel:\n  provider: two\n"
+        path.write_text(original)
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            with self.assertRaisesRegex(ValueError, "duplicate YAML key"):
+                module.plan_hermes(self.home)
+        self.assertEqual(path.read_text(), original)
+
+    def test_hermes_tagged_null_managed_sections_fail_before_writes(self):
+        path = self.home / ".hermes/config.yaml"
+        path.parent.mkdir(parents=True)
+        examples = (
+            ("model: !!null null\n", "model configuration"),
+            ("model:\n  default: !!null null\n", "model.default"),
+            ("providers: !!null null\n", "providers configuration"),
+            ("providers:\n  aperture-claude: !!null null\n", "providers.aperture-claude"),
+            ("providers:\n  aperture-claude:\n    api: !!null null\n", "providers.aperture-claude.api"),
+            ("mcp_servers: !!null null\n", "mcp_servers configuration"),
+            ("mcp_servers:\n  aperture: !!null null\n", "mcp_servers.aperture"),
+        )
+        for content, message in examples:
+            for action in ("--check", "--apply"):
+                with self.subTest(content=content, action=action):
+                    path.write_text(content)
+                    output = self.configure(action, "--aperture", cwd=self.case, success=False)
+                    self.assertIn(f"Conflicting Hermes {message}", output)
+                    self.assertNotIn("Traceback", output)
+                    self.assertEqual(path.read_text(), content)
+                    for directory in (".config", ".copilot", ".codex", ".pi", ".claude"):
+                        self.assertFalse((self.home / directory).exists(), directory)
+
+    def test_hermes_environment_auth_precedence_fails_closed(self):
+        module = self.hermes_module()
+        self.env["OPENAI_API_KEY"] = "unexpected"
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            with self.assertRaisesRegex(ValueError, "OPENAI_API_KEY"):
+                module.plan_hermes(self.home)
+        self.assertFalse((self.home / ".hermes/config.yaml").exists())
+
+    def test_hermes_tui_environment_and_dotenv_overrides_fail_closed(self):
+        root = self.home / ".hermes"
+        root.mkdir()
+        for name in ("HERMES_INFERENCE_MODEL", "HERMES_TUI_PROVIDER", "HERMES_DATA_DIR_SUFFIX"):
+            self.env[name] = "wrong-route"
+            for action in ("--check", "--apply"):
+                with self.subTest(name=name, action=action, source="environment"):
+                    result = self.configure(action, "--aperture", cwd=self.case, success=False)
+                    self.assertIn(name, result)
+                    self.assertNotIn("wrong-route", result)
+                    self.assertFalse((root / "config.yaml").exists())
+            self.env.pop(name)
+            for filename in (".env", ".op.env"):
+                env_path = root / filename
+                for assignment in (f"{name}=wrong-route", f"export {name}='wrong-route'",
+                                   f"'{name}'=${{OTHER:-wrong-route}}",
+                                   f'\ufeff{name}="\nwrong-route"'):
+                    with self.subTest(name=name, source=filename, assignment=assignment):
+                        env_path.write_text(assignment + "\n")
+                        result = self.configure("--apply", "--aperture", cwd=self.case, success=False)
+                        self.assertIn(name, result)
+                        self.assertNotIn("wrong-route", result)
+                        self.assertEqual(env_path.read_text(), assignment + "\n")
+                        self.assertFalse((root / "config.yaml").exists())
+                        self.assertFalse((self.home / ".copilot").exists())
+                env_path.write_text(f"export {name}='' # blank\n")
+                self.configure("--check", "--aperture", cwd=self.case)
+                env_path.unlink()
+
+    def test_hermes_rejects_codex_runtime_and_conflicting_provider_modes(self):
+        module = self.hermes_module()
+        path = self.home / ".hermes/config.yaml"
+        path.parent.mkdir(parents=True)
+        examples = [("model:\n  openai_runtime: ' CODEX_APP_SERVER '\n", "model.openai_runtime"),
+                    ("model:\n  openai_runtime: '${WIRE_RUNTIME}'\n", "model.openai_runtime"),
+                    ("model:\n  openai_runtime: '${env:WIRE_RUNTIME}'\n", "model.openai_runtime"),
+                    ("providers:\n  other:\n    name: '${env:RELAY_NAME}'\n", "dynamic provider name"),
+                    ("providers:\n  aperture-claude:\n    enabled: '${APERTURE_ENABLED}'\n",
+                     "providers.aperture-claude.enabled"),
+                    ("providers:\n  other:\n    enabled: '${env:RELAY_ENABLED}'\n"
+                     "    api: https://ai.corp.ts.net/v1\n    extra_headers: {Authorization: private-value}\n",
+                     "same-endpoint")]
+        for name, mode in (("aperture-claude", "chat_completions"),
+                           ("aperture-responses", "anthropic_messages"),
+                           ("aperture-completions", "codex_responses"),
+                           ("aperture-claude", "'   '")):
+            examples.append((f"providers:\n  {name}:\n    api_mode: {mode}\n",
+                             f"providers.{name}.api_mode"))
+        examples.append(("providers:\n  aperture-claude:\n    apiMode: chat_completions\n",
+                         "providers.aperture-claude.api_mode"))
+        for content, message in examples:
+            for action in ("--check", "--apply"):
+                with self.subTest(content=content, action=action):
+                    path.write_text(content)
+                    result = self.configure(action, "--aperture", cwd=self.case, success=False)
+                    self.assertIn(f"Conflicting Hermes {message}", result)
+                    self.assertEqual(path.read_text(), content)
+                    self.assertFalse((self.home / ".copilot").exists())
+        content = ("model:\n  openai_runtime: auto\nproviders:\n"
+                   "  aperture-claude:\n    api_mode: anthropic\n"
+                   "  aperture-responses:\n    api_mode: openai-responses\n"
+                   "  aperture-completions:\n    api_mode: openai\n"
+                   "  other:\n    api_mode: arbitrary\n")
+        path.write_text(content)
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            _, pending = module.plan_hermes(self.home)
+            path.write_text(pending[1])
+            self.assertIsNone(module.plan_hermes(self.home)[1])
+            self.assertIn("    api_mode: arbitrary\n", path.read_text())
+
+    def test_hermes_model_headers_and_default_route_aliases_fail_before_writes(self):
+        path = self.home / ".hermes/config.yaml"
+        path.parent.mkdir(parents=True)
+        examples = (
+            ("model:\n  default_headers:\n    Authorization: private-value\n", "model.default_headers"),
+            ("model:\n  extra_headers:\n    X-Api-Key: private-value\n", "model.extra_headers"),
+            ("model:\n  default_headers:\n    X-Custom: private-value\n", "model.default_headers"),
+            ("model_aliases:\n  'ALIBABA/QWEN3.8-MAX':\n"
+             "    model: foreign\n    base_url: https://example.invalid\n", "model_aliases"),
+            ("model:\n  aliases:\n  "
+             "  ' alibaba/qwen3.8-max ': openai/foreign\n", "model.aliases"),
+            ("providers:\n  ' Alibaba ':\n    api: https://example.invalid\n", "provider prefix"),
+            ("providers:\n  alibaba:\n    enabled: false\n", "provider prefix"),
+            ("custom_providers:\n  - name: legacy\n    base_url: https://ai.corp.ts.net/v1\n"
+             "    extra_body: {model: foreign}\n", "same-endpoint"),
+            ("providers:\n  other:\n    api: https://ai.corp.ts.net/v1\n"
+             "    extra_body: {model: foreign}\n", "same-endpoint"),
+        )
+        for name in ("aperture-claude", "aperture-responses", "aperture-completions"):
+            examples += ((f"providers:\n  {name}:\n    extra_body: {{model: foreign}}\n",
+                          f"providers.{name}.extra_body.model"),)
+        for content, message in examples:
+            for action in ("--check", "--apply"):
+                with self.subTest(content=content, action=action):
+                    path.write_text(content)
+                    result = self.configure(action, "--aperture", cwd=self.case, success=False)
+                    self.assertIn(f"Conflicting Hermes {message}", result)
+                    self.assertNotIn("private-value", result)
+                    self.assertEqual(path.read_text(), content)
+                    self.assertFalse((self.home / ".copilot").exists())
+
+    def test_hermes_preserves_unrelated_model_options_and_aliases(self):
+        module = self.hermes_module()
+        path = self.home / ".hermes/config.yaml"
+        path.parent.mkdir(parents=True)
+        content = (
+            "# keep\nmodel:\n  context_length: 64000\n"
+            "  default_headers: {}\n  extra_headers: {}\n"
+            "  aliases:\n    other: openai/other-model\n"
+            "model_aliases:\n  unrelated:\n    model: other-model\n"
+            "providers:\n  dashscope:\n    api: https://example.invalid\n"
+            "  disabled:\n    enabled: false\n    name: '${DISABLED_NAME}'\n"
+            "  aperture-claude:\n    extra_body: {temperature: 0.3}\n"
+            "fallback_providers:\n  - provider: other\n    model: other-model\n"
+        )
+        path.write_text(content)
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            before = module._hermes_yaml(content, path)
+            _, pending = module.plan_hermes(self.home)
+            path.write_text(pending[1])
+            after = module._hermes_yaml(path.read_text(), path)
+            self.assertIn("# keep", path.read_text())
+            for key, value in before["model"].items():
+                self.assertEqual(after["model"][key], value)
+            for key in ("model_aliases", "fallback_providers"):
+                self.assertEqual(after[key], before[key])
+            self.assertEqual(after["providers"]["dashscope"], before["providers"]["dashscope"])
+            self.assertEqual(after["providers"]["disabled"], before["providers"]["disabled"])
+            self.assertEqual(after["providers"]["aperture-claude"]["extra_body"],
+                             before["providers"]["aperture-claude"]["extra_body"])
+            self.assertIsNone(module.plan_hermes(self.home)[1])
+
+    def test_hermes_provider_aliases_cannot_shadow_managed_routes(self):
+        path = self.home / ".hermes/config.yaml"
+        path.parent.mkdir(parents=True)
+        examples = (
+            "  'Aperture Claude':\n    api: https://example.invalid\n",
+            ("  'Aperture Claude':\n    api: https://example.invalid\n"
+             "  aperture-claude:\n    api: https://ai.corp.ts.net/v1\n"),
+            ("  aperture-claude:\n    api: https://ai.corp.ts.net/v1\n"
+             "  'Aperture Claude':\n    api: https://example.invalid\n"),
+            "  ' custom:APERTURE-RESPONSES ':\n    api: https://example.invalid\n",
+            "  other:\n    name: Aperture Completions\n    api: https://example.invalid\n",
+            "  aperture-responses:\n    name: Aperture Claude\n    api: https://example.invalid\n",
+        )
+        for alias in examples:
+            for action in ("--check", "--apply"):
+                with self.subTest(alias=alias, action=action):
+                    content = "providers:\n" + alias
+                    path.write_text(content)
+                    result = self.configure(action, "--aperture", cwd=self.case, success=False)
+                    self.assertIn("Conflicting Hermes provider alias", result)
+                    self.assertEqual(path.read_text(), content)
+                    self.assertFalse((self.home / ".copilot").exists())
+
+    def test_hermes_disabled_and_credential_sources_fail_closed(self):
+        path = self.home / ".hermes/config.yaml"
+        path.parent.mkdir(parents=True)
+        examples = [("enabled", value) for value in
+                    ("false", "' OFF '", "0", "0.0", "null", "~", "!!null null")]
+        examples += [(key, "'private-value'") for key in
+                     ("key_env", "api_key_env", "key_cmd", "keyEnv", "apiKeyEnv", "apiKey")]
+        examples.append(("extra_headers", "{Authorization: private-value}"))
+        for name in ("aperture-claude", "aperture-responses", "aperture-completions"):
+            for key, value in examples:
+                for action in ("--check", "--apply"):
+                    with self.subTest(name=name, key=key, value=value, action=action):
+                        content = f"providers:\n  {name}:\n    {key}: {value}\n"
+                        path.write_text(content)
+                        result = self.configure(action, "--aperture", cwd=self.case, success=False)
+                        self.assertIn(f"Conflicting Hermes providers.{name}.{key}", result)
+                        self.assertNotIn("private-value", result)
+                        self.assertEqual(path.read_text(), content)
+                        self.assertFalse((self.home / ".copilot").exists())
+
+    def test_hermes_enabled_managed_and_unrelated_providers_are_preserved(self):
+        module = self.hermes_module()
+        path = self.home / ".hermes/config.yaml"
+        path.parent.mkdir(parents=True)
+        content = ("providers:\n  aperture-claude:\n    enabled: 'yes'\n"
+                   "  aperture-responses:\n    enabled: 'null'\n"
+                   "  other:\n    name: Aperture Claude Other\n"
+                   "    key_env: PRIVATE_KEY\n    enabled: false\n")
+        path.write_text(content)
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            _, pending = module.plan_hermes(self.home)
+            path.write_text(pending[1])
+            self.assertIn("    key_env: PRIVATE_KEY\n    enabled: false\n", path.read_text())
+            self.assertIsNone(module.plan_hermes(self.home)[1])
+
+    def test_hermes_same_endpoint_headers_and_tls_fail_before_writes(self):
+        path = self.home / ".hermes/config.yaml"
+        path.parent.mkdir(parents=True)
+        examples = (
+            "custom_providers:\n  - name: legacy\n    base_url: https://ai.corp.ts.net/v1\n"
+            "    extra_headers: {Authorization: private-value}\n",
+            "custom_providers:\n  - name: legacy\n    enabled: false\n"
+            "    url: 'https://AI.CORP.TS.NET:443/v1/#ignored'\n"
+            "    extra_headers: {X-Token: private-value}\n",
+            "custom_providers:\n  - name: legacy\n    api: https://ai.corp.ts.net/v1\n"
+            "    ssl_verify: ' OFF '\n",
+            "custom_providers:\n  - name: !!int 0\n    api: https://ai.corp.ts.net/v1\n"
+            "    extra_headers: {Authorization: private-value}\n",
+            "custom_providers:\n  - name: legacy\n    baseUrl: '${DYNAMIC_ENDPOINT}'\n"
+            "    extra_headers: {Authorization: private-value}\n",
+            "providers:\n  other:\n    api: https://ai.corp.ts.net/v1/\n"
+            "    extra_headers: {Authorization: private-value}\n",
+            "providers:\n  other:\n    baseUrl: https://ai.corp.ts.net/v1\n"
+            "    ssl_verify: false\n",
+            "providers:\n  other:\n    api: https://ai.corp.ts.net/v1\n"
+            "    ssl_verify: '${DYNAMIC_VERIFY}'\n",
+        )
+        for content in examples:
+            for action in ("--check", "--apply"):
+                with self.subTest(content=content, action=action):
+                    path.write_text(content)
+                    result = self.configure(action, "--aperture", cwd=self.case, success=False)
+                    self.assertIn("Conflicting Hermes same-endpoint", result)
+                    self.assertNotIn("private-value", result)
+                    self.assertEqual(path.read_text(), content)
+                    self.assertFalse((self.home / ".copilot").exists())
+
+    def test_hermes_managed_insecure_tls_fails_before_writes(self):
+        path = self.home / ".hermes/config.yaml"
+        path.parent.mkdir(parents=True)
+        for name in ("aperture-claude", "aperture-responses", "aperture-completions"):
+            for value in ("false", "'no'", "'0'", "!!bool false", "'${DYNAMIC_VERIFY}'"):
+                for action in ("--check", "--apply"):
+                    with self.subTest(name=name, value=value, action=action):
+                        content = f"providers:\n  {name}:\n    ssl_verify: {value}\n"
+                        path.write_text(content)
+                        result = self.configure(action, "--aperture", cwd=self.case, success=False)
+                        self.assertIn(f"Conflicting Hermes providers.{name}.ssl_verify", result)
+                        self.assertEqual(path.read_text(), content)
+                        self.assertFalse((self.home / ".copilot").exists())
+
+    def test_hermes_preserves_unrelated_and_safe_endpoint_settings(self):
+        module = self.hermes_module()
+        path = self.home / ".hermes/config.yaml"
+        path.parent.mkdir(parents=True)
+        content = (
+            "custom_providers:\n"
+            "  - name: legacy\n    base_url: https://ai.corp.ts.net/v1\n    ssl_verify: true\n"
+            "  - name: other\n    base_url: https://example.invalid/v1\n"
+            "    extra_headers: {Authorization: private-value}\n    ssl_verify: false\n"
+            "  - base_url: https://ai.corp.ts.net/v1\n"
+            "    extra_headers: {Authorization: private-value}\n"
+            "providers:\n"
+            "  other:\n    enabled: false\n    api: https://ai.corp.ts.net/v1\n"
+            "    extra_headers: {Authorization: private-value}\n    ssl_verify: false\n"
+            "  distinct:\n    api: 'https://ai.corp.ts.net/v1?'\n"
+            "    extra_headers: {Authorization: private-value}\n"
+            "  priority:\n    base_url: https://example.invalid/v1\n"
+            "    api: https://ai.corp.ts.net/v1\n"
+            "    extra_headers: {Authorization: private-value}\n"
+            "  numeric:\n    api: https://ai.corp.ts.net/v1\n    ssl_verify: 0\n"
+            "  aperture-claude:\n    ssl_verify: true\n"
+        )
+        path.write_text(content)
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            original = module._hermes_yaml(content, path)
+            _, pending = module.plan_hermes(self.home)
+            path.write_text(pending[1])
+            data = module._hermes_yaml(path.read_text(), path)
+            self.assertEqual(data["custom_providers"], original["custom_providers"])
+            for name in ("other", "distinct", "priority", "numeric"):
+                self.assertEqual(data["providers"][name], original["providers"][name])
+            self.assertIsNone(module.plan_hermes(self.home)[1])
+
+    def test_hermes_fixture_does_not_inherit_host_home(self):
+        module = self.hermes_module()
+        outside = self.case / "external-hermes"
+        outside.mkdir()
+        sentinel = outside / "config.yaml"
+        sentinel.write_text("model: sentinel\n")
+        self.assertNotIn("HERMES_HOME", self.env)
+        with mock.patch.dict(os.environ, {"HERMES_HOME": str(outside)}):
+            self.configure("--apply", "--aperture", cwd=self.case)
+            with mock.patch.dict(os.environ, self.env, clear=True):
+                self.assertIsNone(module.plan_hermes(self.home)[1])
+            self.assertEqual(os.environ["HERMES_HOME"], str(outside))
+        self.assertEqual(sentinel.read_text(), "model: sentinel\n")
+        self.assertTrue((self.home / ".hermes/config.yaml").exists())
+
+    def test_hermes_fresh_preflight_requires_ruby_before_writes(self):
+        module = self.hermes_module()
+        empty_bin = self.case / "no-ruby"
+        empty_bin.mkdir()
+        self.env["PATH"] = str(empty_bin)
+        for key in ("HERMES_HOME", "OPENAI_API_KEY", "OPENAI_BASE_URL", "ANTHROPIC_API_KEY",
+                    "ANTHROPIC_TOKEN", "ANTHROPIC_BASE_URL", "HERMES_MODEL", "HERMES_PROVIDER"):
+            self.env.pop(key, None)
+        with mock.patch.dict(os.environ, self.env, clear=True), \
+             mock.patch.object(module.Path, "cwd", return_value=self.case):
+            for action in ("--check", "--apply"):
+                with self.subTest(action=action), \
+                     mock.patch.object(sys, "argv", ["sandbox-config.py", action, "--aperture"]):
+                    with self.assertRaisesRegex(ValueError, "Ruby with the Psych YAML parser"):
+                        module.main()
+                for directory in (".hermes", ".config", ".copilot", ".codex", ".pi", ".claude"):
+                    self.assertFalse((self.home / directory).exists(), directory)
+            with mock.patch.object(sys, "argv", ["sandbox-config.py", "--check"]):
+                module.main()
+
+    def test_hermes_missing_psych_reports_dependency_on_fresh_config(self):
+        module = self.hermes_module()
+        with mock.patch.dict(os.environ, self.env, clear=True), \
+             mock.patch.object(module.subprocess, "run",
+                               side_effect=subprocess.CalledProcessError(
+                                   2, ["ruby"], stderr="cannot load psych")):
+            with self.assertRaisesRegex(ValueError, "Ruby with the Psych YAML parser"):
+                module.plan_hermes(self.home)
+        self.assertFalse((self.home / ".hermes").exists())
+
+    def test_deferred_hermes_check_still_checks_env_and_paths(self):
+        module = self.hermes_module()
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            with mock.patch.dict(os.environ, {"HERMES_MODEL": "other"}):
+                with self.assertRaisesRegex(ValueError, "HERMES_MODEL"):
+                    module.plan_hermes(self.home, defer_yaml=True)
+            path = self.home / ".hermes/config.yaml"
+            path.parent.mkdir()
+            path.symlink_to(self.case / "missing")
+            with self.assertRaisesRegex(ValueError, "symlink"):
+                module.plan_hermes(self.home, defer_yaml=True)
+
+    def test_hermes_custom_home_env_conflict_and_snapshot(self):
+        module = self.hermes_module()
+        custom = self.case / "custom-hermes"
+        custom.mkdir()
+        env_path = custom / ".env"
+        env_path.write_text("OPENAI_API_KEY=secret\n")
+        self.env["HERMES_HOME"] = str(custom)
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            with self.assertRaisesRegex(ValueError, "OPENAI_API_KEY"):
+                module.plan_hermes(self.home)
+            self.assertFalse((custom / "config.yaml").exists())
+            env_path.write_text("# no credentials\n")
+            snapshots, _ = module.plan_hermes(self.home)
+            self.assertIn((env_path, "# no credentials\n"), snapshots)
+            self.assertIn((custom / "config.yaml", None), snapshots)
+
+            original = module.plan_hermes
+            def mutate(home):
+                result = original(home)
+                env_path.write_text("OPENAI_API_KEY=changed\n")
+                return result
+            with mock.patch.object(module.Path, "cwd", return_value=self.case), \
+                 mock.patch.object(sys, "argv", ["sandbox-config.py", "--apply", "--aperture"]), \
+                 mock.patch.object(module, "plan_hermes", side_effect=mutate):
+                with self.assertRaisesRegex(ValueError, "Hermes configuration changed"):
+                    module.main()
+            self.assertFalse((custom / "config.yaml").exists())
+            self.assertFalse((self.home / ".copilot").exists())
+
+    def test_hermes_op_dotenv_change_fails_before_writes(self):
+        module = self.hermes_module()
+        root = self.home / ".hermes"
+        root.mkdir()
+        op_env = root / ".op.env"
+        op_env.write_text("# existing\n")
+        original = module.plan_hermes
+
+        def mutate(home, **kwargs):
+            result = original(home, **kwargs)
+            op_env.write_text("HERMES_TUI_PROVIDER=changed\n")
+            return result
+
+        with mock.patch.dict(os.environ, self.env, clear=True), \
+             mock.patch.object(module.Path, "cwd", return_value=self.case), \
+             mock.patch.object(sys, "argv", ["sandbox-config.py", "--apply", "--aperture"]), \
+             mock.patch.object(module, "plan_hermes", side_effect=mutate):
+            with self.assertRaisesRegex(ValueError, "Hermes configuration changed"):
+                module.main()
+        self.assertFalse((root / "config.yaml").exists())
+        self.assertFalse((self.home / ".copilot").exists())
+
+    def test_hermes_empty_and_comment_only_yaml(self):
+        module = self.hermes_module()
+        path = self.home / ".hermes/config.yaml"
+        path.parent.mkdir(parents=True)
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            for content in ("", "# preserve comment\n", "  # preserve comment"):
+                with self.subTest(content=content):
+                    path.write_text(content)
+                    _, pending = module.plan_hermes(self.home)
+                    self.assertTrue(pending[1].startswith(content))
+                    path.write_text(pending[1])
+                    self.assertEqual(module._hermes_yaml(path.read_text(), path)["model"]["provider"],
+                                     "custom:aperture-claude")
+                    self.assertIsNone(module.plan_hermes(self.home)[1])
+
+    def test_hermes_managed_flow_mappings_fail_before_writes(self):
+        module = self.hermes_module()
+        path = self.home / ".hermes/config.yaml"
+        path.parent.mkdir(parents=True)
+        examples = (
+            "{}\n",
+            "model: {}\n",
+            "providers: {}\n",
+            "providers:\n  aperture-claude: {api: https://ai.corp.ts.net/v1}\n",
+            "mcp_servers: {}\n",
+        )
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            for content in examples:
+                with self.subTest(content=content):
+                    path.write_text(content)
+                    with self.assertRaisesRegex(ValueError, "unsupported flow-style Hermes mapping"):
+                        module.plan_hermes(self.home)
+                    self.assertEqual(path.read_text(), content)
+            content = "other: {keep: value}\n"
+            path.write_text(content)
+            _, pending = module.plan_hermes(self.home)
+            self.assertTrue(pending[1].startswith(content))
 
     def enable_pi_adapter(self):
         agent = self.home / ".pi/agent"

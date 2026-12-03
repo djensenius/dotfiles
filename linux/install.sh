@@ -114,9 +114,10 @@ setup-local — opt in to a minimal non-Codespaces Linux AI sandbox
 Usage: ./setup-local [--aperture] [--skip-packages] [--skip-mise]
                      [--skip-mise-tools] [--dry-run] [--yes]
 
-Installs Copilot, Codex, OpenCode, Pi, Claude Code and Kilo CLIs and isolated Go/Rust.
+Installs Copilot, Codex, OpenCode, Pi, Claude Code, Kilo and Hermes CLIs and isolated Go/Rust.
 --aperture explicitly enables the private providers and MCP servers.
 --skip-mise-tools installs mise without installing Go and Rust.
+--skip-packages requires existing Git and libatomic.so.1 for a new Hermes install.
 --help shows this help.
 EOF
         return
@@ -265,8 +266,8 @@ install_packages() {
     local -a toml_package=()
     if $AI_SANDBOX && $APERTURE; then
         case "$DISTRO_FAMILY" in
-            debian) toml_package=(python3-tomlkit) ;;
-            arch) toml_package=(python-tomlkit) ;;
+            debian) toml_package=(python3-tomlkit ruby ruby-psych) ;;
+            arch) toml_package=(python-tomlkit ruby) ;;
         esac
     fi
     case "$DISTRO_FAMILY" in
@@ -275,9 +276,9 @@ install_packages() {
             as_root env DEBIAN_FRONTEND=noninteractive apt-get update
             if $AI_SANDBOX; then
                 if $SANDBOX_MISE; then
-                    as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl fish python3 git build-essential "${toml_package[@]}"
+                    as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl fish python3 git build-essential libatomic1 "${toml_package[@]}"
                 else
-                    as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl fish python3 "${toml_package[@]}"
+                    as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl fish python3 git libatomic1 "${toml_package[@]}"
                 fi
             else
                 as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${DEBIAN_PACKAGES[@]}"
@@ -288,9 +289,9 @@ install_packages() {
             have pacman || die "pacman not found for Arch family install"
             if $AI_SANDBOX; then
                 if $SANDBOX_MISE; then
-                    as_root pacman -Syu --needed --noconfirm ca-certificates curl fish python git base-devel "${toml_package[@]}"
+                    as_root pacman -Syu --needed --noconfirm ca-certificates curl fish python git base-devel gcc-libs "${toml_package[@]}"
                 else
-                    as_root pacman -Syu --needed --noconfirm ca-certificates curl fish python "${toml_package[@]}"
+                    as_root pacman -Syu --needed --noconfirm ca-certificates curl fish python git gcc-libs "${toml_package[@]}"
                 fi
             else
                 as_root pacman -Syu --needed --noconfirm "${ARCH_PACKAGES[@]}"
@@ -459,6 +460,47 @@ install_ai_tools() {
     local installer="$DOTFILES_DIR/ai-tools/install.sh"
     [ -x "$installer" ] || die "AI tools installer not executable: $installer"
     as_user "$installer"
+}
+
+check_hermes_preflight() {
+    local executable phase="${1:-after}" defer=false
+    if [ -e "$HOME/.local/bin/hermes" ] || [ -L "$HOME/.local/bin/hermes" ]; then
+        executable="$HOME/.local/bin/hermes"
+    elif have hermes; then
+        executable="$(command -v hermes)"
+    else
+        if $DO_PACKAGES && { [ "$phase" = before ] || $DRY_RUN; }; then
+            defer=true
+        fi
+        if [ -n "$SANDBOX_PYTHON" ]; then
+            local -a args=(--check-hermes-install)
+            $defer && args+=(--defer-hermes-dependencies)
+            "$SANDBOX_PYTHON" "$LINUX_DIR/sandbox-config.py" "${args[@]}"
+        else
+            warn "python3 is not installed; Hermes installation paths will be checked before CLI installation."
+        fi
+        if ! have git || ! git --version >/dev/null 2>&1; then
+            if $defer; then
+                warn "Git is unavailable; Hermes dependency checks are deferred until after package installation."
+            else
+                die "Hermes requires usable Git; install it or rerun without --skip-packages."
+            fi
+        fi
+        return
+    fi
+    if [ -n "$SANDBOX_PYTHON" ]; then
+        "$SANDBOX_PYTHON" "$LINUX_DIR/sandbox-config.py" --check-hermes-home
+    fi
+    if $DRY_RUN; then
+        warn "Existing Hermes at $executable was not version-checked in this dry run; it will be verified before use."
+        return
+    fi
+    if [ -n "$SANDBOX_PYTHON" ]; then
+        "$SANDBOX_PYTHON" "$LINUX_DIR/sandbox-config.py" --probe-hermes "$executable" >/dev/null ||
+            die "Existing Hermes at $executable cannot be safely verified; preserving it."
+    else
+        warn "python3 is not installed; Hermes will be inspected before CLI installation."
+    fi
 }
 
 check_codex_preflight() {
@@ -713,6 +755,26 @@ install_sandbox() {
         have curl || die "curl is required for the Kilo CLI"
         "$SANDBOX_PYTHON" "$LINUX_DIR/sandbox-config.py" --install-kilo
         check_kilo_preflight
+    fi
+    step "Installing Hermes CLI"
+    check_hermes_preflight
+    if [ -e "$HOME/.local/bin/hermes" ] || [ -L "$HOME/.local/bin/hermes" ]; then
+        if $DRY_RUN; then
+            skip "Existing Hermes in ~/.local/bin is unverified in this dry run"
+        else
+            skip "Using existing Hermes in ~/.local/bin"
+        fi
+    elif have hermes; then
+        if $DRY_RUN; then
+            skip "Existing Hermes on PATH is unverified in this dry run"
+        else
+            skip "Using Hermes from PATH ($(command -v hermes))"
+        fi
+    elif $DRY_RUN; then
+        log "[dry-run] Download and verify the pinned Hermes installer"
+    else
+        have curl || die "curl is required for the Hermes CLI"
+        "$SANDBOX_PYTHON" "$LINUX_DIR/sandbox-config.py" --install-hermes
     fi
     local -a config_args=(--apply)
     $APERTURE && config_args+=(--aperture)
@@ -1107,6 +1169,14 @@ main() {
                 else
                     die "python3 tomlkit is required for --aperture: neither PATH python3 nor /usr/bin/python3 can import it"
                 fi
+                if ! ruby -rpsych -rjson -e 'exit' >/dev/null 2>&1; then
+                    if $DO_PACKAGES; then
+                        warn "Ruby with Psych and JSON is unavailable; Hermes YAML checks require package installation."
+                        config_args+=(--defer-hermes-check)
+                    else
+                        die "Ruby with Psych and JSON is required for --aperture"
+                    fi
+                fi
             fi
             "$SANDBOX_PYTHON" "$LINUX_DIR/sandbox-config.py" "${config_args[@]}"
         fi
@@ -1115,6 +1185,7 @@ main() {
         check_pi_preflight
         check_claude_preflight
         check_kilo_preflight
+        check_hermes_preflight before
         if $SANDBOX_MISE && $DO_MISE; then
             check_sandbox_mise
         fi
@@ -1133,6 +1204,14 @@ main() {
                 else
                     die "python3 tomlkit is required for Aperture: neither PATH python3 nor /usr/bin/python3 can import it; resolve the interpreter or package installation before installing agents"
                 fi
+                if ! ruby -rpsych -rjson -e 'exit' >/dev/null 2>&1; then
+                    if $DRY_RUN && $DO_PACKAGES; then
+                        warn "Ruby with Psych and JSON is unavailable; Hermes YAML checks cannot run in this dry run."
+                        config_args+=(--defer-hermes-check)
+                    else
+                        die "Ruby with Psych and JSON is required for --aperture before installing agents"
+                    fi
+                fi
             fi
             "$SANDBOX_PYTHON" "$LINUX_DIR/sandbox-config.py" "${config_args[@]}"
         elif $DRY_RUN && $DO_PACKAGES; then
@@ -1144,6 +1223,7 @@ main() {
         check_pi_preflight
         check_claude_preflight
         check_kilo_preflight
+        check_hermes_preflight
         install_sandbox
         if $SANDBOX_MISE; then
             install_sandbox_mise

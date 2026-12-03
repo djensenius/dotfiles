@@ -2,12 +2,14 @@
 import os
 import json
 import re
+import shlex
 import configparser
 import hashlib
 import io
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -70,6 +72,14 @@ class LocalSetupTest(unittest.TestCase):
         tempdir = tempfile.TemporaryDirectory()
         cls.addClassCleanup(tempdir.cleanup)
         cls.fixture = Path(tempdir.name)
+        ruby = shutil.which("ruby")
+        if not ruby:
+            raise RuntimeError("Setup-local tests require Ruby with Psych and JSON")
+        result = subprocess.run(
+            [ruby, "-rpsych", "-rjson", "-e", "print RbConfig.ruby"], check=True,
+            capture_output=True, text=True, env={"HOME": str(cls.fixture), "PATH": os.defpath},
+        )
+        cls.ruby = Path(result.stdout).resolve(strict=True)
 
     def setUp(self):
         self.case = self.fixture / self._testMethodName
@@ -77,12 +87,16 @@ class LocalSetupTest(unittest.TestCase):
         self.bin = self.case / "bin"
         self.home.mkdir(parents=True)
         self.bin.mkdir()
+        (self.bin / "ruby").symlink_to(self.ruby)
         self.log = self.case / "mise-env"
         self.release = self.case / "release"
         self.release.write_text('ID=ubuntu\nPRETTY_NAME="Ubuntu"\n')
         self.env = os.environ.copy()
         for key in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME",
-                    "COPILOT_HOME", "CODEX_HOME", "CODESPACES",
+                    "COPILOT_HOME", "CODEX_HOME", "HERMES_HOME", "HERMES_DATA_DIR_SUFFIX", "CODESPACES",
+                    "HERMES_MODEL", "HERMES_PROVIDER", "HERMES_INFERENCE_MODEL", "HERMES_TUI_PROVIDER",
+                    "OPENAI_API_KEY", "OPENAI_BASE_URL", "ANTHROPIC_API_KEY", "ANTHROPIC_TOKEN",
+                    "ANTHROPIC_BASE_URL",
                     "OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR", "OPENCODE_CONFIG_CONTENT",
                     "PI_CODING_AGENT_DIR", "CLAUDE_CONFIG_DIR",
                     "KILO_CONFIG", "KILO_CONFIG_DIR", "KILO_CONFIG_CONTENT", "KILO_DB",
@@ -103,6 +117,7 @@ class LocalSetupTest(unittest.TestCase):
         self.mock("pi", 'echo 1.7.0')
         self.mock("claude", 'echo "2.1.335 (Claude Code)"')
         self.mock("kilo", 'echo "7.8.40"')
+        self.fake_hermes()
         self.mock("mise", f'if [ "$1" = --version ]; then echo "mise 2026"; exit; fi\n'
                           f'env | sort >>"{self.log}"\nprintf "%s\\n" "$*" >>"{self.log}"')
         self.mock("rustup", 'echo "stable (default)"')
@@ -125,11 +140,164 @@ class LocalSetupTest(unittest.TestCase):
                 "version": version.group() if version else "1.7.0", "bin": {"pi": "pi"},
             }))
 
+    def fake_hermes(self, version="Hermes Agent v0.23.6"):
+        checkout = self.case / "existing-hermes"
+        inner = checkout / ".hermes/bin/hermes"
+        inner.parent.mkdir(parents=True, exist_ok=True)
+        script = ("import os, re, sys\nimport contextlib, hashlib, io, pathlib, shutil, subprocess\n"
+                  "os.environ.pop('PYTHONHOME', None)\nos.environ.pop('PYTHONPATH', None)\n"
+                  f"sys.path.insert(0, {str(checkout)!r})\nprint({version!r})\n")
+        inner.write_text("#!/bin/sh\nexec " +
+                         shlex.join([sys.executable, "-I", "-c", script]) + ' "$@"\n')
+        inner.chmod(0o755)
+        path = self.bin / "hermes"
+        path.write_text("#!/bin/sh\nexec " + shlex.quote(str(inner)) + ' "$@"\n')
+        path.chmod(0o755)
+
     def run_setup(self, *args, success=True):
         result = subprocess.run([str(ROOT / "setup-local"), *args, "--yes"],
                                 env=self.env, cwd=ROOT, text=True, capture_output=True)
         self.assertEqual(result.returncode == 0, success, result.stdout + result.stderr)
         return result.stdout + result.stderr
+
+    def mock_hermes_dependencies(self, *, libatomic_ready=False):
+        (self.bin / "hermes").unlink(missing_ok=True)
+        marker = self.case / "dependencies-ready"
+        events = self.case / "dependency-events"
+        python = self.bin / "python3"
+        python.write_text(f"""#!/usr/bin/python3
+import ctypes, os, runpy, sys
+from pathlib import Path
+marker = Path({str(marker)!r})
+events = Path({str(events)!r})
+if len(sys.argv) > 2 and sys.argv[2] == "--check-hermes-install":
+    with events.open("a") as log:
+        log.write("check-deferred\\n" if "--defer-hermes-dependencies" in sys.argv else "check-strict\\n")
+    if not marker.exists() and not {libatomic_ready!r}:
+        original = ctypes.CDLL
+        def fake_cdll(name, *args, **kwargs):
+            if name == "libatomic.so.1":
+                raise OSError("fixture: missing libatomic")
+            return original(name, *args, **kwargs)
+        ctypes.CDLL = fake_cdll
+    module = runpy.run_path(sys.argv[1])
+    sys.argv = sys.argv[1:]
+    try:
+        module["main"]()
+    except ValueError as error:
+        print(error, file=sys.stderr)
+        sys.exit(1)
+elif len(sys.argv) > 2 and sys.argv[2] == "--install-hermes":
+    with events.open("a") as log:
+        log.write("hermes-install\\n")
+else:
+    os.execv("/usr/bin/python3", ["/usr/bin/python3", *sys.argv[1:]])
+""")
+        python.chmod(0o755)
+        self.mock("git", f'test -e "{marker}" || exit 1\necho "git version fixture"')
+        return marker, events
+
+    def test_hermes_dependencies_follow_package_install_on_debian_and_arch(self):
+        for distro, manager, expected in (
+                ("ubuntu", "apt-get", "ca-certificates curl fish python3 git libatomic1"),
+                ("arch", "pacman", "ca-certificates curl fish python git gcc-libs")):
+            with self.subTest(distro=distro):
+                self.release.write_text(f'ID={distro}\nPRETTY_NAME="{distro}"\n')
+                marker, events = self.mock_hermes_dependencies()
+                self.mock(manager, f'echo "$*" >>"{self.case / "packages"}"\n'
+                                   f'echo "package-command" >>"{events}"\n'
+                                   f'case "$*" in *install*|*-Syu*) touch "{marker}";; esac')
+                result = subprocess.run([str(ROOT / "install-linux"), "--ai-sandbox", "--skip-mise", "--yes"],
+                                        env=self.env, cwd=ROOT, text=True, capture_output=True)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                output = result.stdout + result.stderr
+                self.assertIn("Git is unavailable", output)
+                self.assertIn("libatomic.so.1 check deferred", output)
+                self.assertIn(expected, (self.case / "packages").read_text())
+                lines = events.read_text().splitlines()
+                self.assertLess(lines.index("check-deferred"), lines.index("package-command"))
+                self.assertLess(lines.index("package-command"), lines.index("check-strict"))
+                self.assertLess(lines.index("check-strict"), lines.index("hermes-install"))
+                marker.unlink()
+                events.unlink()
+                (self.case / "packages").unlink()
+                self.mock("hermes", 'echo "Hermes Agent v0.23.6"')
+
+    def test_hermes_missing_dependencies_with_skip_packages(self):
+        marker, events = self.mock_hermes_dependencies(libatomic_ready=True)
+        output = self.run_setup("--skip-packages", "--skip-mise", success=False)
+        self.assertIn("Hermes requires usable Git", output)
+        self.assertFalse((self.case / "packages").exists())
+        self.assertFalse((self.home / ".config").exists())
+        self.mock("hermes", 'echo "Hermes Agent v0.23.6"')
+        self.mock_hermes_dependencies()
+        self.mock("git", 'echo "git version fixture"')
+        output = self.run_setup("--skip-packages", "--skip-mise", success=False)
+        self.assertIn("Hermes requires libatomic.so.1", output)
+        self.assertFalse((self.case / "packages").exists())
+        self.assertFalse((self.home / ".config").exists())
+        self.assertNotIn("hermes-install", events.read_text())
+
+    def test_hermes_dependencies_rechecked_after_packages(self):
+        for missing in ("git", "libatomic"):
+            with self.subTest(missing=missing):
+                marker, events = self.mock_hermes_dependencies(libatomic_ready=(missing == "git"))
+                if missing == "libatomic":
+                    self.mock("git", 'echo "git version fixture"')
+                self.mock("apt-get", f'echo "$*" >>"{self.case / "packages"}"')
+                output = self.run_setup("--skip-mise", success=False)
+                self.assertIn("Hermes requires usable Git" if missing == "git" else
+                              "Hermes requires libatomic.so.1", output)
+                self.assertIn("install", (self.case / "packages").read_text())
+                self.assertIn("check-strict", events.read_text())
+                self.assertNotIn("hermes-install", events.read_text())
+                self.assertFalse((self.home / ".config").exists())
+                events.unlink()
+                (self.case / "packages").unlink()
+                self.mock("hermes", 'echo "Hermes Agent v0.23.6"')
+
+    def test_hermes_missing_dependencies_dry_run_defers_without_packages(self):
+        _, events = self.mock_hermes_dependencies()
+        output = self.run_setup("--skip-mise", "--dry-run")
+        self.assertIn("Git is unavailable", output)
+        self.assertIn("libatomic.so.1 check deferred", output)
+        self.assertNotIn("check-strict", events.read_text())
+        self.assertNotIn("hermes-install", events.read_text())
+        self.assertFalse((self.case / "packages").exists())
+        self.assertEqual(list(self.home.iterdir()), [])
+
+    def test_existing_hermes_dry_run_does_not_execute_or_mutate_home(self):
+        sentinel = self.home / ".hermes/config.yaml"
+        sentinel.parent.mkdir()
+        sentinel.write_text("keep: true\n")
+        target = self.home / ".local/bin/hermes"
+        target.parent.mkdir(parents=True)
+        target.write_text(f'#!/bin/sh\nmkdir -p "{self.home}/.local/share/dotfiles-sandbox/hermes"\n'
+                          f'echo damaged > "{sentinel}"\necho "Hermes Agent v0.23.6"\n')
+        target.chmod(0o755)
+
+        def snapshot():
+            return {str(p.relative_to(self.home)): (p.stat().st_mode, p.read_bytes() if p.is_file() else None)
+                    for p in self.home.rglob("*")}
+
+        before = snapshot()
+        output = self.run_setup("--skip-mise", "--skip-packages", "--dry-run")
+        self.assertIn("not version-checked in this dry run", output)
+        self.assertEqual(snapshot(), before)
+        self.assertFalse((self.home / ".local/share/dotfiles-sandbox/hermes").exists())
+        self.mock("hermes", target.read_text().removeprefix("#!/bin/sh\n"))
+        target.unlink()
+        before = snapshot()
+        output = self.run_setup("--skip-mise", "--skip-packages", "--dry-run")
+        self.assertIn("not version-checked in this dry run", output)
+        self.assertEqual(snapshot(), before)
+
+    def test_existing_hermes_requires_valid_version_outside_dry_run(self):
+        self.fake_hermes("not Hermes")
+        output = self.run_setup("--skip-mise", "--skip-packages", success=False)
+        self.assertIn("cannot be safely verified", output)
+        self.assertIn("Cannot verify Hermes version", output)
+        self.assertFalse((self.home / ".config").exists())
 
     def test_isolated_tools_and_rerun(self):
         for username in ("ubuntu", "alice"):
@@ -138,7 +306,9 @@ class LocalSetupTest(unittest.TestCase):
                 self.run_setup("--aperture")
         package_cmd = (self.case / "packages").read_text()
         self.assertIn("ca-certificates curl fish python3 git build-essential", package_cmd)
+        self.assertIn("libatomic1", package_cmd)
         self.assertIn("python3-tomlkit", package_cmd)
+        self.assertIn("ruby ruby-psych", package_cmd)
         self.assertNotIn("node", package_cmd)
         env = self.log.read_text()
         sandbox = self.home / ".local/share/dotfiles-sandbox"
@@ -162,6 +332,23 @@ class LocalSetupTest(unittest.TestCase):
         self.assertFalse(data.getboolean("settings", "not_found_auto_install"))
         self.assertTrue((self.home / ".copilot/mcp-config.json").is_file())
         self.assertFalse((self.home / ".config/mise").exists())
+
+    def test_missing_ruby_deferred_and_rechecked_before_agents(self):
+        self.mock("ruby", "exit 1")
+        output = self.run_setup("--aperture", "--skip-mise", success=False)
+        self.assertIn("Hermes YAML checks require package installation", output)
+        self.assertIn("required for --aperture before installing agents", output)
+        self.assertTrue((self.case / "packages").exists())
+        self.assertFalse((self.home / ".hermes").exists())
+
+    def test_missing_ruby_skip_packages_or_dry_run(self):
+        self.mock("ruby", "exit 1")
+        output = self.run_setup("--aperture", "--skip-packages", "--skip-mise", success=False)
+        self.assertIn("Ruby with Psych and JSON is required", output)
+        output = self.run_setup("--aperture", "--dry-run", "--skip-mise")
+        self.assertIn("Hermes YAML checks cannot run in this dry run", output)
+        self.assertFalse((self.case / "packages").exists())
+        self.assertFalse((self.home / ".hermes").exists())
 
     def test_claude_standalone_install_aperture_and_rerun(self):
         (self.bin / "claude").unlink()
@@ -239,6 +426,16 @@ else:
         self.assertEqual((target / "mise.toml").read_text(), "user config")
         self.assertFalse((self.case / "packages").exists())
 
+    def test_hermes_conflict_stops_before_packages(self):
+        (self.bin / "hermes").unlink()
+        receipt = self.home / ".hermes/logs/update_receipts"
+        receipt.mkdir(parents=True)
+        (receipt / "latest.json").write_text("keep")
+        output = self.run_setup("--skip-mise", success=False)
+        self.assertIn("Existing Hermes installation or partial state", output)
+        self.assertEqual((receipt / "latest.json").read_text(), "keep")
+        self.assertFalse((self.case / "packages").exists())
+
     def test_existing_copilot_and_conflict(self):
         target = self.home / ".local/bin/copilot"
         target.parent.mkdir(parents=True)
@@ -261,6 +458,7 @@ else:
         self.run_setup("--skip-mise-tools")
         self.assertIn("ca-certificates curl fish python git base-devel",
                       (self.case / "packages").read_text())
+        self.assertIn("gcc-libs", (self.case / "packages").read_text())
         self.assertFalse(self.log.exists())
         self.assertTrue((self.home / ".config/fish/conf.d/dotfiles-sandbox-mise.fish").is_file())
 

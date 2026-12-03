@@ -258,6 +258,49 @@ providers, model catalog and remote MCP server under
 provider catalog and MCP server into `${PI_CODING_AGENT_DIR:-~/.pi/agent}`.
 It merges the owner-supplied Kilo V1 provider catalog, Pi catalog context/output
 limits and remote MCP server into `${XDG_CONFIG_HOME:-~/.config}/kilo/kilo.jsonc`.
+It also merges Hermes' three Aperture providers, 68-model catalogs, default route,
+and `mcp_servers.aperture` into `${HERMES_HOME:-~/.hermes}/config.yaml`.
+The AI sandbox installs Hermes even without `--aperture`, unless a usable Hermes
+is already available. It verifies the pinned upstream installer and runs only
+its prerequisites, repository, venv and python-deps stages, without browser
+or computer-use dependencies. Installation requires an unprivileged user,
+Git and `libatomic.so.1`. Sandbox packages include Git and the library
+(`libatomic1` on Debian/Ubuntu, `gcc-libs` on Arch); with `--skip-packages`,
+install them separately first. Existing Hermes commands are not version-checked
+during `--dry-run`; actual setup verifies them before use. The checkout and
+runtime remain at `~/.local/share/dotfiles-sandbox/hermes`, and a launcher is
+created at `~/.local/bin/hermes` without replacing an existing command.
+The installer uses the selected `HERMES_HOME` for dependency state and isolated
+HOME, XDG and temporary directories for the bootstrap. On rerun, an unset
+`HERMES_HOME` reuses that installed home; a different explicit home is rejected
+before configuration writes. The launcher itself still permits a runtime
+`HERMES_HOME` override, which requires compatible dependency state there.
+Profile homes, nested homes under the default `~/.hermes`, expanded home paths,
+`HERMES_DATA_DIR_SUFFIX`, and overlapping installation/home paths are not supported.
+Existing source-launcher probes copy their dependency state into a private
+directory; pending recovery or publication, broken dependency environments, or
+unsupported external symlinks in that state block probing. Probes execute the
+recognized source launcher from a private copy with Python bytecode writes disabled,
+and are not an OS security sandbox;
+use only trusted commands. Unknown launcher formats and symlinked launcher paths
+are rejected rather than executed; every launcher in a forwarding chain must be executable.
+Existing install logs, update receipts, Hermes uv/partial caches, an existing
+tools `facts.json`, or the checkout's install-state directory block installation
+rather than being overwritten or reused. Existing Hermes conveniences in `HERMES_HOME/bin` or
+`/usr/local/bin` also block installation because upstream may repair them.
+On a partial
+failure, inspect the reported reserved paths and remove only the state belonging
+to the failed attempt before retrying; existing Hermes configuration is preserved.
+Hermes configuration requires Ruby with Psych and JSON on `PATH`, even for a
+fresh config. Aperture baseline packages include them. If unavailable during
+initial preflight, YAML checks are deferred until after package installation
+and run before CLI installation; a dry run reports the deferred checks.
+With `--skip-packages`, install them first. Non-Aperture setup does not require Ruby.
+Duplicate keys, aliases, unsupported YAML,
+symlinks, conflicts, and concurrent edits fail closed without a write.
+Flow-style mappings at the document root or in the managed model, provider,
+and MCP sections must be converted to block-style mappings first; unrelated
+flow-style mappings are preserved.
 The managed MCP endpoint disables OAuth, including reuse of saved credentials.
 An existing allowlist there is extended; without one, other providers remain
 available. Higher-precedence config files are inspected and preserved; conflicting
@@ -280,6 +323,22 @@ overrides and account databases it cannot safely inspect, including databases
 with journal/WAL files; close Kilo and retry after they are checkpointed.
 It rejects `KILO_AUTH_CONTENT` and remote `wellknown` authentication sources,
 whose fetched configuration cannot be safely validated by setup.
+Hermes routing and authentication overrides including `HERMES_MODEL`,
+`HERMES_INFERENCE_MODEL`, `HERMES_PROVIDER`, and `HERMES_TUI_PROVIDER` are
+rejected in the environment and the Hermes home's `.env` and `.op.env`.
+`model.openai_runtime: codex_app_server` or dynamic runtime values, dynamic
+enabled provider names and dynamic managed provider enablement, and conflicting managed provider
+`api_mode` settings, disabled managed providers, provider alias collisions, and
+managed provider credential pointers, commands, or extra headers are also
+rejected. Setup rejects nonempty model-level header mappings because arbitrary
+header names can carry credentials, default-model alias or provider-prefix
+collisions, disabled TLS verification on managed providers, and headers or
+disabled TLS verification on other entries that may resolve to the same
+endpoint. Provider `extra_body.model` overrides on that endpoint are rejected
+too. Configured fallback providers remain in effect if the primary fails.
+Hermes may additionally load managed or project dotenv files and external
+secret sources, including credential pools; setup does not inspect those or
+control later environment changes and runtime flags.
 Python 3 must already be on PATH for `--aperture` so this check runs before
 package installation. Kilo normalizes newlines in XDG roots and trims HOME;
 setup rejects those ambiguous paths instead of inspecting the wrong location.
@@ -568,7 +627,7 @@ requests in the private gateway logs; local configuration tests and a version
 check do not establish live connectivity or routing.
 **Live remote and Aperture end-to-end verification is pending**; it requires
 access to a suitable SSH target and the private Tailscale/gateway network.
-Kilo Code and Hermes installation and provider configuration
+Kilo Code and Hermes provider configuration
 await separate owner instructions; this is not yet the complete seven-agent
 sandbox.
 

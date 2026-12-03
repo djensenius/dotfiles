@@ -2,7 +2,9 @@
 """Install user-owned Fish and optional Aperture configuration."""
 
 import argparse
+import ast
 import copy
+import ctypes
 from contextlib import closing, contextmanager, nullcontext
 import fcntl
 import fnmatch
@@ -13,12 +15,14 @@ import os
 from pathlib import Path
 import re
 import shutil
+import shlex
 import sqlite3
 import stat
 import subprocess
 import sys
 import tarfile
 import tempfile
+import textwrap
 from urllib.parse import unquote, urlsplit
 
 
@@ -92,6 +96,12 @@ KILO_V1_KEYS = {
 KILO_V2_KEYS = {
     "providers", "permissions", "agents", "commands", "attachments", "snapshots", "plugins",
 }
+HERMES_CONFIG = "config.yaml"
+HERMES_COMMIT = "a6d60eda2aa6d0bf59189a79647ca8e35600a141"
+HERMES_INSTALLER_SHA256 = "8d965a522cc93defb2690c3928591fb0a2a8b85e8ed727efe385cf868a89068a"
+HERMES_INSTALLER_URL = f"https://raw.githubusercontent.com/NousResearch/hermes-agent/{HERMES_COMMIT}/scripts/install.sh"
+HERMES_MCP_URL = "https://ai.corp.ts.net/v1/mcp"
+HERMES_PROVIDER_URL = "https://ai.corp.ts.net/v1"
 OPENCODE_MODELS = """
 alibaba/qwen3.8-max amazon/ergo-1.0 anthropic/claude-haiku-4.5 anthropic/claude-haiku-5.5
 anthropic/claude-opus-4.5 anthropic/claude-opus-4.6 anthropic/claude-opus-4.7
@@ -112,6 +122,7 @@ thinkingmachines/inkling-2-mini thinkingmachines/inkling-2-small xai/grok-4.5 xa
 xai/grok-4.7 xiaomi/mimo-v2.5-pro xiaomi/mimo-v2.6-flash xiaomi/mimo-v2.6-pro
 zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
 """.split()
+HERMES_MODELS = tuple(OPENCODE_MODELS)
 OPENCODE_NO_REASONING = set("""
 alibaba/qwen3.8-max anthropic/claude-opus-5-5 anthropic/claude-opus-5-5-fast
 minimax/minimax-m2.5 mistral/mistral-large-4 xai/grok-4.5 xai/grok-4.6 xai/grok-4.7
@@ -214,6 +225,349 @@ def check_codex_install(home):
     if target.exists():
         fail(f"Existing Codex executable: {target}")
     return standalone, local_bin, target
+
+
+def hermes_wrapper(home, hermes_home):
+    root = home / ".local/share/dotfiles-sandbox/hermes"
+    executable = root / "checkout/.hermes/bin/hermes"
+    return ("#!/bin/sh\n"
+            f"export HERMES_RUNTIME_DIR={shlex.quote(str(root / 'runtime'))}\n"
+            f"[ -n \"${{HERMES_HOME:-}}\" ] || HERMES_HOME={shlex.quote(str(hermes_home))}\n"
+            "export HERMES_HOME\n"
+            f"exec {shlex.quote(str(executable))} \"$@\"\n")
+
+
+def selected_hermes_home(home):
+    if os.environ.get("HERMES_DATA_DIR_SUFFIX", ""):
+        fail("HERMES_DATA_DIR_SUFFIX is not supported during Hermes setup")
+    requested = os.environ.get("HERMES_HOME")
+    if requested and (requested != requested.strip() or requested.startswith("~") or "$" in requested):
+        fail("HERMES_HOME must be a literal path without environment expansion")
+    selected = safe_path(Path(requested)) if requested else None
+    root = home / ".local/share/dotfiles-sandbox/hermes"
+    target = home / ".local/bin/hermes"
+    snapshot = None
+    if os.path.lexists(root) and os.path.lexists(target):
+        safe_path(root)
+        target = safe_path(target)
+        if not target.is_file() or target.stat().st_size > 16384:
+            fail(f"Cannot safely identify the existing managed Hermes launcher: {target}")
+        try:
+            content = read_file(target, preserve_newlines=True)
+            prefix = ("#!/bin/sh\n"
+                      f"export HERMES_RUNTIME_DIR={shlex.quote(str(root / 'runtime'))}\n"
+                      '[ -n "${HERMES_HOME:-}" ] || HERMES_HOME=')
+            suffix = ("\nexport HERMES_HOME\n"
+                      f"exec {shlex.quote(str(root / 'checkout/.hermes/bin/hermes'))} \"$@\"\n")
+            if not content.startswith(prefix) or not content.endswith(suffix):
+                raise ValueError("unrecognized launcher")
+            parts = shlex.split("HERMES_HOME=" + content[len(prefix):-len(suffix)])
+            if len(parts) != 1 or not parts[0].startswith("HERMES_HOME="):
+                raise ValueError("invalid launcher home")
+            installed = safe_path(Path(parts[0][len("HERMES_HOME="):]))
+            if content != hermes_wrapper(home, installed):
+                raise ValueError("noncanonical launcher")
+        except (UnicodeError, ValueError):
+            fail(f"Cannot safely identify the existing managed Hermes launcher: {target}")
+        if requested and selected != installed:
+            fail("HERMES_HOME conflicts with the installed Hermes home; use the installed home or unset it")
+        selected = installed
+        snapshot = (target, content)
+    return selected or safe_path(home / ".hermes"), snapshot
+
+
+def hermes_install_paths(home):
+    hermes_home, _ = selected_hermes_home(home)
+    # A profile's shared root is not necessarily its HERMES_HOME.
+    if hermes_home.parent.name == "profiles":
+        fail("Hermes profile homes are not supported by this installer; install from the root home")
+    native_home = home / ".hermes"
+    if native_home in hermes_home.parents:
+        fail("Nested Hermes homes under the default home are not supported by this installer")
+    root = safe_path(home / ".local/share/dotfiles-sandbox/hermes")
+    if hermes_home == root or hermes_home in root.parents or root in hermes_home.parents:
+        fail("Hermes home and the reserved installation directory must not overlap")
+    checkout = safe_path(root / "checkout")
+    key = hashlib.sha256(os.fsencode(str(checkout))).hexdigest()[:16]
+    return hermes_home, root, checkout, safe_path(home / ".local/bin/hermes"), key
+
+
+def check_hermes_install(home, *, defer_dependencies=False):
+    hermes_home, root, checkout, target, key = hermes_install_paths(home)
+    paths = (root, target, hermes_home / "logs/install.log",
+             hermes_home / "logs/update_receipts", hermes_home / "cache/uv",
+             hermes_home / "cache/partials", hermes_home / "installs" / key,
+             hermes_home / "tools/facts.json")
+    for path in paths:
+        safe_path(path)
+        if os.path.lexists(path):
+            fail(f"Existing Hermes installation or partial state: {path}; preserve or move it before retrying")
+        for parent in path.parents:
+            if parent.exists() and not parent.is_dir():
+                fail(f"Expected a directory: {parent}")
+    # PM's launcher repair can touch already-owned conveniences even with create=False.
+    for name in ("hermes", "hermes-acp", "hermes-agent"):
+        path = safe_path(hermes_home / "bin" / name)
+        if os.path.lexists(path):
+            fail(f"Existing Hermes convenience may be repaired by upstream: {path}")
+        global_path = Path("/usr/local/bin") / name
+        if os.path.lexists(global_path):
+            fail(f"Existing Hermes convenience may be repaired by upstream: {global_path}")
+    try:
+        ctypes.CDLL("libatomic.so.1")
+    except OSError:
+        if not defer_dependencies:
+            fail("Hermes requires libatomic.so.1; install it or rerun without --skip-packages")
+        print("Hermes libatomic.so.1 check deferred until after package installation", file=sys.stderr)
+    return hermes_home, root, checkout, target, key
+
+
+def hermes_environment(root, hermes_home, runtime):
+    env = {key: value for key, value in os.environ.items()
+           if key.lower() in {"http_proxy", "https_proxy", "all_proxy", "no_proxy",
+                              "ssl_cert_file", "ssl_cert_dir", "curl_ca_bundle",
+                              "requests_ca_bundle", "git_ssl_cainfo", "git_ssl_capath"}}
+    env.update(HOME=str(root / "home"), HERMES_HOME=str(hermes_home),
+               HERMES_RUNTIME_DIR=str(runtime), TMPDIR=str(root / "tmp"),
+               XDG_CONFIG_HOME=str(root / "config"), XDG_CACHE_HOME=str(root / "cache"),
+               XDG_DATA_HOME=str(root / "data"), XDG_STATE_HOME=str(root / "state"),
+               PATH=str(root / "bin") + ":" + os.environ.get("PATH", os.defpath),
+               GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0", CI="1")
+    return env
+
+
+def probe_hermes(executable, *, env=None, cwd=None):
+    result = subprocess.run([str(executable), "--version"], env=env, cwd=cwd,
+                            capture_output=True, text=True, check=True, timeout=60)
+    if not re.search(r"Hermes Agent v?(?:\d+\.\d+\.\d+|git\.[0-9a-f]{7,40})",
+                     result.stdout, re.I):
+        fail(f"Cannot verify Hermes version from {executable}; preserving existing installation")
+    return result.stdout.strip()
+
+
+def hermes_probe_checkout(executable, managed_target, managed_checkout, *, managed):
+    if executable is None:
+        return managed_checkout, None, []
+    snapshots = []
+    not_executable = None
+    try:
+        launcher = safe_path(Path(executable))
+        if managed and launcher == managed_target:
+            if not os.access(launcher, os.X_OK, effective_ids=True):
+                not_executable = launcher
+            else:
+                content = launcher.read_bytes()
+                if content != managed[1].encode("utf-8"):
+                    fail("Hermes launcher changed during the probe; retry setup")
+                snapshots.append((launcher, content))
+                launcher = managed_checkout / ".hermes/bin/hermes"
+        seen = set()
+        for _ in range(8):
+            if not_executable is not None:
+                break
+            launcher = safe_path(launcher)
+            if launcher in seen or not launcher.is_file() or launcher.stat().st_size > 512000:
+                break
+            if not os.access(launcher, os.X_OK, effective_ids=True):
+                not_executable = launcher
+                break
+            seen.add(launcher)
+            content = launcher.read_bytes()
+            snapshots.append((launcher, content))
+            text = content.decode("utf-8")
+            tokens = shlex.split(text, comments=True)
+            if len(tokens) == 3 and tokens[0] == "exec" and tokens[2] == "$@":
+                target = Path(tokens[1])
+                expected = "#!/bin/sh\nexec " + shlex.quote(tokens[1]) + ' "$@"\n'
+                if (text != expected or not target.is_absolute() or ".." in target.parts
+                        or target.parts[-3:] != (".hermes", "bin", "hermes")):
+                    break
+                launcher = target
+                continue
+            if len(tokens) != 6 or tokens[0] != "exec" or tokens[2:4] != ["-I", "-c"] or tokens[5] != "$@":
+                break
+            if text != "#!/bin/sh\nexec " + shlex.join(tokens[1:5]) + ' "$@"\n':
+                break
+            script = tokens[4]
+            prefix = ("import os, re, sys\nimport contextlib, hashlib, io, pathlib, shutil, subprocess\n"
+                      "os.environ.pop('PYTHONHOME', None)\nos.environ.pop('PYTHONPATH', None)\n")
+            if not script.startswith(prefix):
+                break
+            parsed = ast.parse(script)
+            if len(parsed.body) < 5:
+                break
+            node = parsed.body[4]
+            if (isinstance(node, ast.Expr) and isinstance(node.value, ast.Call)
+                    and isinstance(node.value.func, ast.Attribute)
+                    and ast.unparse(node.value.func) == "sys.path.insert"
+                    and len(node.value.args) == 2
+                    and isinstance(node.value.args[0], ast.Constant)
+                    and node.value.args[0].value == 0
+                    and isinstance(node.value.args[1], ast.Constant)
+                    and isinstance(node.value.args[1].value, str)):
+                candidate = safe_path(Path(node.value.args[1].value))
+                if (candidate.is_dir()
+                        and (launcher.parts[-3:] != (".hermes", "bin", "hermes")
+                             or candidate == launcher.parent.parent.parent)):
+                    return candidate, content, snapshots
+            break
+    except (OSError, UnicodeError, ValueError, SyntaxError):
+        pass
+    if not_executable is not None:
+        fail(f"Hermes launcher is not executable: {not_executable}")
+    fail("Cannot safely identify the existing Hermes launcher and checkout; preserve it and resolve the conflict")
+
+
+def check_hermes_probe_recovery(checkout, state):
+    git_dir = checkout / ".git"
+    if git_dir.is_file():
+        try:
+            data = git_dir.read_text(encoding="utf-8").strip()
+            if not data.startswith("gitdir: ") or "\n" in data:
+                raise ValueError()
+            git_dir = (checkout / data[len("gitdir: "):]).resolve(strict=True)
+        except (OSError, UnicodeError, ValueError):
+            fail("Cannot safely identify Hermes checkout recovery state")
+    for marker in (checkout / ".update-incomplete", checkout / ".lazy-refresh-incomplete",
+                   checkout / ".hermes-update-zip-swap", git_dir / "hermes-update-pull",
+                   state / ".repair-incomplete", state / "publication.json"):
+        if os.path.lexists(marker):
+            fail("Hermes recovery or dependency publication is pending; resolve it before setup")
+
+
+def hermes_probe_environment(home, root, runtime, *, executable=None, owned_state=False, probe_plan=None):
+    hermes_home, _, checkout, target, _ = hermes_install_paths(home)
+    _, launcher_snapshot = selected_hermes_home(home)
+    if probe_plan is None:
+        probe_plan = hermes_probe_checkout(executable, target, checkout, managed=launcher_snapshot)
+    checkout = probe_plan[0]
+    probe_home = root / "probe-hermes"
+    with private_creation_umask():
+        for name in ("home", "tmp", "config", "cache", "data", "state"):
+            (root / name).mkdir(mode=0o700, exist_ok=True)
+    if checkout is not None:
+        key = hashlib.sha256(str(checkout.resolve()).encode("utf-8")).hexdigest()[:16]
+        state = safe_path(hermes_home / "installs" / key)
+        if not owned_state:
+            check_hermes_probe_recovery(checkout, state)
+        if state.is_dir():
+            destination = probe_home / "installs" / key
+            ensure_private_directory(destination.parent)
+            if owned_state:
+                os.symlink(state, destination)
+            else:
+                rebased_links = []
+                for item in state.rglob("*"):
+                    if not item.is_symlink():
+                        continue
+                    try:
+                        resolved = item.resolve(strict=True)
+                        relative = resolved.relative_to(state.resolve())
+                    except (OSError, RuntimeError, ValueError):
+                        if (item.parent.name == "bin" and re.fullmatch(r"python(?:3(?:\.\d+)?)?", item.name)
+                                and item.is_file()):
+                            continue
+                        fail("Cannot safely copy Hermes dependency state with external or broken symlinks")
+                    rebased_links.append((item.relative_to(state), relative))
+                facts = safe_path(state / "facts.json")
+                before = facts.read_bytes() if facts.exists() else None
+                shutil.copytree(state, destination, symlinks=True)
+                for link, relative in rebased_links:
+                    (destination / link).unlink()
+                    (destination / link).symlink_to(destination / relative)
+                if before is not None:
+                    try:
+                        data = json.loads(before)
+                        venv = data.get("packages", {}).get("venv", {})
+                        environment = venv.get("environment")
+                        if environment is not None:
+                            source_env = Path(environment).resolve()
+                            relative = source_env.relative_to((state / "environments").resolve())
+                            cfg = source_env / "pyvenv.cfg"
+                            if not cfg.is_file():
+                                raise ValueError()
+                            version = None
+                            for line in cfg.read_text(encoding="utf-8-sig").splitlines():
+                                key_name, _, value = line.partition("=")
+                                match = re.match(r"(\d+)\.(\d+)(?:\.|$)", value.strip())
+                                if key_name.strip() in ("version", "version_info") and match:
+                                    version = f"{match[1]}.{match[2]}"
+                                    break
+                            if version is None:
+                                candidates = sorted((source_env / "lib").glob("python3*"))
+                                version = next((p.name.removeprefix("python") for p in candidates
+                                                if re.fullmatch(r"python\d+\.\d+", p.name)), None)
+                            if version is None or not (source_env / "lib" / f"python{version}" / "site-packages").is_dir():
+                                raise ValueError()
+                            venv["environment"] = str(destination / "environments" / relative)
+                        else:
+                            raise ValueError()
+                        (destination / "facts.json").write_text(json.dumps(data), encoding="utf-8")
+                    except (OSError, TypeError, ValueError, AttributeError):
+                        fail("Cannot safely copy Hermes dependency environment")
+                    if facts.read_bytes() != before:
+                        fail("Hermes dependency state changed during the probe; retry setup")
+    env = hermes_environment(root, probe_home, runtime)
+    env["HERMES_DISABLE_LAZY_INSTALLS"] = "1"
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    return env
+
+
+def install_hermes(home):
+    hermes_home, root, checkout, target, key = check_hermes_install(home)
+    if os.geteuid() == 0:
+        fail("Refusing to run the Hermes installer as root; run setup as an unprivileged user")
+    installer = subprocess.run(["curl", "-fsSL", HERMES_INSTALLER_URL], check=True,
+                               capture_output=True).stdout
+    if hashlib.sha256(installer).hexdigest() != HERMES_INSTALLER_SHA256:
+        fail("Hermes installer checksum mismatch; refusing to execute")
+    check_hermes_install(home)
+    owned = [root, hermes_home / "logs/install.log", hermes_home / "logs/update_receipts",
+             hermes_home / "cache/uv", hermes_home / "cache/partials",
+             hermes_home / "installs" / key]
+    try:
+        with private_creation_umask():
+            for path in owned:
+                ensure_private_directory(path.parent)
+                safe_path(path)
+                if path.name == "install.log":
+                    with path.open("x", encoding="utf-8"):
+                        pass
+                else:
+                    path.mkdir(mode=0o700)
+            for name in ("home", "tmp", "config", "cache", "data", "state", "bin", "runtime"):
+                (root / name).mkdir(mode=0o700)
+            stub = root / "bin/sudo"
+            stub.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+            stub.chmod(0o700)
+            script = root / "install.sh"
+            script.write_bytes(installer)
+        env = hermes_environment(root, hermes_home, root / "runtime")
+        with private_creation_umask():
+            for stage in ("prerequisites", "repository", "venv", "python-deps"):
+                subprocess.run(["bash", str(script), "--stage", stage, "--commit", HERMES_COMMIT,
+                                "--dir", str(checkout), "--hermes-home", str(hermes_home),
+                                "--non-interactive", "--skip-browser", "--skip-computer-use"],
+                               env=env, cwd=root, check=True, stdin=subprocess.DEVNULL)
+        commit = subprocess.run(["git", "-C", str(checkout), "rev-parse", "HEAD"],
+                                env=env, check=True, capture_output=True, text=True).stdout.strip()
+        if commit != HERMES_COMMIT:
+            fail("Hermes checkout does not match the pinned commit")
+        executable = checkout / ".hermes/bin/hermes"
+        if not executable.is_file() or not os.access(executable, os.X_OK):
+            fail(f"Hermes launcher is unavailable: {executable}")
+        probe_env = hermes_probe_environment(home, root, root / "runtime", owned_state=True)
+        probe_hermes(executable, env=probe_env, cwd=root)
+        ensure_private_directory(target.parent)
+        wrapper = hermes_wrapper(home, hermes_home)
+        with target.open("x", encoding="utf-8") as output:
+            output.write(wrapper)
+        target.chmod(0o755)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        fail(f"Hermes installation failed: {error}. Partial state is preserved; inspect and remove "
+             f"only owned paths before retrying: {', '.join(map(str, owned))}; "
+             f"also inspect {target}")
+    print(f"Installed Hermes to {target}")
 
 
 def reserve_codex_install(home):
@@ -1865,6 +2219,456 @@ def unique_object(pairs):
     return result
 
 
+def _hermes_yaml(text, path):
+    """Parse the safe YAML subset used by Hermes through Ruby's bundled Psych parser."""
+    ruby = r"""
+begin
+  require "json"
+  require "psych"
+rescue LoadError
+  warn "Ruby with the Psych YAML parser and JSON library is required"
+  exit 2
+end
+
+def scalar(node)
+  case node.tag
+  when nil, "tag:yaml.org,2002:str" then node.value
+  when "tag:yaml.org,2002:null" then nil
+  when "tag:yaml.org,2002:bool" then %w[true True TRUE yes Yes YES on On ON].include?(node.value)
+  when "tag:yaml.org,2002:int" then Integer(node.value)
+  when "tag:yaml.org,2002:float" then Float(node.value)
+  else raise "unsupported YAML tag #{node.tag}"
+  end
+end
+
+def convert(node, path = [])
+  case node
+  when Psych::Nodes::Mapping
+    managed_provider = path.length == 2 && path[0] == "providers" &&
+      %w[aperture-claude aperture-responses aperture-completions].include?(path[1])
+    if node.style == Psych::Nodes::Mapping::FLOW &&
+       (path.empty? || %w[model providers mcp_servers].any? { |key| path == [key] } ||
+        managed_provider)
+      raise "unsupported flow-style Hermes mapping at #{path.empty? ? '<root>' : path.join('.')}"
+    end
+    result = {}
+    seen = {}
+    (0...node.children.length).step(2) do |i|
+      key_node, value_node = node.children[i, 2]
+      key = scalar(key_node)
+      raise "YAML mapping keys must be strings" unless key.is_a?(String)
+      raise "duplicate YAML key at #{(path + [key]).join(".")}" if seen[key]
+      seen[key] = true
+      result[key] = convert(value_node, path + [key])
+    end
+    result
+  when Psych::Nodes::Sequence
+    node.children.map { |child| convert(child, path) }
+  when Psych::Nodes::Scalar
+    # Provider enablement and TLS settings depend on implicit YAML scalar types.
+    typed_provider_field = (path.length == 3 && path[0] == "providers" &&
+                            %w[enabled ssl_verify].include?(path[2])) ||
+                           (path.length == 2 && path[0] == "custom_providers" &&
+                            path[1] == "ssl_verify")
+    if typed_provider_field && node.tag.nil? && node.plain
+      value = Psych.safe_load(node.value, permitted_classes: [], aliases: false)
+      raise "unsupported Hermes provider scalar value" unless
+        value.nil? || [String, TrueClass, FalseClass, Integer, Float].any? { |type| value.is_a?(type) }
+      return value
+    end
+    scalar(node)
+  when Psych::Nodes::Alias
+    raise "YAML aliases are not supported"
+  else
+    raise "unsupported YAML node"
+  end
+end
+
+begin
+  stream = Psych.parse_stream(STDIN.read)
+  raise "expected at most one YAML document" if stream.children.length > 1
+  root = stream.children.first&.children&.first
+  value = root.nil? ? {} : convert(root)
+  raise "top-level YAML value must be a mapping" unless value.is_a?(Hash)
+  puts JSON.generate(value)
+rescue StandardError => error
+  warn error.message
+  exit 1
+end
+"""
+    try:
+        result = subprocess.run(
+            ["ruby", "-e", ruby], input=text, text=True, capture_output=True, check=True,
+        )
+        data = json.loads(result.stdout)
+    except (OSError, subprocess.SubprocessError, json.JSONDecodeError) as error:
+        if (isinstance(error, OSError) or
+                isinstance(error, subprocess.CalledProcessError) and error.returncode == 2):
+            fail("Ruby with the Psych YAML parser and JSON library is required for Hermes --aperture configuration")
+        detail = (error.stderr or "").strip() if isinstance(error, subprocess.CalledProcessError) else str(error)
+        fail(f"Invalid or unsupported Hermes YAML in {path}: {detail}")
+    if not isinstance(data, dict):
+        fail(f"Expected a Hermes YAML mapping in {path}")
+    return data
+
+
+def _hermes_provider_models():
+    return list(HERMES_MODELS)
+
+
+def _hermes_desired():
+    models = _hermes_provider_models()
+    return {
+        "model": {"default": "alibaba/qwen3.8-max", "provider": "custom:aperture-claude"},
+        "providers": {
+            "aperture-claude": {
+                "api": HERMES_PROVIDER_URL, "api_key": "no-key-required",
+                "default_model": "alibaba/qwen3.8-max", "transport": "anthropic_messages",
+                "models": models,
+            },
+            "aperture-responses": {
+                "api": HERMES_PROVIDER_URL, "api_key": "no-key-required",
+                "default_model": "alibaba/qwen3.8-max", "transport": "codex_responses",
+                "models": models,
+            },
+            "aperture-completions": {
+                "api": HERMES_PROVIDER_URL, "api_key": "no-key-required",
+                "default_model": "alibaba/qwen3.8-max", "transport": "chat_completions",
+                "models": models,
+            },
+        },
+        "mcp_servers": {"aperture": {"url": HERMES_MCP_URL}},
+    }
+
+
+def _hermes_provider_aliases(name, key):
+    aliases = set()
+    for value in (name, key):
+        raw = str(value or "").strip().lower()
+        if not raw:
+            continue
+        normalized = raw.replace(" ", "-")
+        aliases.update((raw, normalized, normalized if normalized.startswith("custom:")
+                        else f"custom:{normalized}"))
+        if normalized.startswith("custom:"):
+            suffix = normalized.split(":", 1)[1]
+            if suffix:
+                aliases.update((suffix, f"custom:{normalized}"))
+    return aliases
+
+
+def _hermes_provider_enabled(entry):
+    enabled = entry.get("enabled", True)
+    if isinstance(enabled, str):
+        return enabled.strip().lower() not in {"false", "0", "no", "off"}
+    return bool(enabled)
+
+
+def _hermes_route_may_match(entry):
+    # Hermes picks the first valid base_url, url or api, and expands ${...} at runtime.
+    base_url = entry.get("base_url") if "base_url" in entry else entry.get("baseUrl")
+    for candidate in (base_url, entry.get("url"), entry.get("api")):
+        if not isinstance(candidate, str) or not candidate.strip():
+            continue
+        candidate = candidate.strip()
+        if re.search(r"\$\{[^}]+\}", candidate):
+            return True
+        try:
+            parsed = urlsplit(candidate)
+        except ValueError:
+            continue
+        if not parsed.scheme or not parsed.netloc:
+            continue
+        try:
+            return (parsed.scheme.lower() == "https"
+                    and parsed.hostname == "ai.corp.ts.net"
+                    and parsed.port in (None, 443)
+                    and parsed.username is None and parsed.password is None
+                    and parsed.path in ("/v1", "/v1/")
+                    and "?" not in candidate.split("#", 1)[0])
+        except ValueError:
+            return False
+    return False
+
+
+def _hermes_tls_conflict(entry):
+    value = entry.get("ssl_verify")
+    return (value is False or isinstance(value, str) and
+            (value.strip().lower() in {"false", "0", "no", "off"}
+             or re.search(r"\$\{[^}]+\}", value) is not None))
+
+
+def _hermes_extra_body_model_conflict(entry):
+    body = entry.get("extra_body")
+    return isinstance(body, dict) and "model" in body
+
+
+def _hermes_route_conflicts(data, providers, managed, path):
+    legacy = data.get("custom_providers")
+    entries = []
+    if isinstance(legacy, list):
+        entries.extend(entry for entry in legacy
+                       if isinstance(entry, dict) and entry.get("name") is not None
+                       and str(entry["name"]).strip())
+    entries.extend(entry for key, entry in providers.items()
+                   if key not in managed and isinstance(entry, dict)
+                   and _hermes_provider_enabled(entry))
+    for entry in entries:
+        headers = entry.get("extra_headers")
+        unsafe_headers = isinstance(headers, dict) and bool(headers)
+        if (unsafe_headers or _hermes_tls_conflict(entry) or _hermes_extra_body_model_conflict(entry)) \
+                and _hermes_route_may_match(entry):
+            fail(f"Conflicting Hermes same-endpoint headers, TLS, or model override in {path}")
+
+
+def _hermes_env_conflicts(hermes_home, snapshots):
+    names = {
+        "OPENAI_API_KEY", "OPENAI_BASE_URL", "ANTHROPIC_API_KEY", "ANTHROPIC_TOKEN",
+        "ANTHROPIC_BASE_URL", "HERMES_MODEL", "HERMES_PROVIDER",
+        "HERMES_INFERENCE_MODEL", "HERMES_TUI_PROVIDER", "HERMES_DATA_DIR_SUFFIX",
+    }
+    for name in names:
+        if os.environ.get(name):
+            fail(f"{name} can override Hermes Aperture routing or authentication; unset it before --aperture")
+    for filename in (".env", ".op.env"):
+        env_path = safe_path(hermes_home / filename)
+        content = read_file(env_path, preserve_newlines=True)
+        snapshots.append((env_path, content))
+        if content is None:
+            continue
+        # Hermes strips a UTF-8 BOM and NUL padding before parsing dotenv.
+        for line in content.lstrip("\ufeff").replace("\0", "").splitlines():
+            match = re.match(
+                r"^[ \t]*(?:export[ \t]+)?(?:'([A-Za-z_][A-Za-z0-9_]*)'|"
+                r"([A-Za-z_][A-Za-z0-9_]*))[ \t]*=(.*)$", line,
+            )
+            if not match:
+                continue
+            name, value = match.group(1) or match.group(2), match.group(3)
+            empty = re.fullmatch(r"[ \t]*(?:''|\"\")?(?:[ \t]+#.*)?[ \t]*", value)
+            if name in names and not empty:
+                fail(f"{name} in {env_path} can override Hermes Aperture routing or authentication")
+
+
+def _hermes_add_mapping(text, path, additions, indent):
+    """Append YAML mapping entries without reserializing user comments or settings."""
+    lines = text.splitlines(keepends=True)
+    region_start, end = 0, len(lines)
+    for depth, key in enumerate(path):
+        level = 0 if depth == 0 else indent
+        pattern = re.compile(r"^" + " " * level + re.escape(key) + r"\s*:")
+        start = next((i for i in range(region_start, end) if pattern.match(lines[i])), None)
+        if start is None:
+            fail(f"Cannot safely locate Hermes YAML mapping {'.'.join(path)}")
+        for i in range(start + 1, end):
+            stripped = lines[i].lstrip(" ")
+            actual = len(lines[i]) - len(stripped)
+            if stripped.strip() and not stripped.startswith("#") and actual <= level:
+                end = i
+                break
+        region_start = start + 1
+    newline = "\r\n" if "\r\n" in text else "\n"
+    if end and not lines[end - 1].endswith(("\n", "\r")):
+        lines[end - 1] += newline
+    prefix = " " * (indent + 2)
+    body = "".join(prefix + line + newline for line in additions)
+    lines.insert(end, body)
+    return "".join(lines)
+
+
+def _hermes_validate_merge(content, path, original, desired):
+    expected = copy.deepcopy(original)
+
+    def merge(current, managed):
+        for key, value in managed.items():
+            if key not in current:
+                current[key] = copy.deepcopy(value)
+            elif isinstance(current[key], dict) and isinstance(value, dict):
+                merge(current[key], value)
+            elif type(current[key]) is not type(value) or current[key] != value:
+                fail(f"Conflicting Hermes YAML merge setting in {path}")
+
+    def equal(actual, wanted):
+        if type(actual) is not type(wanted):
+            return False
+        if isinstance(wanted, dict):
+            return actual.keys() == wanted.keys() and all(
+                equal(actual[key], value) for key, value in wanted.items()
+            )
+        if isinstance(wanted, list):
+            return len(actual) == len(wanted) and all(
+                equal(left, right) for left, right in zip(actual, wanted)
+            )
+        return actual == wanted
+
+    merge(expected, desired)
+    parsed = _hermes_yaml(content, path)
+    if not equal(parsed, expected):
+        fail(f"Hermes YAML merge would change existing settings or omit managed values in {path}")
+
+
+def plan_hermes(home, *, defer_yaml=False):
+    hermes_home, launcher_snapshot = selected_hermes_home(home)
+    path = safe_path(hermes_home / HERMES_CONFIG)
+    snapshots = [launcher_snapshot] if launcher_snapshot else []
+    _hermes_env_conflicts(hermes_home, snapshots)
+    existing = read_file(path, preserve_newlines=True)
+    snapshots.append((path, existing))
+    if defer_yaml:
+        return snapshots, None
+    data = _hermes_yaml(existing if existing is not None else "", path)
+    desired = _hermes_desired()
+    if existing is None:
+        def indent_provider(block):
+            return "".join("  " + line if line.strip() else line
+                           for line in block.splitlines(keepends=True))
+
+        content = (textwrap.dedent("""\
+            model:
+              default: alibaba/qwen3.8-max
+              provider: custom:aperture-claude
+            providers:
+              aperture-claude:
+                api: https://ai.corp.ts.net/v1
+                api_key: no-key-required
+                default_model: alibaba/qwen3.8-max
+                transport: anthropic_messages
+                models:
+        """) + "".join(f"      - {model}\n" for model in HERMES_MODELS) +
+            indent_provider(textwrap.dedent("""\
+              aperture-responses:
+                api: https://ai.corp.ts.net/v1
+                api_key: no-key-required
+                default_model: alibaba/qwen3.8-max
+                transport: codex_responses
+                models:
+        """) + "".join(f"      - {model}\n" for model in HERMES_MODELS)) +
+            indent_provider(textwrap.dedent("""\
+              aperture-completions:
+                api: https://ai.corp.ts.net/v1
+                api_key: no-key-required
+                default_model: alibaba/qwen3.8-max
+                transport: chat_completions
+                models:
+        """) + "".join(f"      - {model}\n" for model in HERMES_MODELS)) +
+            "mcp_servers:\n  aperture:\n    url: https://ai.corp.ts.net/v1/mcp\n")
+        _hermes_validate_merge(content, path, data, desired)
+        return snapshots, (path, content, None)
+    model = data.get("model")
+    if "model" in data:
+        if not isinstance(model, dict):
+            fail(f"Conflicting Hermes model configuration in {path}")
+        for key in ("default_headers", "extra_headers"):
+            if isinstance(model.get(key), dict) and model[key]:
+                fail(f"Conflicting Hermes model.{key} in {path}")
+        runtime = model.get("openai_runtime")
+        if isinstance(runtime, str) and (runtime.strip().lower() == "codex_app_server"
+                                         or re.search(r"\$\{[^}]+\}", runtime)):
+            fail(f"Conflicting Hermes model.openai_runtime in {path}")
+        for key, value in desired["model"].items():
+            if key in model and model[key] != value:
+                fail(f"Conflicting Hermes model.{key} in {path}")
+    default_model = desired["model"]["default"]
+    for location, aliases in (("model_aliases", data.get("model_aliases")),
+                              ("model.aliases", model.get("aliases") if isinstance(model, dict) else None)):
+        if isinstance(aliases, dict) and any(key.strip().lower() == default_model for key in aliases):
+            fail(f"Conflicting Hermes {location} for the Aperture default model in {path}")
+    providers = data.get("providers", {})
+    if "providers" in data and not isinstance(providers, dict):
+        fail(f"Conflicting Hermes providers configuration in {path}")
+    if any(key.strip().lower() == "alibaba" for key in providers):
+        fail(f"Conflicting Hermes provider prefix for the Aperture default model in {path}")
+    _hermes_route_conflicts(data, providers, desired["providers"], path)
+    for key, entry in providers.items():
+        if not isinstance(entry, dict):
+            continue
+        display_name = entry.get("name")
+        if (_hermes_provider_enabled(entry) and isinstance(display_name, str)
+                and re.search(r"\$\{[^}]+\}", display_name)):
+            fail(f"Conflicting Hermes dynamic provider name in {path}")
+        aliases = _hermes_provider_aliases(entry.get("name") or key, key)
+        for name in desired["providers"]:
+            if key != name and f"custom:{name}" in aliases:
+                fail(f"Conflicting Hermes provider alias for {name} in {path}")
+    for name, provider in desired["providers"].items():
+        if name in providers:
+            current = providers[name]
+            if not isinstance(current, dict):
+                fail(f"Conflicting Hermes providers.{name} in {path}")
+            enabled = current.get("enabled")
+            if (not _hermes_provider_enabled(current) or
+                    isinstance(enabled, str) and re.search(r"\$\{[^}]+\}", enabled)):
+                fail(f"Conflicting Hermes providers.{name}.enabled in {path}")
+            if _hermes_tls_conflict(current):
+                fail(f"Conflicting Hermes providers.{name}.ssl_verify in {path}")
+            if _hermes_extra_body_model_conflict(current):
+                fail(f"Conflicting Hermes providers.{name}.extra_body.model in {path}")
+            for key in ("key_env", "api_key_env", "key_cmd", "keyEnv", "apiKeyEnv",
+                        "apiKey", "extra_headers"):
+                if key in current:
+                    fail(f"Conflicting Hermes providers.{name}.{key} in {path}")
+            mode = current.get("api_mode", current.get("apiMode"))
+            if mode is not None and mode != "":
+                aliases = {
+                    "anthropic": "anthropic_messages", "anthropic-messages": "anthropic_messages",
+                    "messages": "anthropic_messages", "responses": "codex_responses",
+                    "openai_responses": "codex_responses", "openai-responses": "codex_responses",
+                    "openai": "chat_completions", "openai_chat": "chat_completions",
+                    "openai-chat": "chat_completions", "chat-completions": "chat_completions",
+                    "chatcompletions": "chat_completions",
+                }
+                normalized = mode.strip().lower() if isinstance(mode, str) else ""
+                if aliases.get(normalized, normalized) != provider["transport"]:
+                    fail(f"Conflicting Hermes providers.{name}.api_mode in {path}")
+            for key, value in provider.items():
+                if key in current and current[key] != value:
+                    fail(f"Conflicting Hermes providers.{name}.{key} in {path}")
+    mcp = data.get("mcp_servers", {})
+    if "mcp_servers" in data and not isinstance(mcp, dict):
+        fail(f"Conflicting Hermes mcp_servers configuration in {path}")
+    if isinstance(mcp, dict) and "aperture" in mcp and mcp["aperture"] != desired["mcp_servers"]["aperture"]:
+        fail(f"Conflicting Hermes mcp_servers.aperture in {path}")
+    if model and "provider" in model and model["provider"] != desired["model"]["provider"]:
+        fail(f"Conflicting Hermes model.provider in {path}")
+    content = existing
+    if "model" not in data:
+        content += ("" if content.endswith("\n") else "\n") + "model:\n  default: alibaba/qwen3.8-max\n  provider: custom:aperture-claude\n"
+    else:
+        missing = [f"{key}: {value}" for key, value in desired["model"].items() if key not in model]
+        if missing:
+            content = _hermes_add_mapping(content, ("model",), missing, 0)
+    if "providers" not in data:
+        content += ("" if content.endswith("\n") else "\n") + "providers:\n"
+        for name, provider in desired["providers"].items():
+            content += f"  {name}:\n" + "".join(f"    {key}: {json.dumps(value) if isinstance(value, str) else value}\n"
+                                                  for key, value in provider.items() if key != "models")
+            content += "    models:\n" + "".join(f"      - {model}\n" for model in HERMES_MODELS)
+    else:
+        for name, provider in desired["providers"].items():
+            if name not in providers:
+                block = [f"{name}:"] + [
+                    f"  {key}: {value}" for key, value in provider.items() if key != "models"
+                ] + ["  models:"] + [f"    - {model}" for model in HERMES_MODELS]
+                content = _hermes_add_mapping(content, ("providers",), block, 0)
+            else:
+                missing = [f"{key}: {value}" for key, value in provider.items()
+                           if key != "models" and key not in providers[name]]
+                if "models" not in providers[name]:
+                    missing += ["models:"] + [f"  - {model}" for model in HERMES_MODELS]
+                if missing:
+                    content = _hermes_add_mapping(content, ("providers", name), missing, 2)
+    if "mcp_servers" not in data:
+        content += ("" if content.endswith("\n") else "\n") + "mcp_servers:\n  aperture:\n    url: https://ai.corp.ts.net/v1/mcp\n"
+    elif "aperture" not in mcp:
+        content = _hermes_add_mapping(
+            content, ("mcp_servers",), ["aperture:", f"  url: {HERMES_MCP_URL}"], 0,
+        )
+    _hermes_validate_merge(content, path, data, desired)
+    if content == existing:
+        return snapshots, None
+    return snapshots, (path, content, existing)
+
+
 def parse_jsonc(text, path, *, kind="OpenCode"):
     chars = list(text)
     if kind == "Pi adapter" and chars and chars[0] == "\ufeff":
@@ -2765,6 +3569,8 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--aperture", action="store_true")
     parser.add_argument("--defer-codex-check", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--defer-hermes-check", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--defer-hermes-dependencies", action="store_true", help=argparse.SUPPRESS)
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument("--check", action="store_true")
     action.add_argument("--apply", action="store_true")
@@ -2782,11 +3588,55 @@ def main():
     action.add_argument("--check-kilo-install", action="store_true")
     action.add_argument("--install-kilo", action="store_true")
     action.add_argument("--probe-kilo", metavar="EXECUTABLE")
+    action.add_argument("--check-hermes-install", action="store_true")
+    action.add_argument("--install-hermes", action="store_true")
+    action.add_argument("--check-hermes-home", action="store_true")
+    action.add_argument("--probe-hermes", metavar="EXECUTABLE")
     args = parser.parse_args()
     if args.defer_codex_check and (not args.check or not args.aperture):
         parser.error("--defer-codex-check requires --check --aperture")
+    if args.defer_hermes_check and (not args.check or not args.aperture):
+        parser.error("--defer-hermes-check requires --check --aperture")
+    if args.defer_hermes_dependencies and not args.check_hermes_install:
+        parser.error("--defer-hermes-dependencies requires --check-hermes-install")
 
     home = safe_path(Path(os.environ["HOME"]))
+    if args.check_hermes_install or args.install_hermes or args.check_hermes_home or args.probe_hermes:
+        if args.aperture:
+            parser.error("Hermes installation/probe actions cannot be combined with --aperture")
+        if args.check_hermes_install:
+            check_hermes_install(home, defer_dependencies=args.defer_hermes_dependencies)
+        elif args.install_hermes:
+            install_hermes(home)
+        elif args.check_hermes_home:
+            hermes_install_paths(home)
+        else:
+            _, _, checkout, target, _ = hermes_install_paths(home)
+            _, launcher_snapshot = selected_hermes_home(home)
+            plan = hermes_probe_checkout(args.probe_hermes, target, checkout,
+                                         managed=launcher_snapshot)
+            with private_creation_umask(), tempfile.TemporaryDirectory(prefix=".hermes-probe-") as directory:
+                root = Path(directory)
+                env = hermes_probe_environment(home, root, root / "runtime", probe_plan=plan)
+                env["PATH"] = os.environ.get("PATH", os.defpath)
+                launcher = root / "hermes"
+                tokens = shlex.split(plan[1].decode("utf-8"), comments=True)
+                # The launcher's -I ignores PYTHONDONTWRITEBYTECODE.
+                launcher.write_text("#!/bin/sh\nexec " +
+                                    shlex.join([tokens[1], "-B", *tokens[2:5]]) + ' "$@"\n',
+                                    encoding="utf-8")
+                launcher.chmod(0o700)
+                for path, content in plan[2]:
+                    if (not os.access(safe_path(path), os.X_OK, effective_ids=True)
+                            or path.read_bytes() != content):
+                        fail("Hermes launcher changed during the probe; retry setup")
+                version = probe_hermes(launcher, env=env, cwd=root)
+                for path, content in plan[2]:
+                    if (not os.access(safe_path(path), os.X_OK, effective_ids=True)
+                            or path.read_bytes() != content):
+                        fail("Hermes launcher changed during the probe; retry setup")
+                print(version)
+        return
     if args.check_claude_install or args.install_claude or args.probe_claude:
         if args.aperture:
             parser.error("Claude Code installation/probe actions cannot be combined with --aperture")
@@ -2841,6 +3691,7 @@ def main():
     config = safe_path(Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config"))
     profiles = [(safe_path(config / "fish/conf.d/dotfiles-ai-sandbox.fish"), PATH_PROFILE)]
     if args.aperture:
+        selected_hermes_home(home)
         copilot = safe_path(Path(os.environ.get("COPILOT_HOME") or home / ".copilot"))
         codex = safe_path(Path(os.environ.get("CODEX_HOME") or home / ".codex"))
         profiles.append((safe_path(config / "fish/conf.d/dotfiles-aperture.fish"), APERTURE_PROFILE))
@@ -2852,6 +3703,7 @@ def main():
         pi_snapshots = []
         claude_snapshots = []
         kilo_snapshots = []
+        hermes_snapshots = []
         for path, content in profiles:
             existing = read_file(path)
             if existing is not None and existing != content and not (
@@ -2871,6 +3723,12 @@ def main():
             opencode_snapshots, opencode_pending = plan_opencode(config)
             if opencode_pending is not None:
                 pending.insert(0, opencode_pending)
+            if args.defer_hermes_check:
+                hermes_snapshots, hermes_pending = plan_hermes(home, defer_yaml=True)
+            else:
+                hermes_snapshots, hermes_pending = plan_hermes(home)
+            if hermes_pending is not None:
+                pending.insert(0, hermes_pending)
             if not args.defer_codex_check:
                 codex_path = safe_path(codex / "config.toml")
                 codex_existing = read_file(codex_path)
@@ -2912,6 +3770,12 @@ def main():
                 safe_path(path)
                 if read_file(path, preserve_newlines=True) != expected:
                     fail(f"OpenCode configuration changed during setup; refusing to write: {path}")
+            for path, expected in hermes_snapshots:
+                safe_path(path)
+                if read_file(path, preserve_newlines=True) != expected:
+                    fail(f"Hermes configuration changed during setup; refusing to write: {path}")
+            if args.aperture and selected_hermes_home(home)[0] != hermes_snapshots[-1][0].parent:
+                fail("Hermes home changed during setup; refusing to write configuration")
             for path, expected in pi_snapshots:
                 try:
                     if isinstance(expected, PiPathSnapshot):
