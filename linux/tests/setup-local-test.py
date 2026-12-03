@@ -70,6 +70,14 @@ class LocalSetupTest(unittest.TestCase):
         tempdir = tempfile.TemporaryDirectory()
         cls.addClassCleanup(tempdir.cleanup)
         cls.fixture = Path(tempdir.name)
+        ruby = shutil.which("ruby")
+        if not ruby:
+            raise RuntimeError("Setup-local tests require Ruby with Psych and JSON")
+        result = subprocess.run(
+            [ruby, "-rpsych", "-rjson", "-e", "print RbConfig.ruby"], check=True,
+            capture_output=True, text=True, env={"HOME": str(cls.fixture), "PATH": os.defpath},
+        )
+        cls.ruby = Path(result.stdout).resolve(strict=True)
 
     def setUp(self):
         self.case = self.fixture / self._testMethodName
@@ -77,6 +85,7 @@ class LocalSetupTest(unittest.TestCase):
         self.bin = self.case / "bin"
         self.home.mkdir(parents=True)
         self.bin.mkdir()
+        (self.bin / "ruby").symlink_to(self.ruby)
         self.log = self.case / "mise-env"
         self.release = self.case / "release"
         self.release.write_text('ID=ubuntu\nPRETTY_NAME="Ubuntu"\n')

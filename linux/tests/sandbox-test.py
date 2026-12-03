@@ -91,6 +91,14 @@ class SandboxTest(unittest.TestCase):
         cls.fixture = tempfile.TemporaryDirectory()
         cls.addClassCleanup(cls.fixture.cleanup)
         cls.fixture_path = Path(cls.fixture.name)
+        ruby = shutil.which("ruby")
+        if not ruby:
+            raise RuntimeError("Sandbox tests require Ruby with Psych and JSON")
+        result = subprocess.run(
+            [ruby, "-rpsych", "-rjson", "-e", "print RbConfig.ruby"], check=True,
+            capture_output=True, text=True, env={"HOME": str(cls.fixture_path), "PATH": os.defpath},
+        )
+        cls.ruby = Path(result.stdout).resolve(strict=True)
 
     def setUp(self):
         self.case = self.fixture_path / self._testMethodName
@@ -98,6 +106,7 @@ class SandboxTest(unittest.TestCase):
         self.bin = self.case / "bin"
         self.home.mkdir(parents=True)
         self.bin.mkdir()
+        (self.bin / "ruby").symlink_to(self.ruby)
         self.log = self.case / "commands"
         self.release = self.case / "os-release"
         self.release.write_text('ID=ubuntu\nID_LIKE=debian\nPRETTY_NAME="Ubuntu"\n')
@@ -1211,9 +1220,6 @@ assert os.umask(0o777) == 0o777
         return result.stdout + result.stderr
 
     def hermes_module(self):
-        ruby = shutil.which("ruby")
-        self.assertIsNotNone(ruby, "Hermes tests require Ruby with Psych")
-        self.env["PATH"] += os.pathsep + str(Path(ruby).parent)
         spec = importlib.util.spec_from_file_location("sandbox_config_hermes", CONFIG)
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
@@ -1253,7 +1259,9 @@ assert os.umask(0o777) == 0o777
 
     def test_hermes_fresh_preflight_requires_ruby_before_writes(self):
         module = self.hermes_module()
-        self.env["PATH"] = str(self.bin)
+        empty_bin = self.case / "no-ruby"
+        empty_bin.mkdir()
+        self.env["PATH"] = str(empty_bin)
         for key in ("HERMES_HOME", "OPENAI_API_KEY", "OPENAI_BASE_URL", "ANTHROPIC_API_KEY",
                     "ANTHROPIC_TOKEN", "ANTHROPIC_BASE_URL", "HERMES_MODEL", "HERMES_PROVIDER"):
             self.env.pop(key, None)
