@@ -262,8 +262,10 @@ The managed MCP endpoint disables OAuth, including reuse of saved credentials.
 An existing allowlist there is extended; without one, other providers remain
 available. Higher-precedence config files are inspected and preserved; conflicting
 Aperture settings or allowlists must be resolved manually. Conflicting model
-selections in global `config.json`, `kilo.json`, or `opencode.json[c]` must also be resolved manually;
-project model selection remains authoritative. KILO_CONFIG, KILO_CONFIG_DIR and
+selections in global `config.json`, `kilo.json`, or `opencode.json[c]`, or in
+system-managed `/etc/kilo` configuration, must also be resolved manually.
+Project model selection remains authoritative unless overridden by system-managed
+configuration. KILO_CONFIG, KILO_CONFIG_DIR and
 KILO_CONFIG_CONTENT overrides, Kilo V2-only or mixed V1/V2 configuration, and
 V2 `mcp.servers` envelopes are rejected rather than migrated or overwritten.
 Legacy project `.kilo/mcp.json`, `.kilocode/mcp.json`, and the global VS Code

@@ -516,6 +516,81 @@ assert os.umask(0o777) == 0o777
         self.assertEqual(json.loads(managed.read_text())["model"],
                          "aperture-anthropic/alibaba/qwen3.8-max")
 
+    def test_kilo_managed_models_and_null_allowlists_fail_before_writes(self):
+        project = self.case / "project"
+        project.mkdir()
+        system = self.case / "managed"
+        system.mkdir()
+        global_root = self.home / ".config/kilo"
+        global_root.mkdir(parents=True)
+        module = self.claude_module()
+        managed = global_root / "kilo.jsonc"
+        def apply():
+            with mock.patch.dict(os.environ, self.env, clear=True), \
+                 mock.patch.object(module, "KILO_MANAGED_ROOT", system), \
+                 mock.patch.object(module.Path, "cwd", return_value=project), \
+                 mock.patch.object(sys, "argv", ["sandbox-config.py", "--apply", "--aperture"]):
+                module.main()
+
+        for name in ("kilo.json", "kilo.jsonc", "opencode.json", "opencode.jsonc"):
+            path = system / name
+            for value in ("system/model", None):
+                with self.subTest(path=path, model=value):
+                    content = json.dumps({"model": value})
+                    path.write_text(content)
+                    with self.assertRaisesRegex(ValueError, "Conflicting Kilo setting"):
+                        apply()
+                    self.assertEqual(path.read_text(), content)
+                    self.assertFalse(managed.exists())
+                    self.assertFalse((self.home / ".copilot").exists())
+                    path.unlink()
+            path.write_text('{"model":"aperture-anthropic/alibaba/qwen3.8-max"}')
+        for path in (global_root / "config.json", managed, project / "kilo.json",
+                     project / ".kilo/opencode.jsonc", system / "kilo.json"):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            existing = path.read_text() if path.exists() else None
+            content = '{"enabled_providers":null}'
+            path.write_text(content)
+            with self.subTest(path=path, allowlist=None):
+                with self.assertRaisesRegex(ValueError, "Invalid Kilo enabled_providers"):
+                    apply()
+                self.assertEqual(path.read_text(), content)
+                if path != managed:
+                    self.assertFalse(managed.exists())
+                self.assertFalse((self.home / ".copilot").exists())
+            if existing is None:
+                path.unlink()
+            else:
+                path.write_text(existing)
+        (project / "kilo.json").write_text('{"model":"project/model"}')
+        apply()
+        self.assertEqual(json.loads((project / "kilo.json").read_text())["model"], "project/model")
+        self.assertEqual(json.loads(managed.read_text())["model"], "aperture-anthropic/alibaba/qwen3.8-max")
+
+    @unittest.skipUnless(os.environ.get("KILO_TEST_BINARY"), "KILO_TEST_BINARY not provided")
+    def test_kilo_real_managed_precedence_and_null_allowlist(self):
+        project = self.case / "project"
+        project.mkdir()
+        system = self.case / "managed"
+        system.mkdir()
+        global_root = self.home / ".config/kilo"
+        global_root.mkdir(parents=True)
+        config = global_root / "kilo.jsonc"
+        config.write_text('{"model":"global/model"}')
+        (project / "kilo.json").write_text('{"model":"project/model"}')
+        (system / "kilo.json").write_text('{"model":"system/model"}')
+        env = {**self.env, "KILO_TEST_MANAGED_CONFIG_DIR": str(system), "KILO_DISABLE_AUTOUPDATE": "1",
+               "KILO_DISABLE_MODELS_FETCH": "1", "KILO_DISABLE_DEFAULT_PLUGINS": "1"}
+        command = [os.environ["KILO_TEST_BINARY"], "debug", "config"]
+        result = subprocess.run(command, env=env, cwd=project, text=True, capture_output=True, timeout=90)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["model"], "system/model")
+        config.write_text('{"model":"global/model","enabled_providers":null}')
+        result = subprocess.run(command, env=env, cwd=project, text=True, capture_output=True, timeout=90)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("enabled_providers", result.stderr)
+        self.assertIn("got null", result.stderr)
+
     def test_kilo_auth_remote_sources_and_snapshots(self):
         project = self.case / "project"
         project.mkdir()

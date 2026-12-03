@@ -69,6 +69,7 @@ CLAUDE_SETTINGS = {
     "env": {"ANTHROPIC_BASE_URL": "https://ai.corp.ts.net", "ENABLE_TOOL_SEARCH": "auto"},
 }
 KILO_VERSION = "7.8.40"
+KILO_MANAGED_ROOT = Path("/etc/kilo")
 KILO_ASSETS = {
     "x86_64": ("kilo-linux-x64-baseline.tar.gz",
                "b99e39784d8c1f9c18cf0fcabd5b425e5ce5ab68101e67a044393c64908fd656"),
@@ -737,7 +738,7 @@ def plan_kilo(home, config):
     roots = [global_root, *(path for parent in active
                             for path in (parent, parent / ".kilocode", parent / ".kilo")),
              *(path for parent in primary for path in (parent / ".kilocode", parent / ".kilo")),
-             home / ".kilocode", home / ".kilo", Path("/etc/kilo")]
+             home / ".kilocode", home / ".kilo", KILO_MANAGED_ROOT]
     paths = list(dict.fromkeys([safe_path(global_root / "config.json"),
                                 *(safe_path(root / name) for root in roots for name in names)]))
     managed = global_root / "kilo.jsonc"
@@ -766,7 +767,7 @@ def plan_kilo(home, config):
         data = parse_jsonc(source, path, kind="Kilo")
         check_kilo_schema(data, path)
         check_kilo_managed_overrides(data, desired, path)
-        if path in global_contents and "model" in data:
+        if (path in global_contents or path.parent == KILO_MANAGED_ROOT) and "model" in data:
             merge_kilo_values(data["model"], desired["model"], f"{path}.model")
         if re.search(r"\{(?:env|file):", source):
             fail(f"Kilo substitutions require manual precedence inspection: {path}")
@@ -776,7 +777,7 @@ def plan_kilo(home, config):
         if set(disabled).intersection(KILO_PROVIDER_IDS):
             fail(f"Kilo Aperture provider disabled in {path}")
         enabled = data.get("enabled_providers")
-        if enabled is not None:
+        if "enabled_providers" in data:
             if not isinstance(enabled, list) or not all(isinstance(item, str) for item in enabled):
                 fail(f"Invalid Kilo enabled_providers in {path}")
             if writable:
