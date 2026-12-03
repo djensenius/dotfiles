@@ -258,6 +258,11 @@ providers, model catalog and remote MCP server under
 provider catalog and MCP server into `${PI_CODING_AGENT_DIR:-~/.pi/agent}`.
 It merges the owner-supplied Kilo V1 provider catalog, Pi catalog context/output
 limits and remote MCP server into `${XDG_CONFIG_HOME:-~/.config}/kilo/kilo.jsonc`.
+It also merges Hermes' three Aperture providers, 68-model catalogs, default route,
+and `mcp_servers.aperture` into `${HERMES_HOME:-~/.hermes}/config.yaml`.
+Hermes configuration requires Ruby with its standard Psych YAML parser on `PATH`
+only when `--aperture` is used; duplicate keys, aliases, unsupported YAML,
+symlinks, conflicts, and concurrent edits fail closed without a write.
 The managed MCP endpoint disables OAuth, including reuse of saved credentials.
 An existing allowlist there is extended; without one, other providers remain
 available. Higher-precedence config files are inspected and preserved; conflicting
@@ -280,6 +285,10 @@ overrides and account databases it cannot safely inspect, including databases
 with journal/WAL files; close Kilo and retry after they are checkpointed.
 It rejects `KILO_AUTH_CONTENT` and remote `wellknown` authentication sources,
 whose fetched configuration cannot be safely validated by setup.
+Hermes `OPENAI_*`, `ANTHROPIC_*`, `HERMES_MODEL`, and `HERMES_PROVIDER`
+environment settings are rejected because they can override routing or
+authentication. Runtime command-line model/provider flags and later edits remain
+higher-precedence inputs and are not controllable by this merge.
 Python 3 must already be on PATH for `--aperture` so this check runs before
 package installation. Kilo normalizes newlines in XDG roots and trims HOME;
 setup rejects those ambiguous paths instead of inspecting the wrong location.

@@ -1210,6 +1210,44 @@ assert os.umask(0o777) == 0o777
         self.assertEqual(result.returncode == 0, success, result.stdout + result.stderr)
         return result.stdout + result.stderr
 
+    def hermes_module(self):
+        spec = importlib.util.spec_from_file_location("sandbox_config_hermes", CONFIG)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def test_hermes_merge_preserves_comments_catalog_and_is_repeatable(self):
+        module = self.hermes_module()
+        path = self.home / ".hermes/config.yaml"
+        path.parent.mkdir(parents=True)
+        path.write_text("# keep this comment\nother:\n  value: keep\nmodel:\n  default: alibaba/qwen3.8-max\n")
+        snapshots, pending = module.plan_hermes(self.home)
+        self.assertIsNotNone(pending)
+        path.write_text(pending[1])
+        self.assertIn("# keep this comment", path.read_text())
+        data = module._hermes_yaml(path.read_text(), path)
+        self.assertEqual(data["model"]["provider"], "custom:aperture-claude")
+        self.assertEqual(len(data["providers"]["aperture-claude"]["models"]), 68)
+        self.assertEqual(module.plan_hermes(self.home)[1], None)
+
+    def test_hermes_duplicate_yaml_fails_without_mutation(self):
+        module = self.hermes_module()
+        path = self.home / ".hermes/config.yaml"
+        path.parent.mkdir(parents=True)
+        original = "model:\n  default: one\nmodel:\n  provider: two\n"
+        path.write_text(original)
+        with self.assertRaisesRegex(ValueError, "duplicate YAML key"):
+            module.plan_hermes(self.home)
+        self.assertEqual(path.read_text(), original)
+
+    def test_hermes_environment_auth_precedence_fails_closed(self):
+        module = self.hermes_module()
+        self.env["OPENAI_API_KEY"] = "unexpected"
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            with self.assertRaisesRegex(ValueError, "OPENAI_API_KEY"):
+                module.plan_hermes(self.home)
+        self.assertFalse((self.home / ".hermes/config.yaml").exists())
+
     def enable_pi_adapter(self):
         agent = self.home / ".pi/agent"
         package = agent / "npm/node_modules/pi-mcp-adapter"

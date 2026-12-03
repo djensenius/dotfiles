@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import textwrap
 from urllib.parse import unquote, urlsplit
 
 
@@ -92,6 +93,9 @@ KILO_V1_KEYS = {
 KILO_V2_KEYS = {
     "providers", "permissions", "agents", "commands", "attachments", "snapshots", "plugins",
 }
+HERMES_CONFIG = "config.yaml"
+HERMES_MCP_URL = "https://ai.corp.ts.net/v1/mcp"
+HERMES_PROVIDER_URL = "https://ai.corp.ts.net/v1"
 OPENCODE_MODELS = """
 alibaba/qwen3.8-max amazon/ergo-1.0 anthropic/claude-haiku-4.5 anthropic/claude-haiku-5.5
 anthropic/claude-opus-4.5 anthropic/claude-opus-4.6 anthropic/claude-opus-4.7
@@ -112,6 +116,7 @@ thinkingmachines/inkling-2-mini thinkingmachines/inkling-2-small xai/grok-4.5 xa
 xai/grok-4.7 xiaomi/mimo-v2.5-pro xiaomi/mimo-v2.6-flash xiaomi/mimo-v2.6-pro
 zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
 """.split()
+HERMES_MODELS = tuple(OPENCODE_MODELS)
 OPENCODE_NO_REASONING = set("""
 alibaba/qwen3.8-max anthropic/claude-opus-5-5 anthropic/claude-opus-5-5-fast
 minimax/minimax-m2.5 mistral/mistral-large-4 xai/grok-4.5 xai/grok-4.6 xai/grok-4.7
@@ -1865,6 +1870,250 @@ def unique_object(pairs):
     return result
 
 
+def _hermes_yaml(text, path):
+    """Parse the safe YAML subset used by Hermes through Ruby's bundled Psych parser."""
+    ruby = r"""
+require "json"
+require "psych"
+
+def scalar(node)
+  case node.tag
+  when nil, "tag:yaml.org,2002:str" then node.value
+  when "tag:yaml.org,2002:null" then nil
+  when "tag:yaml.org,2002:bool" then %w[true True TRUE yes Yes YES on On ON].include?(node.value)
+  when "tag:yaml.org,2002:int" then Integer(node.value)
+  when "tag:yaml.org,2002:float" then Float(node.value)
+  else raise "unsupported YAML tag #{node.tag}"
+  end
+end
+
+def convert(node, path = [])
+  case node
+  when Psych::Nodes::Mapping
+    result = {}
+    seen = {}
+    (0...node.children.length).step(2) do |i|
+      key_node, value_node = node.children[i, 2]
+      key = scalar(key_node)
+      raise "YAML mapping keys must be strings" unless key.is_a?(String)
+      raise "duplicate YAML key at #{(path + [key]).join(".")}" if seen[key]
+      seen[key] = true
+      result[key] = convert(value_node, path + [key])
+    end
+    result
+  when Psych::Nodes::Sequence
+    node.children.map { |child| convert(child, path) }
+  when Psych::Nodes::Scalar
+    scalar(node)
+  when Psych::Nodes::Alias
+    raise "YAML aliases are not supported"
+  else
+    raise "unsupported YAML node"
+  end
+end
+
+begin
+  stream = Psych.parse_stream(STDIN.read)
+  raise "expected exactly one YAML document" unless stream.children.length == 1
+  root = stream.children.first.children.first
+  value = root.nil? ? {} : convert(root)
+  raise "top-level YAML value must be a mapping" unless value.is_a?(Hash)
+  puts JSON.generate(value)
+rescue StandardError => error
+  warn error.message
+  exit 1
+end
+"""
+    try:
+        result = subprocess.run(
+            ["ruby", "-e", ruby], input=text, text=True, capture_output=True, check=True,
+        )
+        data = json.loads(result.stdout)
+    except (OSError, subprocess.SubprocessError, json.JSONDecodeError) as error:
+        if isinstance(error, OSError):
+            fail("Ruby with the Psych YAML parser is required for Hermes --aperture configuration")
+        detail = (error.stderr or "").strip() if isinstance(error, subprocess.CalledProcessError) else str(error)
+        fail(f"Invalid or unsupported Hermes YAML in {path}: {detail}")
+    if not isinstance(data, dict):
+        fail(f"Expected a Hermes YAML mapping in {path}")
+    return data
+
+
+def _hermes_provider_models():
+    return list(HERMES_MODELS)
+
+
+def _hermes_desired():
+    models = _hermes_provider_models()
+    return {
+        "model": {"default": "alibaba/qwen3.8-max", "provider": "custom:aperture-claude"},
+        "providers": {
+            "aperture-claude": {
+                "api": HERMES_PROVIDER_URL, "api_key": "no-key-required",
+                "default_model": "alibaba/qwen3.8-max", "transport": "anthropic_messages",
+                "models": models,
+            },
+            "aperture-responses": {
+                "api": HERMES_PROVIDER_URL, "api_key": "no-key-required",
+                "default_model": "alibaba/qwen3.8-max", "transport": "codex_responses",
+                "models": models,
+            },
+            "aperture-completions": {
+                "api": HERMES_PROVIDER_URL, "api_key": "no-key-required",
+                "default_model": "alibaba/qwen3.8-max", "transport": "chat_completions",
+                "models": models,
+            },
+        },
+        "mcp_servers": {"aperture": {"url": HERMES_MCP_URL}},
+    }
+
+
+def _hermes_env_conflicts(home, snapshots):
+    names = {
+        "OPENAI_API_KEY", "OPENAI_BASE_URL", "ANTHROPIC_API_KEY", "ANTHROPIC_TOKEN",
+        "ANTHROPIC_BASE_URL", "HERMES_MODEL", "HERMES_PROVIDER",
+    }
+    for name in names:
+        if os.environ.get(name):
+            fail(f"{name} can override Hermes Aperture routing or authentication; unset it before --aperture")
+    env_path = safe_path(home / ".hermes/.env")
+    content = read_file(env_path, preserve_newlines=True)
+    snapshots.append((env_path, content))
+    if content is None:
+        return
+    for line in content.splitlines():
+        match = re.match(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$", line)
+        if match and match.group(1) in names and match.group(2).strip("'\""):
+            fail(f"{match.group(1)} in {env_path} can override Hermes Aperture routing or authentication")
+
+
+def _hermes_add_mapping(text, path, additions, indent):
+    """Append YAML mapping entries without reserializing user comments or settings."""
+    lines = text.splitlines(keepends=True)
+    pattern = re.compile(r"^" + re.escape(" " * indent) + re.escape(path[-1]) + r"\s*:")
+    start = next((i for i, line in enumerate(lines) if pattern.match(line)), None)
+    if start is None:
+        fail(f"Cannot safely locate Hermes YAML mapping {'.'.join(path)}")
+    end = len(lines)
+    for i in range(start + 1, len(lines)):
+        if re.match(r"^ {0,}" + r"[^\s#][^:]*\s*:".format(indent), lines[i]):
+            actual = len(lines[i]) - len(lines[i].lstrip(" "))
+            if actual <= indent:
+                end = i
+                break
+    prefix = " " * (indent + 2)
+    body = "".join(prefix + line + "\n" for line in additions)
+    lines.insert(end, body)
+    return "".join(lines)
+
+
+def plan_hermes(home):
+    hermes_home = safe_path(Path(os.environ.get("HERMES_HOME") or home / ".hermes"))
+    path = safe_path(hermes_home / HERMES_CONFIG)
+    snapshots = []
+    _hermes_env_conflicts(home, snapshots)
+    existing = read_file(path, preserve_newlines=True)
+    snapshots.append((path, existing))
+    data = {} if existing is None else _hermes_yaml(existing, path)
+    desired = _hermes_desired()
+    if existing is None:
+        def indent_provider(block):
+            return "".join("  " + line if line.strip() else line
+                           for line in block.splitlines(keepends=True))
+
+        return snapshots, (path, textwrap.dedent("""\
+            model:
+              default: alibaba/qwen3.8-max
+              provider: custom:aperture-claude
+            providers:
+              aperture-claude:
+                api: https://ai.corp.ts.net/v1
+                api_key: no-key-required
+                default_model: alibaba/qwen3.8-max
+                transport: anthropic_messages
+                models:
+        """) + "".join(f"      - {model}\n" for model in HERMES_MODELS) +
+            indent_provider(textwrap.dedent("""\
+              aperture-responses:
+                api: https://ai.corp.ts.net/v1
+                api_key: no-key-required
+                default_model: alibaba/qwen3.8-max
+                transport: codex_responses
+                models:
+        """) + "".join(f"      - {model}\n" for model in HERMES_MODELS)) +
+            indent_provider(textwrap.dedent("""\
+              aperture-completions:
+                api: https://ai.corp.ts.net/v1
+                api_key: no-key-required
+                default_model: alibaba/qwen3.8-max
+                transport: chat_completions
+                models:
+        """) + "".join(f"      - {model}\n" for model in HERMES_MODELS)) +
+            "mcp_servers:\n  aperture:\n    url: https://ai.corp.ts.net/v1/mcp\n", None)
+    model = data.get("model")
+    if model is not None:
+        if not isinstance(model, dict):
+            fail(f"Conflicting Hermes model configuration in {path}")
+        for key, value in desired["model"].items():
+            if key in model and model[key] != value:
+                fail(f"Conflicting Hermes model.{key} in {path}")
+    providers = data.get("providers", {})
+    if "providers" in data and not isinstance(providers, dict):
+        fail(f"Conflicting Hermes providers configuration in {path}")
+    for name, provider in desired["providers"].items():
+        if name in providers:
+            current = providers[name]
+            if not isinstance(current, dict):
+                fail(f"Conflicting Hermes providers.{name} in {path}")
+            for key, value in provider.items():
+                if key in current and current[key] != value:
+                    fail(f"Conflicting Hermes providers.{name}.{key} in {path}")
+    mcp = data.get("mcp_servers", {})
+    if "mcp_servers" in data and not isinstance(mcp, dict):
+        fail(f"Conflicting Hermes mcp_servers configuration in {path}")
+    if isinstance(mcp, dict) and "aperture" in mcp and mcp["aperture"] != desired["mcp_servers"]["aperture"]:
+        fail(f"Conflicting Hermes mcp_servers.aperture in {path}")
+    if model and "provider" in model and model["provider"] != desired["model"]["provider"]:
+        fail(f"Conflicting Hermes model.provider in {path}")
+    content = existing
+    if "model" not in data:
+        content += ("" if content.endswith("\n") else "\n") + "model:\n  default: alibaba/qwen3.8-max\n  provider: custom:aperture-claude\n"
+    else:
+        missing = [f"{key}: {value}" for key, value in desired["model"].items() if key not in model]
+        if missing:
+            content = _hermes_add_mapping(content, ("model",), missing, 0)
+    if "providers" not in data:
+        content += ("" if content.endswith("\n") else "\n") + "providers:\n"
+        for name, provider in desired["providers"].items():
+            content += f"  {name}:\n" + "".join(f"    {key}: {json.dumps(value) if isinstance(value, str) else value}\n"
+                                                  for key, value in provider.items() if key != "models")
+            content += "    models:\n" + "".join(f"      - {model}\n" for model in HERMES_MODELS)
+    else:
+        for name, provider in desired["providers"].items():
+            if name not in providers:
+                block = [f"{name}:"] + [
+                    f"  {key}: {value}" for key, value in provider.items() if key != "models"
+                ] + ["  models:"] + [f"    - {model}" for model in HERMES_MODELS]
+                content = _hermes_add_mapping(content, ("providers",), block, 0)
+            else:
+                missing = [f"{key}: {value}" for key, value in provider.items()
+                           if key != "models" and key not in providers[name]]
+                if "models" not in providers[name]:
+                    missing += ["models:"] + [f"  - {model}" for model in HERMES_MODELS]
+                if missing:
+                    content = _hermes_add_mapping(content, ("providers", name), missing, 2)
+    if "mcp_servers" not in data:
+        content += ("" if content.endswith("\n") else "\n") + "mcp_servers:\n  aperture:\n    url: https://ai.corp.ts.net/v1/mcp\n"
+    elif "aperture" not in mcp:
+        content = _hermes_add_mapping(
+            content, ("mcp_servers",), ["aperture:", f"  url: {HERMES_MCP_URL}"], 0,
+        )
+    if content == existing:
+        return snapshots, None
+    _hermes_yaml(content, path)
+    return snapshots, (path, content, existing)
+
+
 def parse_jsonc(text, path, *, kind="OpenCode"):
     chars = list(text)
     if kind == "Pi adapter" and chars and chars[0] == "\ufeff":
@@ -2852,6 +3101,7 @@ def main():
         pi_snapshots = []
         claude_snapshots = []
         kilo_snapshots = []
+        hermes_snapshots = []
         for path, content in profiles:
             existing = read_file(path)
             if existing is not None and existing != content and not (
@@ -2871,6 +3121,9 @@ def main():
             opencode_snapshots, opencode_pending = plan_opencode(config)
             if opencode_pending is not None:
                 pending.insert(0, opencode_pending)
+            hermes_snapshots, hermes_pending = plan_hermes(home)
+            if hermes_pending is not None:
+                pending.insert(0, hermes_pending)
             if not args.defer_codex_check:
                 codex_path = safe_path(codex / "config.toml")
                 codex_existing = read_file(codex_path)
@@ -2912,6 +3165,10 @@ def main():
                 safe_path(path)
                 if read_file(path, preserve_newlines=True) != expected:
                     fail(f"OpenCode configuration changed during setup; refusing to write: {path}")
+            for path, expected in hermes_snapshots:
+                safe_path(path)
+                if read_file(path, preserve_newlines=True) != expected:
+                    fail(f"Hermes configuration changed during setup; refusing to write: {path}")
             for path, expected in pi_snapshots:
                 try:
                     if isinstance(expected, PiPathSnapshot):
