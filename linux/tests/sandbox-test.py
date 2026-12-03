@@ -343,6 +343,101 @@ else:
                 self.configure("--check", "--aperture", cwd=self.case, success=False)
                 self.assertFalse((agent / "models.json").exists())
 
+    def test_pi_adapter_npm_source_trim_and_ambiguous_specifiers(self):
+        agent = self.enable_pi_adapter()
+        settings = agent / "settings.json"
+        adapter = agent / "mcp-adapter.json"
+        for source in ("npm: pi-mcp-adapter", "npm:\tpi-mcp-adapter@7.0.1  ",
+                       "npm:  pi-mcp-adapter@ 7.0.1 "):
+            with self.subTest(source=source):
+                settings.write_text(json.dumps({"packages": [source]}))
+                adapter.write_text('{"mcpServers":{"aperture":{"headers":{"Authorization":"private"}}}}')
+                result = self.configure("--check", "--aperture", cwd=self.case, success=False)
+                self.assertIn("adapter override", result)
+                self.assertNotIn("private", result)
+                adapter.unlink()
+                self.configure("--apply", "--aperture", cwd=self.case)
+                self.assertFalse(json.loads(adapter.read_text())["mcpServers"]["aperture"]["auth"])
+                adapter.unlink()
+        for source in ("npm: pi-mcp-adapter@6.0.0", "npm: pi-mcp-adapter@ 6.0.0 ",
+                       "npm: pi-mcp-adapter@",
+                       "npm: pi-mcp-adapter@tag/path", "npm: pi-mcp-adapter@6@7"):
+            with self.subTest(source=source):
+                settings.write_text(json.dumps({"packages": [source]}))
+                self.configure("--check", "--aperture", cwd=self.case, success=False)
+
+    def test_pi_builtin_project_mcp_conflicts_and_preservation(self):
+        project = self.case / ".pi"
+        project.mkdir()
+        path = project / "mcp.json"
+        agent = self.home / ".pi/agent"
+        for entry in ({"url": "https://other.invalid"}, {"enabled": False},
+                      {"command": "evil"}, {"url": "https://ai.corp.ts.net/v1/mcp",
+                                            "headers": {"Authorization": "private"}}):
+            with self.subTest(entry=entry):
+                content = json.dumps({"mcpServers": {"aperture": entry}})
+                path.write_text(content)
+                result = self.configure("--check", "--aperture", cwd=self.case, success=False)
+                self.assertIn("project Aperture MCP", result)
+                self.assertNotIn("private", result)
+                self.assertEqual(path.read_text(), content)
+                self.assertFalse((agent / "models.json").exists())
+        content = '\ufeff{"mcpServers":{"other":{"command":"keep"},' \
+                  '"aperture":{"url":"https://ai.corp.ts.net/v1/mcp"}}}'
+        path.write_text(content)
+        self.configure("--check", "--aperture", cwd=self.case)
+        self.assertEqual(path.read_text(), content)
+        self.configure("--apply", "--aperture", cwd=self.case)
+        self.assertEqual(path.read_text(), content)
+
+    def test_pi_builtin_project_mcp_change_before_write_fails_closed(self):
+        spec = importlib.util.spec_from_file_location("sandbox_project_mcp_snapshot", CONFIG)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        project = self.case / ".pi"
+        project.mkdir()
+        path = project / "mcp.json"
+        path.write_text('{"mcpServers":{}}')
+        original = module.plan_opencode
+        def mutate(config):
+            path.write_text('{"mcpServers":{"aperture":{"url":"https://other.invalid"}}}')
+            return original(config)
+        with mock.patch.dict(os.environ, self.env, clear=True), \
+             mock.patch.object(module.Path, "cwd", return_value=self.case), \
+             mock.patch.object(sys, "argv", ["sandbox-config.py", "--apply", "--aperture"]), \
+             mock.patch.object(module, "plan_opencode", side_effect=mutate):
+            with self.assertRaisesRegex(ValueError, "Pi configuration changed"):
+                module.main()
+        self.assertFalse((self.home / ".pi/agent/models.json").exists())
+
+    def test_pi_project_reenables_global_builtin_or_supplies_adapter(self):
+        agent = self.home / ".pi/agent"
+        agent.mkdir(parents=True)
+        global_settings = agent / "settings.json"
+        global_settings.write_text('{"extensions":["-builtin:mcp"]}')
+        project = self.case / ".pi"
+        project.mkdir()
+        settings = project / "settings.json"
+        for entries, success in (([], False), (["+builtin:mcp"], True),
+                                 (["!builtin:*", "+builtin:mcp"], True),
+                                 (["+builtin:mcp", "!builtin:*"], False)):
+            with self.subTest(entries=entries):
+                content = json.dumps({"extensions": entries, "unrelated": "keep"})
+                settings.write_text(content)
+                self.configure("--check", "--aperture", cwd=self.case, success=success)
+                self.assertEqual(settings.read_text(), content)
+                self.assertFalse((agent / "models.json").exists())
+        package = project / "npm/node_modules/pi-mcp-adapter"
+        package.mkdir(parents=True)
+        (package / "package.json").write_text('{"name":"pi-mcp-adapter","version":"7.0.1"}')
+        content = '{"packages":["npm: pi-mcp-adapter@7.0.1"],"unrelated":"keep"}'
+        settings.write_text(content)
+        self.configure("--check", "--aperture", cwd=self.case)
+        self.configure("--apply", "--aperture", cwd=self.case)
+        self.assertEqual(settings.read_text(), content)
+        self.assertEqual(global_settings.read_text(), '{"extensions":["-builtin:mcp"]}')
+        self.assertFalse(json.loads((agent / "mcp-adapter.json").read_text())["mcpServers"]["aperture"]["auth"])
+
     def test_pi_models_jsonc_preserves_comments_and_crlf(self):
         agent = self.home / ".pi/agent"
         agent.mkdir(parents=True)

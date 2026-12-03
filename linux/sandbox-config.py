@@ -394,12 +394,13 @@ def probe_pi(executable):
     print(version)
 
 
-def pi_json(path):
+def pi_json(path, *, allow_bom=False):
     existing = read_file(path)
     if existing is None:
         return None, {}
     try:
-        value = json.loads(existing, object_pairs_hook=unique_object,
+        content = existing[1:] if allow_bom and existing.startswith("\ufeff") else existing
+        value = json.loads(content, object_pairs_hook=unique_object,
                            parse_constant=lambda value: fail(f"Invalid JSON constant: {value}"))
     except ValueError as error:
         fail(f"Invalid JSON in {path}: {error}")
@@ -616,13 +617,20 @@ def pi_adapter_active(agent, settings, snapshots):
         source = package.get("source") if isinstance(package, dict) else package
         if not isinstance(source, str):
             continue
-        match = re.fullmatch(r"npm:pi-mcp-adapter(?:@([^/]+))?", source.strip())
-        if match:
+        if not source.startswith("npm:"):
+            continue
+        npm_spec = source[len("npm:"):].strip()
+        match = re.fullmatch(r"(@?[^@]+(?:/[^@]+)?)(?:@(.+))?", npm_spec)
+        name = match.group(1) if match else npm_spec
+        version = match.group(2).strip() if match and match.group(2) else None
+        if name == "pi-mcp-adapter":
             if isinstance(package, dict) and any(key != "source" for key in package):
                 fail("Cannot verify filtered Pi MCP adapter resources; resolve the package configuration manually.")
-            if not pi_adapter_version_matches(match.group(1)):
+            if not pi_adapter_version_matches(version):
                 fail(f"Pi MCP adapter source {source!r} does not accept installed version 7.0.1; resolve it manually.")
             found = True
+        elif npm_spec.startswith("pi-mcp-adapter@"):
+            fail(f"Cannot safely identify Pi MCP adapter npm source {source!r}; resolve it manually.")
     extensions = settings.get("extensions", [])
     if any("pi-mcp-adapter" in entry for entry in extensions):
         fail("Cannot verify a manually loaded Pi MCP adapter extension; configure Aperture manually.")
@@ -701,7 +709,7 @@ def pi_builtin_mcp_disabled(extensions, base, *, project=False):
         else:
             force_excluded = True
     if project:
-        return project_override is False
+        return project_override
     enabled = (not excluded or included) and not force_excluded
     return not enabled
 
@@ -807,13 +815,24 @@ def plan_pi(home):
         fail(f"Expected extensions to be a list of strings in {project_path}")
     adapter_active = pi_adapter_active(agent, settings, snapshots)
     project_adapter = pi_adapter_active(project_root, project_settings, snapshots)
-    if ((not adapter_active and pi_builtin_mcp_disabled(settings.get("extensions", []), agent))
-            or (not (adapter_active or project_adapter)
-                and pi_builtin_mcp_disabled(project_extensions, project_root, project=True))):
-        fail(f"Pi built-in MCP is disabled in {agent / 'settings.json'} and no verified adapter is installed.")
+    if not (adapter_active or project_adapter):
+        project_enabled = pi_builtin_mcp_disabled(project_extensions, project_root, project=True)
+        enabled = (not pi_builtin_mcp_disabled(settings.get("extensions", []), agent)
+                   if project_enabled is None else project_enabled)
+        if not enabled:
+            fail(f"Pi built-in MCP is disabled in {agent / 'settings.json'} and no verified adapter is installed.")
     adapter_active = adapter_active or project_adapter
     if adapter_active:
         check_pi_adapter_sources(home, agent, snapshots)
+    else:
+        project_mcp = safe_path(project_root / "mcp.json")
+        content, data = pi_json(project_mcp, allow_bom=True)
+        snapshots.append((project_mcp, content))
+        servers = data.get("mcpServers", {})
+        if not isinstance(servers, dict):
+            fail(f"Expected mcpServers to be an object in {project_mcp}")
+        if "aperture" in servers and servers["aperture"] != PI_MCP_SERVER:
+            fail(f"Conflicting Pi project Aperture MCP server in {project_mcp}; resolve it manually.")
 
     path = safe_path(agent / "models.json")
     existing = read_file(path, preserve_newlines=True)

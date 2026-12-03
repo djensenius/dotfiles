@@ -274,8 +274,9 @@ stored OAuth tokens; it leaves other settings and packages unchanged. The
 adapter version is identified from its installed package metadata, not verified
 against a package digest; trust the installed package and its extensions. Other
 adapter versions, filtered packages and manually loaded adapter extensions
-require manual resolution. Disabled built-in MCP without the supported adapter
-also stops setup, including matching `!` exclusion globs. Ambiguous extension
+require manual resolution. Setup stops if neither built-in MCP nor the
+supported adapter is available in the current project, including when a
+matching `!` exclusion glob disables built-in MCP. Ambiguous extension
 patterns and npm version expressions that setup cannot verify require manual
 resolution. The configured npm adapter version must accept the installed
 7.0.1: Pi can reinstall a mismatched configured version during startup. An
@@ -286,9 +287,12 @@ resolves global and trusted project extensions and packages separately:
 an empty project `extensions` array does not remove a global package, but
 project extension overrides can alter built-in MCP and a project package with
 the same identity takes precedence over its global counterpart. Setup checks
-both relevant scopes, without changing project settings. Project trust, later
-projects, CLI flags (including `--no-extensions` and `--no-mcp`), and extension
-code can change effective behavior; setup cannot guarantee other Pi launches.
+both relevant scopes, without changing project settings. A project can
+re-enable the built-in MCP or supply the supported adapter when it is disabled
+globally, but that only works after the project is trusted. Project trust,
+later projects, CLI flags (including `--no-extensions` and `--no-mcp`), and
+extension code can change effective behavior; setup cannot guarantee other Pi
+launches.
 
 For the adapter, setup checks the user-global `.config/mcp/mcp.json`,
 `.agents/mcp.json`, `.agents/mcp/mcp.json`, Pi's `mcp-adapter.json`, and the
@@ -297,8 +301,11 @@ conflicting Aperture entries. Imports, plugin sources, ancestor discovery,
 enabled host discovery, exclusive configuration and external OAuth directory
 settings require manual inspection and are rejected. Later projects, runtime
 options and extensions can change source precedence or traffic; inspect them
-before use. Pi's project `.pi/mcp.json` also overrides the global server after
-project trust. With private gateway access, use
+before use. Setup also checks the current project's `.pi/mcp.json` when using
+the built-in MCP: a trusted project can replace or disable the global server,
+so conflicting Aperture entries stop preflight without changing that file.
+Changes made later or in other projects remain under user control. With private
+gateway access, use
 `pi --list-models aperture`, select the intended model, and use `/mcp` or
 `pi mcp list`; verify provider and MCP traffic in gateway monitoring. Live
 gateway verification has not been performed.
