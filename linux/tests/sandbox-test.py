@@ -1463,6 +1463,85 @@ assert os.umask(0o777) == 0o777
             self.assertIn("    key_env: PRIVATE_KEY\n    enabled: false\n", path.read_text())
             self.assertIsNone(module.plan_hermes(self.home)[1])
 
+    def test_hermes_same_endpoint_headers_and_tls_fail_before_writes(self):
+        path = self.home / ".hermes/config.yaml"
+        path.parent.mkdir(parents=True)
+        examples = (
+            "custom_providers:\n  - name: legacy\n    base_url: https://ai.corp.ts.net/v1\n"
+            "    extra_headers: {Authorization: private-value}\n",
+            "custom_providers:\n  - name: legacy\n    enabled: false\n"
+            "    url: 'https://AI.CORP.TS.NET:443/v1/#ignored'\n"
+            "    extra_headers: {X-Token: private-value}\n",
+            "custom_providers:\n  - name: legacy\n    api: https://ai.corp.ts.net/v1\n"
+            "    ssl_verify: ' OFF '\n",
+            "custom_providers:\n  - name: !!int 0\n    api: https://ai.corp.ts.net/v1\n"
+            "    extra_headers: {Authorization: private-value}\n",
+            "custom_providers:\n  - name: legacy\n    baseUrl: '${DYNAMIC_ENDPOINT}'\n"
+            "    extra_headers: {Authorization: private-value}\n",
+            "providers:\n  other:\n    api: https://ai.corp.ts.net/v1/\n"
+            "    extra_headers: {Authorization: private-value}\n",
+            "providers:\n  other:\n    baseUrl: https://ai.corp.ts.net/v1\n"
+            "    ssl_verify: false\n",
+            "providers:\n  other:\n    api: https://ai.corp.ts.net/v1\n"
+            "    ssl_verify: '${DYNAMIC_VERIFY}'\n",
+        )
+        for content in examples:
+            for action in ("--check", "--apply"):
+                with self.subTest(content=content, action=action):
+                    path.write_text(content)
+                    result = self.configure(action, "--aperture", cwd=self.case, success=False)
+                    self.assertIn("Conflicting Hermes same-endpoint", result)
+                    self.assertNotIn("private-value", result)
+                    self.assertEqual(path.read_text(), content)
+                    self.assertFalse((self.home / ".copilot").exists())
+
+    def test_hermes_managed_insecure_tls_fails_before_writes(self):
+        path = self.home / ".hermes/config.yaml"
+        path.parent.mkdir(parents=True)
+        for name in ("aperture-claude", "aperture-responses", "aperture-completions"):
+            for value in ("false", "'no'", "'0'", "!!bool false", "'${DYNAMIC_VERIFY}'"):
+                for action in ("--check", "--apply"):
+                    with self.subTest(name=name, value=value, action=action):
+                        content = f"providers:\n  {name}:\n    ssl_verify: {value}\n"
+                        path.write_text(content)
+                        result = self.configure(action, "--aperture", cwd=self.case, success=False)
+                        self.assertIn(f"Conflicting Hermes providers.{name}.ssl_verify", result)
+                        self.assertEqual(path.read_text(), content)
+                        self.assertFalse((self.home / ".copilot").exists())
+
+    def test_hermes_preserves_unrelated_and_safe_endpoint_settings(self):
+        module = self.hermes_module()
+        path = self.home / ".hermes/config.yaml"
+        path.parent.mkdir(parents=True)
+        content = (
+            "custom_providers:\n"
+            "  - name: legacy\n    base_url: https://ai.corp.ts.net/v1\n    ssl_verify: true\n"
+            "  - name: other\n    base_url: https://example.invalid/v1\n"
+            "    extra_headers: {Authorization: private-value}\n    ssl_verify: false\n"
+            "  - base_url: https://ai.corp.ts.net/v1\n"
+            "    extra_headers: {Authorization: private-value}\n"
+            "providers:\n"
+            "  other:\n    enabled: false\n    api: https://ai.corp.ts.net/v1\n"
+            "    extra_headers: {Authorization: private-value}\n    ssl_verify: false\n"
+            "  distinct:\n    api: 'https://ai.corp.ts.net/v1?'\n"
+            "    extra_headers: {Authorization: private-value}\n"
+            "  priority:\n    base_url: https://example.invalid/v1\n"
+            "    api: https://ai.corp.ts.net/v1\n"
+            "    extra_headers: {Authorization: private-value}\n"
+            "  numeric:\n    api: https://ai.corp.ts.net/v1\n    ssl_verify: 0\n"
+            "  aperture-claude:\n    ssl_verify: true\n"
+        )
+        path.write_text(content)
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            original = module._hermes_yaml(content, path)
+            _, pending = module.plan_hermes(self.home)
+            path.write_text(pending[1])
+            data = module._hermes_yaml(path.read_text(), path)
+            self.assertEqual(data["custom_providers"], original["custom_providers"])
+            for name in ("other", "distinct", "priority", "numeric"):
+                self.assertEqual(data["providers"][name], original["providers"][name])
+            self.assertIsNone(module.plan_hermes(self.home)[1])
+
     def test_hermes_fixture_does_not_inherit_host_home(self):
         module = self.hermes_module()
         outside = self.case / "external-hermes"

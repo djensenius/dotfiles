@@ -2060,12 +2060,14 @@ def convert(node, path = [])
   when Psych::Nodes::Sequence
     node.children.map { |child| convert(child, path) }
   when Psych::Nodes::Scalar
-    # Hermes interprets implicit null and numeric zero as disabled, not strings.
-    if path.length == 3 && path[0] == "providers" &&
-       %w[aperture-claude aperture-responses aperture-completions].include?(path[1]) &&
-       path[2] == "enabled" && node.tag.nil? && node.plain
+    # Provider enablement and TLS settings depend on implicit YAML scalar types.
+    typed_provider_field = (path.length == 3 && path[0] == "providers" &&
+                            %w[enabled ssl_verify].include?(path[2])) ||
+                           (path.length == 2 && path[0] == "custom_providers" &&
+                            path[1] == "ssl_verify")
+    if typed_provider_field && node.tag.nil? && node.plain
       value = Psych.safe_load(node.value, permitted_classes: [], aliases: false)
-      raise "unsupported Hermes provider enabled value" unless
+      raise "unsupported Hermes provider scalar value" unless
         value.nil? || [String, TrueClass, FalseClass, Integer, Float].any? { |type| value.is_a?(type) }
       return value
     end
@@ -2148,6 +2150,64 @@ def _hermes_provider_aliases(name, key):
             if suffix:
                 aliases.update((suffix, f"custom:{normalized}"))
     return aliases
+
+
+def _hermes_provider_enabled(entry):
+    enabled = entry.get("enabled", True)
+    if isinstance(enabled, str):
+        return enabled.strip().lower() not in {"false", "0", "no", "off"}
+    return bool(enabled)
+
+
+def _hermes_route_may_match(entry):
+    # Hermes picks the first valid base_url, url or api, and expands ${...} at runtime.
+    base_url = entry.get("base_url") if "base_url" in entry else entry.get("baseUrl")
+    for candidate in (base_url, entry.get("url"), entry.get("api")):
+        if not isinstance(candidate, str) or not candidate.strip():
+            continue
+        candidate = candidate.strip()
+        if re.search(r"\$\{[^}]+\}", candidate):
+            return True
+        try:
+            parsed = urlsplit(candidate)
+        except ValueError:
+            continue
+        if not parsed.scheme or not parsed.netloc:
+            continue
+        try:
+            return (parsed.scheme.lower() == "https"
+                    and parsed.hostname == "ai.corp.ts.net"
+                    and parsed.port in (None, 443)
+                    and parsed.username is None and parsed.password is None
+                    and parsed.path in ("/v1", "/v1/")
+                    and "?" not in candidate.split("#", 1)[0])
+        except ValueError:
+            return False
+    return False
+
+
+def _hermes_tls_conflict(entry):
+    value = entry.get("ssl_verify")
+    return (value is False or isinstance(value, str) and
+            (value.strip().lower() in {"false", "0", "no", "off"}
+             or re.search(r"\$\{[^}]+\}", value) is not None))
+
+
+def _hermes_route_conflicts(data, providers, managed, path):
+    legacy = data.get("custom_providers")
+    entries = []
+    if isinstance(legacy, list):
+        entries.extend(entry for entry in legacy
+                       if isinstance(entry, dict) and entry.get("name") is not None
+                       and str(entry["name"]).strip())
+    entries.extend(entry for key, entry in providers.items()
+                   if key not in managed and isinstance(entry, dict)
+                   and _hermes_provider_enabled(entry))
+    for entry in entries:
+        headers = entry.get("extra_headers")
+        unsafe_headers = isinstance(headers, dict) and bool(headers)
+        if (unsafe_headers or _hermes_tls_conflict(entry)) and _hermes_route_may_match(entry):
+            fail(f"Conflicting Hermes same-endpoint headers or TLS settings in {path}")
 
 
 def _hermes_env_conflicts(hermes_home, snapshots):
@@ -2296,6 +2356,7 @@ def plan_hermes(home, *, defer_yaml=False):
     providers = data.get("providers", {})
     if "providers" in data and not isinstance(providers, dict):
         fail(f"Conflicting Hermes providers configuration in {path}")
+    _hermes_route_conflicts(data, providers, desired["providers"], path)
     for key, entry in providers.items():
         if not isinstance(entry, dict):
             continue
@@ -2308,10 +2369,10 @@ def plan_hermes(home, *, defer_yaml=False):
             current = providers[name]
             if not isinstance(current, dict):
                 fail(f"Conflicting Hermes providers.{name} in {path}")
-            enabled = current.get("enabled", True)
-            if (isinstance(enabled, str) and enabled.strip().lower() in {"false", "0", "no", "off"}
-                    or not isinstance(enabled, str) and not enabled):
+            if not _hermes_provider_enabled(current):
                 fail(f"Conflicting Hermes providers.{name}.enabled in {path}")
+            if _hermes_tls_conflict(current):
+                fail(f"Conflicting Hermes providers.{name}.ssl_verify in {path}")
             for key in ("key_env", "api_key_env", "key_cmd", "keyEnv", "apiKeyEnv",
                         "apiKey", "extra_headers"):
                 if key in current:
