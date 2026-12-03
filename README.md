@@ -274,10 +274,14 @@ stored OAuth tokens; it leaves other settings and packages unchanged. The
 adapter version is identified from its installed package metadata, not verified
 against a package digest; trust the installed package and its extensions. Other
 adapter versions, filtered packages and manually loaded adapter extensions
-require manual resolution. Known Git, local and npm-alias adapter sources, including
-installed packages identified by their manifest, also stop preflight rather
-than assuming compatibility; unrelated packages are preserved. Arbitrary
-extension code and uninstalled, differently named sources are not inspected.
+require manual resolution. Known Git, local and npm-alias adapter sources,
+including installed packages identified by their manifest in Pi's managed npm
+directories, also stop preflight rather than assuming compatibility; unrelated
+packages are preserved. Missing local source paths and inspected manifests are
+rechecked before writes. Legacy global npm and custom package-manager
+locations, arbitrary extension code, and uninstalled or unidentifiable
+differently named sources cannot be verified; review trusted plugins and
+runtime package changes separately.
 Setup stops if neither built-in MCP nor the
 supported adapter is available in the current project, including when a
 matching `!` exclusion glob disables built-in MCP. Ambiguous extension

@@ -409,6 +409,142 @@ else:
         (project / "settings.json").write_text('{"packages":["renamed-adapter"]}')
         self.assertIn("Cannot verify", self.configure("--check", "--aperture", cwd=self.case, success=False))
 
+    def test_pi_installed_npm_alias_adapter_fails_closed(self):
+        agent = self.home / ".pi/agent"
+        agent.mkdir(parents=True)
+        settings = agent / "settings.json"
+        package = agent / "npm/node_modules/my-adapter"
+        package.mkdir(parents=True)
+        manifest = package / "package.json"
+        manifest.write_text('\ufeff{"name":"pi-mcp-adapter","version":"7.0.1"}')
+        settings.write_text('{"packages":["npm:my-adapter"]}')
+        for action in ("--check", "--apply"):
+            result = self.configure(action, "--aperture", cwd=self.case, success=False)
+            self.assertIn("renamed npm pi-mcp-adapter", result)
+            self.assertFalse((agent / "models.json").exists())
+            self.assertFalse((agent / "mcp-adapter.json").exists())
+        manifest.write_text('{"name":"other","version":"1.0.0"}')
+        original = settings.read_text()
+        self.configure("--check", "--aperture", cwd=self.case)
+        self.assertEqual(settings.read_text(), original)
+        self.assertFalse((agent / "models.json").exists())
+        manifest.write_text('{"name":"pi-mcp-adapter","version":"7.0.1"}')
+        (package.parent / "my-alias").symlink_to(package, target_is_directory=True)
+        settings.write_text('{"packages":["npm:my-alias"]}')
+        self.assertIn("renamed npm pi-mcp-adapter",
+                      self.configure("--check", "--aperture", cwd=self.case, success=False))
+        manifest.write_text('{"name":"other","version":"1.0.0"}')
+        self.configure("--check", "--aperture", cwd=self.case)
+
+        project = self.case / ".pi"
+        scoped = project / "npm/node_modules/@scope/adapter"
+        scoped.mkdir(parents=True)
+        (scoped / "package.json").write_text('{"name":"pi-mcp-adapter","version":"7.0.1"}')
+        (project / "settings.json").write_text('{"packages":["npm:@scope/adapter"]}')
+        self.assertIn("renamed npm pi-mcp-adapter",
+                      self.configure("--check", "--aperture", cwd=self.case, success=False))
+
+    def test_pi_local_source_and_manifest_absence_are_snapshotted(self):
+        for scenario in ("missing-directory", "missing-file", "missing-manifest", "symlink"):
+            with self.subTest(scenario=scenario):
+                agent = self.home / f"agent-{scenario}"
+                agent.mkdir(parents=True)
+                self.env["PI_CODING_AGENT_DIR"] = str(agent)
+                target = agent / ("unknown.ts" if scenario == "missing-file" else "unknown")
+                if scenario == "missing-manifest":
+                    target.mkdir()
+                (agent / "settings.json").write_text(json.dumps({"packages": [target.name]}))
+                self.configure("--check", "--aperture", cwd=self.case)
+                self.assertFalse((agent / "models.json").exists())
+                if scenario == "missing-manifest":
+                    self.configure("--apply", "--aperture", cwd=self.case)
+                before = {name: (agent / name).read_bytes() if (agent / name).exists() else None
+                          for name in ("models.json", "mcp.json")}
+                spec = importlib.util.spec_from_file_location("sandbox_local_pi_snapshot", CONFIG)
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+                original = module.plan_opencode
+                def mutate(config):
+                    if scenario == "missing-file":
+                        target.write_text("export default () => {};")
+                    elif scenario == "symlink":
+                        outside = self.case / "external"
+                        outside.mkdir(exist_ok=True)
+                        target.symlink_to(outside, target_is_directory=True)
+                    else:
+                        target.mkdir(exist_ok=True)
+                        (target / "package.json").write_text('{"name":"pi-mcp-adapter"}')
+                    return original(config)
+                with mock.patch.dict(os.environ, self.env, clear=True), \
+                     mock.patch.object(module.Path, "cwd", return_value=self.case), \
+                     mock.patch.object(sys, "argv", ["sandbox-config.py", "--apply", "--aperture"]), \
+                     mock.patch.object(module, "plan_opencode", side_effect=mutate):
+                    with self.assertRaisesRegex(ValueError, "Pi configuration changed"):
+                        module.main()
+                for name, old in before.items():
+                    path = agent / name
+                    self.assertEqual(path.read_bytes() if path.exists() else None, old)
+
+    def test_pi_npm_package_and_manifest_changes_are_snapshotted(self):
+        agent = self.home / ".pi/agent"
+        agent.mkdir(parents=True)
+        (agent / "settings.json").write_text('{"packages":["npm:my-adapter"]}')
+        package = agent / "npm/node_modules/my-adapter"
+        for exists in (False, True):
+            with self.subTest(installed=exists):
+                if exists:
+                    package.mkdir(parents=True)
+                    (package / "package.json").write_text('{"name":"other","version":"1.0.0"}')
+                    self.configure("--apply", "--aperture", cwd=self.case)
+                before = {name: (agent / name).read_bytes() if (agent / name).exists() else None
+                          for name in ("models.json", "mcp.json")}
+                spec = importlib.util.spec_from_file_location("sandbox_npm_pi_snapshot", CONFIG)
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+                original = module.plan_opencode
+                def mutate(config):
+                    package.mkdir(parents=True, exist_ok=True)
+                    (package / "package.json").write_text('{"name":"pi-mcp-adapter","version":"7.0.1"}')
+                    return original(config)
+                with mock.patch.dict(os.environ, self.env, clear=True), \
+                     mock.patch.object(module.Path, "cwd", return_value=self.case), \
+                     mock.patch.object(sys, "argv", ["sandbox-config.py", "--apply", "--aperture"]), \
+                     mock.patch.object(module, "plan_opencode", side_effect=mutate):
+                    with self.assertRaisesRegex(ValueError, "Pi configuration changed"):
+                        module.main()
+                for name, old in before.items():
+                    path = agent / name
+                    self.assertEqual(path.read_bytes() if path.exists() else None, old)
+                (package / "package.json").unlink()
+                package.rmdir()
+
+    def test_pi_missing_local_source_parent_symlink_change_is_detected(self):
+        agent = self.home / ".pi/agent"
+        agent.mkdir(parents=True)
+        first = self.case / "first"
+        second = self.case / "second"
+        first.mkdir()
+        second.mkdir()
+        link = agent / "linked"
+        link.symlink_to(first, target_is_directory=True)
+        (agent / "settings.json").write_text('{"packages":["linked/missing"]}')
+        self.configure("--check", "--aperture", cwd=self.case)
+        spec = importlib.util.spec_from_file_location("sandbox_local_link_snapshot", CONFIG)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        original = module.plan_opencode
+        def mutate(config):
+            link.unlink()
+            link.symlink_to(second, target_is_directory=True)
+            return original(config)
+        with mock.patch.dict(os.environ, self.env, clear=True), \
+             mock.patch.object(module.Path, "cwd", return_value=self.case), \
+             mock.patch.object(sys, "argv", ["sandbox-config.py", "--apply", "--aperture"]), \
+             mock.patch.object(module, "plan_opencode", side_effect=mutate):
+            with self.assertRaisesRegex(ValueError, "Pi configuration changed"):
+                module.main()
+        self.assertFalse((agent / "models.json").exists())
+
     def test_pi_bom_supported_files_and_strict_mcp_oauth(self):
         agent = self.home / ".pi/agent"
         agent.mkdir(parents=True)

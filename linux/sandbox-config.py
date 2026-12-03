@@ -608,6 +608,52 @@ def pi_adapter_version_matches(spec):
     return any(results)
 
 
+class PiPathSnapshot:
+    def __init__(self, state):
+        self.state = state
+
+
+def pi_resource_state(path):
+    try:
+        info = path.lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        try:
+            resolved = path.resolve()
+        except (OSError, RuntimeError):
+            fail(f"Cannot safely inspect Pi resource path: {path}")
+        safe_path(resolved)
+        return ("missing", str(resolved))
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_size,
+            info.st_mtime_ns, info.st_ctime_ns)
+
+
+def snapshot_pi_resource(path, snapshots):
+    state = pi_resource_state(path)
+    snapshots.append((path, PiPathSnapshot(state)))
+    return state[0] != "missing"
+
+
+def check_pi_package_manifest(candidate, snapshots, kind):
+    try:
+        candidate = candidate.resolve()
+    except (OSError, RuntimeError):
+        return
+    if not candidate.is_file():
+        snapshot_pi_resource(candidate, snapshots)
+        return
+    try:
+        content = read_file(candidate, preserve_newlines=True)
+        if content is None:
+            snapshot_pi_resource(candidate, snapshots)
+            return
+        snapshots.append((candidate, content))
+        manifest = json.loads(content.removeprefix("\ufeff"))
+    except (OSError, UnicodeError, ValueError):
+        return
+    if isinstance(manifest, dict) and manifest.get("name") == "pi-mcp-adapter":
+        fail(f"Cannot verify a {kind} pi-mcp-adapter package at {candidate}; use the supported npm package or configure it manually.")
+
+
 def check_pi_non_npm_adapter(agent, source, snapshots):
     source = source.strip()
     remote = source.startswith("git:") or re.match(r"^(?:https?|ssh|git)://", source)
@@ -641,31 +687,23 @@ def check_pi_non_npm_adapter(agent, source, snapshots):
         source = os.path.expanduser(source)
         path = Path(source)
         candidate_path = path if path.is_absolute() else agent / path
+        candidate_path = Path(os.path.abspath(candidate_path))
         if candidate_path.name.lower() == "pi-mcp-adapter":
             fail("Cannot verify a local pi-mcp-adapter source; use the supported npm package or configure it manually.")
+        if not snapshot_pi_resource(candidate_path, snapshots):
+            check_pi_package_manifest(candidate_path.parent / "package.json", snapshots, "non-npm")
+            return
         try:
             candidate_path = candidate_path.resolve()
         except (OSError, RuntimeError):
             return
+        if not candidate_path.exists():
+            snapshot_pi_resource(candidate_path, snapshots)
+            return
         if candidate_path.name.lower() == "pi-mcp-adapter":
             fail("Cannot verify a local pi-mcp-adapter source; use the supported npm package or configure it manually.")
         candidate = (candidate_path if candidate_path.is_dir() else candidate_path.parent) / "package.json"
-    try:
-        candidate = candidate.resolve()
-    except (OSError, RuntimeError):
-        return
-    if not candidate.is_file():
-        return
-    try:
-        content = read_file(candidate, preserve_newlines=True)
-        if content is None:
-            return
-        manifest = json.loads(content.removeprefix("\ufeff"))
-    except (OSError, UnicodeError, ValueError):
-        return
-    snapshots.append((candidate, content))
-    if isinstance(manifest, dict) and manifest.get("name") == "pi-mcp-adapter":
-        fail(f"Cannot verify a non-npm pi-mcp-adapter package at {candidate}; use the supported npm package or configure it manually.")
+    check_pi_package_manifest(candidate, snapshots, "non-npm")
 
 
 def pi_adapter_active(agent, settings, snapshots):
@@ -694,6 +732,12 @@ def pi_adapter_active(agent, settings, snapshots):
             fail(f"Cannot safely identify Pi MCP adapter npm source {source!r}; resolve it manually.")
         elif version and re.match(r"npm:\s*pi-mcp-adapter(?:@|$)", version):
             fail("Cannot verify an npm alias for pi-mcp-adapter; use the supported npm package or configure it manually.")
+        elif re.fullmatch(r"(?:@[A-Za-z0-9._~-]+/)?[A-Za-z0-9._~-]+", name) and not any(
+            part in (".", "..") for part in name.split("/")
+        ):
+            package_path = agent / "npm/node_modules" / name
+            if snapshot_pi_resource(package_path, snapshots):
+                check_pi_package_manifest(package_path / "package.json", snapshots, "renamed npm")
     extensions = settings.get("extensions", [])
     if any("pi-mcp-adapter" in entry for entry in extensions):
         fail("Cannot verify a manually loaded Pi MCP adapter extension; configure Aperture manually.")
@@ -1998,8 +2042,12 @@ def main():
                 if read_file(path, preserve_newlines=True) != expected:
                     fail(f"OpenCode configuration changed during setup; refusing to write: {path}")
             for path, expected in pi_snapshots:
-                safe_path(path)
-                if read_file(path, preserve_newlines=True) != expected:
+                if isinstance(expected, PiPathSnapshot):
+                    changed = pi_resource_state(path) != expected.state
+                else:
+                    safe_path(path)
+                    changed = read_file(path, preserve_newlines=True) != expected
+                if changed:
                     fail(f"Pi configuration changed during setup; refusing to write: {path}")
             for path, content, expected in pending:
                 write_file(path, content, expected)
