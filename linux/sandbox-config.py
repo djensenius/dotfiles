@@ -4,12 +4,18 @@
 import argparse
 from contextlib import contextmanager, nullcontext
 import fcntl
+import hashlib
 import json
 import math
 import os
 from pathlib import Path
+import re
+import shutil
 import stat
+import subprocess
 import sys
+import tarfile
+import tempfile
 
 
 OLD_PATH_PROFILE = """# Linux AI sandbox: make the user-local Copilot CLI available.
@@ -33,6 +39,89 @@ CODEX_PROVIDER = {
 }
 CODEX_SERVER = {"url": "https://ai.corp.ts.net/v1/mcp"}
 CODEX_INCOMPATIBLE_MCP_FIELDS = ("command", "args", "env", "env_vars", "cwd", "bearer_token")
+OPENCODE_VERSION = "1.19.6"
+OPENCODE_ASSETS = {
+    "x86_64": ("opencode-linux-x64-baseline.tar.gz",
+               "8443113b3f3dfebf8b0fa91c4377e5519a62b9231732d9344a5df001e4a852b3"),
+    "aarch64": ("opencode-linux-arm64.tar.gz",
+                "5b68c1f4c5e75b4134e664cc8f36d634d64208d4fcfe5bcf3b48bab699c2dbac"),
+}
+OPENCODE_MODELS = """
+alibaba/qwen3.8-max amazon/ergo-1.0 anthropic/claude-haiku-4.5 anthropic/claude-haiku-5.5
+anthropic/claude-opus-4.5 anthropic/claude-opus-4.6 anthropic/claude-opus-4.7
+anthropic/claude-opus-4.8 anthropic/claude-opus-5 anthropic/claude-opus-5-5
+anthropic/claude-opus-5-5-fast anthropic/claude-opus-5-fast anthropic/claude-sonnet-4.5
+anthropic/claude-sonnet-4.6 anthropic/claude-sonnet-5 anthropic/claude-sonnet-5.5
+deepseek/deepseek-v4-flash deepseek/deepseek-v4-flash-0731 deepseek/deepseek-v4-pro
+deepseek/deepseek-v4-pro-0813 deepseek/deepseek-v4.1-flash deepseek/deepseek-v4.1-flash-1017
+deepseek/deepseek-v4.1-flash-1017-ultrafast google/gemini-3.1-flash-lite google/gemini-3.7-flash
+google/gemini-3.8-flash google/gemini-4-argon google/gemini-4-carbon google/gemini-4-hydrogen
+google/gemini-4-neon meta/muse-wonder-1.0 minimax/minimax-m2.5 mistral/mistral-large-4
+moonshotai/kimi-k3 moonshotai/kimi-k3.1-pro openai/gpt-5.4 openai/gpt-5.4-mini openai/gpt-5.4-nano
+openai/gpt-5.4-pro openai/gpt-5.5 openai/gpt-5.5-pro openai/gpt-5.6-luna openai/gpt-5.6-sol
+openai/gpt-5.6-terra openai/gpt-6-astra openai/gpt-6-luna openai/gpt-6-luna-fast openai/gpt-6-sol
+openai/gpt-6-sol-fast openai/gpt-6.1-sol openai/gpt-6.1-sol-fast openai/gpt-6.1-terra
+openai/gpt-6.2-astra openai/gpt-6.2-sol openai/gpt-6.2-sol-fast tencent/hy4-flash
+thinkingmachines/inkling-2-mini thinkingmachines/inkling-2-small xai/grok-4.5 xai/grok-4.6
+xai/grok-4.7 xiaomi/mimo-v2.5-pro xiaomi/mimo-v2.6-flash xiaomi/mimo-v2.6-pro
+zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
+""".split()
+OPENCODE_NO_REASONING = set("""
+alibaba/qwen3.8-max anthropic/claude-opus-5-5 anthropic/claude-opus-5-5-fast
+minimax/minimax-m2.5 mistral/mistral-large-4 xai/grok-4.5 xai/grok-4.6 xai/grok-4.7
+xiaomi/mimo-v2.5-pro zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
+""".split())
+OPENCODE_PROVIDERS = {
+    "aperture-anthropic": ("@ai-sdk/anthropic", "Aperture (Claude API)"),
+    "aperture-openai": ("@ai-sdk/openai", "Aperture (Responses API)"),
+    "aperture-openai-compatible": ("@ai-sdk/openai-compatible", "Aperture (Completions API)"),
+}
+# Owner-supplied maxTokens for models whose v1.19.6 Anthropic variants need a budget.
+OPENCODE_OUTPUT_LIMIT_MODELS = {
+    **dict.fromkeys("""
+anthropic/claude-haiku-4.5 anthropic/claude-sonnet-4.5 anthropic/claude-opus-4.5 tencent/hy4-flash
+""".split(), 64000),
+    **dict.fromkeys("""
+openai/gpt-5.4 openai/gpt-5.4-mini openai/gpt-5.4-nano openai/gpt-5.4-pro openai/gpt-5.5
+openai/gpt-5.5-pro openai/gpt-5.6-luna openai/gpt-5.6-sol openai/gpt-5.6-terra openai/gpt-6-astra
+openai/gpt-6-luna openai/gpt-6-luna-fast openai/gpt-6-sol openai/gpt-6-sol-fast openai/gpt-6.1-sol
+openai/gpt-6.1-sol-fast openai/gpt-6.1-terra openai/gpt-6.2-astra openai/gpt-6.2-sol
+openai/gpt-6.2-sol-fast
+""".split(), 128000),
+    **dict.fromkeys("""
+amazon/ergo-1.0 xiaomi/mimo-v2.6-flash xiaomi/mimo-v2.6-pro
+""".split(), 131072),
+    **dict.fromkeys("""
+deepseek/deepseek-v4-flash deepseek/deepseek-v4-flash-0731
+""".split(), 384000),
+    **dict.fromkeys("""
+deepseek/deepseek-v4-pro deepseek/deepseek-v4-pro-0813
+""".split(), 1048600),
+    **dict.fromkeys("""
+deepseek/deepseek-v4.1-flash deepseek/deepseek-v4.1-flash-1017-ultrafast meta/muse-wonder-1.0
+""".split(), 1048576),
+    **dict.fromkeys("""
+deepseek/deepseek-v4.1-flash-1017 thinkingmachines/inkling-2-small
+""".split(), 262144),
+    **dict.fromkeys("""
+google/gemini-3.7-flash google/gemini-3.8-flash
+""".split(), 65535),
+    **dict.fromkeys("""
+google/gemini-4-argon google/gemini-4-carbon google/gemini-4-hydrogen google/gemini-4-neon
+thinkingmachines/inkling-2-mini
+""".split(), 1000000),
+    "google/gemini-3.1-flash-lite": 65000,
+}
+# Adaptive variants have no budgetTokens calculation; retain valid user limits.
+OPENCODE_ADAPTIVE_OUTPUT_LIMIT_MODELS = {
+    **dict.fromkeys("""
+anthropic/claude-haiku-5.5 anthropic/claude-opus-4.6 anthropic/claude-opus-4.7
+anthropic/claude-opus-4.8 anthropic/claude-opus-5 anthropic/claude-opus-5-fast
+anthropic/claude-sonnet-4.6 anthropic/claude-sonnet-5 anthropic/claude-sonnet-5.5
+""".split(), 128000),
+    "moonshotai/kimi-k3": 131072,
+    "moonshotai/kimi-k3.1-pro": 262144,
+}
 
 
 def fail(message):
@@ -51,12 +140,13 @@ def safe_path(path):
     return path
 
 
-def read_file(path):
+def read_file(path, *, preserve_newlines=False):
     if not path.exists():
         return None
     if not path.is_file():
         fail(f"Expected a regular file: {path}")
-    return path.read_text(encoding="utf-8")
+    with path.open(encoding="utf-8", newline="" if preserve_newlines else None) as source:
+        return source.read()
 
 
 def codex_install_paths(home):
@@ -103,6 +193,51 @@ def publish_codex_install(home):
     os.symlink(executable, target)
 
 
+def check_opencode_install(home):
+    local_bin = safe_path(home / ".local/bin")
+    target = safe_path(local_bin / "opencode")
+    for path in (local_bin, *local_bin.parents):
+        if path.exists() and not path.is_dir():
+            fail(f"Expected a directory: {path}")
+    if target.exists():
+        fail(f"Existing OpenCode executable: {target}")
+    if os.uname().machine not in OPENCODE_ASSETS:
+        fail("OpenCode requires Linux x86_64 or aarch64")
+    return local_bin, target
+
+
+def install_opencode(home):
+    local_bin, target = check_opencode_install(home)
+    asset, expected = OPENCODE_ASSETS[os.uname().machine]
+    ensure_private_directory(local_bin)
+    with private_creation_umask(), tempfile.TemporaryDirectory(prefix=".opencode-install-", dir=local_bin) as staging:
+        stage = Path(staging)
+        archive = stage / "release.tar.gz"
+        url = f"https://github.com/anomalyco/opencode/releases/download/v{OPENCODE_VERSION}/{asset}"
+        subprocess.run(["curl", "-fsSL", "--output", str(archive), url], check=True)
+        digest = hashlib.sha256()
+        with archive.open("rb") as source:
+            for block in iter(lambda: source.read(1024 * 1024), b""):
+                digest.update(block)
+        if digest.hexdigest() != expected:
+            fail("OpenCode release checksum mismatch; refusing to install")
+        binary = stage / "opencode"
+        with tarfile.open(archive, "r:gz") as release:
+            members = release.getmembers()
+            if len(members) != 1 or members[0].name != "opencode" or not members[0].isfile():
+                fail("Unexpected OpenCode release archive contents")
+            with release.extractfile(members[0]) as source, binary.open("xb") as destination:
+                shutil.copyfileobj(source, destination)
+        binary.chmod(0o755)
+        result = subprocess.run([str(binary), "--version"], check=True, capture_output=True,
+                                text=True, env={"HOME": staging, "TMPDIR": staging, "PATH": os.defpath})
+        if result.stdout.strip() != OPENCODE_VERSION:
+            fail("Installed OpenCode reports an unexpected version")
+        check_opencode_install(home)
+        os.link(binary, target)
+    print(f"Installed OpenCode {OPENCODE_VERSION} to {target}")
+
+
 def unique_object(pairs):
     result = {}
     for key, value in pairs:
@@ -110,6 +245,748 @@ def unique_object(pairs):
             fail(f"Duplicate JSON key: {key}")
         result[key] = value
     return result
+
+
+def parse_jsonc(text, path):
+    chars = list(text)
+    index = 0
+    in_string = False
+    escaped = False
+    while index < len(chars):
+        char = chars[index]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+            index += 1
+            continue
+        if char == '"':
+            in_string = True
+            index += 1
+        elif char == "/" and index + 1 < len(chars) and chars[index + 1] in ("/", "*"):
+            block = chars[index + 1] == "*"
+            if block:
+                end = text.find("*/", index + 2)
+                if end < 0:
+                    fail(f"Unterminated JSONC comment in {path}")
+                end += 2
+            else:
+                end = index + 2
+                while end < len(chars) and text[end] not in "\r\n":
+                    end += 1
+            # File contents are substituted before parsing and can close a block comment.
+            if block and re.search(r"\{file:[^}]+\}", text[index:end]):
+                fail(f"Resolve OpenCode file substitutions in block comments in {path}")
+            for position in range(index, end):
+                if chars[position] not in "\r\n":
+                    chars[position] = " "
+            index = end
+        else:
+            index += 1
+    in_string = escaped = False
+    for index, char in enumerate(chars):
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+        elif char == '"':
+            in_string = True
+        elif char == ",":
+            rest = index + 1
+            while rest < len(chars) and chars[rest] in " \t\r\n":
+                rest += 1
+            if rest < len(chars) and chars[rest] in "}]":
+                previous = index - 1
+                while previous >= 0 and chars[previous] in " \t\r\n":
+                    previous -= 1
+                if previous < 0 or chars[previous] in "[{,:":
+                    fail(f"Invalid trailing comma in {path}")
+                chars[index] = " "
+    try:
+        result = json.loads("".join(chars), object_pairs_hook=unique_object,
+                            parse_constant=lambda value: fail(f"Invalid JSON constant: {value}"))
+    except ValueError as error:
+        fail(f"Invalid OpenCode JSONC in {path}: {error}")
+    if not isinstance(result, dict):
+        fail(f"Expected an OpenCode configuration object in {path}")
+    return result
+
+
+def opencode_desired():
+    return {
+        "$schema": "https://opencode.ai/config.json",
+        "model": "aperture-anthropic/alibaba/qwen3.8-max",
+        "provider": {
+            key: {
+                "npm": npm, "name": name,
+                "options": {"baseURL": "https://ai.corp.ts.net/v1", "apiKey": "not-required"},
+                "models": {
+                    model: dict({"name": model, "tool_call": True},
+                                **({} if model in OPENCODE_NO_REASONING else {"reasoning": True}),
+                                **({"limit": {"output": OPENCODE_OUTPUT_LIMIT_MODELS[model]}}
+                                   if key == "aperture-anthropic" and model in OPENCODE_OUTPUT_LIMIT_MODELS
+                                   else {}))
+                    for model in OPENCODE_MODELS
+                },
+            }
+            for key, (npm, name) in OPENCODE_PROVIDERS.items()
+        },
+        "mcp": {"aperture": {"type": "remote", "url": "https://ai.corp.ts.net/v1/mcp"}},
+    }
+
+
+def opencode_equal(existing, desired):
+    if type(existing) in (int, float) and type(desired) in (int, float):
+        return existing == desired
+    return type(existing) is type(desired) and existing == desired
+
+
+def normalize_opencode_model(data, desired):
+    model = data.get("model")
+    expected = desired["model"]
+    provider_id, model_id = expected.split("/", 1)
+    if isinstance(model, str):
+        prefix = expected + "#"
+        equivalent = model.startswith(prefix) and model[len(prefix):] and "#" not in model[len(prefix):]
+    elif isinstance(model, dict):
+        variant = model.get("variant")
+        equivalent = (
+            model.get("providerID") == provider_id
+            and model.get("model") == model_id
+            and ("variant" not in model or isinstance(variant, str) and variant and "#" not in variant)
+        )
+    else:
+        equivalent = False
+    return {**data, "model": expected} if equivalent else data
+
+
+def check_opencode_values(existing, desired, location):
+    if isinstance(desired, dict):
+        if not isinstance(existing, dict):
+            fail(f"Conflicting OpenCode setting {location}")
+        for key, value in desired.items():
+            if key in existing:
+                check_opencode_values(existing[key], value, f"{location}.{key}")
+    elif not opencode_equal(existing, desired):
+        fail(f"Conflicting OpenCode setting {location}")
+
+
+def contains_opencode_values(existing, desired):
+    if isinstance(desired, dict):
+        return isinstance(existing, dict) and all(
+            key in existing and contains_opencode_values(existing[key], value)
+            for key, value in desired.items()
+        )
+    return opencode_equal(existing, desired)
+
+
+def preserves_opencode_values(before, after, desired):
+    if not isinstance(desired, dict):
+        return opencode_equal(before, after)
+    if not isinstance(before, dict) or not isinstance(after, dict):
+        return False
+    return all(
+        key not in before or (
+            key in after and preserves_opencode_values(before[key], after[key], value)
+        )
+        for key, value in desired.items()
+    )
+
+
+def check_opencode_substitutions(data, path):
+    pattern = re.compile(r"\{(?:env|file):[^}]+\}")
+
+    def reject(value):
+        if isinstance(value, str) and pattern.search(value):
+            fail(f"Resolve OpenCode substitutions in managed settings or keys in {path}")
+        if isinstance(value, list):
+            for item in value:
+                reject(item)
+        if isinstance(value, dict):
+            for key, item in value.items():
+                reject(key)
+                reject(item)
+
+    def fields(obj, names):
+        if not isinstance(obj, dict):
+            return
+        for key in obj:
+            if pattern.search(key):
+                fail(f"Resolve OpenCode substitutions in managed settings or keys in {path}")
+        for key in names:
+            if key in obj:
+                reject(obj[key])
+
+    def auth_headers(headers):
+        fields(headers, ())
+        if isinstance(headers, dict):
+            for key, value in headers.items():
+                if isinstance(value, str) and re.search(r"\{file:[^}]+\}", value):
+                    fail(f"Resolve OpenCode substitutions in managed headers, including file references, in {path}")
+                if key.lower() in ("authorization", "x-api-key"):
+                    reject(value)
+
+    fields(data, ("$schema", "model", "small_model", "default_agent", "enabled_providers", "disabled_providers"))
+    for section in ("agent", "agents", "mode"):
+        agents = data.get(section, {})
+        fields(agents, ())
+        if isinstance(agents, dict):
+            for value in agents.values():
+                fields(value, ("model", "disable", "disabled", "hidden", "mode"))
+    providers = data.get("provider", {})
+    fields(providers, ())
+    if isinstance(providers, dict):
+        for provider in OPENCODE_PROVIDERS:
+            config = providers.get(provider, {})
+            fields(config, ("npm", "name", "api", "whitelist", "blacklist"))
+            if not isinstance(config, dict):
+                continue
+            option_fields = ("baseURL", "apiKey")
+            if provider == "aperture-anthropic":
+                option_fields += ("authToken",)
+            fields(config.get("options"), option_fields)
+            if isinstance(config.get("options"), dict):
+                auth_headers(config["options"].get("headers"))
+            models = config.get("models", {})
+            fields(models, ())
+            if not isinstance(models, dict):
+                continue
+            for model in OPENCODE_MODELS:
+                value = models.get(model, {})
+                fields(value, ("id", "name", "status", "reasoning", "tool_call", "limit"))
+                if isinstance(value, dict):
+                    auth_headers(value.get("headers"))
+                    fields(value.get("provider"), ("npm", "api"))
+                    fields(value.get("options"), ("baseURL", "apiKey"))
+    mcp = data.get("mcp", {})
+    fields(mcp, ())
+    if isinstance(mcp, dict):
+        fields(mcp.get("aperture"), ("type", "url", "enabled", "disabled", "oauth"))
+
+
+def check_opencode_file_references(text, path):
+    for match in re.finditer(r"\{file:([^}]+)\}", text):
+        prefix = text[text.rfind("\n", 0, match.start()) + 1:match.start()].lstrip()
+        if prefix.startswith("//"):
+            continue
+        reference = match.group(1)
+        if reference.startswith("~/"):
+            reference = os.path.expanduser(reference)
+        target = Path(reference)
+        if not target.is_absolute():
+            target = path.parent / target
+        try:
+            if not stat.S_ISREG(target.stat().st_mode):
+                raise OSError("not a regular file")
+            fd = os.open(target, os.O_RDONLY | os.O_NONBLOCK)
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise OSError("not a regular file")
+            finally:
+                os.close(fd)
+        except OSError:
+            fail(f"Missing, unreadable or non-regular OpenCode file reference in {path}")
+
+
+def merge_opencode_layers(left, right):
+    result = dict(left)
+    for key, value in right.items():
+        if isinstance(value, dict) and isinstance(result.get(key), dict):
+            result[key] = merge_opencode_layers(result[key], value)
+        else:
+            result[key] = value
+    return result
+
+
+def check_opencode_model_overrides(data, path):
+    providers = data.get("provider", {})
+    required = set(OPENCODE_MODELS)
+    for provider, (npm, _) in OPENCODE_PROVIDERS.items():
+        config = providers.get(provider, {})
+        if "api" in config and config["api"] != "https://ai.corp.ts.net/v1":
+            fail(f"Conflicting OpenCode provider API for {provider} in {path}; "
+                 "use the supplied Aperture gateway or remove the override")
+        for field in ("whitelist", "blacklist"):
+            if field not in config:
+                continue
+            values = config[field]
+            if not isinstance(values, list) or any(not isinstance(value, str) for value in values):
+                fail(f"Invalid OpenCode {provider}.{field} in {path}")
+            if (field == "whitelist" and not required.issubset(values)) or (
+                    field == "blacklist" and required.intersection(values)):
+                fail(f"OpenCode {provider}.{field} excludes required models in {path}")
+        for model, value in config.get("models", {}).items():
+            if model not in required:
+                continue
+            if "headers" in value and (
+                    not isinstance(value["headers"], dict)
+                    or any(not isinstance(item, str) for item in value["headers"].values())):
+                fail(f"Invalid OpenCode model headers for {provider}/{model} in {path}")
+            if (provider == "aperture-anthropic"
+                    and model in (OPENCODE_OUTPUT_LIMIT_MODELS.keys() | OPENCODE_ADAPTIVE_OUTPUT_LIMIT_MODELS.keys())
+                    and "limit" in value):
+                limit = value["limit"]
+                context = limit.get("context") if isinstance(limit, dict) else None
+                output = limit.get("output") if isinstance(limit, dict) else None
+                if (type(context) not in (int, float) or context < 0
+                        or (type(context) is float and (not math.isfinite(context) or not context.is_integer()))
+                        or (type(context) is int and context > sys.float_info.max)
+                        or type(output) not in (int, float) or output < 0
+                        or (type(output) is float and (not math.isfinite(output) or not output.is_integer()))
+                        or (type(output) is int and output > sys.float_info.max)):
+                    fail(f"Invalid OpenCode model limit for {provider}/{model} in {path}")
+            if "id" in value and value["id"] != model:
+                fail(f"Conflicting OpenCode model ID for {provider}/{model} in {path}")
+            if "status" in value and value["status"] not in ("active", "beta"):
+                fail(f"OpenCode model status disables or invalidates {provider}/{model} in {path}")
+            model_provider = value.get("provider", {})
+            if not isinstance(model_provider, dict):
+                fail(f"Invalid OpenCode model provider for {provider}/{model} in {path}")
+            for key, expected in (("npm", npm), ("api", "https://ai.corp.ts.net/v1")):
+                if key in model_provider and model_provider[key] != expected:
+                    fail(f"Conflicting OpenCode model provider {key} for {provider}/{model} in {path}")
+            options = value.get("options", {})
+            if not isinstance(options, dict):
+                fail(f"Invalid OpenCode model options for {provider}/{model} in {path}")
+            for key, expected in (("baseURL", "https://ai.corp.ts.net/v1"), ("apiKey", "not-required")):
+                if key in options and options[key] != expected:
+                    fail(f"Conflicting OpenCode model option {key} for {provider}/{model} in {path}")
+
+
+def check_opencode_layer(data, desired, path):
+    check_opencode_substitutions(data, path)
+    data = normalize_opencode_model(data, desired)
+    check_opencode_values(data, desired, str(path))
+    if "default_agent" in data and not isinstance(data["default_agent"], str):
+        fail(f"Invalid OpenCode default_agent in {path}")
+    if "small_model" in data and not isinstance(data["small_model"], str):
+        fail(f"Invalid OpenCode small_model in {path}")
+    for section in ("agent", "mode"):
+        entries = data.get(section, {})
+        if not isinstance(entries, dict):
+            fail(f"Invalid OpenCode {section} configuration in {path}")
+        for name, value in entries.items():
+            if not isinstance(value, dict):
+                fail(f"Invalid OpenCode {section}.{name} configuration in {path}")
+            if "model" in value and not isinstance(value["model"], str):
+                fail(f"Invalid OpenCode {section}.{name}.model in {path}")
+    aliases = data.get("agents", {})
+    if not isinstance(aliases, dict):
+        fail(f"Invalid OpenCode agents configuration in {path}")
+    for name, value in aliases.items():
+        if name not in data.get("agent", {}) and not isinstance(value, dict):
+            fail(f"Invalid OpenCode agents.{name} configuration in {path}")
+    check_opencode_model_overrides(data, path)
+    for provider in OPENCODE_PROVIDERS:
+        models = data.get("provider", {}).get(provider, {}).get("models", {})
+        for model in OPENCODE_NO_REASONING:
+            if (isinstance(models.get(model), dict) and "reasoning" in models[model]
+                    and models[model]["reasoning"] is not False):
+                fail(f"Conflicting OpenCode reasoning setting for {provider}/{model} in {path}")
+    mcp_config = data.get("mcp", {})
+    if "servers" in mcp_config:
+        servers = mcp_config["servers"]
+        # OpenCode reserves object-valued "type" and "enabled" for nested server names.
+        direct = isinstance(servers, dict) and any(
+            key in servers and not isinstance(servers[key], dict)
+            for key in ("type", "enabled")
+        )
+        if not direct:
+            fail(f"Ambiguous OpenCode mcp.servers in {path}; migrate it to flat MCP entries")
+    mcp = mcp_config.get("aperture", {})
+    if "disabled" in mcp:
+        fail(f"Ambiguous OpenCode aperture MCP disabled setting in {path}; use enabled instead")
+    if mcp.get("enabled", True) is not True:
+        fail(f"OpenCode aperture MCP is disabled in {path}")
+    if (any(key in mcp for key in ("command", "cwd", "environment", "headers"))
+            or ("oauth" in mcp and mcp["oauth"] is not False)):
+        fail(f"Conflicting OpenCode aperture MCP transport or authentication in {path}")
+    return data
+
+
+def check_opencode_provider_selection(effective):
+    for field in ("enabled_providers", "disabled_providers"):
+        if field in effective and (not isinstance(effective[field], list)
+                                   or any(not isinstance(item, str) for item in effective[field])):
+            fail(f"Invalid OpenCode {field}")
+    if "enabled_providers" in effective and not set(OPENCODE_PROVIDERS).issubset(effective["enabled_providers"]):
+        fail("OpenCode enabled_providers excludes an Aperture provider; extend it explicitly")
+    if set(OPENCODE_PROVIDERS).intersection(effective.get("disabled_providers", [])):
+        fail("OpenCode disabled_providers disables an Aperture provider")
+
+
+def check_opencode_anthropic_auth(effective):
+    options = effective.get("provider", {}).get("aperture-anthropic", {}).get("options", {})
+    token = options.get("authToken")
+    if not (token is None or token is False
+            or type(token) in (int, float) and token == 0
+            or isinstance(token, str) and token == ""):
+        fail("Conflicting OpenCode aperture-anthropic authToken; remove it before using --aperture")
+
+
+def valid_opencode_header(name, value):
+    return (isinstance(value, str)
+            and re.fullmatch(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+", name)
+            and not any(ord(char) > 255 for char in value)
+            and not any(char in "\0\r\n" for char in value.strip(" \t\r\n")))
+
+
+def check_opencode_auth_headers(effective):
+    for provider in OPENCODE_PROVIDERS:
+        config = effective.get("provider", {}).get(provider, {})
+        options = config.get("options", {})
+        headers = options.get("headers", {})
+        if headers is None:
+            headers = {}
+        elif not isinstance(headers, dict):
+            fail(f"Invalid OpenCode provider headers for {provider}; expected an object or null")
+        for key, value in headers.items():
+            if value is None:
+                continue
+            if not valid_opencode_header(key, value):
+                fail(f"Invalid OpenCode provider headers for {provider}; "
+                     "expected valid HTTP names and string or null values")
+        native = "x-api-key" if provider == "aperture-anthropic" else "Authorization"
+        expected = "not-required" if provider == "aperture-anthropic" else "Bearer not-required"
+
+        def normalize(values):
+            result = {}
+            for key, value in values.items():
+                if value is not None:
+                    result[key.lower()] = value.strip(" \t\r\n")
+            return result
+
+        for model in OPENCODE_MODELS:
+            model_config = config.get("models", {}).get(model, {})
+            model_headers = model_config.get("headers", {})
+            if not isinstance(model_headers, dict) or any(
+                    not valid_opencode_header(key, value) for key, value in model_headers.items()):
+                fail(f"Invalid OpenCode model headers for {provider}/{model}")
+            # The SDK normalizes its headers first, then OpenCode adds the model
+            # headers again at request level.
+            sdk_headers = {native: expected}
+            sdk_headers.update(headers)
+            sdk_headers.update(model_headers)
+            request_headers = normalize(sdk_headers)
+            request_headers.update(model_headers)
+            request_headers = normalize(request_headers)
+            native_key = native.lower()
+            other_key = "authorization" if native_key == "x-api-key" else "x-api-key"
+            if request_headers.get(native_key) != expected or other_key in request_headers:
+                fail(f"Conflicting OpenCode authentication headers for {provider}/{model}; "
+                     "remove them before using --aperture")
+
+
+def opencode_v2_selection(selection):
+    if isinstance(selection, str):
+        if re.fullmatch(r"[^/#]+/[^#]+(?:#[^#]+)?", selection):
+            return selection.split("#", 1)[0]
+    elif isinstance(selection, dict):
+        provider = selection.get("providerID")
+        model = selection.get("model")
+        variant = selection.get("variant")
+        if (isinstance(provider, str) and re.fullmatch(r"[^/#]+", provider)
+                and isinstance(model, str) and re.fullmatch(r"[^#]+", model)
+                and ("variant" not in selection
+                     or isinstance(variant, str) and re.fullmatch(r"[^#]+", variant))):
+            return provider + "/" + model
+    return None
+
+
+def check_opencode_v2_agent(value, name):
+    def valid_json(item):
+        if item is None or isinstance(item, (str, bool)):
+            return True
+        if type(item) is int:
+            return abs(item) <= sys.float_info.max
+        if type(item) is float:
+            return math.isfinite(item)
+        if isinstance(item, list):
+            return all(valid_json(entry) for entry in item)
+        return isinstance(item, dict) and all(valid_json(entry) for entry in item.values())
+
+    def invalid(field):
+        fail(f"Invalid OpenCode V2 agent {name}.{field}; resolve it before using --aperture")
+
+    for field in ("system", "description"):
+        if field in value and not isinstance(value[field], str):
+            invalid(field)
+    if "mode" in value and value["mode"] not in ("primary", "subagent", "all"):
+        invalid("mode")
+    for field in ("hidden", "disabled"):
+        if field in value and type(value[field]) is not bool:
+            invalid(field)
+    if "color" in value and (not isinstance(value["color"], str)
+                             or not re.fullmatch(r"#[0-9a-fA-F]{6}", value["color"])):
+        invalid("color")
+    if "steps" in value:
+        steps = value["steps"]
+        if (type(steps) not in (int, float) or steps <= 0 or steps > sys.float_info.max
+                or (type(steps) is float and (not math.isfinite(steps) or not steps.is_integer()))):
+            invalid("steps")
+    if "request" in value:
+        request = value["request"]
+        if not isinstance(request, dict):
+            invalid("request")
+        if "headers" in request and (
+                not isinstance(request["headers"], dict)
+                or any(not isinstance(item, str) for item in request["headers"].values())):
+            invalid("request.headers")
+        if "body" in request and (not isinstance(request["body"], dict)
+                                  or not valid_json(request["body"])):
+            invalid("request.body")
+
+
+def opencode_agents(layers):
+    agents = {}
+    modes = {}
+    for data in layers:
+        legacy = data.get("agent", {})
+        aliases = data.get("agents", {})
+        mode = data.get("mode", {})
+        if not all(isinstance(item, dict) for item in (legacy, aliases, mode)):
+            fail("Invalid OpenCode agent configuration")
+        layer = dict(legacy)
+        for name, value in aliases.items():
+            if name in layer:
+                continue
+            if not isinstance(value, dict):
+                fail("Invalid OpenCode agent configuration")
+            selection = None
+            if "model" in value:
+                selection = opencode_v2_selection(value["model"])
+                # V2 compatibility drops the entire entry on an invalid selection.
+                if selection is None:
+                    continue
+            check_opencode_v2_agent(value, name)
+            # V2 lowerAgent omits "name"; a legacy name from another layer remains.
+            item = {key: value[key] for key in ("model", "hidden", "mode") if key in value}
+            if "disabled" in value:
+                item["disable"] = value["disabled"]
+            if selection is not None:
+                item["model"] = selection
+            layer[name] = item
+        agents = merge_opencode_layers(agents, layer)
+        modes = merge_opencode_layers(modes, mode)
+    for name, value in modes.items():
+        if not isinstance(value, dict):
+            fail("Invalid OpenCode mode configuration")
+        agents = merge_opencode_layers(agents, {name: {**value, "mode": "primary"}})
+    return agents
+
+
+def opencode_default_agent(agents, effective):
+    defaults = {
+        "build": ("primary", False), "plan": ("primary", False),
+        "general": ("subagent", False), "explore": ("subagent", False),
+        "compaction": ("primary", True), "title": ("primary", True), "summary": ("primary", True),
+    }
+    # JavaScript enumerates canonical array-index keys before other agent names.
+    names = dict.fromkeys((*defaults, *agents))
+    indexes = {name for name in names
+               if re.fullmatch(r"0|[1-9][0-9]{0,9}", name) and int(name) < 4294967295}
+    ordered_names = [*sorted(indexes, key=int), *(name for name in names if name not in indexes)]
+    candidates = {}
+    for name in ordered_names:
+        value = agents.get(name, {})
+        if not isinstance(value, dict):
+            fail("Invalid OpenCode agent configuration")
+        mode, hidden = defaults.get(name, ("all", False))
+        for field in ("disable", "hidden"):
+            if field in value and type(value[field]) is not bool:
+                fail("Invalid OpenCode default agent visibility or disable setting")
+        mode = value.get("mode", mode)
+        hidden = value.get("hidden", hidden)
+        if mode not in ("primary", "subagent", "all"):
+            fail("Invalid OpenCode default agent mode")
+        if not value.get("disable", False):
+            candidates[name] = (mode, hidden, value.get("model"), value.get("name"))
+    selected = effective.get("default_agent")
+    if selected is not None and not isinstance(selected, str):
+        fail("Invalid OpenCode default_agent")
+    if not selected:
+        selected = next((name for name, (mode, hidden, _, _) in candidates.items()
+                         if mode != "subagent" and not hidden), None)
+    if selected not in candidates or candidates[selected][0] == "subagent" or candidates[selected][1]:
+        fail("Cannot verify OpenCode default agent; resolve its global configuration before using --aperture")
+    agent_name = candidates[selected][3]
+    if agent_name is not None and agent_name != selected:
+        fail("Conflicting OpenCode default agent name; remove its rename before using --aperture")
+    model = candidates[selected][2]
+    if model is not None and not isinstance(model, str):
+        fail("Invalid OpenCode default agent model")
+    if model and model != "aperture-anthropic/alibaba/qwen3.8-max":
+        fail("Conflicting OpenCode default agent model; resolve it before using --aperture")
+    return selected, model
+
+
+def check_opencode_background_models(agents, effective):
+    def check(selection, label):
+        if not selection:
+            return
+        provider, _, model = selection.partition("/")
+        if provider not in OPENCODE_PROVIDERS or model not in OPENCODE_MODELS:
+            fail(f"Conflicting OpenCode {label}; use a supplied Aperture provider and model before using --aperture")
+
+    small_model = effective.get("small_model")
+    check(small_model, "small_model")
+    background = []
+    for name in ("title", "compaction"):
+        config = agents.get(name, {})
+        model = None if config.get("disable", False) else config.get("model")
+        check(model, f"{name} agent model")
+        background.append(model)
+    return small_model, tuple(background)
+
+
+def check_opencode_agent_files(config, home):
+    global_root, home_root = config / "opencode", home / ".opencode"
+    try:
+        if global_root.resolve() == home_root.resolve():
+            fail("OpenCode home and global config directories overlap; resolve their precedence before using --aperture")
+    except (OSError, RuntimeError):
+        fail("Cannot resolve OpenCode home and global config directories")
+    roots = (global_root, home_root)
+    for root in roots:
+        if root == home_root:
+            try:
+                root_info = root.stat()
+            except FileNotFoundError:
+                continue
+            except OSError:
+                fail(f"Cannot inspect OpenCode home configuration directory {root}")
+            if not stat.S_ISDIR(root_info.st_mode):
+                fail(f"Expected an OpenCode home configuration directory: {root}")
+            for name in ("opencode.json", "opencode.jsonc"):
+                try:
+                    (root / name).lstat()
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    fail(f"Cannot inspect OpenCode home config {root / name}")
+                fail(f"Cannot verify OpenCode home config {root / name}; "
+                     "resolve its precedence before using --aperture")
+        for folder in ("agent", "agents", "mode", "modes"):
+            directory = root / folder
+            visited = set()
+            stack = [directory]
+            while stack:
+                current = stack.pop()
+                try:
+                    info = current.stat()
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    fail(f"Cannot inspect OpenCode agent directory {directory}")
+                if not stat.S_ISDIR(info.st_mode):
+                    continue
+                identity = (info.st_dev, info.st_ino)
+                if identity in visited:
+                    continue
+                visited.add(identity)
+                try:
+                    with os.scandir(current) as entries:
+                        for entry in entries:
+                            if entry.is_dir(follow_symlinks=True):
+                                if folder in ("agent", "agents"):
+                                    stack.append(Path(entry.path))
+                            elif entry.name.endswith(".md"):
+                                fail(f"Cannot verify OpenCode global agent files in {directory}; "
+                                     "resolve them before using --aperture")
+                except OSError:
+                    fail(f"Cannot inspect OpenCode agent directory {directory}")
+
+
+def plan_opencode(config):
+    for name in ("OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR", "OPENCODE_CONFIG_CONTENT"):
+        if os.environ.get(name):
+            fail(f"{name} is set; resolve the OpenCode config precedence before using --aperture")
+    if "OPENCODE_TEST_HOME" in os.environ:
+        fail("OPENCODE_TEST_HOME is set; resolve the OpenCode home precedence before using --aperture")
+    root = safe_path(config / "opencode")
+    for path in reversed((root, *root.parents)):
+        if path.exists() and not path.is_dir():
+            fail(f"Expected a directory: {path}")
+    check_opencode_agent_files(config, Path(os.environ["HOME"]))
+    paths = [safe_path(root / name) for name in ("config.json", "opencode.json", "opencode.jsonc")]
+    legacy = safe_path(root / "config")
+    if legacy.exists():
+        fail(f"Legacy OpenCode config requires manual migration before setup: {legacy}")
+    desired = opencode_desired()
+    snapshots = [(legacy, None)]
+    effective = {}
+    expanded_effective = {}
+    layers = []
+    expanded_layers = []
+    for path in paths:
+        content = read_file(path, preserve_newlines=True)
+        source = content
+        if source is not None and source.startswith("\ufeff"):
+            source = source[1:]
+        data = {} if source is None else parse_jsonc(source, path)
+        data = check_opencode_layer(data, desired, path)
+        expanded = data
+        if source is not None:
+            # OpenCode inserts environment values into raw JSONC before parsing.
+            text = re.sub(r"\{env:([^}]+)\}", lambda match: os.environ.get(match.group(1), ""), source)
+            check_opencode_file_references(text, path)
+            if text != source:
+                try:
+                    expanded = parse_jsonc(text, path)
+                except ValueError:
+                    fail(f"OpenCode environment substitution produces invalid or ambiguous JSONC in {path}")
+                expanded = check_opencode_layer(expanded, desired, path)
+        snapshots.append((path, content))
+        layers.append(data)
+        expanded_layers.append(expanded)
+        effective = merge_opencode_layers(effective, data)
+        expanded_effective = merge_opencode_layers(expanded_effective, expanded)
+    models = effective.get("provider", {}).get("aperture-anthropic", {}).get("models", {})
+    for model in OPENCODE_OUTPUT_LIMIT_MODELS:
+        limit = models.get(model, {}).get("limit", {})
+        desired["provider"]["aperture-anthropic"]["models"][model]["limit"]["context"] = limit.get("context", 0)
+    for model, output in OPENCODE_ADAPTIVE_OUTPUT_LIMIT_MODELS.items():
+        limit = models.get(model, {}).get("limit", {})
+        desired["provider"]["aperture-anthropic"]["models"][model]["limit"] = {
+            "context": limit.get("context", 0), "output": limit.get("output", output),
+        }
+    check_opencode_provider_selection(effective)
+    check_opencode_provider_selection(expanded_effective)
+    check_opencode_anthropic_auth(effective)
+    check_opencode_anthropic_auth(expanded_effective)
+    agents = opencode_agents(layers)
+    expanded_agents = opencode_agents(expanded_layers)
+    if opencode_default_agent(agents, effective) != opencode_default_agent(expanded_agents, expanded_effective):
+        fail("OpenCode environment substitution changes the default agent; resolve it before using --aperture")
+    if (check_opencode_background_models(agents, effective)
+            != check_opencode_background_models(expanded_agents, expanded_effective)):
+        fail("OpenCode environment substitution changes background models; resolve it before using --aperture")
+    if (not preserves_opencode_values(effective, expanded_effective, desired)
+            or not preserves_opencode_values(expanded_effective, effective, desired)):
+        fail("OpenCode environment substitution changes managed settings; resolve it before using --aperture")
+    if contains_opencode_values(effective, desired):
+        if not contains_opencode_values(expanded_effective, desired):
+            fail("OpenCode environment substitution changes managed settings; resolve it before using --aperture")
+        check_opencode_auth_headers(expanded_effective)
+        return snapshots, None
+    for index in reversed(range(len(paths))):
+        path, content = snapshots[index + 1]
+        if content is None:
+            prospective = {}
+            for layer_index, layer in enumerate(expanded_layers):
+                prospective = merge_opencode_layers(prospective, desired if layer_index == index else layer)
+            check_opencode_anthropic_auth(prospective)
+            check_opencode_auth_headers(prospective)
+            if not contains_opencode_values(prospective, desired):
+                fail("OpenCode environment substitution changes managed settings; resolve it before using --aperture")
+            return snapshots, (path, json.dumps(desired, indent=2, ensure_ascii=False) + "\n", None)
+    fail("All OpenCode global config files exist; merge the Aperture settings explicitly")
 
 
 def merge_codex(existing, path):
@@ -273,11 +1150,21 @@ def main():
     action.add_argument("--check-codex-install", action="store_true")
     action.add_argument("--reserve-codex-install", action="store_true")
     action.add_argument("--publish-codex-install", action="store_true")
+    action.add_argument("--check-opencode-install", action="store_true")
+    action.add_argument("--install-opencode", action="store_true")
     args = parser.parse_args()
     if args.defer_codex_check and (not args.check or not args.aperture):
         parser.error("--defer-codex-check requires --check --aperture")
 
     home = safe_path(Path(os.environ["HOME"]))
+    if args.check_opencode_install or args.install_opencode:
+        if args.aperture:
+            parser.error("OpenCode installation actions cannot be combined with --aperture")
+        if args.check_opencode_install:
+            check_opencode_install(home)
+        else:
+            install_opencode(home)
+        return
     if args.check_codex_install or args.reserve_codex_install or args.publish_codex_install:
         if args.aperture:
             parser.error("Codex installation actions cannot be combined with --aperture")
@@ -297,6 +1184,7 @@ def main():
     lock = configuration_lock(home) if args.apply else nullcontext()
     with lock:
         pending = []
+        opencode_snapshots = []
         for path, content in profiles:
             existing = read_file(path)
             if existing is not None and existing != content and not (
@@ -307,6 +1195,9 @@ def main():
                 pending.append((path, content, existing))
 
         if args.aperture:
+            opencode_snapshots, opencode_pending = plan_opencode(config)
+            if opencode_pending is not None:
+                pending.insert(0, opencode_pending)
             if not args.defer_codex_check:
                 codex_path = safe_path(codex / "config.toml")
                 codex_existing = read_file(codex_path)
@@ -332,6 +1223,12 @@ def main():
                 pending.insert(0, (path, json.dumps(data, indent=2, ensure_ascii=False) + "\n", existing))
 
         if args.apply:
+            if args.aperture:
+                check_opencode_agent_files(config, home)
+            for path, expected in opencode_snapshots:
+                safe_path(path)
+                if read_file(path, preserve_newlines=True) != expected:
+                    fail(f"OpenCode configuration changed during setup; refusing to write: {path}")
             for path, content, expected in pending:
                 write_file(path, content, expected)
                 print(f"Configured {path}")
@@ -354,6 +1251,6 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (ValueError, OSError, UnicodeError, KeyError) as error:
+    except (ValueError, OSError, UnicodeError, KeyError, subprocess.SubprocessError, tarfile.TarError) as error:
         print(f"Sandbox configuration error: {error}", file=sys.stderr)
         sys.exit(1)
