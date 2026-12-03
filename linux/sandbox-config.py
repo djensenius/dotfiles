@@ -661,32 +661,161 @@ def check_pi_package_manifest(candidate, snapshots, kind):
         fail(f"Cannot verify a {kind} pi-mcp-adapter package at {candidate}; use the supported npm package or configure it manually.")
 
 
+def pi_git_parts(source):
+    hosts = {"github": "github.com", "gitlab": "gitlab.com", "bitbucket": "bitbucket.org",
+             "gist": "gist.github.com", "sourcehut": "git.sr.ht"}
+    known = set(hosts.values())
+
+    def ambiguous():
+        fail("Cannot safely inspect Pi Git source; use a recognizable package URL or resolve it manually.")
+
+    def decode(value):
+        if re.search(r"%(?![0-9a-fA-F]{2})", value):
+            ambiguous()
+        try:
+            return unquote(value, errors="strict")
+        except UnicodeError:
+            ambiguous()
+
+    def check_raw_path(path):
+        if any(part in ("", ".", "..") for part in path.split("/")):
+            ambiguous()
+        for delimiter in ("@", "?", "#"):
+            if delimiter in path and "/" in path.split(delimiter, 1)[1]:
+                ambiguous()
+
+    prefixed = source.startswith("git:")
+    value = source[4:].strip() if prefixed else source
+    if "%" in value:
+        if "pi-mcp-adapter" in unquote(value).lower():
+            fail("Cannot verify a Git pi-mcp-adapter source; use the supported npm package or configure it manually.")
+        ambiguous()
+    if re.search(r"\s", value) or "\\" in value:
+        ambiguous()
+    shortcut = re.match(r"^(github|gitlab|bitbucket|gist|sourcehut):(.*)$", value)
+    hosted = False
+    kind = None
+    protocol = None
+    implicit_git_url = False
+    if shortcut:
+        kind, path = shortcut.groups()
+        check_raw_path(path)
+        if "?" in path or (kind == "gist" and "/" not in path and "@" in path):
+            ambiguous()
+        host, hosted = hosts[kind], True
+        path = re.split(r"[?#]", path, maxsplit=1)[0]
+    else:
+        scp = re.fullmatch(r"git@([^:]+):(.+)", value)
+        if scp:
+            host, path = scp.groups()
+            check_raw_path(path)
+            protocol = "git+ssh"
+            if host != host.lower() or ":" in path:
+                ambiguous()
+        else:
+            implicit_git_url = value.startswith("//") and source.startswith("git://")
+            if implicit_git_url:
+                value = "https:" + value
+            if re.match(r"^(?:https?|ssh|git|git\+https|git\+ssh)://", value):
+                try:
+                    parsed = urlsplit(value)
+                    host, path = parsed.hostname, parsed.path[1:] if parsed.path.startswith("/") else parsed.path
+                    protocol = parsed.scheme
+                    _ = parsed.port
+                except ValueError:
+                    ambiguous()
+                check_raw_path(path)
+                if "/" in parsed.query or "/" in parsed.fragment:
+                    ambiguous()
+                if not host:
+                    ambiguous()
+                raw_host = parsed.netloc.rsplit("@", 1)[-1].split(":", 1)[0]
+                if protocol not in ("http", "https") and raw_host != raw_host.lower():
+                    ambiguous()
+                if protocol in ("http", "https") and re.search(r"(?:^|\.)(?:[0-9]+|0x[0-9a-f]+)$", host):
+                    octets = host.split(".")
+                    if (len(octets) != 4 or any(not re.fullmatch(r"0|[1-9][0-9]{0,2}", part)
+                                                or int(part) > 255 for part in octets)):
+                        ambiguous()
+            elif prefixed and re.fullmatch(r"[^./:@?#\s][^/:@?#\s]*/[^/:?#\s]+(?:[#?].*)?", value):
+                check_raw_path(value)
+                if "?" in value:
+                    ambiguous()
+                host, path, hosted, kind = "github.com", re.split(r"[?#]", value, maxsplit=1)[0], True, "github"
+            elif prefixed and "/" in value:
+                host, path = value.split("/", 1)
+                check_raw_path(path)
+                if not host or ("." not in host and host != "localhost"):
+                    ambiguous()
+            else:
+                ambiguous()
+
+        if not re.fullmatch(r"[A-Za-z0-9.-]+", host):
+            ambiguous()
+        domain = host.lower()
+        domain = domain[4:] if domain.startswith("www.") else domain
+        if domain in known:
+            kind = next(name for name, name_host in hosts.items() if name_host == domain)
+            allowed = (protocol is None or protocol in ("https", "git+https", "git+ssh")
+                       or (protocol == "ssh" and domain != "git.sr.ht")
+                       or (domain in ("github.com", "gist.github.com") and protocol == "git")
+                       or (domain == "github.com" and protocol == "http"))
+            if allowed:
+                host, hosted = domain, True
+        if implicit_git_url and not hosted:
+            ambiguous()
+        if hosted:
+            if kind == "gitlab" and not shortcut and path.endswith("/"):
+                ambiguous()
+            path = re.split(r"[?#]", path, maxsplit=1)[0]
+        elif protocol is None and ("#" in path or "?" in path):
+            ambiguous()
+
+    if "@" in path:
+        before, ref = path.split("@", 1)
+        if not before or not ref:
+            ambiguous()
+        path = before
+    if hosted:
+        segments = path.split("/")
+        if kind in ("github", "bitbucket", "sourcehut", "gist") and not shortcut:
+            if kind == "gist" and len(segments) == 1:
+                segments.insert(0, "null")
+            if len(segments) > 2:
+                if kind == "github" and segments[2] == "tree":
+                    segments = segments[:2]
+                elif all(not segment for segment in segments[2:]):
+                    segments = segments[:2]
+                else:
+                    ambiguous()
+        if kind == "gist" and len(segments) == 1:
+            segments.insert(0, "null")
+        if kind == "gitlab" and ("/-/" in path or "/archive.tar.gz" in path):
+            ambiguous()
+        path = decode("/".join(segments))
+    path = path[:-4] if path.endswith(".git") else path
+    path = path.rstrip("/")
+    decoded = decode(path)
+    if (not path or path.startswith("/") or "\0" in path or "\\" in path
+            or decoded.startswith("/") or "\0" in decoded or "\\" in decoded
+            or any(part in ("", ".", "..") for part in path.split("/"))
+            or any(part in (".", "..") for part in decoded.split("/"))
+            or len(path.split("/")) < 2):
+        ambiguous()
+    return host, path
+
+
 def check_pi_non_npm_adapter(agent, source, snapshots):
     source = source.strip()
-    remote = source.startswith("git:") or re.match(r"^(?:https?|ssh|git)://", source)
+    remote = source.startswith("git:") or re.match(r"^(?:https?|ssh)://", source)
     if remote:
-        value = source[4:].strip() if source.startswith("git:") else source
-        value = unquote(value).split("#", 1)[0].rstrip("/")
-        if "://" in value:
-            parsed = urlsplit(value)
-            host, path = parsed.hostname, parsed.path.lstrip("/")
-        elif value.startswith("git@") and ":" in value:
-            host, path = value[4:].split(":", 1)
-        elif ":" in value and value.split(":", 1)[0] in ("github", "gitlab", "bitbucket"):
-            service, path = value.split(":", 1)
-            host = {"github": "github.com", "gitlab": "gitlab.com", "bitbucket": "bitbucket.org"}[service]
-        elif "/" in value:
-            host, path = value.split("/", 1)
-        else:
-            host, path = None, value
-        path = path.split("@", 1)[0]
-        path = (path[:-4] if path.endswith(".git") else path).rstrip("/")
+        host, path = pi_git_parts(source)
         if path.rsplit("/", 1)[-1].lower() == "pi-mcp-adapter":
             fail("Cannot verify a Git pi-mcp-adapter source; use the supported npm package or configure it manually.")
-        if not host or not path or any(part in ("", ".", "..") for part in path.split("/")):
-            return
-        candidate = agent / "git" / host.lower() / path / "package.json"
+        candidate = agent / "git" / host / path / "package.json"
     else:
+        if re.match(r"(?i)^(?:https?|ssh|git):", source):
+            fail("Cannot safely inspect Pi Git source; use a recognizable package URL or resolve it manually.")
         if source.startswith("file://"):
             parsed = urlsplit(source)
             if parsed.netloc not in ("", "localhost"):

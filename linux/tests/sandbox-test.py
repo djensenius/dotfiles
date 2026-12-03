@@ -629,6 +629,131 @@ else:
         (project / "settings.json").write_text('{"packages":["renamed-adapter"]}')
         self.assertIn("Cannot verify", self.configure("--check", "--aperture", cwd=self.case, success=False))
 
+    def test_pi_git_sources_use_pi_normalized_manifest_paths(self):
+        cases = (
+            ("git:example/renamed", "github.com", "example/renamed"),
+            ("git:example/renamed@v1", "github.com", "example/renamed"),
+            ("git:github:example/renamed.git#main", "github.com", "example/renamed"),
+            ("git:github.com/example/renamed", "github.com", "example/renamed"),
+            ("git:www.github.com/example/renamed.git@v1", "github.com", "example/renamed"),
+            ("git:https://www.github.com/example/renamed.git#main", "github.com", "example/renamed"),
+            ("https://user:secret@www.github.com/example/renamed.git?token=private#main",
+             "github.com", "example/renamed"),
+            ("git:git@www.github.com:example/renamed.git@v1", "github.com", "example/renamed"),
+            ("git://github.com/example/renamed", "github.com", "example/renamed"),
+            ("git:github.com/example/renamed/tree/main", "github.com", "example/renamed"),
+            ("git:gitlab:example/sub/renamed@v1", "gitlab.com", "example/sub/renamed"),
+            ("git:https://www.gitlab.com/example/sub/renamed.git", "gitlab.com", "example/sub/renamed"),
+            ("git:http://www.gitlab.com/example/renamed.git", "www.gitlab.com", "example/renamed"),
+            ("git:bitbucket:example/renamed#main", "bitbucket.org", "example/renamed"),
+            ("git:sourcehut:~example/renamed", "git.sr.ht", "~example/renamed"),
+            ("git:gist:abcdef", "gist.github.com", "null/abcdef"),
+        )
+        shared = self.home / ".config/mcp/mcp.json"
+        shared.parent.mkdir(parents=True)
+        shared.write_text('{"mcpServers":{"aperture":{"headers":{"Authorization":"private"}}}}')
+        project = self.case / ".pi"
+        project.mkdir()
+        project_settings = project / "settings.json"
+        for scope in ("global", "project"):
+            agent = self.home / ("git-sources-" + scope)
+            agent.mkdir()
+            self.env["PI_CODING_AGENT_DIR"] = str(agent)
+            global_settings = agent / "settings.json"
+            for source, host, name in cases:
+                with self.subTest(scope=scope, source=source.replace("user:secret@", "<redacted>@")):
+                    root = agent if scope == "global" else project
+                    manifest = root / "git" / host / name / "package.json"
+                    manifest.parent.mkdir(parents=True, exist_ok=True)
+                    manifest.write_text('{"name":"pi-mcp-adapter","version":"7.0.1"}')
+                    global_settings.write_text(json.dumps({"packages": [source] if scope == "global" else []}))
+                    project_settings.write_text(json.dumps({"packages": [source] if scope == "project" else []}))
+                    for mode in ("--check", "--apply"):
+                        result = self.configure(mode, "--aperture", cwd=self.case, success=False)
+                        self.assertIn("Cannot verify", result)
+                        self.assertIn("pi-mcp-adapter", result)
+                        self.assertNotIn("secret", result)
+                        self.assertNotIn("private", result)
+                        self.assertFalse((agent / "models.json").exists())
+                        self.assertFalse((agent / "mcp.json").exists())
+                    manifest.write_text('{"name":"ordinary","version":"1.0.0"}')
+                    self.configure("--check", "--aperture", cwd=self.case)
+
+    def test_pi_ambiguous_git_sources_fail_without_exposing_credentials(self):
+        agent = self.home / ".pi/agent"
+        agent.mkdir(parents=True)
+        settings = agent / "settings.json"
+        sources = ("git:example/renamed/extra",
+                   "git:git@github.com:443:example/renamed",
+                   "git://custom.example.org/example/renamed",
+                   "git:https://www.gitlab.com/example/renamed/",
+                   "https://user:secret@www.github.com/example/renamed/issues?token=private",
+                   "HTTPS://user:secret@github.com/example/renamed",
+                   "https://127.1/example/renamed",
+                   "https://github.com:wrong/example/renamed",
+                   "https://custom.example.org/example/repo name",
+                   "https://user\\@github.com/example/renamed",
+                   "https://github.com/example/re%6eamed.git",
+                   "git:custom.example.org/example/re%6eamed.git@v1",
+                   "git:github.com/a%2fb",
+                   "git:www.gitlab.com/a?x/b",
+                   "git:gist:a@v",
+                   "git:git://gist.github.com/a@v/../repo",
+                   "ssh://www.github.com//example/renamed",
+                   "git:custom.example.org/example/renamed?token=private")
+        for source in sources:
+            with self.subTest(source=source.replace("user:secret@", "<redacted>@")):
+                content = json.dumps({"packages": [source]})
+                settings.write_text(content)
+                for mode in ("--check", "--apply"):
+                    result = self.configure(mode, "--aperture", cwd=self.case, success=False)
+                    self.assertIn("Cannot safely inspect Pi Git source", result)
+                    self.assertNotIn("secret", result)
+                    self.assertNotIn("private", result)
+                    self.assertEqual(settings.read_text(), content)
+                    self.assertFalse((agent / "models.json").exists())
+                    self.assertFalse((agent / "mcp.json").exists())
+
+    def test_pi_normalized_git_manifest_changes_fail_before_write(self):
+        for scope in ("global", "project"):
+            for exists in (False, True):
+                with self.subTest(scope=scope, exists=exists):
+                    cwd = self.case / (scope + ("-existing" if exists else "-missing"))
+                    cwd.mkdir()
+                    agent = self.home / (scope + ("-existing" if exists else "-missing"))
+                    agent.mkdir()
+                    self.env["PI_CODING_AGENT_DIR"] = str(agent)
+                    project = cwd / ".pi"
+                    project.mkdir()
+                    source = "git:https://www.github.com/example/renamed.git#main"
+                    (agent / "settings.json").write_text(json.dumps({"packages": [source] if scope == "global" else []}))
+                    (project / "settings.json").write_text(json.dumps({"packages": [source] if scope == "project" else []}))
+                    root = agent if scope == "global" else project
+                    manifest = root / "git/github.com/example/renamed/package.json"
+                    if exists:
+                        manifest.parent.mkdir(parents=True)
+                        manifest.write_text('{"name":"ordinary"}')
+                        self.configure("--apply", "--aperture", cwd=cwd)
+                    before = {name: (agent / name).read_bytes() if (agent / name).exists() else None
+                              for name in ("models.json", "mcp.json", "mcp-adapter.json")}
+                    spec = importlib.util.spec_from_file_location("sandbox_normalized_git_snapshot", CONFIG)
+                    module = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(module)
+                    original = module.plan_opencode
+                    def mutate(config):
+                        manifest.parent.mkdir(parents=True, exist_ok=True)
+                        manifest.write_text('{"name":"pi-mcp-adapter","version":"7.0.1"}')
+                        return original(config)
+                    with mock.patch.dict(os.environ, self.env, clear=True), \
+                         mock.patch.object(module.Path, "cwd", return_value=cwd), \
+                         mock.patch.object(sys, "argv", ["sandbox-config.py", "--apply", "--aperture"]), \
+                         mock.patch.object(module, "plan_opencode", side_effect=mutate):
+                        with self.assertRaisesRegex(ValueError, "Pi configuration changed"):
+                            module.main()
+                    for name, old in before.items():
+                        path = agent / name
+                        self.assertEqual(path.read_bytes() if path.exists() else None, old)
+
     def test_pi_installed_npm_alias_adapter_fails_closed(self):
         agent = self.home / ".pi/agent"
         agent.mkdir(parents=True)

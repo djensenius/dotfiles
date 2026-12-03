@@ -279,6 +279,10 @@ including installed packages identified by their manifest in Pi's managed npm
 directories, also stop preflight rather than assuming compatibility; unrelated
 packages are preserved. Missing local source paths and inspected manifests are
 rechecked before writes, including the original path of a symlinked manifest.
+Git package inspection follows Pi's managed global/project locations and
+recognizes hosted shorthands, normalized hosts, and refs. Sources with percent
+encoding or ambiguous Git paths stop preflight without printing their URLs;
+resolve those sources manually before retrying.
 Legacy global npm and custom package-manager
 locations, arbitrary extension code, and uninstalled or unidentifiable
 differently named sources cannot be verified; review trusted plugins and
