@@ -558,6 +558,12 @@ def check_opencode_layer(data, desired, path):
                 fail(f"Invalid OpenCode {section}.{name} configuration in {path}")
             if "model" in value and not isinstance(value["model"], str):
                 fail(f"Invalid OpenCode {section}.{name}.model in {path}")
+    aliases = data.get("agents", {})
+    if not isinstance(aliases, dict):
+        fail(f"Invalid OpenCode agents configuration in {path}")
+    for name, value in aliases.items():
+        if name not in data.get("agent", {}) and not isinstance(value, dict):
+            fail(f"Invalid OpenCode agents.{name} configuration in {path}")
     check_opencode_model_overrides(data, path)
     for provider in OPENCODE_PROVIDERS:
         models = data.get("provider", {}).get(provider, {}).get("models", {})

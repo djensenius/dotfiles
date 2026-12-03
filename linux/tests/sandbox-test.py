@@ -389,6 +389,117 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
             self.assertEqual(self.env.pop(name), "existing")
             self.assertFalse(self.log.exists())
 
+    def test_opencode_malformed_managed_structures_fail_contextually(self):
+        root = self.home / ".config/opencode"
+        root.mkdir(parents=True)
+        model = "amazon/ergo-1.0"
+        cases = [
+            {"provider": []}, {"provider": [{}]}, {"provider": None}, {"provider": False},
+            {"provider": {"aperture-anthropic": []}},
+            {"provider": {"aperture-anthropic": None}},
+            {"provider": {"aperture-anthropic": {"options": []}}},
+            {"provider": {"aperture-anthropic": {"models": []}}},
+            {"provider": {"aperture-anthropic": {"models": None}}},
+            {"provider": {"aperture-anthropic": {"models": "invalid"}}},
+            {"provider": {"aperture-anthropic": {"models": 0}}},
+            {"provider": {"aperture-anthropic": {"models": {model: []}}}},
+            {"provider": {"aperture-anthropic": {"models": {model: None}}}},
+            {"provider": {"aperture-anthropic": {"models": {model: {"provider": []}}}}},
+            {"provider": {"aperture-anthropic": {"models": {model: {"options": []}}}}},
+            {"provider": {"aperture-anthropic": {"models": {model: {"limit": []}}}}},
+            {"mcp": []}, {"mcp": None}, {"mcp": False}, {"mcp": {"aperture": []}},
+            {"mcp": {"aperture": None}}, {"mcp": {"servers": []}},
+            {"agent": []}, {"agent": {"build": []}}, {"mode": []}, {"mode": {"build": None}},
+            {"agents": []}, {"agents": {"build": []}},
+        ]
+        for provider in ("aperture-openai", "aperture-openai-compatible"):
+            cases.extend((
+                {"provider": {provider: []}},
+                {"provider": {provider: {"options": []}}},
+                {"provider": {provider: {"models": []}}},
+                {"provider": {provider: {"models": {model: None}}}},
+                {"provider": {provider: {"models": {model: {"provider": []}}}}},
+                {"provider": {provider: {"models": {model: {"options": []}}}}},
+            ))
+        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+            source = root / filename
+            for case in cases:
+                with self.subTest(filename=filename, case=case):
+                    content = json.dumps(case)
+                    source.write_text(content)
+                    result = self.configure("--check", "--aperture", success=False)
+                    self.assertIn("Sandbox configuration error:", result)
+                    self.assertIn(str(source), result)
+                    self.assertNotIn("Traceback", result)
+                    if case in ({"provider": []}, {"provider": {"aperture-anthropic": {"models": []}}},
+                                {"agents": {"build": []}}):
+                        result = self.install("--ai-sandbox", "--aperture", success=False)
+                        self.assertIn("Sandbox configuration error:", result)
+                        self.assertNotIn("Traceback", result)
+                    self.assertEqual(source.read_text(), content)
+                    self.assertEqual(list(root.iterdir()), [source])
+                    self.assertFalse(self.log.exists())
+                    self.assertFalse((self.home / ".local").exists())
+                    self.assertFalse((self.home / ".dotfiles-ai-sandbox.lock").exists())
+                    source.unlink()
+
+    def test_opencode_malformed_expanded_managed_structures_fail_contextually(self):
+        root = self.home / ".config/opencode"
+        root.mkdir(parents=True)
+        content = '{"username":"ok",\n// {env:BAD_STRUCTURE}\n"theme":"dark"}'
+        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+            source = root / filename
+            for injected in ('"provider":[],', '"mcp":[],', '"agents":{"build":[]},'):
+                with self.subTest(filename=filename, injected=injected):
+                    self.env["BAD_STRUCTURE"] = "\n" + injected
+                    source.write_text(content)
+                    result = self.configure("--check", "--aperture", success=False)
+                    self.assertIn("Sandbox configuration error:", result)
+                    self.assertIn(str(source), result)
+                    self.assertNotIn("Traceback", result)
+                    self.assertEqual(source.read_text(), content)
+                    self.assertEqual(list(root.iterdir()), [source])
+                    self.assertFalse(self.log.exists())
+                    source.unlink()
+
+    def test_opencode_unrelated_structures_remain_unchanged(self):
+        root = self.home / ".config/opencode"
+        root.mkdir(parents=True)
+        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+            source = root / filename
+            generated = root / ("opencode.json" if filename == "opencode.jsonc" else "opencode.jsonc")
+            content = '''{
+  // Preserve unrelated configuration.
+  "provider": {"other": {"name": "Other", "models": {"custom": {"name": "Custom"}}}},
+  "mcp": {"other": {"type": "remote", "url": "https://example.test/mcp"}},
+  "agent": {"build": {}, "explore": {"description": "keep"}},
+  "agents": {"plan": {"description": "also keep"}}
+}'''
+            with self.subTest(filename=filename):
+                source.write_text(content)
+                self.configure("--check", "--aperture")
+                self.configure("--apply", "--aperture")
+                self.assertEqual(source.read_text(), content)
+                before = generated.read_bytes()
+                self.configure("--apply", "--aperture")
+                self.assertEqual(generated.read_bytes(), before)
+                self.assertEqual(source.read_text(), content)
+                generated.unlink()
+                source.unlink()
+
+    def test_opencode_shadowed_v2_agent_remains_ignored(self):
+        root = self.home / ".config/opencode"
+        root.mkdir(parents=True)
+        source = root / "opencode.jsonc"
+        content = '{"agent":{"build":{}},"agents":{"build":[]}}'
+        source.write_text(content)
+        self.configure("--check", "--aperture")
+        self.configure("--apply", "--aperture")
+        self.assertEqual(source.read_text(), content)
+        before = (root / "opencode.json").read_bytes()
+        self.configure("--apply", "--aperture")
+        self.assertEqual((root / "opencode.json").read_bytes(), before)
+
     def test_opencode_mcp_legacy_forms_fail_before_changes(self):
         root = self.home / ".config/opencode"
         root.mkdir(parents=True)
