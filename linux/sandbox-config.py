@@ -5,6 +5,7 @@ import argparse
 import copy
 from contextlib import contextmanager, nullcontext
 import fcntl
+import fnmatch
 import hashlib
 import json
 import math
@@ -17,6 +18,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+from urllib.parse import unquote, urlsplit
 
 
 OLD_PATH_PROFILE = """# Linux AI sandbox: make the user-local Copilot CLI available.
@@ -555,6 +557,56 @@ def merge_pi_models_text(text, path, original, desired, *, allow_trailing=False)
     return text
 
 
+def pi_adapter_version_matches(spec):
+    if not spec or (re.fullmatch(r"[a-zA-Z][a-zA-Z0-9._-]*", spec)
+                    and not re.match(r"[vV]\d", spec)):
+        return True
+    version = (7, 0, 1)
+
+    def matches(term):
+        match = re.fullmatch(r"(\^|~|>=|<=|>|<|=)?v?(\d+|[xX*])(?:\.(\d+|[xX*]))?(?:\.(\d+|[xX*]))?", term)
+        if not match:
+            fail(f"Cannot safely verify Pi MCP adapter npm version specifier {spec!r}; use a compatible version.")
+        op = match.group(1) or ""
+        fields = match.groups()[1:]
+        parts = []
+        wildcard = False
+        for field in fields:
+            if field is None or field in ("x", "X", "*"):
+                wildcard = True
+            elif wildcard:
+                fail(f"Cannot safely verify Pi MCP adapter npm version specifier {spec!r}.")
+            else:
+                parts.append(int(field))
+        if not parts:
+            return op not in ("<", ">")
+        base = tuple((parts + [0, 0, 0])[:3])
+        if op == "^":
+            major, minor, patch = base
+            upper = ((major + 1, 0, 0) if major else
+                     (0, minor + 1, 0) if minor or len(parts) == 2 else (0, 0, patch + 1))
+            return base <= version < upper
+        if op == "~":
+            upper = (base[0] + 1, 0, 0) if len(parts) == 1 else (base[0], base[1] + 1, 0)
+            return base <= version < upper
+        if len(parts) < 3:
+            upper = ((base[0] + 1, 0, 0) if len(parts) == 1 else (base[0], base[1] + 1, 0))
+            return {"": base <= version < upper, "=": base <= version < upper,
+                    ">=": version >= base, ">": version >= upper,
+                    "<": version < base, "<=": version < upper}[op]
+        return {"": version == base, "=": version == base, ">=": version >= base,
+                ">": version > base, "<": version < base, "<=": version <= base}[op]
+
+    alternatives = spec.split("||")
+    results = []
+    for alternative in alternatives:
+        terms = alternative.split()
+        if not terms:
+            fail(f"Cannot safely verify Pi MCP adapter npm version specifier {spec!r}.")
+        results.append(all([matches(term) for term in terms]))
+    return any(results)
+
+
 def pi_adapter_active(agent, settings, snapshots):
     packages = settings.get("packages", [])
     if not isinstance(packages, list):
@@ -564,9 +616,12 @@ def pi_adapter_active(agent, settings, snapshots):
         source = package.get("source") if isinstance(package, dict) else package
         if not isinstance(source, str):
             continue
-        if re.fullmatch(r"npm:pi-mcp-adapter(?:@[^/]+)?", source):
+        match = re.fullmatch(r"npm:pi-mcp-adapter(?:@([^/]+))?", source.strip())
+        if match:
             if isinstance(package, dict) and any(key != "source" for key in package):
                 fail("Cannot verify filtered Pi MCP adapter resources; resolve the package configuration manually.")
+            if not pi_adapter_version_matches(match.group(1)):
+                fail(f"Pi MCP adapter source {source!r} does not accept installed version 7.0.1; resolve it manually.")
             found = True
     extensions = settings.get("extensions", [])
     if any("pi-mcp-adapter" in entry for entry in extensions):
@@ -579,6 +634,76 @@ def pi_adapter_active(agent, settings, snapshots):
     if manifest.get("name") != "pi-mcp-adapter" or manifest.get("version") != "7.0.1":
         fail(f"Pi MCP adapter must be installed as verified version 7.0.1 at {manifest_path}; preserve and resolve it manually.")
     return True
+
+
+def pi_builtin_mcp_disabled(extensions, base, *, project=False):
+    path = "builtin:mcp"
+    relative = os.path.relpath(path, base)
+    absolute = os.path.abspath(path)
+    enabled = True
+    project_override = None
+    excluded = included = force_excluded = False
+    for pattern in extensions:
+        if not pattern or pattern[0] not in "!+-":
+            continue
+        op, target = pattern[0], pattern[1:]
+        if target.startswith("file://"):
+            url = urlsplit(target)
+            if url.netloc not in ("", "localhost") or url.query or url.fragment:
+                fail(f"Cannot safely verify Pi built-in MCP extension pattern {pattern!r}; resolve it manually.")
+            target = unquote(url.path)
+        elif target == "~" or target.startswith("~/"):
+            target = os.path.expanduser(target)
+        normalized = os.path.normpath(target) if op != "!" else target
+        if op == "!":
+            if normalized.startswith("!"):
+                fail(f"Cannot safely verify Pi built-in MCP extension pattern {pattern!r}; resolve it manually.")
+            if "\\" in normalized:
+                if normalized.endswith("\\"):
+                    fail(f"Cannot safely verify Pi built-in MCP extension pattern {pattern!r}; resolve it manually.")
+                normalized = re.sub(r"\\(.)", r"\1", normalized)
+            candidates = (path, relative, absolute)
+            alternatives = [normalized]
+            while any("{" in value or "}" in value for value in alternatives):
+                expanded = []
+                for value in alternatives:
+                    brace = re.search(r"\{([^{}]*,[^{}]*)\}", value)
+                    if brace:
+                        expanded.extend(value[:brace.start()] + item + value[brace.end():]
+                                        for item in brace.group(1).split(","))
+                    elif "{" in value or "}" in value:
+                        fail(f"Cannot safely verify Pi built-in MCP extension pattern {pattern!r}; resolve it manually.")
+                    else:
+                        expanded.append(value)
+                alternatives = expanded
+                if len(alternatives) > 64:
+                    fail(f"Cannot safely verify Pi built-in MCP extension pattern {pattern!r}; resolve it manually.")
+            if any("(" in value or ")" in value for value in alternatives):
+                broadened = [re.sub(r"[@+?!*]?\([^()]*\)", "*", value) for value in alternatives]
+                if any("(" in value or ")" in value for value in broadened) or any(
+                    fnmatch.fnmatchcase(candidate, value) for candidate in candidates for value in broadened
+                ):
+                    fail(f"Cannot safely verify Pi built-in MCP extension pattern {pattern!r}; resolve it manually.")
+                matched = False
+            else:
+                matched = any(fnmatch.fnmatchcase(candidate, value)
+                              for candidate in candidates for value in alternatives)
+        else:
+            matched = normalized in (path, relative, absolute)
+        if not matched:
+            continue
+        if project:
+            project_override = op == "+"
+        elif op == "!":
+            excluded = True
+        elif op == "+":
+            included = True
+        else:
+            force_excluded = True
+    if project:
+        return project_override is False
+    enabled = (not excluded or included) and not force_excluded
+    return not enabled
 
 
 def check_pi_adapter_sources(home, agent, snapshots):
@@ -673,9 +798,20 @@ def plan_pi(home):
                             or ("auth" in entry and entry["auth"] is not False)):
                         fail(f"Conflicting Aperture adapter override in {path}; resolve it manually.")
 
+    project_root = safe_path(Path.cwd() / ".pi")
+    project_path = safe_path(project_root / "settings.json")
+    project_content, project_settings = pi_json(project_path)
+    snapshots.append((project_path, project_content))
+    project_extensions = project_settings.get("extensions", [])
+    if not isinstance(project_extensions, list) or not all(isinstance(item, str) for item in project_extensions):
+        fail(f"Expected extensions to be a list of strings in {project_path}")
     adapter_active = pi_adapter_active(agent, settings, snapshots)
-    if "-builtin:mcp" in settings.get("extensions", []) and not adapter_active:
+    project_adapter = pi_adapter_active(project_root, project_settings, snapshots)
+    if ((not adapter_active and pi_builtin_mcp_disabled(settings.get("extensions", []), agent))
+            or (not (adapter_active or project_adapter)
+                and pi_builtin_mcp_disabled(project_extensions, project_root, project=True))):
         fail(f"Pi built-in MCP is disabled in {agent / 'settings.json'} and no verified adapter is installed.")
+    adapter_active = adapter_active or project_adapter
     if adapter_active:
         check_pi_adapter_sources(home, agent, snapshots)
 

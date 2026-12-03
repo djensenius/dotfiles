@@ -274,6 +274,75 @@ else:
         self.assertIn("version 7.0.1", self.configure("--check", "--aperture", cwd=self.case, success=False))
         self.assertFalse((agent / "models.json").exists())
 
+    def test_pi_builtin_mcp_extension_exclusions(self):
+        agent = self.home / ".pi/agent"
+        agent.mkdir(parents=True)
+        settings = agent / "settings.json"
+        for entries in (["!builtin:mcp"], ["!builtin:*"], ["!built?n:mcp"],
+                        ["!{builtin:mcp,other}"], ["!!other"], [r"!builtin\:mcp"],
+                        ["-" + (self.case / "builtin:mcp").as_uri()],
+                        ["-./builtin:mcp", "+builtin:mcp"]):
+            with self.subTest(entries=entries):
+                settings.write_text(json.dumps({"extensions": entries}))
+                result = self.configure("--check", "--aperture", cwd=self.case, success=False)
+                self.assertTrue("built-in MCP" in result or "built-in MCP extension pattern" in result)
+                self.assertFalse((agent / "models.json").exists())
+        for entries in (["!builtin:codemode"], ["!extensions/*.ts"], ["!{*.ts,*.js}"],
+                        ["!extensions/@(foo|bar).ts"], ["-builtin:tool-search"],
+                        ["!builtin:*", "+builtin:mcp"]):
+            with self.subTest(entries=entries):
+                original = json.dumps({"extensions": entries})
+                settings.write_text(original)
+                self.configure("--check", "--aperture", cwd=self.case)
+                self.assertEqual(settings.read_text(), original)
+        settings.write_text('{"extensions":["!builtin:mcp"]}')
+        self.enable_pi_adapter()
+        settings.write_text('{"extensions":["!builtin:mcp"],"packages":["npm:pi-mcp-adapter"]}')
+        self.configure("--check", "--aperture", cwd=self.case)
+
+    def test_pi_project_settings_scope_and_adapter_precedence(self):
+        agent = self.enable_pi_adapter()
+        project = self.case / ".pi"
+        project.mkdir()
+        settings = project / "settings.json"
+        settings.write_text('{"extensions":[],"packages":[]}')
+        self.configure("--check", "--aperture", cwd=self.case)
+        self.assertFalse((agent / "models.json").exists())
+        settings.write_text('{"extensions":[],"packages":["npm:pi-mcp-adapter@6.0.0"]}')
+        self.assertIn("does not accept", self.configure("--check", "--aperture", cwd=self.case, success=False))
+        settings.write_text('{"extensions":[],"packages":["npm:pi-mcp-adapter@7.0.1"]}')
+        self.assertIn("version 7.0.1", self.configure("--check", "--aperture", cwd=self.case, success=False))
+        package = project / "npm/node_modules/pi-mcp-adapter"
+        package.mkdir(parents=True)
+        (package / "package.json").write_text('{"name":"pi-mcp-adapter","version":"7.0.1"}')
+        self.configure("--check", "--aperture", cwd=self.case)
+        settings.write_text('{"extensions":["!builtin:mcp"],"packages":[]}')
+        self.configure("--check", "--aperture", cwd=self.case)
+        (agent / "settings.json").write_text('{"extensions":[]}')
+        self.assertIn("built-in MCP is disabled", self.configure("--check", "--aperture", cwd=self.case,
+                                                                  success=False))
+        self.assertFalse((agent / "models.json").exists())
+
+    def test_pi_adapter_npm_version_specifiers(self):
+        agent = self.enable_pi_adapter()
+        settings = agent / "settings.json"
+        for source in ("npm:pi-mcp-adapter", "npm:pi-mcp-adapter@7.0.1", "npm:pi-mcp-adapter@v7.0.1",
+                       "npm:pi-mcp-adapter@^7.0.0", "npm:pi-mcp-adapter@~7.0.1",
+                       "npm:pi-mcp-adapter@>=7.0.0 <8.0.0", "npm:pi-mcp-adapter@latest"):
+            with self.subTest(source=source):
+                original = json.dumps({"extensions": ["-builtin:mcp"], "packages": [
+                    source, "git:github.com/example/other", "../other-package"]})
+                settings.write_text(original)
+                self.configure("--check", "--aperture", cwd=self.case)
+                self.assertEqual(settings.read_text(), original)
+        for source in ("npm:pi-mcp-adapter@6.0.0", "npm:pi-mcp-adapter@v6.0.0", "npm:pi-mcp-adapter@^6.0.0",
+                       "npm:pi-mcp-adapter@<*", "npm:pi-mcp-adapter@>*",
+                       "npm:pi-mcp-adapter@>=8.0.0", "npm:pi-mcp-adapter@7.0.1-beta.0"):
+            with self.subTest(source=source):
+                settings.write_text(json.dumps({"extensions": ["-builtin:mcp"], "packages": [source]}))
+                self.configure("--check", "--aperture", cwd=self.case, success=False)
+                self.assertFalse((agent / "models.json").exists())
+
     def test_pi_models_jsonc_preserves_comments_and_crlf(self):
         agent = self.home / ".pi/agent"
         agent.mkdir(parents=True)

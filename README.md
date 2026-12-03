@@ -275,7 +275,20 @@ adapter version is identified from its installed package metadata, not verified
 against a package digest; trust the installed package and its extensions. Other
 adapter versions, filtered packages and manually loaded adapter extensions
 require manual resolution. Disabled built-in MCP without the supported adapter
-also stops setup.
+also stops setup, including matching `!` exclusion globs. Ambiguous extension
+patterns and npm version expressions that setup cannot verify require manual
+resolution. The configured npm adapter version must accept the installed
+7.0.1: Pi can reinstall a mismatched configured version during startup. An
+unpinned source or tag may later change on `pi update`; recheck after updates.
+
+Preflight also reads the current directory's `.pi/settings.json`. Pi 1.7.0
+resolves global and trusted project extensions and packages separately:
+an empty project `extensions` array does not remove a global package, but
+project extension overrides can alter built-in MCP and a project package with
+the same identity takes precedence over its global counterpart. Setup checks
+both relevant scopes, without changing project settings. Project trust, later
+projects, CLI flags (including `--no-extensions` and `--no-mcp`), and extension
+code can change effective behavior; setup cannot guarantee other Pi launches.
 
 For the adapter, setup checks the user-global `.config/mcp/mcp.json`,
 `.agents/mcp.json`, `.agents/mcp/mcp.json`, Pi's `mcp-adapter.json`, and the
