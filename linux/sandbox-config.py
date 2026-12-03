@@ -544,6 +544,17 @@ def check_opencode_layer(data, desired, path):
     check_opencode_substitutions(data, path)
     data = normalize_opencode_model(data, desired)
     check_opencode_values(data, desired, str(path))
+    if "default_agent" in data and not isinstance(data["default_agent"], str):
+        fail(f"Invalid OpenCode default_agent in {path}")
+    for section in ("agent", "mode"):
+        entries = data.get(section, {})
+        if not isinstance(entries, dict):
+            fail(f"Invalid OpenCode {section} configuration in {path}")
+        for name, value in entries.items():
+            if not isinstance(value, dict):
+                fail(f"Invalid OpenCode {section}.{name} configuration in {path}")
+            if "model" in value and not isinstance(value["model"], str):
+                fail(f"Invalid OpenCode {section}.{name}.model in {path}")
     check_opencode_model_overrides(data, path)
     for provider in OPENCODE_PROVIDERS:
         models = data.get("provider", {}).get(provider, {}).get("models", {})
@@ -598,6 +609,9 @@ def opencode_default_agent(layers, effective):
                 continue
             if not isinstance(value, dict):
                 fail("Invalid OpenCode agent configuration")
+            # V2 compatibility drops an entire agent entry when its model is null.
+            if "model" in value and value["model"] is None:
+                continue
             item = {key: value[key] for key in ("model", "hidden", "mode") if key in value}
             if "disabled" in value:
                 item["disable"] = value["disabled"]

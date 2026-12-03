@@ -695,6 +695,115 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
         self.configure("--check", "--aperture")
         self.assertEqual(list(root.iterdir()), [source])
 
+    def test_opencode_null_default_and_legacy_agent_models_fail_before_changes(self):
+        root = self.home / ".config/opencode"
+        root.mkdir(parents=True)
+        cases = (
+            {"default_agent": None},
+            {"default_agent": False},
+            {"model": None},
+            {"agent": {"build": {"model": None}}},
+            {"agent": {"explore": {"model": None}}},
+            {"agent": {"plan": {"model": False}}},
+            {"mode": {"build": {"model": None}}},
+            {"mode": {"custom": {"model": None}}},
+        )
+        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+            source = root / filename
+            for case in cases:
+                with self.subTest(filename=filename, case=case):
+                    content = json.dumps(case)
+                    source.write_text(content)
+                    self.configure("--check", "--aperture", success=False)
+                    self.install("--ai-sandbox", "--aperture", success=False)
+                    self.assertEqual(source.read_text(), content)
+                    self.assertEqual(list(root.iterdir()), [source])
+                    self.assertFalse(self.log.exists())
+                    self.assertFalse((self.home / ".local").exists())
+                    self.assertFalse((self.home / ".copilot").exists())
+                    self.assertFalse((self.home / ".dotfiles-ai-sandbox.lock").exists())
+                    source.unlink()
+
+        early = root / "config.json"
+        later = root / "opencode.jsonc"
+        later_content = json.dumps({
+            "default_agent": "build",
+            "agent": {"build": {"model": "aperture-anthropic/alibaba/qwen3.8-max"}},
+            "mode": {"build": {"model": "aperture-anthropic/alibaba/qwen3.8-max"}},
+        })
+        later.write_text(later_content)
+        for case in ({"default_agent": None}, {"agent": {"build": {"model": None}}},
+                     {"mode": {"build": {"model": None}}}):
+            with self.subTest(masked=case):
+                early_content = json.dumps(case)
+                early.write_text(early_content)
+                self.configure("--check", "--aperture", success=False)
+                self.assertEqual(early.read_text(), early_content)
+                self.assertEqual(later.read_text(), later_content)
+                self.assertEqual({p.name for p in root.iterdir()}, {"config.json", "opencode.jsonc"})
+                self.assertFalse(self.log.exists())
+
+    def test_opencode_environment_cannot_inject_null_agent_settings(self):
+        root = self.home / ".config/opencode"
+        root.mkdir(parents=True)
+        content = '{"username":"ok",\n// {env:NULL_SETTING}\n"theme":"dark"}'
+        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+            source = root / filename
+            for injected in ('"default_agent":null,', '"agent":{"build":{"model":null}},',
+                             '"mode":{"build":{"model":null}},'):
+                with self.subTest(filename=filename, injected=injected):
+                    self.env["NULL_SETTING"] = "\n" + injected
+                    source.write_text(content)
+                    self.configure("--check", "--aperture", success=False)
+                    self.assertEqual(source.read_text(), content)
+                    self.assertEqual(list(root.iterdir()), [source])
+                    self.assertFalse(self.log.exists())
+                    source.unlink()
+
+    def test_opencode_null_v2_agent_model_is_ignored_like_upstream(self):
+        root = self.home / ".config/opencode"
+        root.mkdir(parents=True)
+        content = json.dumps({
+            "agents": {
+                "0": {"model": None, "mode": "primary"},
+                "build": {"model": None, "disabled": True},
+                "plan": {"model": "openai/gpt-5.4"},
+            },
+            "agent": {"explore": {"model": "openai/gpt-5.4"}},
+        })
+        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+            with self.subTest(filename=filename):
+                source = root / filename
+                generated = root / ("opencode.json" if filename == "opencode.jsonc" else "opencode.jsonc")
+                source.write_text(content)
+                self.configure("--check", "--aperture")
+                self.assertEqual(list(root.iterdir()), [source])
+                self.configure("--apply", "--aperture")
+                self.assertEqual(source.read_text(), content)
+                before = generated.read_bytes()
+                self.configure("--apply", "--aperture")
+                self.assertEqual(generated.read_bytes(), before)
+                generated.unlink()
+                source.unlink()
+
+        source = root / "opencode.jsonc"
+        content = '{"default_agent":"custom","agents":{"custom":{"model":null}}}'
+        source.write_text(content)
+        result = self.configure("--check", "--aperture", success=False)
+        self.assertIn("Cannot verify OpenCode default agent", result)
+        self.assertEqual(source.read_text(), content)
+        self.assertEqual(list(root.iterdir()), [source])
+        early = root / "config.json"
+        early_content = '{"agents":{"0":{"model":"openai/gpt-5.4"}}}'
+        later_content = '{"agents":{"0":{"model":null}}}'
+        early.write_text(early_content)
+        source.write_text(later_content)
+        result = self.configure("--check", "--aperture", success=False)
+        self.assertIn("Conflicting OpenCode default agent model", result)
+        self.assertEqual(early.read_text(), early_content)
+        self.assertEqual(source.read_text(), later_content)
+        self.assertEqual({p.name for p in root.iterdir()}, {"config.json", "opencode.jsonc"})
+
     def test_opencode_active_default_agent_model_conflicts(self):
         root = self.home / ".config/opencode"
         root.mkdir(parents=True)

@@ -266,6 +266,10 @@ supplied OpenCode default; non-default agent models are preserved. A default
 agent defined only in an agent file cannot be verified and must be resolved
 explicitly. Without an explicit default, OpenCode considers visible,
 primary-capable numeric-index agents before `build`.
+Explicit null `default_agent` and legacy `agent` or `mode` model values are
+invalid, even in an earlier global config layer, and are rejected. OpenCode
+ignores a V2 `agents` entry whose model is null; setup follows that behavior
+when determining the default agent.
 Equivalent structured global `model` selections are preserved. OpenCode
 v1.19.6 ignores a variant on the global `model` selection; setup accepts it
 only when the underlying provider and model match the supplied default.
