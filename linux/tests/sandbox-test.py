@@ -100,7 +100,8 @@ class SandboxTest(unittest.TestCase):
         self.env = os.environ.copy()
         for key in ("XDG_CONFIG_HOME", "COPILOT_HOME", "CODEX_HOME", "CODESPACES", "COPILOT_PROVIDER_TYPE",
                     "COPILOT_PROVIDER_BASE_URL", "COPILOT_PROVIDER_API_KEY", "COPILOT_OFFLINE",
-                    "COPILOT_MODEL", "OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR", "OPENCODE_CONFIG_CONTENT"):
+                    "COPILOT_MODEL", "OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR", "OPENCODE_CONFIG_CONTENT",
+                    "OPENCODE_TEST_HOME"):
             self.env.pop(key, None)
         self.env.update(HOME=str(self.home), PATH=f"{self.bin}:/usr/bin:/bin",
                         INSTALL_LINUX_OS_RELEASE=str(self.release), LOG=str(self.log))
@@ -1109,6 +1110,124 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
                 self.assertFalse(self.log.exists())
                 source.unlink()
 
+    def test_opencode_global_agent_files_fail_before_installation(self):
+        config_home = self.home / "custom-config"
+        self.env["XDG_CONFIG_HOME"] = str(config_home)
+        roots = (config_home / "opencode", self.home / ".opencode")
+        paths = (
+            "agent/build.md", "agents/build.md", "agent/nested/other.md",
+            "agents/.hidden/0.md", "mode/build.md", "modes/build.md",
+        )
+        content = "---\nname: build\nmodel: openai/gpt-5.4\n---\nUser's agent\n"
+        for root in roots:
+            for relative in paths:
+                with self.subTest(root=root.name, relative=relative):
+                    source = root / relative
+                    source.parent.mkdir(parents=True, exist_ok=True)
+                    source.write_text(content)
+                    result = self.configure("--check", "--aperture", success=False)
+                    self.assertIn("Cannot verify OpenCode global agent files", result)
+                    for flags in ((), ("--dry-run",)):
+                        result = self.install("--ai-sandbox", "--aperture", *flags, success=False)
+                        self.assertIn("Cannot verify OpenCode global agent files", result)
+                    self.assertEqual(source.read_text(), content)
+                    self.assertFalse((config_home / "opencode/opencode.jsonc").exists())
+                    self.assertFalse((config_home / "fish").exists())
+                    self.assertFalse(self.log.exists())
+                    self.assertFalse((self.home / ".local").exists())
+                    self.assertFalse((self.home / ".copilot").exists())
+                    source.unlink()
+
+    def test_opencode_agent_scans_follow_symlinks_and_ignore_unloaded_files(self):
+        root = self.home / ".config/opencode"
+        agents = root / "agents"
+        agents.mkdir(parents=True)
+        target = self.case / "external"
+        target.mkdir()
+        (agents / "linked").symlink_to(target, target_is_directory=True)
+        (target / "cycle").symlink_to(target, target_is_directory=True)
+        (target / "notes.txt").write_text("unrelated")
+        mode_nested = root / "mode/nested/build.md"
+        mode_nested.parent.mkdir(parents=True)
+        mode_nested.write_text("not loaded by mode glob")
+        self.configure("--check", "--aperture")
+        source = target / ".hidden.md"
+        source.write_text("---\nname: build\nmodel: p/bad\n---\nkeep")
+        result = self.configure("--check", "--aperture", success=False)
+        self.assertIn("Cannot verify OpenCode global agent files", result)
+        self.assertEqual(source.read_text(), "---\nname: build\nmodel: p/bad\n---\nkeep")
+        self.assertEqual(mode_nested.read_text(), "not loaded by mode glob")
+        self.assertFalse(self.log.exists())
+
+    def test_opencode_home_config_precedence_fails_before_installation(self):
+        home_root = self.home / ".opencode"
+        home_root.mkdir()
+        for name in ("opencode.json", "opencode.jsonc"):
+            source = home_root / name
+            with self.subTest(name=name):
+                content = '{"agent":{"build":{"model":"openai/gpt-5.4"}}}'
+                source.write_text(content)
+                result = self.configure("--check", "--aperture", success=False)
+                self.assertIn("Cannot verify OpenCode home config", result)
+                result = self.install("--ai-sandbox", "--aperture", success=False)
+                self.assertIn("Cannot verify OpenCode home config", result)
+                self.assertEqual(source.read_text(), content)
+                self.assertFalse((self.home / ".config/opencode").exists())
+                self.assertFalse(self.log.exists())
+                source.unlink()
+
+    def test_opencode_home_alias_of_global_config_fails_before_creation(self):
+        config = self.home / ".config"
+        config.mkdir()
+        alias = self.home / ".opencode"
+        alias.symlink_to(config / "opencode", target_is_directory=True)
+        result = self.configure("--check", "--aperture", success=False)
+        self.assertIn("OpenCode home and global config directories overlap", result)
+        result = self.install("--ai-sandbox", "--aperture", success=False)
+        self.assertIn("OpenCode home and global config directories overlap", result)
+        self.assertTrue(alias.is_symlink())
+        self.assertFalse((config / "opencode").exists())
+        self.assertFalse(self.log.exists())
+
+    def test_opencode_test_home_override_fails_before_installation(self):
+        for value in ("", str(self.home / "other-home")):
+            with self.subTest(value=value):
+                self.env["OPENCODE_TEST_HOME"] = value
+                result = self.configure("--check", "--aperture", success=False)
+                self.assertIn("OPENCODE_TEST_HOME is set", result)
+                result = self.install("--ai-sandbox", "--aperture", success=False)
+                self.assertIn("OPENCODE_TEST_HOME is set", result)
+                self.assertFalse((self.home / ".config/opencode").exists())
+                self.assertFalse(self.log.exists())
+
+    def test_opencode_agent_files_are_rechecked_before_writes(self):
+        spec = importlib.util.spec_from_file_location("sandbox_agent_recheck", CONFIG)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        source = self.home / ".config/opencode/agents/build.md"
+        check = module.check_opencode_agent_files
+        calls = 0
+
+        def inject(config, home):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                source.parent.mkdir(parents=True)
+                source.write_text("---\nmodel: p/bad\n---\nkeep")
+            return check(config, home)
+
+        with mock.patch.dict(os.environ, self.env, clear=True), \
+             mock.patch.object(sys, "argv", ["sandbox-config.py", "--apply", "--aperture"]), \
+             mock.patch.object(module, "check_opencode_agent_files", side_effect=inject):
+            with self.assertRaisesRegex(ValueError, "Cannot verify OpenCode global agent files"):
+                module.main()
+        self.assertEqual(calls, 2)
+        self.assertEqual(source.read_text(), "---\nmodel: p/bad\n---\nkeep")
+        self.assertFalse((self.home / ".config/opencode/opencode.jsonc").exists())
+        self.assertFalse((self.home / ".config/fish/conf.d/dotfiles-aperture.fish").exists())
+        self.assertFalse((self.home / ".copilot").exists())
+        self.assertFalse((self.home / ".codex").exists())
+
     def test_opencode_active_default_agent_model_conflicts(self):
         root = self.home / ".config/opencode"
         root.mkdir(parents=True)
@@ -2005,6 +2124,137 @@ moonshotai/kimi-k3 moonshotai/kimi-k3.1-pro
         self.assertEqual(managed.read_bytes(), before)
         self.assertEqual(first.read_text(), "{}")
         self.assertEqual(second.read_bytes(), saved)
+
+    def test_opencode_model_header_http_fields_fail_before_installation(self):
+        root = self.home / ".config/opencode"
+        root.mkdir(parents=True)
+        model = "alibaba/qwen3.8-max"
+        invalid = (
+            {"bad name": "fixture-secret"}, {"": "fixture-secret"},
+            {"X-Fixture": "fixture-secret\nvalue"}, {"X-Fixture": "fixture-secret\rvalue"},
+            {"X-Fixture": "fixture-secret\0value"}, {"X-Fixture": "fixture-secret😀"},
+        )
+        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+            source = root / filename
+            for provider in ("aperture-anthropic", "aperture-openai", "aperture-openai-compatible"):
+                for headers in invalid:
+                    with self.subTest(filename=filename, provider=provider, headers=headers):
+                        content = json.dumps({"provider": {provider: {"models": {model: {"headers": headers}}}}})
+                        source.write_text(content)
+                        result = self.configure("--check", "--aperture", success=False)
+                        self.assertIn(f"Invalid OpenCode model headers for {provider}/{model}", result)
+                        self.assertNotIn("fixture-secret", result)
+                        self.assertEqual(source.read_text(), content)
+                        self.assertEqual(list(root.iterdir()), [source])
+                        self.assertFalse(self.log.exists())
+                        source.unlink()
+                content = json.dumps({"provider": {provider: {"models": {
+                    model: {"headers": {"bad name": "fixture-secret"}}}}}})
+                source.write_text(content)
+                result = self.install("--ai-sandbox", "--aperture", success=False)
+                self.assertIn("Invalid OpenCode model headers", result)
+                self.assertNotIn("fixture-secret", result)
+                self.assertEqual(source.read_text(), content)
+                self.assertFalse(self.log.exists())
+                self.assertFalse((self.home / ".copilot").exists())
+                source.unlink()
+
+    def test_opencode_model_header_http_validation_uses_effective_layer(self):
+        root = self.home / ".config/opencode"
+        root.mkdir(parents=True)
+        model = "alibaba/qwen3.8-max"
+        first, later = root / "config.json", root / "opencode.json"
+        for provider in ("aperture-anthropic", "aperture-openai", "aperture-openai-compatible"):
+            for initial, final, safe in (
+                ("bad\nvalue", " \tvalid\r\n", True), ("valid", "bad\nvalue", False),
+            ):
+                with self.subTest(provider=provider, safe=safe):
+                    before = json.dumps({"provider": {provider: {"models": {
+                        model: {"headers": {"X-Fixture": initial, "X-Latin": "é"}}}}}})
+                    after = json.dumps({"provider": {provider: {"models": {
+                        model: {"headers": {"X-Fixture": final}}}}}})
+                    first.write_text(before)
+                    later.write_text(after)
+                    result = self.configure("--check", "--aperture", success=safe)
+                    if safe:
+                        self.configure("--apply", "--aperture")
+                        generated = root / "opencode.jsonc"
+                        saved = generated.read_bytes()
+                        self.configure("--apply", "--aperture")
+                        self.assertEqual(generated.read_bytes(), saved)
+                        generated.unlink()
+                    else:
+                        self.assertIn("Invalid OpenCode model headers", result)
+                    self.assertEqual(first.read_text(), before)
+                    self.assertEqual(later.read_text(), after)
+                    first.unlink()
+                    later.unlink()
+
+    def test_opencode_safe_model_auth_whitespace_and_invalid_environment_header(self):
+        root = self.home / ".config/opencode"
+        root.mkdir(parents=True)
+        source = root / "config.json"
+        model = "alibaba/qwen3.8-max"
+        providers = {}
+        for provider in ("aperture-anthropic", "aperture-openai", "aperture-openai-compatible"):
+            native = "x-api-key" if provider == "aperture-anthropic" else "Authorization"
+            value = "not-required" if provider == "aperture-anthropic" else "Bearer not-required"
+            providers[provider] = {"models": {model: {"headers": {
+                native: f" \t{value}\r\n", "X-Custom": "{env:CUSTOM_HEADER}"}}}}
+        content = json.dumps({"provider": providers})
+        source.write_text(content)
+        self.env["CUSTOM_HEADER"] = "safe"
+        self.configure("--check", "--aperture")
+        self.assertEqual(source.read_text(), content)
+        self.env["CUSTOM_HEADER"] = "fixture-secret\\ninvalid"
+        result = self.configure("--check", "--aperture", success=False)
+        self.assertIn("Invalid OpenCode model headers", result)
+        self.assertNotIn("fixture-secret", result)
+        self.assertEqual(source.read_text(), content)
+        self.assertEqual(list(root.iterdir()), [source])
+        self.assertFalse(self.log.exists())
+
+    def test_opencode_file_substitution_in_managed_headers_fails_closed(self):
+        root = self.home / ".config/opencode"
+        root.mkdir(parents=True)
+        reference = root / "headers.txt"
+        reference.write_text("fixture-secret\ninvalid")
+        self.env["HEADER_FILE"] = "{file:headers.txt}"
+        model = "alibaba/qwen3.8-max"
+        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+            source = root / filename
+            for provider in ("aperture-anthropic", "aperture-openai", "aperture-openai-compatible"):
+                for location in ("provider", "model"):
+                    for value in ("{file:headers.txt}", "{env:HEADER_FILE}"):
+                        with self.subTest(filename=filename, provider=provider, location=location, value=value):
+                            headers = {"X-Custom": value}
+                            entry = ({"options": {"headers": headers}} if location == "provider" else
+                                     {"models": {model: {"headers": headers}}})
+                            content = json.dumps({"provider": {provider: entry}})
+                            source.write_text(content)
+                            result = self.configure("--check", "--aperture", success=False)
+                            self.assertIn("Resolve OpenCode substitutions in managed headers", result)
+                            self.assertNotIn("fixture-secret", result)
+                            self.assertEqual(source.read_text(), content)
+                            self.assertEqual(reference.read_text(), "fixture-secret\ninvalid")
+                            self.assertEqual(set(root.iterdir()), {source, reference})
+                            self.assertFalse(self.log.exists())
+                            source.unlink()
+        content = json.dumps({"provider": {
+            "unrelated": {"options": {"headers": {"X-Custom": "{file:headers.txt}"}}},
+            "aperture-openai": {"models": {model: {
+                "options": {"headers": {"X-Custom": "{file:headers.txt}"}}}}},
+        }})
+        source = root / "config.json"
+        source.write_text(content)
+        self.configure("--check", "--aperture")
+        self.configure("--apply", "--aperture")
+        generated = root / "opencode.jsonc"
+        saved = generated.read_bytes()
+        self.configure("--apply", "--aperture")
+        self.assertEqual(generated.read_bytes(), saved)
+        self.assertEqual(source.read_text(), content)
+        self.assertEqual(reference.read_text(), "fixture-secret\ninvalid")
 
     def test_opencode_invalid_provider_header_types_and_http_fields(self):
         root = self.home / ".config/opencode"

@@ -266,17 +266,23 @@ must be an object or null. Non-null entries require valid HTTP names and string
 values; null entries are ignored by OpenCode. Other types are rejected rather
 than coerced into unexpected headers.
 Resolve `{env:...}` and `{file:...}` substitutions in managed settings,
-provider/model/MCP keys, provider filters, global agent model selections, and
-Aperture authentication header names or values before setup; unrelated
-substitutions are preserved, but referenced files must be readable regular
-files. Current environment expansion must not add, remove, or change managed
-settings; later environment changes are not monitored. File substitutions in
-block comments are rejected.
+provider/model/MCP keys, provider filters, global agent model selections,
+Aperture authentication header names or values, and file substitutions in any
+managed provider or model header before setup. Unrelated substitutions are
+preserved, but referenced files must be readable regular files. Current
+environment expansion must not add, remove, or change managed settings; later
+environment changes are not monitored. File substitutions in block comments
+are rejected.
 An explicit model on the default global JSON-configured agent must match the
-supplied OpenCode default; non-default agent models are preserved. A default
-agent defined only in an agent file cannot be verified and must be resolved
-explicitly. A legacy `agent` or `mode` default agent's `name` must match its
-configuration key: renaming it can break OpenCode's prompt lookup. OpenCode
+supplied OpenCode default; non-default JSON agent models are preserved.
+Setup cannot safely evaluate arbitrary agent frontmatter and refuses global
+`agent` or `agents` Markdown files (including nested files), and top-level
+`mode` or `modes` Markdown files, under the OpenCode config directory or
+`~/.opencode`. It also refuses `~/.opencode/opencode.json` or
+`opencode.jsonc`, which load after global config, and overlapping home and
+global config directories. Resolve their precedence before setup; the files
+are never modified. A legacy `agent` or `mode` default agent's `name` must match
+its configuration key: renaming it can break OpenCode's prompt lookup. OpenCode
 drops `name` from V2 `agents` entries. Non-default agent names are preserved.
 Without an explicit default, OpenCode considers visible,
 primary-capable numeric-index agents before `build`.
@@ -299,10 +305,11 @@ non-negative integer context value is preserved. A flat MCP server named
 `enabled` entries first.
 Without an allowlist, setup does not create one. Setup refuses `--aperture`
 when `OPENCODE_CONFIG`, `OPENCODE_CONFIG_DIR` or `OPENCODE_CONFIG_CONTENT` is
-set; it does not change those variables. Project, environment and managed
-OpenCode configs, agent files, resumed sessions and explicit CLI choices can
-override global settings at runtime; check their precedence before using the
-gateway. Setup checks JSONC syntax and managed conflicts, not the complete
+set, or when `OPENCODE_TEST_HOME` is present; it does not change those
+variables. Project, environment and managed
+OpenCode configs, project agent files, resumed sessions and explicit CLI
+choices can override global settings at runtime; check their precedence before
+using the gateway. Setup checks JSONC syntax and managed conflicts, not the complete
 OpenCode or Codex schemas; unrelated invalid settings may still prevent either
 CLI from loading. Malformed managed provider, MCP, and agent structures fail
 preflight with file context.

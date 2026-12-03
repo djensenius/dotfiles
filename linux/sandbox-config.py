@@ -427,6 +427,8 @@ def check_opencode_substitutions(data, path):
         fields(headers, ())
         if isinstance(headers, dict):
             for key, value in headers.items():
+                if isinstance(value, str) and re.search(r"\{file:[^}]+\}", value):
+                    fail(f"Resolve OpenCode substitutions in managed headers, including file references, in {path}")
                 if key.lower() in ("authorization", "x-api-key"):
                     reject(value)
 
@@ -626,6 +628,13 @@ def check_opencode_anthropic_auth(effective):
         fail("Conflicting OpenCode aperture-anthropic authToken; remove it before using --aperture")
 
 
+def valid_opencode_header(name, value):
+    return (isinstance(value, str)
+            and re.fullmatch(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+", name)
+            and not any(ord(char) > 255 for char in value)
+            and not any(char in "\0\r\n" for char in value.strip(" \t\r\n")))
+
+
 def check_opencode_auth_headers(effective):
     for provider in OPENCODE_PROVIDERS:
         config = effective.get("provider", {}).get(provider, {})
@@ -638,10 +647,7 @@ def check_opencode_auth_headers(effective):
         for key, value in headers.items():
             if value is None:
                 continue
-            if (not isinstance(value, str)
-                    or not re.fullmatch(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+", key)
-                    or any(ord(char) > 255 for char in value)
-                    or any(char in "\0\r\n" for char in value.strip(" \t\r\n"))):
+            if not valid_opencode_header(key, value):
                 fail(f"Invalid OpenCode provider headers for {provider}; "
                      "expected valid HTTP names and string or null values")
         native = "x-api-key" if provider == "aperture-anthropic" else "Authorization"
@@ -658,7 +664,7 @@ def check_opencode_auth_headers(effective):
             model_config = config.get("models", {}).get(model, {})
             model_headers = model_config.get("headers", {})
             if not isinstance(model_headers, dict) or any(
-                    not isinstance(value, str) for value in model_headers.values()):
+                    not valid_opencode_header(key, value) for key, value in model_headers.items()):
                 fail(f"Invalid OpenCode model headers for {provider}/{model}")
             # The SDK normalizes its headers first, then OpenCode adds the model
             # headers again at request level.
@@ -815,14 +821,75 @@ def opencode_default_agent(layers, effective):
     return selected, model
 
 
+def check_opencode_agent_files(config, home):
+    global_root, home_root = config / "opencode", home / ".opencode"
+    try:
+        if global_root.resolve() == home_root.resolve():
+            fail("OpenCode home and global config directories overlap; resolve their precedence before using --aperture")
+    except (OSError, RuntimeError):
+        fail("Cannot resolve OpenCode home and global config directories")
+    roots = (global_root, home_root)
+    for root in roots:
+        if root == home_root:
+            try:
+                root_info = root.stat()
+            except FileNotFoundError:
+                continue
+            except OSError:
+                fail(f"Cannot inspect OpenCode home configuration directory {root}")
+            if not stat.S_ISDIR(root_info.st_mode):
+                fail(f"Expected an OpenCode home configuration directory: {root}")
+            for name in ("opencode.json", "opencode.jsonc"):
+                try:
+                    (root / name).lstat()
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    fail(f"Cannot inspect OpenCode home config {root / name}")
+                fail(f"Cannot verify OpenCode home config {root / name}; "
+                     "resolve its precedence before using --aperture")
+        for folder in ("agent", "agents", "mode", "modes"):
+            directory = root / folder
+            visited = set()
+            stack = [directory]
+            while stack:
+                current = stack.pop()
+                try:
+                    info = current.stat()
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    fail(f"Cannot inspect OpenCode agent directory {directory}")
+                if not stat.S_ISDIR(info.st_mode):
+                    continue
+                identity = (info.st_dev, info.st_ino)
+                if identity in visited:
+                    continue
+                visited.add(identity)
+                try:
+                    with os.scandir(current) as entries:
+                        for entry in entries:
+                            if entry.is_dir(follow_symlinks=True):
+                                if folder in ("agent", "agents"):
+                                    stack.append(Path(entry.path))
+                            elif entry.name.endswith(".md"):
+                                fail(f"Cannot verify OpenCode global agent files in {directory}; "
+                                     "resolve them before using --aperture")
+                except OSError:
+                    fail(f"Cannot inspect OpenCode agent directory {directory}")
+
+
 def plan_opencode(config):
     for name in ("OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR", "OPENCODE_CONFIG_CONTENT"):
         if os.environ.get(name):
             fail(f"{name} is set; resolve the OpenCode config precedence before using --aperture")
+    if "OPENCODE_TEST_HOME" in os.environ:
+        fail("OPENCODE_TEST_HOME is set; resolve the OpenCode home precedence before using --aperture")
     root = safe_path(config / "opencode")
     for path in reversed((root, *root.parents)):
         if path.exists() and not path.is_dir():
             fail(f"Expected a directory: {path}")
+    check_opencode_agent_files(config, Path(os.environ["HOME"]))
     paths = [safe_path(root / name) for name in ("config.json", "opencode.json", "opencode.jsonc")]
     legacy = safe_path(root / "config")
     if legacy.exists():
@@ -1127,6 +1194,8 @@ def main():
                 pending.insert(0, (path, json.dumps(data, indent=2, ensure_ascii=False) + "\n", existing))
 
         if args.apply:
+            if args.aperture:
+                check_opencode_agent_files(config, home)
             for path, expected in opencode_snapshots:
                 safe_path(path)
                 if read_file(path, preserve_newlines=True) != expected:
