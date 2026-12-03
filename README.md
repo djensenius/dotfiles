@@ -309,10 +309,14 @@ set, or when `OPENCODE_TEST_HOME` is present; it does not change those
 variables. Project, environment and managed
 OpenCode configs, project agent files, resumed sessions and explicit CLI
 choices can override global settings at runtime; check their precedence before
-using the gateway. Setup checks JSONC syntax and managed conflicts, not the complete
-OpenCode or Codex schemas; unrelated invalid settings may still prevent either
-CLI from loading. Malformed managed provider, MCP, and agent structures fail
-preflight with file context.
+using the gateway. OpenCode plugins can also change runtime configuration,
+endpoints, and request headers. Setup preserves configured and auto-discovered
+plugins without inspecting or running their code; preflight does not guarantee
+their runtime behavior. Review and trust installed plugins, and verify traffic
+in gateway monitoring. Setup checks JSONC syntax and managed conflicts, not the
+complete OpenCode or Codex schemas; unrelated invalid settings may still
+prevent either CLI from loading. Malformed managed provider, MCP, and agent
+structures fail preflight with file context.
 New configuration files and the sandbox lock are created with mode `0600`,
 and newly created configuration directories with mode `0700`, even under a
 restrictive umask. Existing file and lock modes are preserved.

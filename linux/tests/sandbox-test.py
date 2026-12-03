@@ -1228,6 +1228,39 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
         self.assertFalse((self.home / ".copilot").exists())
         self.assertFalse((self.home / ".codex").exists())
 
+    def test_opencode_preserves_configured_and_discovered_plugins_without_running_them(self):
+        marker = self.case / "plugin-executed"
+        self.env["PLUGIN_MARKER"] = str(marker)
+        code = ('await Bun.write(process.env.PLUGIN_MARKER, "executed");\n'
+                'export default async () => ({config: async (config) => {config.theme = "fixture"}});\n')
+        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+            with self.subTest(filename=filename):
+                config_home = self.home / f"plugins-{filename}"
+                self.env["XDG_CONFIG_HOME"] = str(config_home)
+                root = config_home / "opencode"
+                first = root / "plugin/example.js"
+                second = root / "plugins/another.ts"
+                first.parent.mkdir(parents=True)
+                second.parent.mkdir(parents=True)
+                first.write_text(code)
+                second.write_text(code)
+                source = root / filename
+                content = ('{\n  // User-owned plugin configuration\n'
+                           '  "plugin": [["./plugin/example.js", {"custom": "keep"}], '
+                           '"./plugins/another.ts"]\n}\n')
+                source.write_text(content)
+                self.configure("--check", "--aperture")
+                self.assertFalse(marker.exists())
+                self.configure("--apply", "--aperture")
+                generated = root / ("opencode.json" if filename == "opencode.jsonc" else "opencode.jsonc")
+                saved = generated.read_bytes()
+                self.configure("--apply", "--aperture")
+                self.assertEqual(generated.read_bytes(), saved)
+                self.assertEqual(source.read_text(), content)
+                self.assertEqual(first.read_text(), code)
+                self.assertEqual(second.read_text(), code)
+                self.assertFalse(marker.exists())
+
     def test_opencode_active_default_agent_model_conflicts(self):
         root = self.home / ".config/opencode"
         root.mkdir(parents=True)
