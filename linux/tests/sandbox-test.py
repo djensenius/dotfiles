@@ -100,11 +100,13 @@ class SandboxTest(unittest.TestCase):
         self.release = self.case / "os-release"
         self.release.write_text('ID=ubuntu\nID_LIKE=debian\nPRETTY_NAME="Ubuntu"\n')
         self.env = os.environ.copy()
-        for key in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "COPILOT_HOME", "CODEX_HOME", "CODESPACES", "COPILOT_PROVIDER_TYPE",
+        for key in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME",
+                    "COPILOT_HOME", "CODEX_HOME", "CODESPACES", "COPILOT_PROVIDER_TYPE",
                     "COPILOT_PROVIDER_BASE_URL", "COPILOT_PROVIDER_API_KEY", "COPILOT_OFFLINE",
                     "COPILOT_MODEL", "OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR", "OPENCODE_CONFIG_CONTENT",
                     "OPENCODE_TEST_HOME", "PI_CODING_AGENT_DIR", "CLAUDE_CONFIG_DIR",
-                    "KILO_CONFIG", "KILO_CONFIG_DIR", "KILO_CONFIG_CONTENT", "KILO_DB"):
+                    "KILO_CONFIG", "KILO_CONFIG_DIR", "KILO_CONFIG_CONTENT", "KILO_DB",
+                    "KILO_TEST_HOME", "KILO_TEST_MANAGED_CONFIG_DIR"):
             self.env.pop(key, None)
         self.env.update(HOME=str(self.home), PATH=f"{self.bin}:/usr/bin:/bin",
                         INSTALL_LINUX_OS_RELEASE=str(self.release), LOG=str(self.log))
@@ -507,6 +509,54 @@ else:
         self.env["KILO_DB"] = ":memory:"
         self.assertIn("KILO_DB", self.configure("--apply", "--aperture", success=False))
         self.assertFalse((self.home / ".dotfiles-ai-sandbox.lock").exists())
+
+    def test_kilo_rejects_normalized_environment_roots_before_side_effects(self):
+        data = self.case / "cloud-data"
+        database = data / "kilo/kilo.db"
+        database.parent.mkdir(parents=True)
+        with sqlite3.connect(database) as db:
+            db.execute("CREATE TABLE account_state (id INTEGER PRIMARY KEY, active_account_id TEXT, active_org_id TEXT)")
+            db.execute("INSERT INTO account_state VALUES (1, 'account', 'organization')")
+        original = database.read_bytes()
+        for key in ("XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "HOME"):
+            for newline in ("\r", "\n"):
+                with self.subTest(key=key, newline=repr(newline)):
+                    before = self.env.get(key)
+                    self.env[key] = str(data.parent / ("cloud-" + newline + "data"))
+                    self.assertIn(key, self.configure("--apply", "--aperture", success=False))
+                    self.assertFalse((self.home / ".config").exists())
+                    self.assertFalse((self.home / ".dotfiles-ai-sandbox.lock").exists())
+                    self.assertFalse(Path(self.env[key]).exists())
+                    if before is None:
+                        del self.env[key]
+                    else:
+                        self.env[key] = before
+        for suffix in (" ", "\ufeff"):
+            self.env["HOME"] = str(self.case / ("home" + suffix))
+            self.assertIn("HOME", self.configure("--apply", "--aperture", success=False))
+            self.assertFalse(Path(self.env["HOME"]).exists())
+        self.env["HOME"] = str(self.home)
+        self.env["KILO_TEST_HOME"] = ""
+        self.assertIn("KILO_TEST_HOME", self.configure("--apply", "--aperture", success=False))
+        del self.env["KILO_TEST_HOME"]
+        self.env["XDG_DATA_HOME"] = str(data.parent / "cloud-\ndata")
+        self.assertIn("XDG_DATA_HOME", self.install("--ai-sandbox", "--aperture", success=False))
+        self.assertFalse(self.log.exists())
+        self.assertEqual(database.read_bytes(), original)
+        self.assertFalse((data.parent / "cloud-\ndata").exists())
+
+    def test_kilo_probe_rejects_newline_in_staging_path(self):
+        module = self.claude_module()
+        staging = self.case / "probe\nroot"
+        staging.mkdir()
+        executable = self.case / "kilo"
+        marker = self.case / "executed"
+        executable.write_text(f'#!/bin/sh\nprintf executed > "{marker}"\necho 7.8.40\n')
+        executable.chmod(0o700)
+        with self.assertRaisesRegex(ValueError, "probe path contains CR/LF"):
+            module.probe_kilo(executable, staging=staging)
+        self.assertFalse(marker.exists())
+        self.assertEqual(list(staging.iterdir()), [])
 
     def test_kilo_cloud_account_database_inspection_fails_closed(self):
         module = self.claude_module()

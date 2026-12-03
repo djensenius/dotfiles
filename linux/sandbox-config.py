@@ -398,8 +398,11 @@ def probe_kilo(executable, *, staging=None):
     executable = Path(executable).resolve(strict=True)
     if not executable.is_file() or not os.access(executable, os.X_OK):
         fail(f"Kilo executable is unavailable: {executable}")
+    probe_parent = Path(staging or tempfile.gettempdir()).resolve()
+    if "\r" in str(probe_parent) or "\n" in str(probe_parent):
+        fail("Kilo probe path contains CR/LF; choose a different temporary directory")
     with private_creation_umask(), tempfile.TemporaryDirectory(
-            prefix=".kilo-probe-", dir=staging) as directory:
+            prefix=".kilo-probe-", dir=probe_parent) as directory:
         root = Path(directory).resolve()
         env = {
             "HOME": str(root), "XDG_CONFIG_HOME": str(root / "config"),
@@ -599,6 +602,14 @@ def kilo_project_roots(project_root):
 
 
 def check_kilo_active_org(home):
+    # Kilo strips CR/LF from all resolved XDG roots and trims its home root.
+    for name in ("HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"):
+        value = os.environ.get(name, "")
+        if ("\r" in value or "\n" in value
+                or (name == "HOME" and re.search(r"^[\s\ufeff]|[\s\ufeff]$", value))):
+            fail(f"{name} contains whitespace Kilo would normalize; resolve it before using --aperture")
+    if "KILO_TEST_HOME" in os.environ:
+        fail("KILO_TEST_HOME is set; resolve Kilo config precedence before using --aperture")
     if os.environ.get("KILO_DB"):
         fail("KILO_DB is set; resolve Kilo account database precedence before using --aperture")
     data = safe_path(Path(os.environ.get("XDG_DATA_HOME") or home / ".local/share"))
@@ -642,7 +653,7 @@ def check_kilo_active_org(home):
 def plan_kilo(home, config):
     check_kilo_active_org(home)
     for name in ("KILO_CONFIG", "KILO_CONFIG_DIR", "KILO_CONFIG_CONTENT",
-                 "KILO_TEST_MANAGED_CONFIG_DIR", "KILO_TEST_HOME"):
+                 "KILO_TEST_MANAGED_CONFIG_DIR"):
         if os.environ.get(name):
             fail(f"{name} is set; resolve Kilo config precedence before using --aperture")
     root = safe_path(config / "kilo")

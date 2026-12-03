@@ -268,7 +268,8 @@ local configuration, so deselect it before setup. Setup also rejects `KILO_DB`
 overrides and account databases it cannot safely inspect, including databases
 with journal/WAL files; close Kilo and retry after they are checkpointed.
 Python 3 must already be on PATH for `--aperture` so this check runs before
-package installation.
+package installation. Kilo normalizes newlines in XDG roots and trims HOME;
+setup rejects those ambiguous paths instead of inspecting the wrong location.
 The OpenCode default model is
 `aperture-anthropic/alibaba/qwen3.8-max`; the supplied `not-required` API key is
 a public no-auth placeholder, not a credential. The Codex provider uses the Responses API
