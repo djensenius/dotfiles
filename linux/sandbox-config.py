@@ -3,7 +3,7 @@
 
 import argparse
 import copy
-from contextlib import contextmanager, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 import fcntl
 import fnmatch
 import hashlib
@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -597,7 +598,49 @@ def kilo_project_roots(project_root):
                     if parent == primary or primary in parent.parents]
 
 
+def check_kilo_active_org(home):
+    if os.environ.get("KILO_DB"):
+        fail("KILO_DB is set; resolve Kilo account database precedence before using --aperture")
+    data = safe_path(Path(os.environ.get("XDG_DATA_HOME") or home / ".local/share"))
+    database = safe_path(data / "kilo/kilo.db")
+    companions = [safe_path(Path(str(database) + suffix)) for suffix in ("-wal", "-shm", "-journal")]
+
+    def check_companions():
+        if any(path.exists() for path in companions):
+            fail("Kilo account database has active or uncheckpointed journal files; close Kilo before using --aperture")
+
+    check_companions()
+    if not database.exists():
+        return
+    if not database.is_file():
+        fail(f"Expected a regular Kilo account database: {database}")
+    try:
+        before = database.stat()
+        with closing(sqlite3.connect(database.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+            columns = {row[1] for row in db.execute("PRAGMA table_info(account_state)")}
+            if not {"id", "active_account_id"}.issubset(columns):
+                fail("Cannot inspect Kilo account database schema; resolve it before using --aperture")
+            if "active_org_id" in columns:
+                row = db.execute(
+                    "SELECT active_account_id, active_org_id FROM account_state WHERE id = 1"
+                ).fetchone()
+                if row and row[0] and row[1]:
+                    fail("Active Kilo Cloud organization may override Aperture; deselect it before using --aperture")
+            else:
+                row = db.execute("SELECT active_account_id FROM account_state WHERE id = 1").fetchone()
+                if row and row[0]:
+                    fail("Legacy Kilo account state requires manual inspection before using --aperture")
+        after = database.stat()
+    except (OSError, sqlite3.Error):
+        fail("Cannot safely inspect Kilo account database before using --aperture")
+    check_companions()
+    if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
+            after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns):
+        fail("Kilo account database changed during inspection; retry after closing Kilo")
+
+
 def plan_kilo(home, config):
+    check_kilo_active_org(home)
     for name in ("KILO_CONFIG", "KILO_CONFIG_DIR", "KILO_CONFIG_CONTENT",
                  "KILO_TEST_MANAGED_CONFIG_DIR", "KILO_TEST_HOME"):
         if os.environ.get(name):
@@ -2711,6 +2754,7 @@ def main():
         copilot = safe_path(Path(os.environ.get("COPILOT_HOME") or home / ".copilot"))
         codex = safe_path(Path(os.environ.get("CODEX_HOME") or home / ".codex"))
         profiles.append((safe_path(config / "fish/conf.d/dotfiles-aperture.fish"), APERTURE_PROFILE))
+        check_kilo_active_org(home)
     lock = configuration_lock(home) if args.apply else nullcontext()
     with lock:
         pending = []
@@ -2762,6 +2806,8 @@ def main():
                 pending.insert(0, (path, json.dumps(data, indent=2, ensure_ascii=False) + "\n", existing))
 
         if args.apply:
+            if args.aperture:
+                check_kilo_active_org(home)
             for path, expected in claude_snapshots:
                 safe_path(path)
                 if read_file(path, preserve_newlines=True) != expected:

@@ -8,6 +8,7 @@ from pathlib import Path
 import pwd
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tarfile
@@ -99,11 +100,11 @@ class SandboxTest(unittest.TestCase):
         self.release = self.case / "os-release"
         self.release.write_text('ID=ubuntu\nID_LIKE=debian\nPRETTY_NAME="Ubuntu"\n')
         self.env = os.environ.copy()
-        for key in ("XDG_CONFIG_HOME", "COPILOT_HOME", "CODEX_HOME", "CODESPACES", "COPILOT_PROVIDER_TYPE",
+        for key in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "COPILOT_HOME", "CODEX_HOME", "CODESPACES", "COPILOT_PROVIDER_TYPE",
                     "COPILOT_PROVIDER_BASE_URL", "COPILOT_PROVIDER_API_KEY", "COPILOT_OFFLINE",
                     "COPILOT_MODEL", "OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR", "OPENCODE_CONFIG_CONTENT",
                     "OPENCODE_TEST_HOME", "PI_CODING_AGENT_DIR", "CLAUDE_CONFIG_DIR",
-                    "KILO_CONFIG", "KILO_CONFIG_DIR", "KILO_CONFIG_CONTENT"):
+                    "KILO_CONFIG", "KILO_CONFIG_DIR", "KILO_CONFIG_CONTENT", "KILO_DB"):
             self.env.pop(key, None)
         self.env.update(HOME=str(self.home), PATH=f"{self.bin}:/usr/bin:/bin",
                         INSTALL_LINUX_OS_RELEASE=str(self.release), LOG=str(self.log))
@@ -483,6 +484,91 @@ else:
         (project_dir / "opencode.jsonc").write_text('{"mcp":{"aperture":{"url":"https://wrong"}}}')
         self.configure("--apply", "--aperture", cwd=project, success=False)
         self.assertEqual(config.read_bytes(), before)
+
+    def test_kilo_active_cloud_org_blocks_before_side_effects(self):
+        data = self.case / "custom-data"
+        database = data / "kilo/kilo.db"
+        database.parent.mkdir(parents=True)
+        with sqlite3.connect(database) as db:
+            db.execute("CREATE TABLE account_state (id INTEGER PRIMARY KEY, active_account_id TEXT, active_org_id TEXT)")
+            db.execute("INSERT INTO account_state VALUES (1, 'account', 'organization')")
+        original = database.read_bytes()
+        self.env["XDG_DATA_HOME"] = str(data)
+        for action in ("--check", "--apply"):
+            self.assertIn("Active Kilo Cloud organization",
+                          self.configure(action, "--aperture", success=False))
+            self.assertFalse((self.home / ".config").exists())
+            self.assertFalse((self.home / ".dotfiles-ai-sandbox.lock").exists())
+        self.assertIn("Active Kilo Cloud organization",
+                      self.install("--ai-sandbox", "--aperture", success=False))
+        self.assertFalse(self.log.exists())
+        self.assertEqual(database.read_bytes(), original)
+        self.assertEqual(sorted(path.name for path in database.parent.iterdir()), ["kilo.db"])
+        self.env["KILO_DB"] = ":memory:"
+        self.assertIn("KILO_DB", self.configure("--apply", "--aperture", success=False))
+        self.assertFalse((self.home / ".dotfiles-ai-sandbox.lock").exists())
+
+    def test_kilo_cloud_account_database_inspection_fails_closed(self):
+        module = self.claude_module()
+        data = self.case / "data"
+        database = data / "kilo/kilo.db"
+        database.parent.mkdir(parents=True)
+        env = {**self.env, "XDG_DATA_HOME": str(data)}
+        with mock.patch.dict(os.environ, env, clear=True):
+            with sqlite3.connect(database) as db:
+                db.execute("CREATE TABLE account_state (id INTEGER PRIMARY KEY, active_account_id TEXT, active_org_id TEXT)")
+                db.execute("INSERT INTO account_state VALUES (1, 'account', NULL)")
+            module.check_kilo_active_org(self.home)
+            for suffix in ("-wal", "-shm", "-journal"):
+                companion = database.with_name(database.name + suffix)
+                companion.write_bytes(b"")
+                with self.assertRaisesRegex(ValueError, "journal"):
+                    module.check_kilo_active_org(self.home)
+                companion.unlink()
+            with sqlite3.connect(database) as db:
+                db.execute("UPDATE account_state SET active_account_id = NULL, active_org_id = 'stale'")
+            module.check_kilo_active_org(self.home)
+            with sqlite3.connect(database) as db:
+                db.execute("PRAGMA journal_mode=WAL")
+                db.execute("UPDATE account_state SET active_account_id = 'account', active_org_id = 'organization'")
+                db.commit()
+                before = database.read_bytes()
+                with self.assertRaisesRegex(ValueError, "journal"):
+                    module.check_kilo_active_org(self.home)
+                self.assertEqual(database.read_bytes(), before)
+            db.close()
+            database.unlink()
+            with sqlite3.connect(database) as db:
+                db.execute("CREATE TABLE account_state (id INTEGER PRIMARY KEY, active_account_id TEXT)")
+                db.execute("INSERT INTO account_state VALUES (1, 'account')")
+            with self.assertRaisesRegex(ValueError, "Legacy Kilo"):
+                module.check_kilo_active_org(self.home)
+            database.write_bytes(b"not sqlite")
+            with self.assertRaisesRegex(ValueError, "Cannot safely inspect"):
+                module.check_kilo_active_org(self.home)
+            with mock.patch.dict(os.environ, {"KILO_DB": ":memory:"}):
+                with self.assertRaisesRegex(ValueError, "KILO_DB"):
+                    module.check_kilo_active_org(self.home)
+
+    def test_kilo_cloud_account_rechecked_before_writes(self):
+        module = self.claude_module()
+        database = self.home / ".local/share/kilo/kilo.db"
+        database.parent.mkdir(parents=True)
+        with sqlite3.connect(database) as db:
+            db.execute("CREATE TABLE account_state (id INTEGER PRIMARY KEY, active_account_id TEXT, active_org_id TEXT)")
+            db.execute("INSERT INTO account_state VALUES (1, 'account', NULL)")
+        original = module.plan_opencode
+        def mutate(config):
+            with sqlite3.connect(database) as db:
+                db.execute("UPDATE account_state SET active_org_id = 'organization'")
+            return original(config)
+        with mock.patch.dict(os.environ, self.env, clear=True), \
+             mock.patch.object(sys, "argv", ["sandbox-config.py", "--apply", "--aperture"]), \
+             mock.patch.object(module, "plan_opencode", side_effect=mutate):
+            with self.assertRaisesRegex(ValueError, "Active Kilo Cloud organization"):
+                module.main()
+        self.assertFalse((self.home / ".config").exists())
+        self.assertFalse((self.home / ".pi").exists())
 
     def test_claude_concurrent_executable_is_preserved(self):
         module = self.claude_module()
@@ -5438,6 +5524,9 @@ if [ "$1" = install ]; then rm "$BLOCKED/tomlkit.py"; fi''')
         output = self.install("--ai-sandbox", "--dry-run")
         self.assertIn("python3 is not installed", output)
         self.assertFalse((self.home / ".config").exists())
+        output = self.install("--ai-sandbox", "--aperture", success=False)
+        self.assertIn("python3 is required to inspect Kilo Cloud account state", output)
+        self.assertNotIn("apt:", self.log.read_text() if self.log.exists() else "")
 
     def test_exclusive_write_preserves_existing_candidate(self):
         sys.dont_write_bytecode = True

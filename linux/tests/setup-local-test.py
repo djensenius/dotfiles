@@ -81,10 +81,10 @@ class LocalSetupTest(unittest.TestCase):
         self.release = self.case / "release"
         self.release.write_text('ID=ubuntu\nPRETTY_NAME="Ubuntu"\n')
         self.env = os.environ.copy()
-        for key in ("XDG_CONFIG_HOME", "COPILOT_HOME", "CODEX_HOME", "CODESPACES",
+        for key in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "COPILOT_HOME", "CODEX_HOME", "CODESPACES",
                     "OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR", "OPENCODE_CONFIG_CONTENT",
                     "PI_CODING_AGENT_DIR", "CLAUDE_CONFIG_DIR",
-                    "KILO_CONFIG", "KILO_CONFIG_DIR", "KILO_CONFIG_CONTENT"):
+                    "KILO_CONFIG", "KILO_CONFIG_DIR", "KILO_CONFIG_CONTENT", "KILO_DB"):
             self.env.pop(key, None)
         self.env.update(HOME=str(self.home), PATH=f"{self.bin}:/usr/bin:/bin",
                         INSTALL_LINUX_OS_RELEASE=str(self.release),

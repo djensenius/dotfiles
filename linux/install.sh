@@ -1091,6 +1091,9 @@ main() {
     preflight
     if $AI_SANDBOX; then
         # Validate existing configuration before package or CLI installation.
+        if $APERTURE && ! have python3; then
+            die "python3 is required to inspect Kilo Cloud account state before --aperture installation"
+        fi
         have python3 || { $DO_PACKAGES || die "python3 is required when using --skip-packages"; }
         if have python3; then
             select_sandbox_python

@@ -263,7 +263,12 @@ available. Higher-precedence config files are inspected and preserved; conflicti
 Aperture settings or allowlists must be resolved manually. Project model selection
 remains authoritative. KILO_CONFIG, KILO_CONFIG_DIR and KILO_CONFIG_CONTENT
 overrides, and Kilo V2-only or mixed V1/V2 configuration, are rejected rather
-than migrated or overwritten.
+than migrated or overwritten. An active Kilo Cloud organization can override
+local configuration, so deselect it before setup. Setup also rejects `KILO_DB`
+overrides and account databases it cannot safely inspect, including databases
+with journal/WAL files; close Kilo and retry after they are checkpointed.
+Python 3 must already be on PATH for `--aperture` so this check runs before
+package installation.
 The OpenCode default model is
 `aperture-anthropic/alibaba/qwen3.8-max`; the supplied `not-required` API key is
 a public no-auth placeholder, not a credential. The Codex provider uses the Responses API
