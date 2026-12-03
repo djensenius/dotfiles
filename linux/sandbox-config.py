@@ -346,22 +346,48 @@ def probe_hermes(executable, *, env=None, cwd=None):
 
 
 def hermes_probe_checkout(executable, managed_target, managed_checkout, *, managed):
-    if executable is None or (managed and Path(executable) == managed_target):
-        return managed_checkout
+    if executable is None:
+        return managed_checkout, None, []
+    snapshots = []
     try:
-        launcher = Path(executable).resolve(strict=True)
-        if launcher.parts[-3:-1] == (".hermes", "bin") and launcher.name == "hermes":
-            return launcher.parent.parent.parent
-        if launcher.stat().st_size > 512000:
-            return None
-        tokens = shlex.split(launcher.read_text(encoding="utf-8"), comments=True)
-        if len(tokens) != 6 or tokens[0] != "exec" or tokens[2:4] != ["-I", "-c"] or tokens[5] != "$@":
-            return None
-        script = tokens[4]
-        if not script.startswith("import os, re, sys\nimport contextlib, hashlib, io, pathlib, shutil, subprocess\n"):
-            return None
-        parsed = ast.parse(script)
-        for node in parsed.body:
+        launcher = safe_path(Path(executable))
+        if managed and launcher == managed_target:
+            content = launcher.read_bytes()
+            if content != managed[1].encode("utf-8"):
+                fail("Hermes launcher changed during the probe; retry setup")
+            snapshots.append((launcher, content))
+            launcher = managed_checkout / ".hermes/bin/hermes"
+        seen = set()
+        for _ in range(8):
+            launcher = safe_path(launcher)
+            if launcher in seen or not launcher.is_file() or launcher.stat().st_size > 512000:
+                break
+            seen.add(launcher)
+            content = launcher.read_bytes()
+            snapshots.append((launcher, content))
+            text = content.decode("utf-8")
+            tokens = shlex.split(text, comments=True)
+            if len(tokens) == 3 and tokens[0] == "exec" and tokens[2] == "$@":
+                target = Path(tokens[1])
+                expected = "#!/bin/sh\nexec " + shlex.quote(tokens[1]) + ' "$@"\n'
+                if (text != expected or not target.is_absolute() or ".." in target.parts
+                        or target.parts[-3:] != (".hermes", "bin", "hermes")):
+                    break
+                launcher = target
+                continue
+            if len(tokens) != 6 or tokens[0] != "exec" or tokens[2:4] != ["-I", "-c"] or tokens[5] != "$@":
+                break
+            if text != "#!/bin/sh\nexec " + shlex.join(tokens[1:5]) + ' "$@"\n':
+                break
+            script = tokens[4]
+            prefix = ("import os, re, sys\nimport contextlib, hashlib, io, pathlib, shutil, subprocess\n"
+                      "os.environ.pop('PYTHONHOME', None)\nos.environ.pop('PYTHONPATH', None)\n")
+            if not script.startswith(prefix):
+                break
+            parsed = ast.parse(script)
+            if len(parsed.body) < 5:
+                break
+            node = parsed.body[4]
             if (isinstance(node, ast.Expr) and isinstance(node.value, ast.Call)
                     and isinstance(node.value.func, ast.Attribute)
                     and ast.unparse(node.value.func) == "sys.path.insert"
@@ -370,13 +396,15 @@ def hermes_probe_checkout(executable, managed_target, managed_checkout, *, manag
                     and node.value.args[0].value == 0
                     and isinstance(node.value.args[1], ast.Constant)
                     and isinstance(node.value.args[1].value, str)):
-                candidate = Path(node.value.args[1].value)
-                if candidate.is_absolute():
-                    return candidate.resolve(strict=True)
-                return None
+                candidate = safe_path(Path(node.value.args[1].value))
+                if (candidate.is_dir()
+                        and (launcher.parts[-3:] != (".hermes", "bin", "hermes")
+                             or candidate == launcher.parent.parent.parent)):
+                    return candidate, content, snapshots
+            break
     except (OSError, UnicodeError, ValueError, SyntaxError):
-        return None
-    return None
+        pass
+    fail("Cannot safely identify the existing Hermes launcher and checkout; preserve it and resolve the conflict")
 
 
 def check_hermes_probe_recovery(checkout, state):
@@ -396,10 +424,12 @@ def check_hermes_probe_recovery(checkout, state):
             fail("Hermes recovery or dependency publication is pending; resolve it before setup")
 
 
-def hermes_probe_environment(home, root, runtime, *, executable=None, owned_state=False):
+def hermes_probe_environment(home, root, runtime, *, executable=None, owned_state=False, probe_plan=None):
     hermes_home, _, checkout, target, _ = hermes_install_paths(home)
     _, launcher_snapshot = selected_hermes_home(home)
-    checkout = hermes_probe_checkout(executable, target, checkout, managed=launcher_snapshot is not None)
+    if probe_plan is None:
+        probe_plan = hermes_probe_checkout(executable, target, checkout, managed=launcher_snapshot)
+    checkout = probe_plan[0]
     probe_home = root / "probe-hermes"
     with private_creation_umask():
         for name in ("home", "tmp", "config", "cache", "data", "state"):
@@ -3569,12 +3599,29 @@ def main():
         elif args.check_hermes_home:
             hermes_install_paths(home)
         else:
-            hermes_install_paths(home)
+            _, _, checkout, target, _ = hermes_install_paths(home)
+            _, launcher_snapshot = selected_hermes_home(home)
+            plan = hermes_probe_checkout(args.probe_hermes, target, checkout,
+                                         managed=launcher_snapshot)
             with private_creation_umask(), tempfile.TemporaryDirectory(prefix=".hermes-probe-") as directory:
                 root = Path(directory)
-                env = hermes_probe_environment(home, root, root / "runtime", executable=args.probe_hermes)
+                env = hermes_probe_environment(home, root, root / "runtime", probe_plan=plan)
                 env["PATH"] = os.environ.get("PATH", os.defpath)
-                print(probe_hermes(args.probe_hermes, env=env, cwd=root))
+                launcher = root / "hermes"
+                tokens = shlex.split(plan[1].decode("utf-8"), comments=True)
+                # The launcher's -I ignores PYTHONDONTWRITEBYTECODE.
+                launcher.write_text("#!/bin/sh\nexec " +
+                                    shlex.join([tokens[1], "-B", *tokens[2:5]]) + ' "$@"\n',
+                                    encoding="utf-8")
+                launcher.chmod(0o700)
+                for path, content in plan[2]:
+                    if safe_path(path).read_bytes() != content:
+                        fail("Hermes launcher changed during the probe; retry setup")
+                version = probe_hermes(launcher, env=env, cwd=root)
+                for path, content in plan[2]:
+                    if safe_path(path).read_bytes() != content:
+                        fail("Hermes launcher changed during the probe; retry setup")
+                print(version)
         return
     if args.check_claude_install or args.install_claude or args.probe_claude:
         if args.aperture:

@@ -280,7 +280,10 @@ Profile homes, nested homes under the default `~/.hermes`, expanded home paths,
 Existing source-launcher probes copy their dependency state into a private
 directory; pending recovery or publication, broken dependency environments, or
 unsupported external symlinks in that state block probing. Probes execute the
-existing command and are not an OS security sandbox; use only trusted commands.
+recognized source launcher from a private copy with Python bytecode writes disabled,
+and are not an OS security sandbox;
+use only trusted commands. Unknown launcher formats and symlinked launcher paths
+are rejected rather than executed.
 Existing install logs, update receipts, Hermes uv/partial caches, an existing
 tools `facts.json`, or the checkout's install-state directory block installation
 rather than being overwritten or reused. Existing Hermes conveniences in `HERMES_HOME/bin` or

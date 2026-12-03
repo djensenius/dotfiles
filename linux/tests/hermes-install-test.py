@@ -165,7 +165,13 @@ class HermesInstallTest(unittest.TestCase):
     def test_existing_probe_under_restrictive_umask(self):
         executable = self.home / ".local/bin/hermes"
         executable.parent.mkdir(parents=True)
-        executable.write_text("#!/bin/sh\n")
+        checkout = self.base / "checkout"
+        checkout.mkdir()
+        script = ("import os, re, sys\nimport contextlib, hashlib, io, pathlib, shutil, subprocess\n"
+                  "os.environ.pop('PYTHONHOME', None)\nos.environ.pop('PYTHONPATH', None)\n"
+                  f"sys.path.insert(0, {str(checkout)!r})\nprint('Hermes Agent v0.23.6')\n")
+        executable.write_text("#!/bin/sh\nexec " +
+                              shlex.join([sys.executable, "-I", "-c", script]) + ' "$@"\n')
         executable.chmod(0o755)
         previous = os.umask(0o777)
         try:
@@ -215,8 +221,9 @@ class HermesInstallTest(unittest.TestCase):
         self.assertEqual(target.read_text(), launcher)
 
     def test_external_official_launcher_uses_its_own_copied_state(self):
-        checkout = self.base / "other checkout"
+        checkout = self.base / "other 'checkout"
         checkout.mkdir()
+        (checkout / "fixture_module.py").write_text("value = 1\n")
         key = hashlib.sha256(str(checkout.resolve()).encode()).hexdigest()[:16]
         state = self.hermes / "installs" / key
         state.mkdir(parents=True)
@@ -231,15 +238,24 @@ class HermesInstallTest(unittest.TestCase):
         (state / "facts.json").write_text(json.dumps(facts))
         executable = self.home / ".local/bin/hermes"
         executable.parent.mkdir(parents=True)
+        inner = checkout / ".hermes/bin/hermes"
+        inner.parent.mkdir(parents=True)
         script = ("import os, re, sys\n"
                   "import contextlib, hashlib, io, pathlib, shutil, subprocess\n"
+                  "os.environ.pop('PYTHONHOME', None)\nos.environ.pop('PYTHONPATH', None)\n"
                   f"sys.path.insert(0, {str(checkout)!r})\n"
+                  "assert sys.dont_write_bytecode\nimport fixture_module\n"
+                  f"checkout = pathlib.Path({str(checkout)!r})\n"
+                  "if (checkout / '.update-incomplete').exists():\n"
+                  "    (checkout / 'recovery-ran').write_text('unsafe')\n"
                   f"path = pathlib.Path(os.environ['HERMES_HOME']) / 'installs' / '{key}' / 'marker'\n"
                   "assert path.read_text() == 'unchanged\\n'\n"
                   "path.write_text('probe mutation\\n')\n"
                   "print('Hermes Agent v0.23.6')\n")
-        executable.write_text("#!/bin/sh\nexec " +
-                              shlex.join([sys.executable, "-I", "-c", script]) + ' "$@"\n')
+        inner.write_text("#!/bin/sh\nexec " +
+                         shlex.join([sys.executable, "-I", "-c", script]) + ' "$@"\n')
+        inner.chmod(0o755)
+        executable.write_text("#!/bin/sh\nexec " + shlex.quote(str(inner)) + ' "$@"\n')
         executable.chmod(0o755)
         root = self.base / "probe-external"
         root.mkdir()
@@ -251,7 +267,36 @@ class HermesInstallTest(unittest.TestCase):
         self.assertEqual((copied / "environments/gen/venv/lib64").resolve(),
                          (copied / "environments/gen/venv/lib").resolve())
         with mock.patch.object(config.subprocess, "run", wraps=REAL_RUN):
-            self.assertEqual(config.probe_hermes(executable, env=env, cwd=root), "Hermes Agent v0.23.6")
+            with mock.patch.object(config.tempfile, "tempdir", str(self.base)), \
+                 mock.patch("sys.argv", ["sandbox-config.py", "--probe-hermes", str(executable)]):
+                config.main()
+            self.assertFalse((checkout / "__pycache__").exists())
+            marker = checkout / ".update-incomplete"
+            marker.write_text("pending\n")
+            with mock.patch.object(config.tempfile, "tempdir", str(self.base)), \
+                 mock.patch("sys.argv", ["sandbox-config.py", "--probe-hermes", str(executable)]):
+                with self.assertRaisesRegex(ValueError, "recovery"):
+                    config.main()
+            self.assertEqual(marker.read_text(), "pending\n")
+            self.assertFalse((checkout / "recovery-ran").exists())
+            marker.unlink()
+            original = executable.read_bytes()
+
+            def change_launcher(staged, *, env, cwd):
+                self.assertNotEqual(staged, executable)
+                self.assertNotEqual(staged, inner)
+                original_tokens = shlex.split(inner.read_text(), comments=True)
+                staged_tokens = shlex.split(staged.read_text(), comments=True)
+                self.assertEqual(staged_tokens, original_tokens[:2] + ["-B"] + original_tokens[2:])
+                executable.write_text("#!/bin/sh\nexit 1\n")
+                return "Hermes Agent v0.23.6"
+
+            with mock.patch.object(config, "probe_hermes", side_effect=change_launcher), \
+                 mock.patch.object(config.tempfile, "tempdir", str(self.base)), \
+                 mock.patch("sys.argv", ["sandbox-config.py", "--probe-hermes", str(executable)]):
+                with self.assertRaisesRegex(ValueError, "launcher changed"):
+                    config.main()
+            executable.write_bytes(original)
         self.assertEqual((state / "marker").read_text(), "unchanged\n")
         self.assertEqual(json.loads((state / "facts.json").read_text()), facts)
         self.assertEqual((self.hermes / "config.yaml").read_text(), "keep: true\n")
@@ -286,6 +331,52 @@ class HermesInstallTest(unittest.TestCase):
             config.hermes_probe_environment(self.home, root, root / "runtime")
         self.assertEqual(external.read_text(), "unchanged\n")
         self.assertEqual((checkout / ".update-incomplete").read_text(), "pending\n")
+
+    def test_unrecognized_forwarders_symlinks_and_cycles_are_not_executed(self):
+        executable = self.home / ".local/bin/hermes"
+        executable.parent.mkdir(parents=True)
+        first = self.base / "first/.hermes/bin/hermes"
+        second = self.base / "second/.hermes/bin/hermes"
+        first.parent.mkdir(parents=True)
+        second.parent.mkdir(parents=True)
+        sentinel = self.base / "should-not-exist"
+        bad = (
+            f'#!/bin/sh\ntouch {shlex.quote(str(sentinel))}\necho "Hermes Agent v0.23.6"\n',
+            f'#!/bin/sh\nexec {shlex.quote(str(first))} "$@"; touch {shlex.quote(str(sentinel))}\n',
+            '#!/bin/sh\nexec relative/.hermes/bin/hermes "$@"\n',
+        )
+        for content in bad:
+            with self.subTest(content=content):
+                executable.write_text(content)
+                executable.chmod(0o755)
+                with mock.patch.object(config.tempfile, "tempdir", str(self.base)), \
+                     mock.patch("sys.argv", ["sandbox-config.py", "--probe-hermes", str(executable)]):
+                    with self.assertRaisesRegex(ValueError, "Cannot safely identify"):
+                        config.main()
+                self.assertFalse(sentinel.exists())
+        first.write_text("#!/bin/sh\nexec " + shlex.quote(str(second)) + ' "$@"\n')
+        second.write_text("#!/bin/sh\nexec " + shlex.quote(str(first)) + ' "$@"\n')
+        executable.write_text("#!/bin/sh\nexec " + shlex.quote(str(first)) + ' "$@"\n')
+        with self.assertRaisesRegex(ValueError, "Cannot safely identify"):
+            config.hermes_probe_checkout(executable, executable, self.base, managed=False)
+        first.unlink()
+        first.symlink_to(second)
+        with self.assertRaisesRegex(ValueError, "Cannot safely identify"):
+            config.hermes_probe_checkout(executable, executable, self.base, managed=False)
+        first.unlink()
+        script = ("import os, re, sys\nimport contextlib, hashlib, io, pathlib, shutil, subprocess\n"
+                  "os.environ.pop('PYTHONHOME', None)\nos.environ.pop('PYTHONPATH', None)\n"
+                  f"sys.path.insert(0, {str(second.parent.parent.parent)!r})\n"
+                  f"pathlib.Path({str(sentinel)!r}).touch()\n")
+        first.write_text("#!/bin/sh\nexec " +
+                         shlex.join([sys.executable, "-I", "-c", script]) + ' "$@"\n')
+        with self.assertRaisesRegex(ValueError, "Cannot safely identify"):
+            config.hermes_probe_checkout(executable, executable, self.base, managed=False)
+        executable.unlink()
+        executable.symlink_to(second)
+        with self.assertRaisesRegex(ValueError, "Cannot safely identify"):
+            config.hermes_probe_checkout(executable, executable, self.base, managed=False)
+        self.assertFalse(sentinel.exists())
 
     def test_unrecognized_managed_launcher_fails_closed(self):
         config.install_hermes(self.home)

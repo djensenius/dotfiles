@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import pwd
 import re
+import shlex
 import shutil
 import sqlite3
 import subprocess
@@ -134,7 +135,7 @@ class SandboxTest(unittest.TestCase):
         self.mock("pi", 'echo "1.7.0"')
         self.mock("claude", 'echo "2.1.335 (Claude Code)"')
         self.mock("kilo", 'echo "7.8.40"')
-        self.mock("hermes", 'echo "Hermes Agent v0.23.6"')
+        self.fake_hermes()
         self.mock("curl", """echo "curl:$* HOME=$HOME" >>"$LOG"
 cat <<'EOF'
 echo "installer:VERSION=$VERSION PREFIX=$PREFIX HOME=$HOME" >>"$LOG"
@@ -153,6 +154,20 @@ EOF""")
                 "name": "@earendil-works/pi-coding-agent",
                 "version": version.group() if version else "1.7.0", "bin": {"pi": "pi"},
             }))
+
+    def fake_hermes(self):
+        checkout = self.case / "existing-hermes"
+        inner = checkout / ".hermes/bin/hermes"
+        inner.parent.mkdir(parents=True, exist_ok=True)
+        script = ("import os, re, sys\nimport contextlib, hashlib, io, pathlib, shutil, subprocess\n"
+                  "os.environ.pop('PYTHONHOME', None)\nos.environ.pop('PYTHONPATH', None)\n"
+                  f"sys.path.insert(0, {str(checkout)!r})\nprint('Hermes Agent v0.23.6')\n")
+        inner.write_text("#!/bin/sh\nexec " +
+                         shlex.join([sys.executable, "-I", "-c", script]) + ' "$@"\n')
+        inner.chmod(0o755)
+        path = self.bin / "hermes"
+        path.write_text("#!/bin/sh\nexec " + shlex.quote(str(inner)) + ' "$@"\n')
+        path.chmod(0o755)
 
     def mock_codex_installer(self):
         self.mock("sha256sum", '''cat >/dev/null
@@ -1238,8 +1253,13 @@ assert os.umask(0o777) == 0o777
         (state / "marker").write_text("installed\n")
         executable = checkout / ".hermes/bin/hermes"
         executable.parent.mkdir(parents=True)
-        executable.write_text(f'#!/bin/sh\ntest -f "$HERMES_HOME/installs/{key}/marker" || exit 1\n'
-                              'echo "Hermes Agent v0.23.6"\n')
+        script = ("import os, re, sys\nimport contextlib, hashlib, io, pathlib, shutil, subprocess\n"
+                  "os.environ.pop('PYTHONHOME', None)\nos.environ.pop('PYTHONPATH', None)\n"
+                  f"sys.path.insert(0, {str(checkout)!r})\n"
+                  f"assert (pathlib.Path(os.environ['HERMES_HOME']) / 'installs' / '{key}' / 'marker').is_file()\n"
+                  "print('Hermes Agent v0.23.6')\n")
+        executable.write_text("#!/bin/sh\nexec " +
+                              shlex.join([sys.executable, "-I", "-c", script]) + ' "$@"\n')
         executable.chmod(0o755)
         target = self.home / ".local/bin/hermes"
         target.parent.mkdir(parents=True, exist_ok=True)

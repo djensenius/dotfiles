@@ -2,12 +2,14 @@
 import os
 import json
 import re
+import shlex
 import configparser
 import hashlib
 import io
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -115,7 +117,7 @@ class LocalSetupTest(unittest.TestCase):
         self.mock("pi", 'echo 1.7.0')
         self.mock("claude", 'echo "2.1.335 (Claude Code)"')
         self.mock("kilo", 'echo "7.8.40"')
-        self.mock("hermes", 'echo "Hermes Agent v0.23.6"')
+        self.fake_hermes()
         self.mock("mise", f'if [ "$1" = --version ]; then echo "mise 2026"; exit; fi\n'
                           f'env | sort >>"{self.log}"\nprintf "%s\\n" "$*" >>"{self.log}"')
         self.mock("rustup", 'echo "stable (default)"')
@@ -137,6 +139,20 @@ class LocalSetupTest(unittest.TestCase):
                 "name": "@earendil-works/pi-coding-agent",
                 "version": version.group() if version else "1.7.0", "bin": {"pi": "pi"},
             }))
+
+    def fake_hermes(self, version="Hermes Agent v0.23.6"):
+        checkout = self.case / "existing-hermes"
+        inner = checkout / ".hermes/bin/hermes"
+        inner.parent.mkdir(parents=True, exist_ok=True)
+        script = ("import os, re, sys\nimport contextlib, hashlib, io, pathlib, shutil, subprocess\n"
+                  "os.environ.pop('PYTHONHOME', None)\nos.environ.pop('PYTHONPATH', None)\n"
+                  f"sys.path.insert(0, {str(checkout)!r})\nprint({version!r})\n")
+        inner.write_text("#!/bin/sh\nexec " +
+                         shlex.join([sys.executable, "-I", "-c", script]) + ' "$@"\n')
+        inner.chmod(0o755)
+        path = self.bin / "hermes"
+        path.write_text("#!/bin/sh\nexec " + shlex.quote(str(inner)) + ' "$@"\n')
+        path.chmod(0o755)
 
     def run_setup(self, *args, success=True):
         result = subprocess.run([str(ROOT / "setup-local"), *args, "--yes"],
@@ -277,9 +293,10 @@ else:
         self.assertEqual(snapshot(), before)
 
     def test_existing_hermes_requires_valid_version_outside_dry_run(self):
-        self.mock("hermes", 'echo "not Hermes"')
+        self.fake_hermes("not Hermes")
         output = self.run_setup("--skip-mise", "--skip-packages", success=False)
         self.assertIn("cannot be safely verified", output)
+        self.assertIn("Cannot verify Hermes version", output)
         self.assertFalse((self.home / ".config").exists())
 
     def test_isolated_tools_and_rerun(self):
