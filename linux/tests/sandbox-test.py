@@ -1576,6 +1576,117 @@ moonshotai/kimi-k3 moonshotai/kimi-k3.1-pro
                         self.assertFalse((self.home / ".copilot").exists())
             source.unlink()
 
+    def test_opencode_anthropic_auth_token_conflicts_before_installation(self):
+        root = self.home / ".config/opencode"
+        root.mkdir(parents=True)
+        reference = root / "token.txt"
+        reference.write_text("fixture-token\n")
+        self.env["AUTH_TOKEN"] = "fixture-token"
+        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+            source = root / filename
+            for token in ("fixture-token", "0", True, 1, [], {}, ["fixture"],
+                          "{env:AUTH_TOKEN}", "{file:token.txt}"):
+                with self.subTest(filename=filename, token=token):
+                    content = json.dumps({"provider": {"aperture-anthropic": {
+                        "options": {"authToken": token}}}})
+                    source.write_text(content)
+                    result = self.configure("--check", "--aperture", success=False)
+                    self.assertIn("OpenCode", result)
+                    result = self.install("--ai-sandbox", "--aperture", success=False)
+                    self.assertIn("OpenCode", result)
+                    self.assertEqual(source.read_text(), content)
+                    self.assertEqual(reference.read_text(), "fixture-token\n")
+                    self.assertEqual(set(root.iterdir()), {source, reference})
+                    self.assertFalse(self.log.exists())
+                    self.assertFalse((self.home / ".local").exists())
+                    self.assertFalse((self.home / ".copilot").exists())
+                    self.assertFalse((self.home / ".dotfiles-ai-sandbox.lock").exists())
+                    source.unlink()
+
+    def test_opencode_safe_auth_tokens_and_unrelated_options_are_preserved(self):
+        root = self.home / ".config/opencode"
+        root.mkdir(parents=True)
+        reference = root / "token.txt"
+        reference.write_text("fixture-token\n")
+        self.env["AUTH_TOKEN"] = "fixture-token"
+        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+            source = root / filename
+            generated = root / ("opencode.json" if filename == "opencode.jsonc" else "opencode.jsonc")
+            for token in (None, "", False, 0, 0.0, -0.0):
+                with self.subTest(filename=filename, token=token):
+                    content = json.dumps({"provider": {
+                        "aperture-anthropic": {
+                            "options": {"authToken": token, "custom": "keep"},
+                            "models": {"alibaba/qwen3.8-max": {
+                                "options": {"authToken": "{file:token.txt}"}},
+                                "amazon/ergo-1.0": {
+                                    "options": {"authToken": "{env:AUTH_TOKEN}"}}}},
+                        "aperture-openai": {"options": {"authToken": "{env:AUTH_TOKEN}"}},
+                        "aperture-openai-compatible": {"options": {"authToken": "other"}},
+                        "unrelated": {"options": {"authToken": "other"}},
+                    }})
+                    source.write_text(content)
+                    self.configure("--check", "--aperture")
+                    self.assertEqual(set(root.iterdir()), {source, reference})
+                    self.configure("--apply", "--aperture")
+                    self.assertEqual(source.read_text(), content)
+                    self.assertEqual(reference.read_text(), "fixture-token\n")
+                    before = generated.read_bytes()
+                    self.configure("--apply", "--aperture")
+                    self.assertEqual(generated.read_bytes(), before)
+                    self.assertEqual(source.read_text(), content)
+                    generated.unlink()
+                    source.unlink()
+
+    def test_opencode_anthropic_auth_token_uses_effective_layer_value(self):
+        root = self.home / ".config/opencode"
+        root.mkdir(parents=True)
+        layers = ("config.json", "opencode.json", "opencode.jsonc")
+        for early_index, later_index in ((0, 1), (0, 2), (1, 2)):
+            early = root / layers[early_index]
+            late = root / layers[later_index]
+            generated = root / layers[3 - early_index - later_index]
+            for early_token, late_token, safe in (
+                ("fixture-token", None, True), ("fixture-token", "", True), (None, "fixture-token", False),
+            ):
+                with self.subTest(early=early.name, late=late.name, tokens=(early_token, late_token)):
+                    early_content = json.dumps({"provider": {"aperture-anthropic": {
+                        "options": {"authToken": early_token}}}})
+                    late_content = json.dumps({"provider": {"aperture-anthropic": {
+                        "options": {"authToken": late_token}}}})
+                    early.write_text(early_content)
+                    late.write_text(late_content)
+                    result = self.configure("--check", "--aperture", success=safe)
+                    if safe:
+                        self.configure("--apply", "--aperture")
+                        before = generated.read_bytes()
+                        self.configure("--apply", "--aperture")
+                        self.assertEqual(generated.read_bytes(), before)
+                        generated.unlink()
+                    else:
+                        self.assertIn("Conflicting OpenCode aperture-anthropic authToken", result)
+                        self.assertFalse(generated.exists())
+                    self.assertEqual(early.read_text(), early_content)
+                    self.assertEqual(late.read_text(), late_content)
+                    early.unlink()
+                    late.unlink()
+
+    def test_opencode_environment_cannot_inject_anthropic_auth_token(self):
+        root = self.home / ".config/opencode"
+        root.mkdir(parents=True)
+        self.env["INJECT_TOKEN"] = '\n"provider":{"aperture-anthropic":{"options":{"authToken":"fixture"}}},'
+        content = '{"username":"ok",\n// {env:INJECT_TOKEN}\n"theme":"dark"}'
+        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+            with self.subTest(filename=filename):
+                source = root / filename
+                source.write_text(content)
+                result = self.configure("--check", "--aperture", success=False)
+                self.assertIn("Conflicting OpenCode aperture-anthropic authToken", result)
+                self.assertEqual(source.read_text(), content)
+                self.assertEqual(list(root.iterdir()), [source])
+                self.assertFalse(self.log.exists())
+                source.unlink()
+
     def test_opencode_safe_model_filters_and_overrides_are_preserved(self):
         spec = importlib.util.spec_from_file_location("sandbox_safe_filters", CONFIG)
         module = importlib.util.module_from_spec(spec)

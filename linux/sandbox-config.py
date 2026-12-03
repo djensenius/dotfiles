@@ -438,7 +438,10 @@ def check_opencode_substitutions(data, path):
             fields(config, ("npm", "name", "api", "whitelist", "blacklist"))
             if not isinstance(config, dict):
                 continue
-            fields(config.get("options"), ("baseURL", "apiKey"))
+            option_fields = ("baseURL", "apiKey")
+            if provider == "aperture-anthropic":
+                option_fields += ("authToken",)
+            fields(config.get("options"), option_fields)
             models = config.get("models", {})
             fields(models, ())
             if not isinstance(models, dict):
@@ -592,6 +595,15 @@ def check_opencode_provider_selection(effective):
         fail("OpenCode enabled_providers excludes an Aperture provider; extend it explicitly")
     if set(OPENCODE_PROVIDERS).intersection(effective.get("disabled_providers", [])):
         fail("OpenCode disabled_providers disables an Aperture provider")
+
+
+def check_opencode_anthropic_auth(effective):
+    options = effective.get("provider", {}).get("aperture-anthropic", {}).get("options", {})
+    token = options.get("authToken")
+    if not (token is None or token is False
+            or type(token) in (int, float) and token == 0
+            or isinstance(token, str) and token == ""):
+        fail("Conflicting OpenCode aperture-anthropic authToken; remove it before using --aperture")
 
 
 def opencode_v2_selection(selection):
@@ -784,6 +796,8 @@ def plan_opencode(config):
         }
     check_opencode_provider_selection(effective)
     check_opencode_provider_selection(expanded_effective)
+    check_opencode_anthropic_auth(effective)
+    check_opencode_anthropic_auth(expanded_effective)
     if opencode_default_agent(layers, effective) != opencode_default_agent(expanded_layers, expanded_effective):
         fail("OpenCode environment substitution changes the default agent; resolve it before using --aperture")
     if (not preserves_opencode_values(effective, expanded_effective, desired)
@@ -799,6 +813,7 @@ def plan_opencode(config):
             prospective = {}
             for layer_index, layer in enumerate(expanded_layers):
                 prospective = merge_opencode_layers(prospective, desired if layer_index == index else layer)
+            check_opencode_anthropic_auth(prospective)
             if not contains_opencode_values(prospective, desired):
                 fail("OpenCode environment substitution changes managed settings; resolve it before using --aperture")
             return snapshots, (path, json.dumps(desired, indent=2, ensure_ascii=False) + "\n", None)

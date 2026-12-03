@@ -255,6 +255,10 @@ extend that list explicitly, retaining your other providers, before retrying.
 Provider model whitelists must include every supplied model and blacklists must
 exclude them; provider API and model ID, status, protocol and endpoint
 overrides that conflict with the supplied catalog are rejected.
+A truthy effective `provider.aperture-anthropic.options.authToken` conflicts
+with the supplied API key and must be cleared or removed; `null`, `false`,
+zero, and an empty string are preserved. Model-level options do not configure
+SDK authentication.
 Resolve `{env:...}` and `{file:...}` substitutions in managed settings,
 provider/model/MCP keys, provider filters, and global agent model selections
 before setup; unrelated
