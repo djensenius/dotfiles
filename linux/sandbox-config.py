@@ -780,7 +780,7 @@ def plan_kilo(home, config):
             if not isinstance(enabled, list) or not all(isinstance(item, str) for item in enabled):
                 fail(f"Invalid Kilo enabled_providers in {path}")
             if writable:
-                desired["enabled_providers"] = list(dict.fromkeys([*enabled, *KILO_PROVIDER_IDS]))
+                desired["enabled_providers"] = [*enabled, *(name for name in KILO_PROVIDER_IDS if name not in enabled)]
             elif not set(KILO_PROVIDER_IDS).issubset(enabled):
                 fail(f"Kilo enabled_providers restricts Aperture in {path}; resolve it manually")
         snapshots.append((path, content))

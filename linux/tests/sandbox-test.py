@@ -799,6 +799,28 @@ assert os.umask(0o777) == 0o777
         self.assertTrue(budgets)
         self.assertGreater(min(budgets), 0)
 
+    def test_kilo_jsonc_duplicate_allowlist_preserved_on_rerun(self):
+        project = self.case / "project"
+        project.mkdir()
+        config = self.home / ".config/kilo/kilo.jsonc"
+        config.parent.mkdir(parents=True)
+        original = ('\ufeff{\r\n  // keep duplicates\r\n  "enabled_providers": [\r\n'
+                    '    "other", "other", "aperture-openai", "aperture-openai",\r\n'
+                    '  ],\r\n}\r\n')
+        config.write_bytes(original.encode())
+        self.configure("--apply", "--aperture", cwd=project)
+        result = config.read_bytes()
+        text = result.decode()
+        self.assertIn('// keep duplicates\r\n', text)
+        self.assertIn('"other", "other", "aperture-openai", "aperture-openai",', text)
+        data = self.claude_module().parse_jsonc(text.lstrip("\ufeff"), config, kind="Kilo")
+        self.assertEqual(data["enabled_providers"], [
+            "other", "other", "aperture-openai", "aperture-openai",
+            "aperture-anthropic", "aperture-openai-compatible",
+        ])
+        self.configure("--apply", "--aperture", cwd=project)
+        self.assertEqual(config.read_bytes(), result)
+
     def test_kilo_jsonc_allowlist_and_precedence(self):
         project = self.case / "project"
         project.mkdir()
