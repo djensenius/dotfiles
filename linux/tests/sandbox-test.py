@@ -1405,6 +1405,66 @@ assert os.umask(0o777) == 0o777
             self.assertIsNone(module.plan_hermes(self.home)[1])
             self.assertIn("    api_mode: arbitrary\n", path.read_text())
 
+    def test_hermes_model_headers_and_default_route_aliases_fail_before_writes(self):
+        path = self.home / ".hermes/config.yaml"
+        path.parent.mkdir(parents=True)
+        examples = (
+            ("model:\n  default_headers:\n    Authorization: private-value\n", "model.default_headers"),
+            ("model:\n  extra_headers:\n    X-Api-Key: private-value\n", "model.extra_headers"),
+            ("model:\n  default_headers:\n    X-Custom: private-value\n", "model.default_headers"),
+            ("model_aliases:\n  'ALIBABA/QWEN3.8-MAX':\n"
+             "    model: foreign\n    base_url: https://example.invalid\n", "model_aliases"),
+            ("model:\n  aliases:\n  "
+             "  ' alibaba/qwen3.8-max ': openai/foreign\n", "model.aliases"),
+            ("providers:\n  ' Alibaba ':\n    api: https://example.invalid\n", "provider prefix"),
+            ("providers:\n  alibaba:\n    enabled: false\n", "provider prefix"),
+            ("custom_providers:\n  - name: legacy\n    base_url: https://ai.corp.ts.net/v1\n"
+             "    extra_body: {model: foreign}\n", "same-endpoint"),
+            ("providers:\n  other:\n    api: https://ai.corp.ts.net/v1\n"
+             "    extra_body: {model: foreign}\n", "same-endpoint"),
+        )
+        for name in ("aperture-claude", "aperture-responses", "aperture-completions"):
+            examples += ((f"providers:\n  {name}:\n    extra_body: {{model: foreign}}\n",
+                          f"providers.{name}.extra_body.model"),)
+        for content, message in examples:
+            for action in ("--check", "--apply"):
+                with self.subTest(content=content, action=action):
+                    path.write_text(content)
+                    result = self.configure(action, "--aperture", cwd=self.case, success=False)
+                    self.assertIn(f"Conflicting Hermes {message}", result)
+                    self.assertNotIn("private-value", result)
+                    self.assertEqual(path.read_text(), content)
+                    self.assertFalse((self.home / ".copilot").exists())
+
+    def test_hermes_preserves_unrelated_model_options_and_aliases(self):
+        module = self.hermes_module()
+        path = self.home / ".hermes/config.yaml"
+        path.parent.mkdir(parents=True)
+        content = (
+            "# keep\nmodel:\n  context_length: 64000\n"
+            "  default_headers: {}\n  extra_headers: {}\n"
+            "  aliases:\n    other: openai/other-model\n"
+            "model_aliases:\n  unrelated:\n    model: other-model\n"
+            "providers:\n  dashscope:\n    api: https://example.invalid\n"
+            "  aperture-claude:\n    extra_body: {temperature: 0.3}\n"
+            "fallback_providers:\n  - provider: other\n    model: other-model\n"
+        )
+        path.write_text(content)
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            before = module._hermes_yaml(content, path)
+            _, pending = module.plan_hermes(self.home)
+            path.write_text(pending[1])
+            after = module._hermes_yaml(path.read_text(), path)
+            self.assertIn("# keep", path.read_text())
+            for key, value in before["model"].items():
+                self.assertEqual(after["model"][key], value)
+            for key in ("model_aliases", "fallback_providers"):
+                self.assertEqual(after[key], before[key])
+            self.assertEqual(after["providers"]["dashscope"], before["providers"]["dashscope"])
+            self.assertEqual(after["providers"]["aperture-claude"]["extra_body"],
+                             before["providers"]["aperture-claude"]["extra_body"])
+            self.assertIsNone(module.plan_hermes(self.home)[1])
+
     def test_hermes_provider_aliases_cannot_shadow_managed_routes(self):
         path = self.home / ".hermes/config.yaml"
         path.parent.mkdir(parents=True)

@@ -318,11 +318,15 @@ rejected in the environment and the Hermes home's `.env` and `.op.env`.
 `model.openai_runtime: codex_app_server` and conflicting managed provider
 `api_mode` settings, disabled managed providers, provider alias collisions, and
 managed provider credential pointers, commands, or extra headers are also
-rejected. Setup also rejects disabled TLS verification on managed providers,
-and headers or disabled TLS verification on other entries that may resolve to
-the same endpoint. Hermes may additionally load managed or project dotenv
-files and external secret sources, including credential pools; setup does not
-inspect those or control later environment changes and runtime flags.
+rejected. Setup rejects nonempty model-level header mappings because arbitrary
+header names can carry credentials, default-model alias or provider-prefix
+collisions, disabled TLS verification on managed providers, and headers or
+disabled TLS verification on other entries that may resolve to the same
+endpoint. Provider `extra_body.model` overrides on that endpoint are rejected
+too. Configured fallback providers remain in effect if the primary fails.
+Hermes may additionally load managed or project dotenv files and external
+secret sources, including credential pools; setup does not inspect those or
+control later environment changes and runtime flags.
 Python 3 must already be on PATH for `--aperture` so this check runs before
 package installation. Kilo normalizes newlines in XDG roots and trims HOME;
 setup rejects those ambiguous paths instead of inspecting the wrong location.

@@ -2193,6 +2193,11 @@ def _hermes_tls_conflict(entry):
              or re.search(r"\$\{[^}]+\}", value) is not None))
 
 
+def _hermes_extra_body_model_conflict(entry):
+    body = entry.get("extra_body")
+    return isinstance(body, dict) and "model" in body
+
+
 def _hermes_route_conflicts(data, providers, managed, path):
     legacy = data.get("custom_providers")
     entries = []
@@ -2206,8 +2211,9 @@ def _hermes_route_conflicts(data, providers, managed, path):
     for entry in entries:
         headers = entry.get("extra_headers")
         unsafe_headers = isinstance(headers, dict) and bool(headers)
-        if (unsafe_headers or _hermes_tls_conflict(entry)) and _hermes_route_may_match(entry):
-            fail(f"Conflicting Hermes same-endpoint headers or TLS settings in {path}")
+        if (unsafe_headers or _hermes_tls_conflict(entry) or _hermes_extra_body_model_conflict(entry)) \
+                and _hermes_route_may_match(entry):
+            fail(f"Conflicting Hermes same-endpoint headers, TLS, or model override in {path}")
 
 
 def _hermes_env_conflicts(hermes_home, snapshots):
@@ -2347,15 +2353,25 @@ def plan_hermes(home, *, defer_yaml=False):
     if "model" in data:
         if not isinstance(model, dict):
             fail(f"Conflicting Hermes model configuration in {path}")
+        for key in ("default_headers", "extra_headers"):
+            if isinstance(model.get(key), dict) and model[key]:
+                fail(f"Conflicting Hermes model.{key} in {path}")
         runtime = model.get("openai_runtime")
         if isinstance(runtime, str) and runtime.strip().lower() == "codex_app_server":
             fail(f"Conflicting Hermes model.openai_runtime in {path}")
         for key, value in desired["model"].items():
             if key in model and model[key] != value:
                 fail(f"Conflicting Hermes model.{key} in {path}")
+    default_model = desired["model"]["default"]
+    for location, aliases in (("model_aliases", data.get("model_aliases")),
+                              ("model.aliases", model.get("aliases") if isinstance(model, dict) else None)):
+        if isinstance(aliases, dict) and any(key.strip().lower() == default_model for key in aliases):
+            fail(f"Conflicting Hermes {location} for the Aperture default model in {path}")
     providers = data.get("providers", {})
     if "providers" in data and not isinstance(providers, dict):
         fail(f"Conflicting Hermes providers configuration in {path}")
+    if any(key.strip().lower() == "alibaba" for key in providers):
+        fail(f"Conflicting Hermes provider prefix for the Aperture default model in {path}")
     _hermes_route_conflicts(data, providers, desired["providers"], path)
     for key, entry in providers.items():
         if not isinstance(entry, dict):
@@ -2373,6 +2389,8 @@ def plan_hermes(home, *, defer_yaml=False):
                 fail(f"Conflicting Hermes providers.{name}.enabled in {path}")
             if _hermes_tls_conflict(current):
                 fail(f"Conflicting Hermes providers.{name}.ssl_verify in {path}")
+            if _hermes_extra_body_model_conflict(current):
+                fail(f"Conflicting Hermes providers.{name}.extra_body.model in {path}")
             for key in ("key_env", "api_key_env", "key_cmd", "keyEnv", "apiKeyEnv",
                         "apiKey", "extra_headers"):
                 if key in current:
