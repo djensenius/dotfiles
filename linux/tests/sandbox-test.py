@@ -1307,6 +1307,29 @@ assert os.umask(0o777) == 0o777
             module.plan_hermes(self.home)
         self.assertEqual(path.read_text(), original)
 
+    def test_hermes_tagged_null_managed_sections_fail_before_writes(self):
+        path = self.home / ".hermes/config.yaml"
+        path.parent.mkdir(parents=True)
+        examples = (
+            ("model: !!null null\n", "model configuration"),
+            ("model:\n  default: !!null null\n", "model.default"),
+            ("providers: !!null null\n", "providers configuration"),
+            ("providers:\n  aperture-claude: !!null null\n", "providers.aperture-claude"),
+            ("providers:\n  aperture-claude:\n    api: !!null null\n", "providers.aperture-claude.api"),
+            ("mcp_servers: !!null null\n", "mcp_servers configuration"),
+            ("mcp_servers:\n  aperture: !!null null\n", "mcp_servers.aperture"),
+        )
+        for content, message in examples:
+            for action in ("--check", "--apply"):
+                with self.subTest(content=content, action=action):
+                    path.write_text(content)
+                    output = self.configure(action, "--aperture", cwd=self.case, success=False)
+                    self.assertIn(f"Conflicting Hermes {message}", output)
+                    self.assertNotIn("Traceback", output)
+                    self.assertEqual(path.read_text(), content)
+                    for directory in (".config", ".copilot", ".codex", ".pi", ".claude"):
+                        self.assertFalse((self.home / directory).exists(), directory)
+
     def test_hermes_environment_auth_precedence_fails_closed(self):
         module = self.hermes_module()
         self.env["OPENAI_API_KEY"] = "unexpected"

@@ -2249,7 +2249,7 @@ def plan_hermes(home, *, defer_yaml=False):
         _hermes_validate_merge(content, path, data, desired)
         return snapshots, (path, content, None)
     model = data.get("model")
-    if model is not None:
+    if "model" in data:
         if not isinstance(model, dict):
             fail(f"Conflicting Hermes model configuration in {path}")
         for key, value in desired["model"].items():
