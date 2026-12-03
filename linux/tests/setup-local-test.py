@@ -3,9 +3,12 @@ import os
 import json
 import re
 import configparser
+import hashlib
+import io
 from pathlib import Path
 import shutil
 import subprocess
+import tarfile
 import tempfile
 import unittest
 
@@ -80,7 +83,7 @@ class LocalSetupTest(unittest.TestCase):
         self.env = os.environ.copy()
         for key in ("XDG_CONFIG_HOME", "COPILOT_HOME", "CODEX_HOME", "CODESPACES",
                     "OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR", "OPENCODE_CONFIG_CONTENT",
-                    "PI_CODING_AGENT_DIR"):
+                    "PI_CODING_AGENT_DIR", "CLAUDE_CONFIG_DIR"):
             self.env.pop(key, None)
         self.env.update(HOME=str(self.home), PATH=f"{self.bin}:/usr/bin:/bin",
                         INSTALL_LINUX_OS_RELEASE=str(self.release),
@@ -95,6 +98,7 @@ class LocalSetupTest(unittest.TestCase):
         self.mock("codex", 'echo codex 1.0')
         self.mock("opencode", 'echo 1.19.6')
         self.mock("pi", 'echo 1.7.0')
+        self.mock("claude", 'echo "2.1.335 (Claude Code)"')
         self.mock("mise", f'if [ "$1" = --version ]; then echo "mise 2026"; exit; fi\n'
                           f'env | sort >>"{self.log}"\nprintf "%s\\n" "$*" >>"{self.log}"')
         self.mock("rustup", 'echo "stable (default)"')
@@ -154,6 +158,59 @@ class LocalSetupTest(unittest.TestCase):
         self.assertFalse(data.getboolean("settings", "not_found_auto_install"))
         self.assertTrue((self.home / ".copilot/mcp-config.json").is_file())
         self.assertFalse((self.home / ".config/mise").exists())
+
+    def test_claude_standalone_install_aperture_and_rerun(self):
+        (self.bin / "claude").unlink()
+        archive = self.case / "claude.tar.gz"
+        script = b'#!/bin/sh\necho "2.1.335 (Claude Code)"\n'
+        with tarfile.open(archive, "w:gz") as release:
+            member = tarfile.TarInfo("claude")
+            member.size = len(script)
+            release.addfile(member, io.BytesIO(script))
+        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+        wrapper = self.bin / "python3"
+        wrapper.write_text(f"""#!/usr/bin/python3
+import os, runpy, sys
+if len(sys.argv) > 2 and sys.argv[2] == "--install-claude":
+    module = runpy.run_path(sys.argv[1])
+    machine = os.uname().machine
+    module["CLAUDE_ASSETS"][machine] = ("fixture.tar.gz", "{digest}")
+    sys.argv = sys.argv[1:]
+    module["main"]()
+else:
+    os.execv("/usr/bin/python3", ["/usr/bin/python3", *sys.argv[1:]])
+""")
+        wrapper.chmod(0o755)
+        downloads = self.case / "downloads"
+        self.mock("curl", f'echo "$*" >>"{downloads}"\ncp "{archive}" "$3"')
+        settings = self.home / ".claude/settings.json"
+        settings.parent.mkdir()
+        settings.write_text('{"theme":"dark"}')
+        self.run_setup("--skip-mise", "--aperture")
+        target = self.home / ".local/bin/claude"
+        self.assertEqual(target.read_bytes(), script)
+        self.assertIn("v2.1.335/fixture.tar.gz", downloads.read_text())
+        self.assertEqual(json.loads(settings.read_text()), {
+            "theme": "dark", "apiKeyHelper": "echo '-'",
+            "env": {"ANTHROPIC_BASE_URL": "https://ai.corp.ts.net", "ENABLE_TOOL_SEARCH": "auto"}})
+        user = self.home / ".claude.json"
+        self.assertEqual(json.loads(user.read_text())["mcpServers"]["aperture"], {
+            "type": "http", "url": "https://ai.corp.ts.net/v1/mcp"})
+        before = {path: (path.read_bytes(), path.stat().st_ino) for path in (settings, user, target)}
+        self.assertIn("Using existing Claude Code", self.run_setup("--skip-mise", "--aperture"))
+        self.assertEqual(len(downloads.read_text().splitlines()), 1)
+        self.assertEqual({path: (path.read_bytes(), path.stat().st_ino) for path in before}, before)
+
+    def test_claude_conflict_stops_setup_before_packages(self):
+        settings = self.home / ".claude/settings.json"
+        settings.parent.mkdir()
+        original = '{"apiKeyHelper":"keep"}'
+        settings.write_text(original)
+        self.assertIn("Conflicting Claude Code", self.run_setup("--aperture", success=False))
+        self.assertEqual(settings.read_text(), original)
+        self.assertFalse((self.case / "packages").exists())
+        self.assertFalse((self.home / ".local").exists())
+        self.assertFalse((self.home / ".claude.json").exists())
 
     def test_conflicts_before_packages(self):
         target = self.home / ".local/share/dotfiles-sandbox"

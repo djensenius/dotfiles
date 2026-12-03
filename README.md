@@ -163,7 +163,7 @@ The local setup installs CA certificates, curl, Fish, Python 3, Git and build
 tools through apt or pacman, then sets up Go and Rust through a dedicated mise
 configuration at `~/.local/share/dotfiles-sandbox/mise.toml`. These are the
 only general-purpose toolchains selected; Ruby, Zig, Kubernetes tools and the
-full workstation tool list are not installed. Existing usable mise, Copilot, Codex, OpenCode and Pi
+full workstation tool list are not installed. Existing usable mise, Copilot, Codex, OpenCode, Pi and Claude Code
 executables are reused; OpenCode must report exactly `1.19.6`, the version
 verified for this setup. An incompatible or unrecognizable existing OpenCode
 is preserved and setup stops for manual resolution. Otherwise mise is installed user-locally and the
@@ -193,8 +193,16 @@ its staging cleanup. Existing standalone, npm and managed layouts must be
 recognizable; other wrappers require manual resolution. Managed Pi requires
 Node on PATH for this check. Setup does not install Pi extensions; its Aperture
 configuration is opt-in as described below.
+Claude Code uses the [official standalone Linux release archives](https://github.com/anthropics/claude-code/releases/tag/v2.1.335)
+pinned to `v2.1.335` for x86_64 and aarch64. The SHA-256 values are pinned
+from that release's published `SHASUMS256.txt` and checked before extraction.
+The single binary is installed to `~/.local/bin/claude` without replacing
+existing files or running the floating `claude.ai` installer. Existing Claude
+Code must report `2.1.335 (Claude Code)`; incompatible or unusable executables
+are preserved and setup stops. Version probes use an isolated environment,
+not the user's Claude settings. No additional runtime or toolchain is installed.
 None of these CLI installations requires Node. An unusable
-existing `~/.local/bin/copilot`, `~/.local/bin/codex`, `~/.local/bin/opencode`, `~/.local/bin/pi` or mise executable is
+existing `~/.local/bin/copilot`, `~/.local/bin/codex`, `~/.local/bin/opencode`, `~/.local/bin/pi`, `~/.local/bin/claude` or mise executable is
 preserved and reported as a conflict.
 When no usable Codex is already installed, an existing standalone directory,
 including an incomplete prior installation, is a conflict; inspect and resolve
@@ -455,6 +463,20 @@ in gateway monitoring. Setup checks JSONC syntax and managed conflicts, not the
 complete OpenCode or Codex schemas; unrelated invalid settings may still
 prevent either CLI from loading. Malformed managed provider, MCP, and agent
 structures fail preflight with file context.
+With `--aperture`, Claude Code user-scope settings in `~/.claude/settings.json`
+are merged with `apiKeyHelper: "echo '-'"`,
+`env.ANTHROPIC_BASE_URL: "https://ai.corp.ts.net"` and
+`env.ENABLE_TOOL_SEARCH: "auto"`.
+The user-scope `mcpServers.aperture` entry in `~/.claude.json` is
+`{"type":"http","url":"https://ai.corp.ts.net/v1/mcp"}`, without authentication.
+Unrelated settings, project records and MCP servers are preserved. Different
+managed settings or any different `aperture` server (including extra auth
+fields) are conflicts, not overwritten. Unset `CLAUDE_CONFIG_DIR` before
+opting in: custom Claude configuration roots are not supported by this setup.
+Without `--aperture`, neither Claude configuration file is read or changed.
+This only configures user scope; project/local settings, environment variables,
+credentials or CLI flags may override it. Review those before use.
+
 Pi preflight likewise does not validate the complete schema of unrelated
 providers, models, packages or extensions; review them if Pi reports errors.
 New configuration files and the sandbox lock are created with mode `0600`,
@@ -474,11 +496,12 @@ conflicts explicitly and rerun; identical configuration is retained. Omitting
 `--aperture` on a later run does not undo an earlier opt-in: remove
 `dotfiles-aperture.fish`, the Copilot `aperture` MCP entry, and the managed
 Codex provider, MCP and `model_provider` settings, and the managed OpenCode
-settings, Pi Aperture providers and Pi Aperture MCP server manually to disable
+settings, Pi Aperture providers and Pi Aperture MCP server, Claude's managed
+`apiKeyHelper` and two `env` values, and Claude's user-scope `aperture` MCP server manually to disable
 it; also remove the adapter's Aperture override if present, preserving any
 later unrelated edits.
 
-Stop Codex, OpenCode, Pi, other editors and configuration tools before running setup. The
+Stop Codex, OpenCode, Pi, Claude Code, other editors and configuration tools before running setup. The
 sandbox lock coordinates only other sandbox runs using the same `HOME`.
 Setup rechecks file contents and identity immediately before an atomic replace,
 but a non-cooperating writer can still change a file between that check and
@@ -489,7 +512,7 @@ Start a new Fish shell (`fish`) to load the profiles, or source the installed
 `dotfiles-ai-sandbox.fish`, `dotfiles-sandbox-mise.fish` (if installed), and
 `dotfiles-aperture.fish` (if opted in) from the Fish `conf.d` directory in an
 existing shell. Fish startup files can override the resulting PATH or provider
-settings. In that shell, check `command -s copilot`, `command -s codex`, `command -s opencode`, `command -s pi`, `command -s go`,
+settings. In that shell, check `command -s copilot`, `command -s codex`, `command -s opencode`, `command -s pi`, `command -s claude`, `command -s go`,
 `command -s rustup`, `command -s cargo` and `command -s rustc` resolve to the
 intended executables. Run `go version`, `rustc --version` and
 `rustup show active-toolchain` in the relevant project to verify the tools and
@@ -507,9 +530,13 @@ Similarly run `codex` and verify the Codex request in gateway monitoring.
 Run `opencode` and verify the intended OpenCode provider/model and MCP traffic
 in the gateway monitoring as well; its live provider and MCP integration has
 not been verified.
+Run `claude --version`, then launch `claude`, send `Hi Aperture`, and use
+`/mcp` to check the user-scope `aperture` HTTP server. Verify provider and MCP
+requests in the private gateway logs; local configuration tests and a version
+check do not establish live connectivity or routing.
 **Live remote and Aperture end-to-end verification is pending**; it requires
 access to a suitable SSH target and the private Tailscale/gateway network.
-Claude Code, Kilo Code and Hermes installation and provider configuration
+Kilo Code and Hermes installation and provider configuration
 await separate owner instructions; this is not yet the complete seven-agent
 sandbox.
 

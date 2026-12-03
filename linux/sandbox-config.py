@@ -55,6 +55,18 @@ PI_ASSETS = {
     "aarch64": ("pi-linux-arm64.tar.gz", "cd209cfc90fb94fb4b00ccd785a8d64a4a154f924e52f88febeb6cf36d5c9a24"),
 }
 PI_MCP_SERVER = {"url": "https://ai.corp.ts.net/v1/mcp"}
+CLAUDE_VERSION = "2.1.335"
+# Published v2.1.335 SHASUMS256.txt from anthropics/claude-code.
+CLAUDE_ASSETS = {
+    "x86_64": ("claude-linux-x64.tar.gz",
+               "ccc2f6339c705bdc8dfc27ac667ee09043d14ff1363a99fca4e5daf43ec98aa5"),
+    "aarch64": ("claude-linux-arm64.tar.gz",
+                "763f46c185ab77ff9b6764f8e1ed70735a057ec928ef5440d19cadce1b2bbe7e"),
+}
+CLAUDE_SETTINGS = {
+    "apiKeyHelper": "echo '-'",
+    "env": {"ANTHROPIC_BASE_URL": "https://ai.corp.ts.net", "ENABLE_TOOL_SEARCH": "auto"},
+}
 OPENCODE_MODELS = """
 alibaba/qwen3.8-max amazon/ergo-1.0 anthropic/claude-haiku-4.5 anthropic/claude-haiku-5.5
 anthropic/claude-opus-4.5 anthropic/claude-opus-4.6 anthropic/claude-opus-4.7
@@ -245,6 +257,100 @@ def install_opencode(home):
         check_opencode_install(home)
         os.link(binary, target)
     print(f"Installed OpenCode {OPENCODE_VERSION} to {target}")
+
+
+def check_claude_install(home):
+    local_bin = safe_path(home / ".local/bin")
+    target = safe_path(local_bin / "claude")
+    for path in (local_bin, *local_bin.parents):
+        if path.exists() and not path.is_dir():
+            fail(f"Expected a directory: {path}")
+    if target.exists():
+        fail(f"Existing Claude Code executable: {target}")
+    if os.uname().sysname != "Linux" or os.uname().machine not in CLAUDE_ASSETS:
+        fail("Claude Code requires Linux x86_64 or aarch64")
+    return local_bin, target
+
+
+def probe_claude(executable, *, staging=None):
+    executable = Path(executable).resolve(strict=True)
+    if not executable.is_file() or not os.access(executable, os.X_OK):
+        fail(f"Claude Code executable is unavailable: {executable}")
+    isolated = staging or "/proc/self"
+    env = {"HOME": isolated, "CLAUDE_CONFIG_DIR": isolated, "TMPDIR": isolated,
+           "XDG_CONFIG_HOME": isolated, "XDG_CACHE_HOME": isolated, "XDG_DATA_HOME": isolated,
+           "PATH": os.environ.get("PATH", os.defpath), "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"}
+    result = subprocess.run([str(executable), "--version"], cwd=staging or "/proc",
+                            env=env, capture_output=True, text=True, check=True)
+    if result.stdout.strip() != f"{CLAUDE_VERSION} (Claude Code)":
+        fail(f"Existing Claude Code is unusable or incompatible; expected {CLAUDE_VERSION}. "
+             "Preserving it; resolve the conflict before installing.")
+    return result.stdout.strip()
+
+
+def install_claude(home):
+    local_bin, target = check_claude_install(home)
+    asset, expected = CLAUDE_ASSETS[os.uname().machine]
+    ensure_private_directory(local_bin)
+    with private_creation_umask(), tempfile.TemporaryDirectory(prefix=".claude-install-", dir=local_bin) as staging:
+        stage = Path(staging)
+        archive = stage / "release.tar.gz"
+        url = f"https://github.com/anthropics/claude-code/releases/download/v{CLAUDE_VERSION}/{asset}"
+        subprocess.run(["curl", "-fsSL", "--output", str(archive), url], check=True)
+        digest = hashlib.sha256()
+        with archive.open("rb") as source:
+            for block in iter(lambda: source.read(1024 * 1024), b""):
+                digest.update(block)
+        if digest.hexdigest() != expected:
+            fail("Claude Code release checksum mismatch; refusing to install")
+        binary = stage / "claude"
+        with tarfile.open(archive, "r:gz") as release:
+            members = release.getmembers()
+            if len(members) != 1 or members[0].name != "claude" or not members[0].isfile():
+                fail("Unexpected Claude Code release archive contents")
+            with release.extractfile(members[0]) as source, binary.open("xb") as destination:
+                shutil.copyfileobj(source, destination)
+        binary.chmod(0o755)
+        probe_claude(binary, staging=staging)
+        check_claude_install(home)
+        os.link(binary, target)
+    print(f"Installed Claude Code {CLAUDE_VERSION} to {target}")
+
+
+def plan_claude(home):
+    if os.environ.get("CLAUDE_CONFIG_DIR"):
+        fail("Unset CLAUDE_CONFIG_DIR before configuring Claude Code user-scope Aperture settings")
+    snapshots, pending = [], []
+    for path, managed in (
+        (home / ".claude/settings.json", CLAUDE_SETTINGS),
+        (home / ".claude.json", {"mcpServers": {"aperture": SERVER}}),
+    ):
+        path = safe_path(path)
+        existing = read_file(path, preserve_newlines=True)
+        snapshots.append((path, existing))
+        data = {} if existing is None else json.loads(
+            existing, object_pairs_hook=unique_object,
+            parse_constant=lambda value: fail(f"Invalid JSON constant in {path}: {value}"),
+        )
+        if not isinstance(data, dict):
+            fail(f"Expected a JSON object in {path}")
+        original = copy.deepcopy(data)
+        for key, value in managed.items():
+            if isinstance(value, dict):
+                section = data.setdefault(key, {})
+                if not isinstance(section, dict):
+                    fail(f"Expected Claude Code {key} to be an object in {path}")
+                for name, desired in value.items():
+                    if name in section and section[name] != desired:
+                        fail(f"Conflicting Claude Code {key}.{name} in {path}")
+                    section[name] = copy.deepcopy(desired)
+            else:
+                if key in data and data[key] != value:
+                    fail(f"Conflicting Claude Code {key} in {path}")
+                data[key] = value
+        if data != original:
+            pending.append((path, json.dumps(data, indent=2, ensure_ascii=False) + "\n", existing))
+    return snapshots, pending
 
 
 def check_pi_install(home):
@@ -2223,11 +2329,24 @@ def main():
     action.add_argument("--check-pi-install", action="store_true")
     action.add_argument("--install-pi", action="store_true")
     action.add_argument("--probe-pi", metavar="EXECUTABLE")
+    action.add_argument("--check-claude-install", action="store_true")
+    action.add_argument("--install-claude", action="store_true")
+    action.add_argument("--probe-claude", metavar="EXECUTABLE")
     args = parser.parse_args()
     if args.defer_codex_check and (not args.check or not args.aperture):
         parser.error("--defer-codex-check requires --check --aperture")
 
     home = safe_path(Path(os.environ["HOME"]))
+    if args.check_claude_install or args.install_claude or args.probe_claude:
+        if args.aperture:
+            parser.error("Claude Code installation/probe actions cannot be combined with --aperture")
+        if args.check_claude_install:
+            check_claude_install(home)
+        elif args.probe_claude:
+            print(probe_claude(args.probe_claude))
+        else:
+            install_claude(home)
+        return
     if args.probe_pi:
         if args.aperture:
             parser.error("Pi version probe cannot be combined with --aperture")
@@ -2270,6 +2389,7 @@ def main():
         pending = []
         opencode_snapshots = []
         pi_snapshots = []
+        claude_snapshots = []
         for path, content in profiles:
             existing = read_file(path)
             if existing is not None and existing != content and not (
@@ -2280,6 +2400,8 @@ def main():
                 pending.append((path, content, existing))
 
         if args.aperture:
+            claude_snapshots, claude_pending = plan_claude(home)
+            pending[0:0] = claude_pending
             pi_snapshots, pi_pending = plan_pi(home)
             pending[0:0] = pi_pending
             opencode_snapshots, opencode_pending = plan_opencode(config)
@@ -2310,6 +2432,10 @@ def main():
                 pending.insert(0, (path, json.dumps(data, indent=2, ensure_ascii=False) + "\n", existing))
 
         if args.apply:
+            for path, expected in claude_snapshots:
+                safe_path(path)
+                if read_file(path, preserve_newlines=True) != expected:
+                    fail(f"Claude Code configuration changed during setup; refusing to write: {path}")
             if args.aperture:
                 check_opencode_agent_files(config, home)
             for path, expected in opencode_snapshots:
