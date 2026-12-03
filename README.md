@@ -263,8 +263,11 @@ and `mcp_servers.aperture` into `${HERMES_HOME:-~/.hermes}/config.yaml`.
 The AI sandbox installs Hermes even without `--aperture`, unless a usable Hermes
 is already available. It verifies the pinned upstream installer and runs only
 its prerequisites, repository, venv and python-deps stages, without browser
-or computer-use dependencies. Installation requires an unprivileged user and
-`libatomic.so.1`; install that library separately if missing. The checkout and
+or computer-use dependencies. Installation requires an unprivileged user,
+Git and `libatomic.so.1`. Sandbox packages include Git and the library
+(`libatomic1` on Debian/Ubuntu, `gcc-libs` on Arch); with `--skip-packages`,
+install them separately first. Existing Hermes commands are not version-checked
+during `--dry-run`; actual setup verifies them before use. The checkout and
 runtime remain at `~/.local/share/dotfiles-sandbox/hermes`, and a launcher is
 created at `~/.local/bin/hermes` without replacing an existing command.
 The installer uses the selected `HERMES_HOME` for dependency state and isolated

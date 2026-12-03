@@ -239,7 +239,7 @@ def hermes_install_paths(home):
     return hermes_home, root, checkout, safe_path(home / ".local/bin/hermes"), key
 
 
-def check_hermes_install(home):
+def check_hermes_install(home, *, defer_dependencies=False):
     hermes_home, root, checkout, target, key = hermes_install_paths(home)
     paths = (root, target, hermes_home / "logs/install.log",
              hermes_home / "logs/update_receipts", hermes_home / "cache/uv",
@@ -263,7 +263,9 @@ def check_hermes_install(home):
     try:
         ctypes.CDLL("libatomic.so.1")
     except OSError:
-        fail("Hermes requires libatomic.so.1; install it separately before retrying")
+        if not defer_dependencies:
+            fail("Hermes requires libatomic.so.1; install it or rerun without --skip-packages")
+        print("Hermes libatomic.so.1 check deferred until after package installation", file=sys.stderr)
     return hermes_home, root, checkout, target, key
 
 
@@ -3211,6 +3213,7 @@ def main():
     parser.add_argument("--aperture", action="store_true")
     parser.add_argument("--defer-codex-check", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--defer-hermes-check", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--defer-hermes-dependencies", action="store_true", help=argparse.SUPPRESS)
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument("--check", action="store_true")
     action.add_argument("--apply", action="store_true")
@@ -3236,13 +3239,15 @@ def main():
         parser.error("--defer-codex-check requires --check --aperture")
     if args.defer_hermes_check and (not args.check or not args.aperture):
         parser.error("--defer-hermes-check requires --check --aperture")
+    if args.defer_hermes_dependencies and not args.check_hermes_install:
+        parser.error("--defer-hermes-dependencies requires --check-hermes-install")
 
     home = safe_path(Path(os.environ["HOME"]))
     if args.check_hermes_install or args.install_hermes or args.probe_hermes:
         if args.aperture:
             parser.error("Hermes installation/probe actions cannot be combined with --aperture")
         if args.check_hermes_install:
-            check_hermes_install(home)
+            check_hermes_install(home, defer_dependencies=args.defer_hermes_dependencies)
         elif args.install_hermes:
             install_hermes(home)
         else:

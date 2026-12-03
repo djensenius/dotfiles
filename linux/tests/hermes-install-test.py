@@ -123,6 +123,18 @@ class HermesInstallTest(unittest.TestCase):
         self.assertFalse(self.commands)
         self.assertFalse(config.hermes_install_paths(self.home)[1].exists())
 
+    def test_deferred_libatomic_still_checks_paths(self):
+        conflict = self.hermes / "cache/uv"
+        conflict.parent.mkdir()
+        conflict.mkdir()
+        with mock.patch.object(config.ctypes, "CDLL", side_effect=OSError("missing")):
+            with self.assertRaisesRegex(ValueError, "Existing Hermes"):
+                config.check_hermes_install(self.home, defer_dependencies=True)
+            conflict.rmdir()
+            config.check_hermes_install(self.home, defer_dependencies=True)
+            with self.assertRaisesRegex(ValueError, "libatomic"):
+                config.check_hermes_install(self.home)
+
     def test_partial_failure_has_recovery_paths(self):
         original = self.run_command
 
