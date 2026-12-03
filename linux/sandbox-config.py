@@ -876,6 +876,8 @@ def check_pi_adapter_sources(home, agent, snapshots):
         cwd / ".pi/mcp.json",
         cwd / ".pi/mcp-adapter.json",
     )
+    global_sources = set(paths[:4]) | {agent / "mcp.json"}
+    project_aperture = []
     for candidate in paths:
         path = safe_path(candidate)
         content = read_file(path, preserve_newlines=True)
@@ -883,6 +885,8 @@ def check_pi_adapter_sources(home, agent, snapshots):
         if content is None:
             continue
         data = parse_jsonc(content, path, kind="Pi adapter")
+        project = candidate in paths[4:] and candidate not in global_sources
+        effective_key = "mcpServers" if "mcpServers" in data else "mcp-servers"
         for key in ("mcpServers", "mcp-servers"):
             servers = data.get(key, {})
             if not isinstance(servers, dict):
@@ -894,6 +898,12 @@ def check_pi_adapter_sources(home, agent, snapshots):
                         or ("url" in entry and entry["url"] != PI_MCP_SERVER["url"])
                         or ("auth" in entry and entry["auth"] is not False)):
                     fail(f"Conflicting Aperture adapter override in {path}; resolve it manually.")
+                if project and candidate == cwd / ".pi/mcp.json" and key == "mcpServers" and entry != PI_MCP_SERVER:
+                    fail(f"Conflicting Pi project Aperture MCP server in {path}; resolve it manually.")
+                if project and key == effective_key and (
+                    candidate != cwd / ".pi/mcp.json" or key == "mcpServers"
+                ):
+                    project_aperture.append(path)
         if data.get("imports") or data.get("claudePlugins"):
             fail(f"Pi adapter imports or plugins in {path} require manual inspection before Aperture setup.")
         settings = data.get("settings", {})
@@ -902,6 +912,7 @@ def check_pi_adapter_sources(home, agent, snapshots):
         if (settings.get("hostConfigDiscovery") == "on" or settings.get("ancestorConfigRoots")
                 or settings.get("agentPluginPaths") or settings.get("oauthDir")):
             fail(f"Pi adapter external sources in {path} require manual inspection before Aperture setup.")
+    return project_aperture
 
 
 def plan_pi(home):
@@ -961,25 +972,43 @@ def plan_pi(home):
     project_extensions = project_settings.get("extensions", [])
     if not isinstance(project_extensions, list) or not all(isinstance(item, str) for item in project_extensions):
         fail(f"Expected extensions to be a list of strings in {project_path}")
+    global_adapter = pi_adapter_active(agent, settings, snapshots, {})
+    global_builtin_enabled = (not pi_builtin_mcp_disabled(settings.get("extensions", []), agent)
+                              if not global_adapter else False)
+    if not (global_adapter or global_builtin_enabled):
+        fail("Pi built-in MCP is disabled globally and no verified global adapter is installed; "
+             "untrusted projects ignore project settings. Enable built-in MCP globally or install "
+             "the supported global adapter.")
     project_packages = pi_project_npm_packages(project_root, project_settings)
     project_adapter = pi_adapter_active(project_root, project_settings, snapshots, project_packages, project=True)
     adapter_active = pi_adapter_active(agent, settings, snapshots, project_packages)
-    if project_adapter and any(
-        parsed is not None and parsed[2] == "pi-mcp-adapter"
-        for parsed in (pi_npm_package(package) for package in settings.get("packages", []))
-    ):
-        print("Pi project adapter takes precedence only when the project is trusted; "
-              "the shadowed global adapter was not verified. Resolve it before untrusted launches.",
-              file=sys.stderr)
+    # Adapter onboarding can disable the implicit built-in, including for a project-only install.
+    if project_adapter and not global_adapter and "+builtin:mcp" not in settings.get("extensions", []):
+        fail("Pi's project adapter can disable the implicit global built-in MCP at startup, leaving "
+             "untrusted projects without MCP. Enable it explicitly with +builtin:mcp in global "
+             "settings or install the supported global adapter.")
     if not (adapter_active or project_adapter):
         project_enabled = pi_builtin_mcp_disabled(project_extensions, project_root, project=True)
-        enabled = (not pi_builtin_mcp_disabled(settings.get("extensions", []), agent)
-                   if project_enabled is None else project_enabled)
+        enabled = global_builtin_enabled if project_enabled is None else project_enabled
         if not enabled:
             fail(f"Pi built-in MCP is disabled in {agent / 'settings.json'} and no verified adapter is installed.")
-    adapter_active = adapter_active or project_adapter
+    adapter_active = global_adapter or adapter_active or project_adapter
     if adapter_active:
-        check_pi_adapter_sources(home, agent, snapshots)
+        project_aperture = check_pi_adapter_sources(home, agent, snapshots)
+        if project_aperture:
+            if global_adapter:
+                fail("Pi adapter project Aperture entry in " + ", ".join(map(str, project_aperture)) +
+                     " blocks the global adapter server when the project is untrusted. Pi suppresses "
+                     "built-in MCP when the global adapter loads, even if explicitly enabled. "
+                     "Remove the project override to use the global server, or remove the global "
+                     "adapter and enable +builtin:mcp globally. Project adapter servers also "
+                     "require trust and may need approval.")
+            print("Pi adapter project Aperture entry in " + ", ".join(map(str, project_aperture)) +
+                  " overrides the global server. It will not start in an untrusted project and "
+                  "may require separate server approval in a trusted interactive Pi session. "
+                  "Approve it there before noninteractive use, or remove the project override "
+                  "to use the global server; setup does not approve or edit project entries.",
+                  file=sys.stderr)
     else:
         project_mcp = safe_path(project_root / "mcp.json")
         content, data = pi_json(project_mcp, allow_bom=True)

@@ -300,14 +300,21 @@ the effective entries in both scopes, without changing project settings:
 for duplicate npm identities the last project entry wins, or the first global
 entry if there is no project entry. A project `autoload: false` entry is a
 delta over the global package, not a replacement, and filtered adapter
-entries require manual resolution. When a project package replaces a global
-package, the shadowed global npm source and installation are not verified.
-An untrusted project ignores project settings and can therefore load a
-different, unsupported global adapter whose authentication behavior has not
-been verified; resolve the global configuration before untrusted launches. A
-project can re-enable the built-in MCP or supply the supported adapter when it
-is disabled globally, but that only works after the project is trusted.
-Project trust, later projects, CLI flags (including `--no-extensions` and `--no-mcp`), and
+entries require manual resolution. Setup also verifies the global fallback,
+even when a trusted project overrides it: an unsupported global adapter or
+disabled global built-in MCP without a supported global adapter fails
+preflight. Resolve or remove any unsupported global adapter, and enable
+built-in MCP globally or install the supported global adapter before retrying.
+This prevents a project-only configuration from silently leaving untrusted
+launches without MCP, and prevents an unverified
+global adapter from running if project trust is declined. If only a project
+adapter is installed, preflight also requires `+builtin:mcp` in global
+`extensions`: adapter 7.0.1 can disable the implicit built-in at startup.
+
+Pi may use a persisted decision for the project or a parent, ask interactively,
+or run untrusted without a UI; `--approve` and `--no-approve` override trust
+for a run. Preflight does not change or rely on the trust store. Project trust,
+later projects, CLI flags (including `--no-extensions` and `--no-mcp`), and
 extension code can change effective behavior; setup cannot guarantee other Pi
 launches.
 
@@ -318,9 +325,23 @@ conflicting Aperture entries. Imports, plugin sources, ancestor discovery,
 enabled host discovery, exclusive configuration and external OAuth directory
 settings require manual inspection and are rejected. Later projects, runtime
 options and extensions can change source precedence or traffic; inspect them
-before use. Setup also checks the current project's `.pi/mcp.json` when using
-the built-in MCP: a trusted project can replace or disable the global server,
-so conflicting Aperture entries stop preflight without changing that file.
+before use. **A project Aperture entry overrides the global adapter server:**
+the adapter blocks it in an untrusted project, even if previously approved,
+and in a trusted project it may require separate server approval. Setup warns
+when it finds such an entry; it does not approve or edit it. If a global adapter
+is installed, preflight fails: Pi suppresses built-in MCP when the adapter
+loads, even if `+builtin:mcp` is set, so an untrusted launch has no fallback.
+Remove the project entry to use the global server, or remove the global
+adapter and explicitly enable built-in MCP globally. A `.mcp.json` alone does
+not trigger Pi's project trust prompt; the adapter's server approval still
+applies. Trust the project and approve the
+server in an interactive Pi session before noninteractive use, or remove the
+project entry to use the global adapter server without project approval.
+Without that action the adapter may not start Aperture; project trust alone
+does not grant server approval. Setup also checks the current project's
+`.pi/mcp.json` when using the built-in MCP: a trusted project can replace or
+disable the global server, so conflicting Aperture entries stop preflight
+without changing that file.
 Changes made later or in other projects remain under user control. With private
 gateway access, use
 `pi --list-models aperture`, select the intended model, and use `/mcp` or
