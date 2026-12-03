@@ -623,8 +623,13 @@ def pi_resource_state(path):
             fail(f"Cannot safely inspect Pi resource path: {path}")
         safe_path(resolved)
         return ("missing", str(resolved))
+    try:
+        resolved = path.resolve()
+    except (OSError, RuntimeError):
+        fail(f"Cannot safely inspect Pi resource path: {path}")
+    safe_path(resolved)
     return (info.st_dev, info.st_ino, info.st_mode, info.st_size,
-            info.st_mtime_ns, info.st_ctime_ns)
+            info.st_mtime_ns, info.st_ctime_ns, str(resolved))
 
 
 def snapshot_pi_resource(path, snapshots):
@@ -634,6 +639,8 @@ def snapshot_pi_resource(path, snapshots):
 
 
 def check_pi_package_manifest(candidate, snapshots, kind):
+    if not snapshot_pi_resource(candidate, snapshots):
+        return
     try:
         candidate = candidate.resolve()
     except (OSError, RuntimeError):
@@ -647,7 +654,7 @@ def check_pi_package_manifest(candidate, snapshots, kind):
             snapshot_pi_resource(candidate, snapshots)
             return
         snapshots.append((candidate, content))
-        manifest = json.loads(content.removeprefix("\ufeff"))
+        manifest = json.loads(content[1:] if content.startswith("\ufeff") else content)
     except (OSError, UnicodeError, ValueError):
         return
     if isinstance(manifest, dict) and manifest.get("name") == "pi-mcp-adapter":
@@ -672,7 +679,8 @@ def check_pi_non_npm_adapter(agent, source, snapshots):
             host, path = value.split("/", 1)
         else:
             host, path = None, value
-        path = path.split("@", 1)[0].removesuffix(".git").rstrip("/")
+        path = path.split("@", 1)[0]
+        path = (path[:-4] if path.endswith(".git") else path).rstrip("/")
         if path.rsplit("/", 1)[-1].lower() == "pi-mcp-adapter":
             fail("Cannot verify a Git pi-mcp-adapter source; use the supported npm package or configure it manually.")
         if not host or not path or any(part in ("", ".", "..") for part in path.split("/")):
@@ -706,22 +714,54 @@ def check_pi_non_npm_adapter(agent, source, snapshots):
     check_pi_package_manifest(candidate, snapshots, "non-npm")
 
 
-def pi_adapter_active(agent, settings, snapshots):
+def pi_npm_package(package):
+    source = package.get("source") if isinstance(package, dict) else package
+    if not isinstance(source, str) or not source.startswith("npm:"):
+        return None
+    npm_spec = source[len("npm:"):].strip()
+    match = re.fullmatch(r"(@?[^@]+(?:/[^@]+)?)(?:@(.+))?", npm_spec)
+    name = match.group(1) if match else npm_spec
+    version = match.group(2).strip() if match and match.group(2) else None
+    return source, npm_spec, name, version
+
+
+def pi_project_npm_packages(agent, settings):
+    packages = settings.get("packages", [])
+    if not isinstance(packages, list):
+        fail(f"Expected Pi packages to be a list in {agent / 'settings.json'}")
+    selected = {}
+    for index, package in enumerate(packages):
+        parsed = pi_npm_package(package)
+        if parsed is not None:
+            selected[parsed[2]] = (index, isinstance(package, dict) and package.get("autoload") is False)
+    return selected
+
+
+def pi_adapter_active(agent, settings, snapshots, project_packages, *, project=False):
     packages = settings.get("packages", [])
     if not isinstance(packages, list):
         fail(f"Expected Pi packages to be a list in {agent / 'settings.json'}")
     found = False
-    for package in packages:
+    seen = set()
+    for index, package in enumerate(packages):
         source = package.get("source") if isinstance(package, dict) else package
         if not isinstance(source, str):
             continue
-        if not source.startswith("npm:"):
+        parsed = pi_npm_package(package)
+        if parsed is None:
             check_pi_non_npm_adapter(agent, source, snapshots)
             continue
-        npm_spec = source[len("npm:"):].strip()
-        match = re.fullmatch(r"(@?[^@]+(?:/[^@]+)?)(?:@(.+))?", npm_spec)
-        name = match.group(1) if match else npm_spec
-        version = match.group(2).strip() if match and match.group(2) else None
+        source, npm_spec, name, version = parsed
+        selected = project_packages.get(name)
+        if project:
+            if selected[0] != index:
+                continue
+        elif selected is not None:
+            if not selected[1]:
+                continue
+        elif name in seen:
+            continue
+        seen.add(name)
         if name == "pi-mcp-adapter":
             if isinstance(package, dict) and any(key != "source" for key in package):
                 fail("Cannot verify filtered Pi MCP adapter resources; resolve the package configuration manually.")
@@ -921,8 +961,16 @@ def plan_pi(home):
     project_extensions = project_settings.get("extensions", [])
     if not isinstance(project_extensions, list) or not all(isinstance(item, str) for item in project_extensions):
         fail(f"Expected extensions to be a list of strings in {project_path}")
-    adapter_active = pi_adapter_active(agent, settings, snapshots)
-    project_adapter = pi_adapter_active(project_root, project_settings, snapshots)
+    project_packages = pi_project_npm_packages(project_root, project_settings)
+    project_adapter = pi_adapter_active(project_root, project_settings, snapshots, project_packages, project=True)
+    adapter_active = pi_adapter_active(agent, settings, snapshots, project_packages)
+    if project_adapter and any(
+        parsed is not None and parsed[2] == "pi-mcp-adapter"
+        for parsed in (pi_npm_package(package) for package in settings.get("packages", []))
+    ):
+        print("Pi project adapter takes precedence only when the project is trusted; "
+              "the shadowed global adapter was not verified. Resolve it before untrusted launches.",
+              file=sys.stderr)
     if not (adapter_active or project_adapter):
         project_enabled = pi_builtin_mcp_disabled(project_extensions, project_root, project=True)
         enabled = (not pi_builtin_mcp_disabled(settings.get("extensions", []), agent)

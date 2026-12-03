@@ -278,7 +278,8 @@ require manual resolution. Known Git, local and npm-alias adapter sources,
 including installed packages identified by their manifest in Pi's managed npm
 directories, also stop preflight rather than assuming compatibility; unrelated
 packages are preserved. Missing local source paths and inspected manifests are
-rechecked before writes. Legacy global npm and custom package-manager
+rechecked before writes, including the original path of a symlinked manifest.
+Legacy global npm and custom package-manager
 locations, arbitrary extension code, and uninstalled or unidentifiable
 differently named sources cannot be verified; review trusted plugins and
 runtime package changes separately.
@@ -295,10 +296,18 @@ resolves global and trusted project extensions and packages separately:
 an empty project `extensions` array does not remove a global package, but
 project extension overrides can alter built-in MCP and a project package with
 the same identity takes precedence over its global counterpart. Setup checks
-both relevant scopes, without changing project settings. A project can
-re-enable the built-in MCP or supply the supported adapter when it is disabled
-globally, but that only works after the project is trusted. Project trust,
-later projects, CLI flags (including `--no-extensions` and `--no-mcp`), and
+the effective entries in both scopes, without changing project settings:
+for duplicate npm identities the last project entry wins, or the first global
+entry if there is no project entry. A project `autoload: false` entry is a
+delta over the global package, not a replacement, and filtered adapter
+entries require manual resolution. When a project package replaces a global
+package, the shadowed global npm source and installation are not verified.
+An untrusted project ignores project settings and can therefore load a
+different, unsupported global adapter whose authentication behavior has not
+been verified; resolve the global configuration before untrusted launches. A
+project can re-enable the built-in MCP or supply the supported adapter when it
+is disabled globally, but that only works after the project is trusted.
+Project trust, later projects, CLI flags (including `--no-extensions` and `--no-mcp`), and
 extension code can change effective behavior; setup cannot guarantee other Pi
 launches.
 
