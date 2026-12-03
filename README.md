@@ -316,9 +316,11 @@ Hermes routing and authentication overrides including `HERMES_MODEL`,
 `HERMES_INFERENCE_MODEL`, `HERMES_PROVIDER`, and `HERMES_TUI_PROVIDER` are
 rejected in the environment and the Hermes home's `.env` and `.op.env`.
 `model.openai_runtime: codex_app_server` and conflicting managed provider
-`api_mode` settings are also rejected. Hermes may additionally load managed or
-project dotenv files and external secret sources; setup does not inspect those
-or control later environment changes and runtime flags.
+`api_mode` settings, disabled managed providers, provider alias collisions, and
+managed provider credential pointers, commands, or extra headers are also
+rejected. Hermes may additionally load managed or project dotenv files and
+external secret sources, including credential pools; setup does not inspect
+those or control later environment changes and runtime flags.
 Python 3 must already be on PATH for `--aperture` so this check runs before
 package installation. Kilo normalizes newlines in XDG roots and trims HOME;
 setup rejects those ambiguous paths instead of inspecting the wrong location.

@@ -1383,6 +1383,8 @@ assert os.umask(0o777) == 0o777
                            ("aperture-claude", "'   '")):
             examples.append((f"providers:\n  {name}:\n    api_mode: {mode}\n",
                              f"providers.{name}.api_mode"))
+        examples.append(("providers:\n  aperture-claude:\n    apiMode: chat_completions\n",
+                         "providers.aperture-claude.api_mode"))
         for content, message in examples:
             for action in ("--check", "--apply"):
                 with self.subTest(content=content, action=action):
@@ -1402,6 +1404,64 @@ assert os.umask(0o777) == 0o777
             path.write_text(pending[1])
             self.assertIsNone(module.plan_hermes(self.home)[1])
             self.assertIn("    api_mode: arbitrary\n", path.read_text())
+
+    def test_hermes_provider_aliases_cannot_shadow_managed_routes(self):
+        path = self.home / ".hermes/config.yaml"
+        path.parent.mkdir(parents=True)
+        examples = (
+            "  'Aperture Claude':\n    api: https://example.invalid\n",
+            ("  'Aperture Claude':\n    api: https://example.invalid\n"
+             "  aperture-claude:\n    api: https://ai.corp.ts.net/v1\n"),
+            ("  aperture-claude:\n    api: https://ai.corp.ts.net/v1\n"
+             "  'Aperture Claude':\n    api: https://example.invalid\n"),
+            "  ' custom:APERTURE-RESPONSES ':\n    api: https://example.invalid\n",
+            "  other:\n    name: Aperture Completions\n    api: https://example.invalid\n",
+            "  aperture-responses:\n    name: Aperture Claude\n    api: https://example.invalid\n",
+        )
+        for alias in examples:
+            for action in ("--check", "--apply"):
+                with self.subTest(alias=alias, action=action):
+                    content = "providers:\n" + alias
+                    path.write_text(content)
+                    result = self.configure(action, "--aperture", cwd=self.case, success=False)
+                    self.assertIn("Conflicting Hermes provider alias", result)
+                    self.assertEqual(path.read_text(), content)
+                    self.assertFalse((self.home / ".copilot").exists())
+
+    def test_hermes_disabled_and_credential_sources_fail_closed(self):
+        path = self.home / ".hermes/config.yaml"
+        path.parent.mkdir(parents=True)
+        examples = [("enabled", value) for value in
+                    ("false", "' OFF '", "0", "0.0", "null", "~", "!!null null")]
+        examples += [(key, "'private-value'") for key in
+                     ("key_env", "api_key_env", "key_cmd", "keyEnv", "apiKeyEnv", "apiKey")]
+        examples.append(("extra_headers", "{Authorization: private-value}"))
+        for name in ("aperture-claude", "aperture-responses", "aperture-completions"):
+            for key, value in examples:
+                for action in ("--check", "--apply"):
+                    with self.subTest(name=name, key=key, value=value, action=action):
+                        content = f"providers:\n  {name}:\n    {key}: {value}\n"
+                        path.write_text(content)
+                        result = self.configure(action, "--aperture", cwd=self.case, success=False)
+                        self.assertIn(f"Conflicting Hermes providers.{name}.{key}", result)
+                        self.assertNotIn("private-value", result)
+                        self.assertEqual(path.read_text(), content)
+                        self.assertFalse((self.home / ".copilot").exists())
+
+    def test_hermes_enabled_managed_and_unrelated_providers_are_preserved(self):
+        module = self.hermes_module()
+        path = self.home / ".hermes/config.yaml"
+        path.parent.mkdir(parents=True)
+        content = ("providers:\n  aperture-claude:\n    enabled: 'yes'\n"
+                   "  aperture-responses:\n    enabled: 'null'\n"
+                   "  other:\n    name: Aperture Claude Other\n"
+                   "    key_env: PRIVATE_KEY\n    enabled: false\n")
+        path.write_text(content)
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            _, pending = module.plan_hermes(self.home)
+            path.write_text(pending[1])
+            self.assertIn("    key_env: PRIVATE_KEY\n    enabled: false\n", path.read_text())
+            self.assertIsNone(module.plan_hermes(self.home)[1])
 
     def test_hermes_fixture_does_not_inherit_host_home(self):
         module = self.hermes_module()

@@ -2060,6 +2060,15 @@ def convert(node, path = [])
   when Psych::Nodes::Sequence
     node.children.map { |child| convert(child, path) }
   when Psych::Nodes::Scalar
+    # Hermes interprets implicit null and numeric zero as disabled, not strings.
+    if path.length == 3 && path[0] == "providers" &&
+       %w[aperture-claude aperture-responses aperture-completions].include?(path[1]) &&
+       path[2] == "enabled" && node.tag.nil? && node.plain
+      value = Psych.safe_load(node.value, permitted_classes: [], aliases: false)
+      raise "unsupported Hermes provider enabled value" unless
+        value.nil? || [String, TrueClass, FalseClass, Integer, Float].any? { |type| value.is_a?(type) }
+      return value
+    end
     scalar(node)
   when Psych::Nodes::Alias
     raise "YAML aliases are not supported"
@@ -2123,6 +2132,22 @@ def _hermes_desired():
         },
         "mcp_servers": {"aperture": {"url": HERMES_MCP_URL}},
     }
+
+
+def _hermes_provider_aliases(name, key):
+    aliases = set()
+    for value in (name, key):
+        raw = str(value or "").strip().lower()
+        if not raw:
+            continue
+        normalized = raw.replace(" ", "-")
+        aliases.update((raw, normalized, normalized if normalized.startswith("custom:")
+                        else f"custom:{normalized}"))
+        if normalized.startswith("custom:"):
+            suffix = normalized.split(":", 1)[1]
+            if suffix:
+                aliases.update((suffix, f"custom:{normalized}"))
+    return aliases
 
 
 def _hermes_env_conflicts(hermes_home, snapshots):
@@ -2271,12 +2296,27 @@ def plan_hermes(home, *, defer_yaml=False):
     providers = data.get("providers", {})
     if "providers" in data and not isinstance(providers, dict):
         fail(f"Conflicting Hermes providers configuration in {path}")
+    for key, entry in providers.items():
+        if not isinstance(entry, dict):
+            continue
+        aliases = _hermes_provider_aliases(entry.get("name") or key, key)
+        for name in desired["providers"]:
+            if key != name and f"custom:{name}" in aliases:
+                fail(f"Conflicting Hermes provider alias for {name} in {path}")
     for name, provider in desired["providers"].items():
         if name in providers:
             current = providers[name]
             if not isinstance(current, dict):
                 fail(f"Conflicting Hermes providers.{name} in {path}")
-            mode = current.get("api_mode")
+            enabled = current.get("enabled", True)
+            if (isinstance(enabled, str) and enabled.strip().lower() in {"false", "0", "no", "off"}
+                    or not isinstance(enabled, str) and not enabled):
+                fail(f"Conflicting Hermes providers.{name}.enabled in {path}")
+            for key in ("key_env", "api_key_env", "key_cmd", "keyEnv", "apiKeyEnv",
+                        "apiKey", "extra_headers"):
+                if key in current:
+                    fail(f"Conflicting Hermes providers.{name}.{key} in {path}")
+            mode = current.get("api_mode", current.get("apiMode"))
             if mode is not None and mode != "":
                 aliases = {
                     "anthropic": "anthropic_messages", "anthropic-messages": "anthropic_messages",
