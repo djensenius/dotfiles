@@ -70,8 +70,8 @@ CLAUDE_SETTINGS = {
 }
 KILO_VERSION = "7.8.40"
 KILO_ASSETS = {
-    "x86_64": ("kilo-linux-x64.tar.gz",
-               "5ccdd8972f1b57306c28e613a1810b87a95224d966b381897a12bdae4d9bf0d1"),
+    "x86_64": ("kilo-linux-x64-baseline.tar.gz",
+               "b99e39784d8c1f9c18cf0fcabd5b425e5ce5ab68101e67a044393c64908fd656"),
     "aarch64": ("kilo-linux-arm64.tar.gz",
                 "3e7b140cd446c09b1f48589085d7b4b975889e37255eb4d71ebf80b506f54661"),
 }
@@ -506,7 +506,8 @@ def kilo_desired():
         "$schema": "https://app.kilo.ai/config.json",
         "model": "aperture-anthropic/alibaba/qwen3.8-max",
         "provider": providers,
-        "mcp": {"aperture": {"type": "remote", "url": "https://ai.corp.ts.net/v1/mcp"}},
+        "mcp": {"aperture": {"type": "remote", "url": "https://ai.corp.ts.net/v1/mcp",
+                             "oauth": False}},
     }
 
 
@@ -521,7 +522,7 @@ def merge_kilo_values(existing, desired, path):
             else:
                 result[key] = copy.deepcopy(value)
         return result
-    if existing != desired:
+    if existing != desired or (isinstance(desired, bool) and type(existing) is not bool):
         fail(f"Conflicting Kilo setting {path}")
     return copy.deepcopy(existing)
 
@@ -565,6 +566,8 @@ def check_kilo_managed_overrides(data, desired, path):
     mcp = data.get("mcp", {})
     if not isinstance(mcp, dict):
         fail(f"Invalid Kilo MCP configuration in {path}")
+    if "servers" in mcp:
+        fail(f"Kilo V2 mcp.servers envelope requires manual inspection: {path}")
     if "aperture" in mcp:
         check_fields(mcp["aperture"], desired["mcp"]["aperture"], "mcp.aperture")
 
@@ -690,6 +693,8 @@ def plan_kilo(home, config):
         data = parse_jsonc(source, path, kind="Kilo")
         check_kilo_schema(data, path)
         check_kilo_managed_overrides(data, desired, path)
+        if path in (global_root / "config.json", global_root / "kilo.json") and "model" in data:
+            merge_kilo_values(data["model"], desired["model"], f"{path}.model")
         if re.search(r"\{(?:env|file):", source):
             fail(f"Kilo substitutions require manual precedence inspection: {path}")
         disabled = data.get("disabled_providers", [])
