@@ -112,6 +112,7 @@ class LocalSetupTest(unittest.TestCase):
         self.mock("pi", 'echo 1.7.0')
         self.mock("claude", 'echo "2.1.335 (Claude Code)"')
         self.mock("kilo", 'echo "7.8.40"')
+        self.mock("hermes", 'echo "Hermes Agent v0.23.6"')
         self.mock("mise", f'if [ "$1" = --version ]; then echo "mise 2026"; exit; fi\n'
                           f'env | sort >>"{self.log}"\nprintf "%s\\n" "$*" >>"{self.log}"')
         self.mock("rustup", 'echo "stable (default)"')
@@ -264,6 +265,16 @@ else:
         output = self.run_setup(success=False)
         self.assertIn("Conflicting sandbox mise config", output)
         self.assertEqual((target / "mise.toml").read_text(), "user config")
+        self.assertFalse((self.case / "packages").exists())
+
+    def test_hermes_conflict_stops_before_packages(self):
+        (self.bin / "hermes").unlink()
+        receipt = self.home / ".hermes/logs/update_receipts"
+        receipt.mkdir(parents=True)
+        (receipt / "latest.json").write_text("keep")
+        output = self.run_setup("--skip-mise", success=False)
+        self.assertIn("Existing Hermes installation or partial state", output)
+        self.assertEqual((receipt / "latest.json").read_text(), "keep")
         self.assertFalse((self.case / "packages").exists())
 
     def test_existing_copilot_and_conflict(self):

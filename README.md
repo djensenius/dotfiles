@@ -260,6 +260,23 @@ It merges the owner-supplied Kilo V1 provider catalog, Pi catalog context/output
 limits and remote MCP server into `${XDG_CONFIG_HOME:-~/.config}/kilo/kilo.jsonc`.
 It also merges Hermes' three Aperture providers, 68-model catalogs, default route,
 and `mcp_servers.aperture` into `${HERMES_HOME:-~/.hermes}/config.yaml`.
+The AI sandbox installs Hermes even without `--aperture`, unless a usable Hermes
+is already available. It verifies the pinned upstream installer and runs only
+its prerequisites, repository, venv and python-deps stages, without browser
+or computer-use dependencies. Installation requires an unprivileged user and
+`libatomic.so.1`; install that library separately if missing. The checkout and
+runtime remain at `~/.local/share/dotfiles-sandbox/hermes`, and a launcher is
+created at `~/.local/bin/hermes` without replacing an existing command.
+The installer uses the selected `HERMES_HOME` for dependency state and isolated
+HOME, XDG and temporary directories for the bootstrap. Profile homes and
+overlapping installation/home paths are not supported. Existing install logs,
+update receipts, Hermes uv/partial caches, an existing tools `facts.json`, or
+the checkout's install-state directory block installation rather than being
+overwritten or reused. Existing Hermes conveniences in `HERMES_HOME/bin` or
+`/usr/local/bin` also block installation because upstream may repair them.
+On a partial
+failure, inspect the reported reserved paths and remove only the state belonging
+to the failed attempt before retrying; existing Hermes configuration is preserved.
 Hermes configuration requires Ruby with Psych and JSON on `PATH`, even for a
 fresh config. Aperture baseline packages include them. If unavailable during
 initial preflight, YAML checks are deferred until after package installation
@@ -584,7 +601,7 @@ requests in the private gateway logs; local configuration tests and a version
 check do not establish live connectivity or routing.
 **Live remote and Aperture end-to-end verification is pending**; it requires
 access to a suitable SSH target and the private Tailscale/gateway network.
-Kilo Code and Hermes installation and provider configuration
+Kilo Code and Hermes provider configuration
 await separate owner instructions; this is not yet the complete seven-agent
 sandbox.
 

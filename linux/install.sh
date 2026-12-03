@@ -461,6 +461,28 @@ install_ai_tools() {
     as_user "$installer"
 }
 
+check_hermes_preflight() {
+    local executable
+    if [ -e "$HOME/.local/bin/hermes" ] || [ -L "$HOME/.local/bin/hermes" ]; then
+        executable="$HOME/.local/bin/hermes"
+    elif have hermes; then
+        executable="$(command -v hermes)"
+    else
+        if [ -n "$SANDBOX_PYTHON" ]; then
+            "$SANDBOX_PYTHON" "$LINUX_DIR/sandbox-config.py" --check-hermes-install
+        else
+            warn "python3 is not installed; Hermes installation paths will be checked before CLI installation."
+        fi
+        return
+    fi
+    if [ -n "$SANDBOX_PYTHON" ]; then
+        "$SANDBOX_PYTHON" "$LINUX_DIR/sandbox-config.py" --probe-hermes "$executable" >/dev/null ||
+            die "Existing Hermes at $executable cannot be safely verified; preserving it."
+    else
+        warn "python3 is not installed; Hermes will be inspected before CLI installation."
+    fi
+}
+
 check_codex_preflight() {
     if [ -e "$HOME/.local/bin/codex" ] || [ -L "$HOME/.local/bin/codex" ]; then
         if [ ! -x "$HOME/.local/bin/codex" ] ||
@@ -713,6 +735,18 @@ install_sandbox() {
         have curl || die "curl is required for the Kilo CLI"
         "$SANDBOX_PYTHON" "$LINUX_DIR/sandbox-config.py" --install-kilo
         check_kilo_preflight
+    fi
+    step "Installing Hermes CLI"
+    check_hermes_preflight
+    if [ -e "$HOME/.local/bin/hermes" ] || [ -L "$HOME/.local/bin/hermes" ]; then
+        skip "Using existing Hermes in ~/.local/bin"
+    elif have hermes; then
+        skip "Using Hermes from PATH ($(command -v hermes))"
+    elif $DRY_RUN; then
+        log "[dry-run] Download and verify the pinned Hermes installer"
+    else
+        have curl || die "curl is required for the Hermes CLI"
+        "$SANDBOX_PYTHON" "$LINUX_DIR/sandbox-config.py" --install-hermes
     fi
     local -a config_args=(--apply)
     $APERTURE && config_args+=(--aperture)
@@ -1123,6 +1157,7 @@ main() {
         check_pi_preflight
         check_claude_preflight
         check_kilo_preflight
+        check_hermes_preflight
         if $SANDBOX_MISE && $DO_MISE; then
             check_sandbox_mise
         fi
@@ -1160,6 +1195,7 @@ main() {
         check_pi_preflight
         check_claude_preflight
         check_kilo_preflight
+        check_hermes_preflight
         install_sandbox
         if $SANDBOX_MISE; then
             install_sandbox_mise

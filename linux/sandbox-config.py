@@ -3,6 +3,7 @@
 
 import argparse
 import copy
+import ctypes
 from contextlib import closing, contextmanager, nullcontext
 import fcntl
 import fnmatch
@@ -13,6 +14,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import shlex
 import sqlite3
 import stat
 import subprocess
@@ -94,6 +96,9 @@ KILO_V2_KEYS = {
     "providers", "permissions", "agents", "commands", "attachments", "snapshots", "plugins",
 }
 HERMES_CONFIG = "config.yaml"
+HERMES_COMMIT = "a6d60eda2aa6d0bf59189a79647ca8e35600a141"
+HERMES_INSTALLER_SHA256 = "8d965a522cc93defb2690c3928591fb0a2a8b85e8ed727efe385cf868a89068a"
+HERMES_INSTALLER_URL = f"https://raw.githubusercontent.com/NousResearch/hermes-agent/{HERMES_COMMIT}/scripts/install.sh"
 HERMES_MCP_URL = "https://ai.corp.ts.net/v1/mcp"
 HERMES_PROVIDER_URL = "https://ai.corp.ts.net/v1"
 OPENCODE_MODELS = """
@@ -219,6 +224,143 @@ def check_codex_install(home):
     if target.exists():
         fail(f"Existing Codex executable: {target}")
     return standalone, local_bin, target
+
+
+def hermes_install_paths(home):
+    hermes_home = safe_path(Path(os.environ.get("HERMES_HOME") or home / ".hermes"))
+    # A profile's shared root is not necessarily its HERMES_HOME.
+    if hermes_home.parent.name == "profiles":
+        fail("Hermes profile homes are not supported by this installer; install from the root home")
+    root = safe_path(home / ".local/share/dotfiles-sandbox/hermes")
+    if hermes_home == root or hermes_home in root.parents or root in hermes_home.parents:
+        fail("Hermes home and the reserved installation directory must not overlap")
+    checkout = safe_path(root / "checkout")
+    key = hashlib.sha256(os.fsencode(str(checkout))).hexdigest()[:16]
+    return hermes_home, root, checkout, safe_path(home / ".local/bin/hermes"), key
+
+
+def check_hermes_install(home):
+    hermes_home, root, checkout, target, key = hermes_install_paths(home)
+    paths = (root, target, hermes_home / "logs/install.log",
+             hermes_home / "logs/update_receipts", hermes_home / "cache/uv",
+             hermes_home / "cache/partials", hermes_home / "installs" / key,
+             hermes_home / "tools/facts.json")
+    for path in paths:
+        safe_path(path)
+        if os.path.lexists(path):
+            fail(f"Existing Hermes installation or partial state: {path}; preserve or move it before retrying")
+        for parent in path.parents:
+            if parent.exists() and not parent.is_dir():
+                fail(f"Expected a directory: {parent}")
+    # PM's launcher repair can touch already-owned conveniences even with create=False.
+    for name in ("hermes", "hermes-acp", "hermes-agent"):
+        path = safe_path(hermes_home / "bin" / name)
+        if os.path.lexists(path):
+            fail(f"Existing Hermes convenience may be repaired by upstream: {path}")
+        global_path = Path("/usr/local/bin") / name
+        if os.path.lexists(global_path):
+            fail(f"Existing Hermes convenience may be repaired by upstream: {global_path}")
+    try:
+        ctypes.CDLL("libatomic.so.1")
+    except OSError:
+        fail("Hermes requires libatomic.so.1; install it separately before retrying")
+    return hermes_home, root, checkout, target, key
+
+
+def hermes_environment(root, hermes_home, runtime):
+    env = {key: value for key, value in os.environ.items()
+           if key.lower() in {"http_proxy", "https_proxy", "all_proxy", "no_proxy",
+                              "ssl_cert_file", "ssl_cert_dir", "curl_ca_bundle",
+                              "requests_ca_bundle", "git_ssl_cainfo", "git_ssl_capath"}}
+    env.update(HOME=str(root / "home"), HERMES_HOME=str(hermes_home),
+               HERMES_RUNTIME_DIR=str(runtime), TMPDIR=str(root / "tmp"),
+               XDG_CONFIG_HOME=str(root / "config"), XDG_CACHE_HOME=str(root / "cache"),
+               XDG_DATA_HOME=str(root / "data"), XDG_STATE_HOME=str(root / "state"),
+               PATH=str(root / "bin") + ":" + os.environ.get("PATH", os.defpath),
+               GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0", CI="1")
+    return env
+
+
+def probe_hermes(executable, *, env=None, cwd=None):
+    result = subprocess.run([str(executable), "--version"], env=env, cwd=cwd,
+                            capture_output=True, text=True, check=True, timeout=60)
+    if not re.search(r"Hermes Agent v?(?:\d+\.\d+\.\d+|git\.[0-9a-f]{7,40})",
+                     result.stdout, re.I):
+        fail(f"Cannot verify Hermes version from {executable}; preserving existing installation")
+    return result.stdout.strip()
+
+
+def hermes_probe_environment(home, root, runtime):
+    hermes_home, _, _, _, key = hermes_install_paths(home)
+    probe_home = root / "probe-hermes"
+    with private_creation_umask():
+        for name in ("home", "tmp", "config", "cache", "data", "state"):
+            (root / name).mkdir(mode=0o700, exist_ok=True)
+    state = safe_path(hermes_home / "installs" / key)
+    if state.is_dir():
+        (probe_home / "installs").mkdir(parents=True, exist_ok=True)
+        os.symlink(state, probe_home / "installs" / key)
+    return hermes_environment(root, probe_home, runtime)
+
+
+def install_hermes(home):
+    hermes_home, root, checkout, target, key = check_hermes_install(home)
+    if os.geteuid() == 0:
+        fail("Refusing to run the Hermes installer as root; run setup as an unprivileged user")
+    installer = subprocess.run(["curl", "-fsSL", HERMES_INSTALLER_URL], check=True,
+                               capture_output=True).stdout
+    if hashlib.sha256(installer).hexdigest() != HERMES_INSTALLER_SHA256:
+        fail("Hermes installer checksum mismatch; refusing to execute")
+    check_hermes_install(home)
+    owned = [root, hermes_home / "logs/install.log", hermes_home / "logs/update_receipts",
+             hermes_home / "cache/uv", hermes_home / "cache/partials",
+             hermes_home / "installs" / key]
+    try:
+        with private_creation_umask():
+            for path in owned:
+                ensure_private_directory(path.parent)
+                safe_path(path)
+                if path.name == "install.log":
+                    with path.open("x", encoding="utf-8"):
+                        pass
+                else:
+                    path.mkdir(mode=0o700)
+            for name in ("home", "tmp", "config", "cache", "data", "state", "bin", "runtime"):
+                (root / name).mkdir(mode=0o700)
+            stub = root / "bin/sudo"
+            stub.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+            stub.chmod(0o700)
+            script = root / "install.sh"
+            script.write_bytes(installer)
+        env = hermes_environment(root, hermes_home, root / "runtime")
+        for stage in ("prerequisites", "repository", "venv", "python-deps"):
+            subprocess.run(["bash", str(script), "--stage", stage, "--commit", HERMES_COMMIT,
+                            "--dir", str(checkout), "--hermes-home", str(hermes_home),
+                            "--non-interactive", "--skip-browser", "--skip-computer-use"],
+                           env=env, cwd=root, check=True, stdin=subprocess.DEVNULL)
+        commit = subprocess.run(["git", "-C", str(checkout), "rev-parse", "HEAD"],
+                                env=env, check=True, capture_output=True, text=True).stdout.strip()
+        if commit != HERMES_COMMIT:
+            fail("Hermes checkout does not match the pinned commit")
+        executable = checkout / ".hermes/bin/hermes"
+        if not executable.is_file() or not os.access(executable, os.X_OK):
+            fail(f"Hermes launcher is unavailable: {executable}")
+        probe_env = hermes_probe_environment(home, root, root / "runtime")
+        probe_hermes(executable, env=probe_env, cwd=root)
+        ensure_private_directory(target.parent)
+        wrapper = ("#!/bin/sh\n"
+                   f"export HERMES_RUNTIME_DIR={shlex.quote(str(root / 'runtime'))}\n"
+                   f"[ -n \"${{HERMES_HOME:-}}\" ] || HERMES_HOME={shlex.quote(str(hermes_home))}\n"
+                   "export HERMES_HOME\n"
+                   f"exec {shlex.quote(str(executable))} \"$@\"\n")
+        with target.open("x", encoding="utf-8") as output:
+            output.write(wrapper)
+        target.chmod(0o755)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        fail(f"Hermes installation failed: {error}. Partial state is preserved; inspect and remove "
+             f"only owned paths before retrying: {', '.join(map(str, owned))}; "
+             f"also inspect {target}")
+    print(f"Installed Hermes to {target}")
 
 
 def reserve_codex_install(home):
@@ -3086,6 +3228,9 @@ def main():
     action.add_argument("--check-kilo-install", action="store_true")
     action.add_argument("--install-kilo", action="store_true")
     action.add_argument("--probe-kilo", metavar="EXECUTABLE")
+    action.add_argument("--check-hermes-install", action="store_true")
+    action.add_argument("--install-hermes", action="store_true")
+    action.add_argument("--probe-hermes", metavar="EXECUTABLE")
     args = parser.parse_args()
     if args.defer_codex_check and (not args.check or not args.aperture):
         parser.error("--defer-codex-check requires --check --aperture")
@@ -3093,6 +3238,20 @@ def main():
         parser.error("--defer-hermes-check requires --check --aperture")
 
     home = safe_path(Path(os.environ["HOME"]))
+    if args.check_hermes_install or args.install_hermes or args.probe_hermes:
+        if args.aperture:
+            parser.error("Hermes installation/probe actions cannot be combined with --aperture")
+        if args.check_hermes_install:
+            check_hermes_install(home)
+        elif args.install_hermes:
+            install_hermes(home)
+        else:
+            with private_creation_umask(), tempfile.TemporaryDirectory(prefix=".hermes-probe-") as directory:
+                root = Path(directory)
+                env = hermes_probe_environment(home, root, root / "runtime")
+                env["PATH"] = os.environ.get("PATH", os.defpath)
+                print(probe_hermes(args.probe_hermes, env=env, cwd=root))
+        return
     if args.check_claude_install or args.install_claude or args.probe_claude:
         if args.aperture:
             parser.error("Claude Code installation/probe actions cannot be combined with --aperture")
