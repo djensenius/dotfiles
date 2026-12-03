@@ -327,10 +327,23 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
                 content = b'\xef\xbb\xbf{"username":"untouched",\r// comment\r"theme":"dark"\r}'
                 source.write_bytes(content)
                 self.configure("--check", "--aperture")
+                self.assertEqual(list(root.iterdir()), [source])
                 self.configure("--apply", "--aperture")
                 self.assertEqual(source.read_bytes(), content)
                 generated = root / ("opencode.json" if filename == "opencode.jsonc" else "opencode.jsonc")
+                before = generated.read_bytes()
+                self.configure("--apply", "--aperture")
+                self.assertEqual(source.read_bytes(), content)
+                self.assertEqual(generated.read_bytes(), before)
                 generated.unlink()
+                source.unlink()
+            with self.subTest(filename=filename, case="double-bom"):
+                content = b'\xef\xbb\xbf\xef\xbb\xbf{"username":"untouched"}'
+                source.write_bytes(content)
+                result = self.configure("--check", "--aperture", success=False)
+                self.assertIn("Invalid OpenCode JSONC", result)
+                self.assertEqual(source.read_bytes(), content)
+                self.assertEqual(list(root.iterdir()), [source])
                 source.unlink()
             for content in (
                 '{"username":"untouched",\r// ignored\r"disabled_providers":["aperture-openai"]\r}',

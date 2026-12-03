@@ -772,7 +772,9 @@ def plan_opencode(config):
     expanded_layers = []
     for path in paths:
         content = read_file(path, preserve_newlines=True)
-        source = None if content is None else content.removeprefix("\ufeff")
+        source = content
+        if source is not None and source.startswith("\ufeff"):
+            source = source[1:]
         data = {} if source is None else parse_jsonc(source, path)
         data = check_opencode_layer(data, desired, path)
         expanded = data
