@@ -264,7 +264,8 @@ block comments are rejected.
 An explicit model on the default global JSON-configured agent must match the
 supplied OpenCode default; non-default agent models are preserved. A default
 agent defined only in an agent file cannot be verified and must be resolved
-explicitly.
+explicitly. Without an explicit default, OpenCode considers visible,
+primary-capable numeric-index agents before `build`.
 For reasoning-enabled models on the Anthropic API provider, setup uses supplied
 per-model output limits. For adaptive reasoning models, valid existing output
 limits are preserved instead. OpenCode requires a context value with each

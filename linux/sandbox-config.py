@@ -589,8 +589,13 @@ def opencode_default_agent(layers, effective):
         "general": ("subagent", False), "explore": ("subagent", False),
         "compaction": ("primary", True), "title": ("primary", True), "summary": ("primary", True),
     }
+    # JavaScript enumerates canonical array-index keys before other agent names.
+    names = dict.fromkeys((*defaults, *agents))
+    indexes = {name for name in names
+               if re.fullmatch(r"0|[1-9][0-9]{0,9}", name) and int(name) < 4294967295}
+    ordered_names = [*sorted(indexes, key=int), *(name for name in names if name not in indexes)]
     candidates = {}
-    for name in dict.fromkeys((*defaults, *agents)):
+    for name in ordered_names:
         value = agents.get(name, {})
         if not isinstance(value, dict):
             fail("Invalid OpenCode agent configuration")

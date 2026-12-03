@@ -628,6 +628,88 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
         self.assertEqual(source.read_text(), content)
         self.configure("--check", "--aperture")
 
+    def test_opencode_numeric_default_agents_fail_before_side_effects(self):
+        root = self.home / ".config/opencode"
+        root.mkdir(parents=True)
+        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+            source = root / filename
+            for section in ("agent", "agents", "mode"):
+                for name in ("0", "1", "4294967294"):
+                    with self.subTest(filename=filename, section=section, name=name):
+                        content = json.dumps({section: {name: {"model": "openai/gpt-5.4"}}})
+                        source.write_text(content)
+                        result = self.configure("--check", "--aperture", success=False)
+                        self.assertIn("Conflicting OpenCode default agent model", result)
+                        result = self.install("--ai-sandbox", "--aperture", success=False)
+                        self.assertIn("Conflicting OpenCode default agent model", result)
+                        self.assertEqual(source.read_text(), content)
+                        self.assertEqual(list(root.iterdir()), [source])
+                        self.assertFalse(self.log.exists())
+                        self.assertFalse((self.home / ".local").exists())
+                        self.assertFalse((self.home / ".copilot").exists())
+            source.unlink()
+
+    def test_opencode_non_index_agent_names_do_not_change_default(self):
+        root = self.home / ".config/opencode"
+        root.mkdir(parents=True)
+        source = root / "config.json"
+        for name in ("00", "01", "-0", "-1", "1.0", "1e0", "4294967295", "4294967296", "١"):
+            with self.subTest(name=name):
+                content = json.dumps({"agent": {name: {"model": "openai/gpt-5.4"}}})
+                source.write_text(content)
+                self.configure("--check", "--aperture")
+                self.assertEqual(source.read_text(), content)
+                self.assertEqual(list(root.iterdir()), [source])
+
+    def test_opencode_numeric_agent_order_across_layers_and_explicit_default(self):
+        root = self.home / ".config/opencode"
+        root.mkdir(parents=True)
+        first = root / "config.json"
+        later = root / "opencode.jsonc"
+        matching = "aperture-anthropic/alibaba/qwen3.8-max"
+        first_content = json.dumps({"agent": {
+            "10": {"model": "openai/gpt-5.4"},
+            "build": {"model": "openai/gpt-5.4"},
+        }})
+        first.write_text(first_content)
+        later_content = json.dumps({"agent": {"2": {"model": matching}}})
+        later.write_text(later_content)
+        self.configure("--check", "--aperture")
+        self.assertEqual(first.read_text(), first_content)
+        self.assertEqual(later.read_text(), later_content)
+        later.write_text(json.dumps({"agent": {"2": {"model": matching, "hidden": True}}}))
+        self.configure("--check", "--aperture", success=False)
+        later.write_text(json.dumps({"agent": {"2": {"model": "openai/gpt-5.4"}},
+                                     "default_agent": "build"}))
+        self.configure("--check", "--aperture", success=False)
+        first_content = json.dumps({"agent": {"10": {"model": "openai/gpt-5.4"}}})
+        first.write_text(first_content)
+        self.configure("--check", "--aperture")
+        later.write_text(json.dumps({"agent": {"2": {"model": matching}}, "default_agent": "10"}))
+        self.configure("--check", "--aperture", success=False)
+        self.assertEqual(first.read_text(), first_content)
+        self.assertEqual(set(root.iterdir()), {first, later})
+
+    def test_opencode_custom_agents_keep_insertion_order_across_layers(self):
+        root = self.home / ".config/opencode"
+        root.mkdir(parents=True)
+        first = root / "config.json"
+        later = root / "opencode.jsonc"
+        matching = "aperture-anthropic/alibaba/qwen3.8-max"
+        first_content = json.dumps({"agent": {
+            "build": {"disable": True}, "plan": {"disable": True},
+            "z-custom": {"model": matching},
+        }})
+        later_content = json.dumps({"agent": {"a-custom": {"model": "openai/gpt-5.4"}}})
+        first.write_text(first_content)
+        later.write_text(later_content)
+        self.configure("--check", "--aperture")
+        later.write_text(json.dumps({"default_agent": "a-custom",
+                                     "agent": {"a-custom": {"model": "openai/gpt-5.4"}}}))
+        self.configure("--check", "--aperture", success=False)
+        self.assertEqual(first.read_text(), first_content)
+        self.assertEqual(set(root.iterdir()), {first, later})
+
     def test_opencode_comment_expansion_cannot_hide_complete_catalog(self):
         for filename in ("config.json", "opencode.json", "opencode.jsonc"):
             with self.subTest(filename=filename):
