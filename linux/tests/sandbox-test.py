@@ -106,7 +106,7 @@ class SandboxTest(unittest.TestCase):
                     "COPILOT_MODEL", "OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR", "OPENCODE_CONFIG_CONTENT",
                     "OPENCODE_TEST_HOME", "PI_CODING_AGENT_DIR", "CLAUDE_CONFIG_DIR",
                     "KILO_CONFIG", "KILO_CONFIG_DIR", "KILO_CONFIG_CONTENT", "KILO_DB",
-                    "KILO_TEST_HOME", "KILO_TEST_MANAGED_CONFIG_DIR"):
+                    "KILO_TEST_HOME", "KILO_TEST_MANAGED_CONFIG_DIR", "KILO_PLATFORM", "KILOCODE_FEATURE"):
             self.env.pop(key, None)
         self.env.update(HOME=str(self.home), PATH=f"{self.bin}:/usr/bin:/bin",
                         INSTALL_LINUX_OS_RELEASE=str(self.release), LOG=str(self.log))
@@ -372,6 +372,49 @@ else:
                 self.assertFalse((home / ".local/bin/kilo").exists())
                 self.assertFalse((home / ".local/share/dotfiles-sandbox/kilo-7.8.40").exists())
 
+    def test_kilo_install_as_nonroot_with_restrictive_umask(self):
+        archive = self.case / "release.tar.gz"
+        script = b'#!/bin/sh\necho 7.8.40\n'
+        with tarfile.open(archive, "w:gz") as release:
+            member = tarfile.TarInfo("kilo")
+            member.size = len(script)
+            member.mode = 0o755
+            release.addfile(member, io.BytesIO(script))
+        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+        self.mock("curl", 'cp "$FIXTURE" "$3"')
+        self.fixture_path.chmod(0o755)
+        self.case.chmod(0o755)
+        archive.chmod(0o644)
+        if os.geteuid() == 0:
+            nobody = pwd.getpwnam("nobody")
+            os.chown(self.home, nobody.pw_uid, nobody.pw_gid)
+        else:
+            nobody = None
+
+        def nonroot_with_umask():
+            os.umask(0o777)
+            if nobody:
+                os.setgroups([])
+                os.setgid(nobody.pw_gid)
+                os.setuid(nobody.pw_uid)
+
+        code = f"""
+import importlib.util, os
+from pathlib import Path
+spec = importlib.util.spec_from_file_location('sandbox', {str(CONFIG)!r})
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+module.KILO_ASSETS[os.uname().machine] = ('fixture', {digest!r})
+module.install_kilo(Path(os.environ['HOME']))
+assert os.umask(0o777) == 0o777
+"""
+        result = subprocess.run([sys.executable, "-c", code], env={**self.env, "FIXTURE": str(archive)},
+                                text=True, capture_output=True, preexec_fn=nonroot_with_umask)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        target = self.home / ".local/bin/kilo"
+        self.assertEqual(target.read_bytes(), script)
+        self.assertEqual(target.stat().st_mode & 0o777, 0o700)
+
     def test_kilo_probe_uses_writable_separate_state(self):
         module = self.claude_module()
         executable = self.case / "kilo"
@@ -467,6 +510,127 @@ else:
         self.assertEqual(json.loads(project_config.read_text())["model"], "project/model")
         self.assertEqual(json.loads(managed.read_text())["model"],
                          "aperture-anthropic/alibaba/qwen3.8-max")
+
+    def test_kilo_legacy_mcp_preflight_and_snapshot(self):
+        project = self.case / "project"
+        project.mkdir()
+        managed = self.home / ".config/kilo/kilo.jsonc"
+        paths = [project / name / "mcp.json" for name in (".kilocode", ".kilo")]
+        global_path = self.home / ".config/Code/User/globalStorage/kilocode.kilo-code/settings/mcp_settings.json"
+        paths.append(global_path)
+        for path in paths:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if path == global_path:
+                self.env["KILO_PLATFORM"] = "vscode"
+            for entry in (
+                {"type": "streamable-http", "url": "https://wrong.example/mcp"},
+                {"type": "sse", "url": SERVER["url"], "headers": {"Authorization": "Bearer secret"}},
+                {"type": "streamable-http", "url": SERVER["url"], "disabled": True},
+                {"command": "other"},
+            ):
+                with self.subTest(path=path, entry=entry):
+                    content = json.dumps({"mcpServers": {"aperture": entry}})
+                    path.write_text(content)
+                    result = self.configure("--apply", "--aperture", cwd=project, success=False)
+                    self.assertIn("legacy aperture MCP", result)
+                    self.assertEqual(path.read_text(), content)
+                    self.assertFalse(managed.exists())
+                    self.assertFalse((self.home / ".copilot").exists())
+            path.unlink()
+        del self.env["KILO_PLATFORM"]
+        self.env["KILOCODE_FEATURE"] = "daemon"
+        global_path.write_text('{"mcpServers":{"aperture":{"command":"other"}}}')
+        self.assertIn("legacy aperture MCP", self.configure("--apply", "--aperture", cwd=project, success=False))
+        global_path.unlink()
+        del self.env["KILOCODE_FEATURE"]
+        safe = json.dumps({"mcpServers": {
+            "aperture": {"type": "sse", "url": SERVER["url"], "headers": {}},
+            "other": {"command": "other"},
+        }})
+        paths[0].write_text(safe)
+        self.configure("--apply", "--aperture", cwd=project)
+        self.assertEqual(paths[0].read_text(), safe)
+
+        module = self.claude_module()
+        original = module.plan_opencode
+        before = managed.read_bytes()
+        marker = self.home / ".config/kilo/.bash-permission-migrated"
+        for changed in (paths[1], marker):
+            def mutate(config):
+                changed.write_text("{}")
+                return original(config)
+            with self.subTest(changed=changed), \
+                 mock.patch.dict(os.environ, self.env, clear=True), \
+                 mock.patch.object(module.Path, "cwd", return_value=project), \
+                 mock.patch.object(sys, "argv", ["sandbox-config.py", "--apply", "--aperture"]), \
+                 mock.patch.object(module, "plan_opencode", side_effect=mutate):
+                with self.assertRaisesRegex(ValueError, "Kilo configuration changed"):
+                    module.main()
+            self.assertEqual(managed.read_bytes(), before)
+            changed.unlink()
+
+    def test_kilo_fresh_bash_permission_does_not_change_existing_users(self):
+        module = self.claude_module()
+        root = self.home / ".config/kilo"
+        root.mkdir(parents=True)
+        managed = root / "kilo.jsonc"
+        global_file = root / "config.json"
+        marker = root / ".bash-permission-migrated"
+        scenarios = (
+            (None, None, "ask"),
+            ('{"$schema":"https://app.kilo.ai/config.json"}', None, "ask"),
+            ('{"username":"existing"}', None, None),
+            ('{"permission":{"bash":"deny"}}', None, None),
+            (None, "", None),
+        )
+        for contents, marker_contents, expected in scenarios:
+            with self.subTest(contents=contents, marker=marker_contents):
+                if contents is not None:
+                    global_file.write_text(contents)
+                if marker_contents is not None:
+                    marker.write_text(marker_contents)
+                with mock.patch.dict(os.environ, self.env, clear=True):
+                    _, pending = module.plan_kilo(self.home, self.home / ".config")
+                generated = json.loads(next(text for path, text, _ in pending if path == managed))
+                self.assertEqual(generated.get("permission", {}).get("bash"), expected)
+                if global_file.exists():
+                    self.assertEqual(global_file.read_text(), contents)
+                    global_file.unlink()
+                if marker.exists():
+                    marker.unlink()
+
+    @unittest.skipUnless(os.environ.get("KILO_TEST_BINARY"), "KILO_TEST_BINARY not provided")
+    def test_kilo_real_first_launch_bash_and_legacy_mcp(self):
+        project = self.case / "project"
+        project.mkdir()
+        legacy = project / ".kilocode/mcp.json"
+        legacy.parent.mkdir()
+        legacy.write_text(json.dumps({"mcpServers": {
+            "aperture": {"type": "sse", "url": SERVER["url"]},
+            "other": {"command": "other"},
+        }}))
+        flags = {"KILO_DISABLE_AUTOUPDATE": "1", "KILO_DISABLE_MODELS_FETCH": "1",
+                 "KILO_DISABLE_DEFAULT_PLUGINS": "1"}
+        for existing, expected in ((None, "ask"), ('{"username":"existing"}', "allow"),
+                                   ('{"permission":{"bash":"deny"}}', "deny")):
+            with self.subTest(existing=existing):
+                home = self.case / ("home-" + expected)
+                home.mkdir()
+                if existing:
+                    root = home / ".config/kilo"
+                    root.mkdir(parents=True)
+                    (root / "config.json").write_text(existing)
+                self.env["HOME"] = str(home)
+                self.configure("--apply", "--aperture", cwd=project)
+                result = subprocess.run([os.environ["KILO_TEST_BINARY"], "debug", "config"],
+                                        env={**self.env, **flags}, cwd=project, text=True,
+                                        capture_output=True, timeout=90)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                data = json.loads(result.stdout)
+                self.assertEqual(data["permission"]["bash"], expected)
+                self.assertIs(data["mcp"]["aperture"]["oauth"], False)
+                self.assertNotIn("headers", data["mcp"]["aperture"])
+                self.assertIn("other", data["mcp"])
 
     def test_kilo_catalog_limits_match_pi_and_positive_anthropic_budgets(self):
         module = self.claude_module()

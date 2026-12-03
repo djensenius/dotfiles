@@ -266,6 +266,9 @@ selections in global `config.json` or `kilo.json` must also be resolved manually
 project model selection remains authoritative. KILO_CONFIG, KILO_CONFIG_DIR and
 KILO_CONFIG_CONTENT overrides, Kilo V2-only or mixed V1/V2 configuration, and
 V2 `mcp.servers` envelopes are rejected rather than migrated or overwritten.
+Legacy project `.kilo/mcp.json` and `.kilocode/mcp.json` are also inspected for
+conflicting Aperture servers. For a fresh Kilo installation setup preserves the
+new-user Bash permission prompt; existing user policies are left unchanged.
 An active Kilo Cloud organization can override
 local configuration, so deselect it before setup. Setup also rejects `KILO_DB`
 overrides and account databases it cannot safely inspect, including databases

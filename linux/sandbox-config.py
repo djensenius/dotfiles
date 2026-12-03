@@ -422,6 +422,11 @@ def probe_kilo(executable, *, staging=None):
 
 
 def install_kilo(home):
+    with private_creation_umask():
+        install_kilo_private(home)
+
+
+def install_kilo_private(home):
     local_bin, target, release_dir = check_kilo_install(home)
     asset, expected = KILO_ASSETS[os.uname().machine]
     ensure_private_directory(release_dir.parent)
@@ -653,6 +658,32 @@ def check_kilo_active_org(home):
         fail("Kilo account database changed during inspection; retry after closing Kilo")
 
 
+def check_kilo_legacy_mcp(path, snapshots):
+    path = safe_path(path)
+    content = read_file(path, preserve_newlines=True)
+    snapshots.append((path, content))
+    if content is None:
+        return
+    try:
+        data = json.loads(content, object_pairs_hook=unique_object,
+                          parse_constant=lambda value: fail(f"Invalid JSON constant: {value}"))
+    except (ValueError, TypeError):
+        fail(f"Invalid Kilo legacy MCP configuration in {path}")
+    if not isinstance(data, dict) or not isinstance(data.get("mcpServers", {}), dict):
+        fail(f"Invalid Kilo legacy MCP configuration in {path}")
+    servers = data.get("mcpServers", {})
+    if "aperture" not in servers:
+        return
+    server = servers["aperture"]
+    if (not isinstance(server, dict)
+            or set(server) - {"type", "url", "headers", "disabled"}
+            or server.get("type") not in ("streamable-http", "sse")
+            or server.get("url") != "https://ai.corp.ts.net/v1/mcp"
+            or server.get("headers", {}) != {}
+            or server.get("disabled", False) is not False):
+        fail(f"Conflicting Kilo legacy aperture MCP server in {path}")
+
+
 def plan_kilo(home, config):
     check_kilo_active_org(home)
     for name in ("KILO_CONFIG", "KILO_CONFIG_DIR", "KILO_CONFIG_CONTENT",
@@ -673,6 +704,13 @@ def plan_kilo(home, config):
     snapshots.append((legacy, None))
     project_root = safe_path(Path.cwd())
     names = ("kilo.json", "kilo.jsonc", "opencode.json", "opencode.jsonc")
+    for directory in (".kilocode", ".kilo"):
+        check_kilo_legacy_mcp(project_root / directory / "mcp.json", snapshots)
+    if os.environ.get("KILO_PLATFORM") == "vscode" or os.environ.get("KILOCODE_FEATURE") == "daemon":
+        check_kilo_legacy_mcp(
+            home / ".config/Code/User/globalStorage/kilocode.kilo-code/settings/mcp_settings.json",
+            snapshots,
+        )
     active, primary = kilo_project_roots(project_root)
     roots = [global_root, *(path for parent in active
                             for path in (parent, parent / ".kilocode", parent / ".kilo")),
@@ -681,9 +719,22 @@ def plan_kilo(home, config):
     paths = list(dict.fromkeys([safe_path(global_root / "config.json"),
                                 *(safe_path(root / name) for root in roots for name in names)]))
     managed = global_root / "kilo.jsonc"
+    marker = safe_path(global_root / ".bash-permission-migrated")
+    marker_content = read_file(marker, preserve_newlines=True)
+    snapshots.append((marker, marker_content))
+    global_paths = [safe_path(global_root / name) for name in ("config.json", *names)]
+    global_contents = {path: read_file(path, preserve_newlines=True) for path in global_paths}
+    fresh = marker_content is None
+    for path, content in global_contents.items():
+        if content is not None:
+            data = parse_jsonc(content.lstrip("\ufeff"), path, kind="Kilo")
+            if not isinstance(data, dict) or set(data) - {"$schema"}:
+                fresh = False
+    if fresh:
+        desired["permission"] = {"bash": "ask"}
     for path in paths:
         writable = path == managed
-        content = read_file(path, preserve_newlines=True)
+        content = global_contents[path] if path in global_contents else read_file(path, preserve_newlines=True)
         if content is None:
             if writable:
                 pending.append((path, json.dumps(desired, indent=2, ensure_ascii=False) + "\n", content))
