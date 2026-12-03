@@ -530,8 +530,12 @@ check_pi_preflight() {
         fi
         return
     fi
-    if [ ! -x "$executable" ] || ! version="$("$executable" --version 2>/dev/null)"; then
-        die "Existing Pi at $executable is unusable; preserving it. Resolve the conflict before installing."
+    if [ -z "$SANDBOX_PYTHON" ]; then
+        warn "python3 is not installed; Pi will be inspected before CLI installation."
+        return
+    fi
+    if ! version="$("$SANDBOX_PYTHON" "$LINUX_DIR/sandbox-config.py" --probe-pi "$executable")"; then
+        die "Existing Pi at $executable cannot be safely verified; preserving it. Resolve the conflict before installing."
     fi
     if $APERTURE; then
         if [[ ! "$version" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]]; then
@@ -628,7 +632,7 @@ install_sandbox() {
     else
         have curl || die "curl is required for the Pi CLI"
         "$SANDBOX_PYTHON" "$LINUX_DIR/sandbox-config.py" --install-pi
-        "$HOME/.local/bin/pi" --version >/dev/null 2>&1 || die "Installed Pi CLI is not usable"
+        check_pi_preflight
     fi
     local -a config_args=(--apply)
     $APERTURE && config_args+=(--aperture)

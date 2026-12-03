@@ -6,6 +6,7 @@ import io
 import os
 from pathlib import Path
 import pwd
+import re
 import shutil
 import subprocess
 import sys
@@ -125,6 +126,12 @@ EOF""")
         path = self.bin / name
         path.write_text("#!/bin/sh\nset -eu\n" + body + "\n")
         path.chmod(0o755)
+        if name == "pi":
+            version = re.search(r"\b\d+\.\d+\.\d+\b", body)
+            (self.bin / "package.json").write_text(json.dumps({
+                "name": "@earendil-works/pi-coding-agent",
+                "version": version.group() if version else "1.7.0", "bin": {"pi": "pi"},
+            }))
 
     def mock_codex_installer(self):
         self.mock("sha256sum", '''cat >/dev/null
@@ -178,11 +185,177 @@ else:
         self.assertEqual(result.returncode == 0, success, result.stdout + result.stderr)
         return result.stdout + result.stderr
 
-    def configure(self, *args, success=True):
+    def configure(self, *args, success=True, cwd=None):
         result = subprocess.run(["python3", str(CONFIG), *args], env=self.env,
-                                text=True, capture_output=True)
+                                cwd=cwd, text=True, capture_output=True)
         self.assertEqual(result.returncode == 0, success, result.stdout + result.stderr)
         return result.stdout + result.stderr
+
+    def enable_pi_adapter(self):
+        agent = self.home / ".pi/agent"
+        package = agent / "npm/node_modules/pi-mcp-adapter"
+        package.mkdir(parents=True, exist_ok=True)
+        (package / "package.json").write_text('{"name":"pi-mcp-adapter","version":"7.0.1"}')
+        (agent / "settings.json").write_text(
+            '{"extensions":["-builtin:mcp"],"packages":["npm:pi-mcp-adapter","npm:other"]}')
+        return agent
+
+    def test_pi_adapter_enabled_without_rewriting_settings(self):
+        agent = self.enable_pi_adapter()
+        shared = self.home / ".config/mcp/mcp.json"
+        shared.parent.mkdir(parents=True)
+        shared.write_text('{"mcpServers":{"other":{"command":"keep"},}, // adapter JSONC\n}')
+        adapter = agent / "mcp-adapter.json"
+        adapter.write_text('\ufeff{"mcpServers":{"other":{"command":"keep"},"aperture":'
+                           '{"url":"https://ai.corp.ts.net/v1/mcp",},}, // keep comment\n}')
+        settings = (agent / "settings.json").read_bytes()
+        self.configure("--check", "--aperture", cwd=self.case)
+        self.assertFalse((agent / "models.json").exists())
+        self.configure("--apply", "--aperture", cwd=self.case)
+        self.configure("--apply", "--aperture", cwd=self.case)
+        self.assertEqual((agent / "settings.json").read_bytes(), settings)
+        self.assertIn('"other"', shared.read_text())
+        self.assertTrue(adapter.read_text().startswith("\ufeff"))
+        self.assertIn("// keep comment", adapter.read_text())
+        spec = importlib.util.spec_from_file_location("sandbox_adapter_parse", CONFIG)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        adapter_data = module.parse_jsonc(adapter.read_text(), adapter, kind="Pi adapter")
+        self.assertEqual(adapter_data["mcpServers"]["aperture"],
+                         {"url": "https://ai.corp.ts.net/v1/mcp", "auth": False})
+        self.assertEqual(adapter_data["mcpServers"]["other"], {"command": "keep"})
+        self.assertEqual(json.loads((agent / "mcp.json").read_text())["mcpServers"]["aperture"],
+                         {"url": "https://ai.corp.ts.net/v1/mcp"})
+
+    def test_pi_adapter_source_conflicts_fail_before_writes(self):
+        agent = self.enable_pi_adapter()
+        sources = (self.home / ".config/mcp/mcp.json", self.home / ".agents/mcp.json",
+                   self.home / ".agents/mcp/mcp.json", agent / "mcp-adapter.json",
+                   self.case / ".mcp.json", self.case / ".pi/mcp.json",
+                   self.case / ".pi/mcp-adapter.json")
+        for path in sources:
+            with self.subTest(path=path):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text('{"mcpServers":{"aperture":{"headers":{"Authorization":"do-not-print"}}}}')
+                output = self.configure("--check", "--aperture", cwd=self.case, success=False)
+                self.assertIn("adapter override", output)
+                self.assertNotIn("do-not-print", output)
+                self.assertFalse((agent / "models.json").exists())
+                path.unlink()
+        for value in ('{"imports":["cursor"]}', '{"settings":{"ancestorConfigRoots":["~/work"]}}',
+                      '{"settings":{"hostConfigDiscovery":"on"}}',
+                      '{"settings":{"agentPluginPaths":["/unknown"]}}',
+                      '{"settings":{"oauthDir":"/unknown"}}', '{"claudePlugins":["/unknown"]}'):
+            path = agent / "mcp-adapter.json"
+            path.write_text(value)
+            self.assertIn("manual inspection", self.configure("--check", "--aperture", cwd=self.case,
+                                                               success=False))
+            path.unlink()
+        self.env["PI_MCP_CONFIG_MODE"] = "exclusive"
+        self.assertIn("exclusive", self.configure("--check", "--aperture", cwd=self.case, success=False))
+        del self.env["PI_MCP_CONFIG_MODE"]
+        self.env["MCP_OAUTH_DIR"] = str(self.case / "external")
+        self.assertIn("MCP_OAUTH_DIR", self.configure("--check", "--aperture", cwd=self.case, success=False))
+        del self.env["MCP_OAUTH_DIR"]
+        path = agent / "mcp-adapter.json"
+        path.write_text('{"mcp-servers":{"aperture":{"bearerToken":"do-not-print"}}}')
+        self.assertIn("adapter override", self.configure("--check", "--aperture", cwd=self.case, success=False))
+        self.assertFalse((agent / "models.json").exists())
+
+    def test_pi_adapter_unverified_package_fails_before_writes(self):
+        agent = self.enable_pi_adapter()
+        settings = agent / "settings.json"
+        settings.write_text('{"extensions":["-builtin:mcp"],'
+                            '"packages":[{"source":"npm:pi-mcp-adapter","extensions":["!foo"]}]}')
+        self.assertIn("filtered", self.configure("--check", "--aperture", cwd=self.case, success=False))
+        settings.write_text('{"extensions":["-builtin:mcp"],"packages":["npm:pi-mcp-adapter"]}')
+        manifest = agent / "npm/node_modules/pi-mcp-adapter/package.json"
+        manifest.write_text('{"name":"pi-mcp-adapter","version":"6.0.0"}')
+        self.assertIn("version 7.0.1", self.configure("--check", "--aperture", cwd=self.case, success=False))
+        self.assertFalse((agent / "models.json").exists())
+
+    def test_pi_models_jsonc_preserves_comments_and_crlf(self):
+        agent = self.home / ".pi/agent"
+        agent.mkdir(parents=True)
+        path = agent / "models.json"
+        original = ('\ufeff{\r\n  // keep user provider\r\n  "providers": {\r\n'
+                    '    "custom": {"baseUrl":"https://example.test"},\r\n'
+                    '    "aperture-anthropic": {\r\n      "models": [\r\n'
+                    '        {"id":"extra"} // keep model comment\r\n      ]\r\n'
+                    '    } /* keep provider comment */\r\n  }\r\n}\r\n')
+        path.write_bytes(original.encode())
+        self.configure("--check", "--aperture")
+        self.assertEqual(path.read_bytes(), original.encode())
+        self.configure("--apply", "--aperture")
+        merged = path.read_bytes()
+        for fragment in (b"// keep user provider", b"// keep model comment",
+                         b"/* keep provider comment */", b'"id":"extra"', b"\r\n"):
+            self.assertIn(fragment, merged)
+        self.assertTrue(merged.startswith(b"\xef\xbb\xbf"))
+        self.assertNotIn(b"\n", merged.replace(b"\r\n", b""))
+        self.configure("--apply", "--aperture")
+        self.assertEqual(path.read_bytes(), merged)
+
+    def test_pi_models_jsonc_rejects_trailing_comma_like_pi(self):
+        agent = self.home / ".pi/agent"
+        agent.mkdir(parents=True)
+        path = agent / "models.json"
+        original = '{"providers": {}, // comment\n}'
+        path.write_text(original)
+        self.assertIn("Invalid Pi models JSONC", self.configure("--check", "--aperture", success=False))
+        self.assertEqual(path.read_text(), original)
+        self.assertFalse((self.home / ".dotfiles-ai-sandbox.lock").exists())
+
+    def test_managed_pi_probe_does_not_run_launcher_or_touch_state(self):
+        agent = self.home / ".pi/agent"
+        bindir = agent / "bin"
+        bindir.mkdir(parents=True)
+        sentinel = self.case / "launcher-ran"
+        pi = bindir / "pi"
+        pi.write_text(f'#!/bin/sh\nprintf touched >"{sentinel}"\nexit 1\n')
+        pi.chmod(0o755)
+        (bindir / "pi-launcher.js").write_text("// managed launcher")
+        root = agent / "install"
+        package = root / "releases/1.7.0/node_modules/@earendil-works/pi-coding-agent"
+        (package / "dist/bundle").mkdir(parents=True)
+        (package / "package.json").write_text(
+            '{"name":"@earendil-works/pi-coding-agent","version":"1.7.0","bin":{"pi":"dist/bundle/cli.js"}}')
+        (package / "dist/bundle/cli.js").write_text(
+            'if (process.env.HOME !== "/proc/self" || process.env.PI_PACKAGE_DIR !== "/proc/self" '
+            '|| process.env.PI_CODING_AGENT_DIR !== "/proc/self" || process.cwd() !== "/proc") process.exit(2);'
+            'console.log("0.0.0");')
+        (root / "current-version").write_text("1.7.0\n")
+        (root / "managed-install.json").write_text(
+            '{"kind":"pi-managed-install","schemaVersion":1,"layout":"releases-v1"}')
+        stale = root / "staging/update-preserve"
+        stale.mkdir(parents=True)
+        (stale / "keep").write_text("untouched")
+        local = self.home / ".local/bin"
+        local.mkdir(parents=True)
+        (local / "pi").symlink_to(pi)
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node unavailable for managed Pi fixture")
+        (self.bin / "node").symlink_to(node)
+        self.env["PI_MANAGED_INSTALL_ROOT"] = str(root)
+        self.env["PI_PACKAGE_DIR"] = str(package)
+        self.install("--ai-sandbox", "--aperture", "--skip-packages", "--dry-run")
+        self.assertFalse(sentinel.exists())
+        self.assertEqual((stale / "keep").read_text(), "untouched")
+        self.assertFalse((root / "update.lock").exists())
+        self.assertFalse((agent / "models.json").exists())
+        marker = root / "managed-install.json"
+        original_marker = marker.read_text()
+        marker.write_text("[]")
+        self.assertIn("Unrecognized managed Pi marker", self.install(
+            "--ai-sandbox", "--aperture", "--skip-packages", "--dry-run", success=False))
+        marker.write_text(original_marker)
+        (package / "package.json").write_text("[]")
+        self.assertIn("Unexpected Pi package metadata", self.install(
+            "--ai-sandbox", "--aperture", "--skip-packages", "--dry-run", success=False))
+        self.assertFalse(sentinel.exists())
+        self.assertEqual((stale / "keep").read_text(), "untouched")
+        self.assertFalse((root / "update.lock").exists())
 
     def test_pi_aperture_catalog_exact_and_idempotent(self):
         agent = self.home / ".pi/agent"
@@ -2890,6 +3063,7 @@ moonshotai/kimi-k3 moonshotai/kimi-k3.1-pro
         script = b'#!/bin/sh\nprintf "1.7.0\\n"\n'
         with tarfile.open(fixture, "w:gz") as archive:
             for name, data, mode in (("pi/pi", script, 0o755),
+                                     ("pi/package.json", b'{"name":"@earendil-works/pi-coding-agent","version":"1.7.0","bin":{"pi":"pi"}}', 0o644),
                                      ("pi/docs/models.md", b"docs", 0o644)):
                 member = tarfile.TarInfo(name)
                 member.size, member.mode = len(data), mode

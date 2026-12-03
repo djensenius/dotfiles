@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import os
 import json
+import re
 import configparser
 from pathlib import Path
 import shutil
@@ -109,6 +110,12 @@ class LocalSetupTest(unittest.TestCase):
             path.unlink()
         path.write_text("#!/bin/sh\nset -eu\n" + body + "\n")
         path.chmod(0o755)
+        if name == "pi":
+            version = re.search(r"\b\d+\.\d+\.\d+\b", body)
+            (self.bin / "package.json").write_text(json.dumps({
+                "name": "@earendil-works/pi-coding-agent",
+                "version": version.group() if version else "1.7.0", "bin": {"pi": "pi"},
+            }))
 
     def run_setup(self, *args, success=True):
         result = subprocess.run([str(ROOT / "setup-local"), *args, "--yes"],

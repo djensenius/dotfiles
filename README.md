@@ -187,8 +187,12 @@ standalone binary includes its runtime and does not require Node or npm.
 It and its accompanying assets live under
 `~/.local/share/dotfiles-sandbox/pi-1.7.0`, with a `~/.local/bin/pi` symlink.
 An existing usable Pi is reused without replacing it; an incomplete managed
-installation is preserved and must be resolved manually. Setup does not install
-Pi extensions; its Aperture configuration is opt-in as described below.
+installation is preserved and must be resolved manually. Version checks run
+with isolated home and Pi directories, bypassing the managed launcher to avoid
+its staging cleanup. Existing standalone, npm and managed layouts must be
+recognizable; other wrappers require manual resolution. Managed Pi requires
+Node on PATH for this check. Setup does not install Pi extensions; its Aperture
+configuration is opt-in as described below.
 None of these CLI installations requires Node. An unusable
 existing `~/.local/bin/copilot`, `~/.local/bin/codex`, `~/.local/bin/opencode`, `~/.local/bin/pi` or mise executable is
 preserved and reported as a conflict.
@@ -260,24 +264,38 @@ which Pi could send to the unauthenticated gateway.
 
 Pi 1.7.0 or newer is required for this opt-in configuration; an older or
 unrecognized existing Pi is preserved and reported before package installation.
-Setup uses Pi's built-in MCP, adding only the unauthenticated `aperture` URL to
-the user-level `mcp.json`. It does not install `pi-mcp-adapter` or Node: the
+Setup uses Pi's built-in MCP when enabled, adding only the unauthenticated
+`aperture` URL to the user-level `mcp.json`. It does not install `pi-mcp-adapter` or Node: the
 current Pi release includes MCP, and the full AI stack has migrated from the
-adapter to built-in MCP. If built-in MCP is disabled in user settings, setup
-stops for manual resolution rather than changing extensions or packages. An
-existing adapter's `mcp-adapter.json` can override `mcp.json`; a conflicting
-global Aperture override is rejected. Project `.pi/mcp.json` overrides the
-global server after project trust; an installed adapter can also load higher
-precedence `.mcp.json` and adapter-specific project files or exclusive configs.
-Inspect those files and adapter compatibility manually if used. Setup does not
-change them or existing Pi packages. With private gateway access, use
+adapter to built-in MCP. A normally installed `pi-mcp-adapter` 7.0.1 is also
+supported, including its `-builtin:mcp` setting. Setup adds `auth: false` to its
+global `mcp-adapter.json` Aperture entry to prevent the adapter from using
+stored OAuth tokens; it leaves other settings and packages unchanged. The
+adapter version is identified from its installed package metadata, not verified
+against a package digest; trust the installed package and its extensions. Other
+adapter versions, filtered packages and manually loaded adapter extensions
+require manual resolution. Disabled built-in MCP without the supported adapter
+also stops setup.
+
+For the adapter, setup checks the user-global `.config/mcp/mcp.json`,
+`.agents/mcp.json`, `.agents/mcp/mcp.json`, Pi's `mcp-adapter.json`, and the
+current project's `.mcp.json`, `.pi/mcp.json` and `.pi/mcp-adapter.json` for
+conflicting Aperture entries. Imports, plugin sources, ancestor discovery,
+enabled host discovery, exclusive configuration and external OAuth directory
+settings require manual inspection and are rejected. Later projects, runtime
+options and extensions can change source precedence or traffic; inspect them
+before use. Pi's project `.pi/mcp.json` also overrides the global server after
+project trust. With private gateway access, use
 `pi --list-models aperture`, select the intended model, and use `/mcp` or
 `pi mcp list`; verify provider and MCP traffic in gateway monitoring. Live
 gateway verification has not been performed.
 
 Pi configuration is merged without replacing unrelated providers, models,
-servers, settings or packages. Conflicting managed provider fields or model
-IDs, conflicting server definitions, duplicate keys/IDs and invalid JSON stop
+servers, settings or packages. Existing Pi `models.json` comments, BOM and
+line endings are preserved; trailing commas are invalid in Pi models. The
+adapter's JSONC comments and trailing commas are preserved as well. Conflicting
+managed provider fields or model IDs, conflicting server definitions,
+duplicate keys/IDs and invalid JSON stop
 setup before CLI installation (and before OS packages when Python is available);
 resolve them explicitly. New files are private,
 and existing file modes are preserved. `PI_CODING_AGENT_DIR` must be an
@@ -390,7 +408,8 @@ conflicts explicitly and rerun; identical configuration is retained. Omitting
 `dotfiles-aperture.fish`, the Copilot `aperture` MCP entry, and the managed
 Codex provider, MCP and `model_provider` settings, and the managed OpenCode
 settings, Pi Aperture providers and Pi Aperture MCP server manually to disable
-it; preserve any later unrelated edits.
+it; also remove the adapter's Aperture override if present, preserving any
+later unrelated edits.
 
 Stop Codex, OpenCode, Pi, other editors and configuration tools before running setup. The
 sandbox lock coordinates only other sandbox runs using the same `HOME`.
@@ -423,7 +442,7 @@ in the gateway monitoring as well; its live provider and MCP integration has
 not been verified.
 **Live remote and Aperture end-to-end verification is pending**; it requires
 access to a suitable SSH target and the private Tailscale/gateway network.
-Claude Code, Kilo Code, Hermes and Pi installation and provider configuration
+Claude Code, Kilo Code and Hermes installation and provider configuration
 await separate owner instructions; this is not yet the complete seven-agent
 sandbox.
 

@@ -2,6 +2,7 @@
 """Install user-owned Fish and optional Aperture configuration."""
 
 import argparse
+import copy
 from contextlib import contextmanager, nullcontext
 import fcntl
 import hashlib
@@ -319,6 +320,78 @@ def install_pi_private(home):
     print(f"Installed Pi {PI_VERSION} to {target}")
 
 
+def probe_pi(executable):
+    executable = Path(executable).resolve(strict=True)
+    if not executable.is_file() or not os.access(executable, os.X_OK):
+        fail(f"Pi executable is unavailable: {executable}")
+    launch_dir = executable.parent
+    launcher = launch_dir / "pi-launcher.js"
+    managed_root = launch_dir.parent / "install"
+    manifest_path = None
+    command = [str(executable), "--version"]
+    if launcher.is_file():
+        marker_path = managed_root / "managed-install.json"
+        marker = json.loads(marker_path.read_text(encoding="utf-8-sig"), object_pairs_hook=unique_object)
+        if not isinstance(marker, dict) or (marker.get("kind"), marker.get("schemaVersion"), marker.get("layout")) != (
+            "pi-managed-install", 1, "releases-v1"
+        ):
+            fail(f"Unrecognized managed Pi marker: {marker_path}")
+        version = (managed_root / "current-version").read_text(encoding="utf-8").strip()
+        if not re.fullmatch(r"[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}", version):
+            fail(f"Invalid managed Pi version in {managed_root / 'current-version'}")
+        package = managed_root / "releases" / version / "node_modules/@earendil-works/pi-coding-agent"
+        manifest_path = package / "package.json"
+    else:
+        for directory in (launch_dir, *list(launch_dir.parents)[:5]):
+            candidate = directory / "package.json"
+            if candidate.is_file():
+                try:
+                    manifest = json.loads(candidate.read_text(encoding="utf-8-sig"), object_pairs_hook=unique_object)
+                except ValueError:
+                    continue
+                if isinstance(manifest, dict) and manifest.get("name") == "@earendil-works/pi-coding-agent":
+                    manifest_path = candidate
+                    break
+    if manifest_path is None:
+        fail(f"Cannot safely identify Pi at {executable}; use a standalone, npm, or managed Pi installation.")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig"), object_pairs_hook=unique_object)
+    if not isinstance(manifest, dict) or manifest.get("name") != "@earendil-works/pi-coding-agent":
+        fail(f"Unexpected Pi package metadata: {manifest_path}")
+    version = manifest.get("version")
+    if not isinstance(version, str) or not re.fullmatch(r"[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}", version):
+        fail(f"Cannot determine Pi version from {manifest_path}")
+    bin_value = manifest.get("bin")
+    bin_path = bin_value.get("pi") if isinstance(bin_value, dict) else bin_value
+    if not isinstance(bin_path, str) or not bin_path:
+        fail(f"Missing Pi entrypoint in {manifest_path}")
+    entry = (manifest_path.parent / bin_path).resolve()
+    try:
+        entry.relative_to(manifest_path.parent.resolve())
+    except ValueError:
+        fail(f"Pi entrypoint escapes its package: {manifest_path}")
+    if launcher.is_file():
+        recorded = (managed_root / "current-version").read_text(encoding="utf-8").strip()
+        if version != recorded or not entry.is_file():
+            fail(f"Managed Pi release does not match {managed_root / 'current-version'}")
+        node = shutil.which("node", path=os.environ.get("PATH"))
+        if not node:
+            fail("Node.js is required on PATH to safely probe the existing managed Pi release.")
+        command = [node, str(entry), "--version"]
+    elif entry != executable:
+        with executable.open("rb") as source:
+            is_standalone = source.read(4) == b"\x7fELF"
+        if executable.parent != manifest_path.parent or not is_standalone:
+            fail(f"Pi executable does not match {manifest_path}")
+    env = {"HOME": "/proc/self", "PI_CODING_AGENT_DIR": "/proc/self",
+           "PI_PACKAGE_DIR": "/proc/self", "XDG_CONFIG_HOME": "/proc/self",
+           "XDG_DATA_HOME": "/proc/self", "XDG_CACHE_HOME": "/proc/self",
+           "TMPDIR": "/proc/self", "PI_OFFLINE": "1", "PATH": os.environ.get("PATH", os.defpath)}
+    result = subprocess.run(command, cwd="/proc", env=env, capture_output=True, text=True, check=True)
+    if result.stdout.strip() not in ("0.0.0", version):
+        fail(f"Pi version probe does not match {manifest_path}")
+    print(version)
+
+
 def pi_json(path):
     existing = read_file(path)
     if existing is None:
@@ -333,6 +406,224 @@ def pi_json(path):
     return existing, value
 
 
+def pi_models_jsonc(text, path, *, allow_trailing=False, include_trailing=False):
+    chars = list(text)
+    if chars and chars[0] == "\ufeff":
+        chars[0] = " "
+    index = 0
+    in_string = escaped = False
+    while index < len(chars):
+        char = chars[index]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+            index += 1
+        elif char == '"':
+            in_string = True
+            index += 1
+        elif char == "/" and index + 1 < len(chars) and chars[index + 1] in ("/", "*"):
+            if chars[index + 1] == "*":
+                end = text.find("*/", index + 2)
+                if end < 0:
+                    fail(f"Unterminated Pi models comment in {path}")
+                end += 2
+            else:
+                end = index + 2
+                while end < len(chars) and chars[end] not in "\r\n":
+                    end += 1
+            for position in range(index, end):
+                if chars[position] not in "\r\n":
+                    chars[position] = " "
+            index = end
+        else:
+            index += 1
+    trailing = set()
+    if allow_trailing:
+        in_string = escaped = False
+        for index, char in enumerate(chars):
+            if in_string:
+                if escaped:
+                    escaped = False
+                elif char == "\\":
+                    escaped = True
+                elif char == '"':
+                    in_string = False
+            elif char == '"':
+                in_string = True
+            elif char == ",":
+                following = index + 1
+                while following < len(chars) and chars[following] in " \t\r\n":
+                    following += 1
+                if following < len(chars) and chars[following] in "}]":
+                    previous = index - 1
+                    while previous >= 0 and chars[previous] in " \t\r\n":
+                        previous -= 1
+                    if previous < 0 or chars[previous] in "[{,:":
+                        fail(f"Invalid trailing comma in {path}")
+                    trailing.add(index)
+                    chars[index] = " "
+    masked = "".join(chars)
+    try:
+        value = json.loads(masked, object_pairs_hook=unique_object,
+                           parse_constant=lambda value: fail(f"Invalid JSON constant: {value}"))
+    except ValueError as error:
+        fail(f"Invalid Pi models JSONC in {path}: {error}")
+    if not isinstance(value, dict):
+        fail(f"Expected a JSON object in {path}")
+    return (masked, value, trailing) if include_trailing else (masked, value)
+
+
+def merge_pi_models_text(text, path, original, desired, *, allow_trailing=False):
+    masked, parsed, trailing = pi_models_jsonc(text, path, allow_trailing=allow_trailing,
+                                              include_trailing=True)
+    if parsed != original:
+        fail(f"Pi models changed while planning: {path}")
+    decoder = json.JSONDecoder()
+
+    def space(index):
+        while index < len(masked) and masked[index] in " \t\r\n":
+            index += 1
+        return index
+
+    def node(index):
+        index = space(index)
+        if masked[index] == "{":
+            children = {}
+            index = space(index + 1)
+            while masked[index] != "}":
+                key, index = decoder.raw_decode(masked, index)
+                index = space(index)
+                child, index = node(index + 1)
+                children[key] = child
+                index = space(index)
+                if masked[index] == ",":
+                    index = space(index + 1)
+                else:
+                    break
+            return ("object", index, children), index + 1
+        if masked[index] == "[":
+            children = []
+            index = space(index + 1)
+            while masked[index] != "]":
+                child, index = node(index)
+                children.append(child)
+                index = space(index)
+                if masked[index] == ",":
+                    index = space(index + 1)
+                else:
+                    break
+            return ("array", index, children), index + 1
+        _, end = decoder.raw_decode(masked, index)
+        return ("value", end, None), end
+
+    tree, _ = node(0)
+    inserts = []
+    newline = "\r\n" if "\r\n" in text else "\n"
+
+    def collect(old, new, current):
+        kind, end, children = current
+        if isinstance(old, dict) and isinstance(new, dict) and kind == "object":
+            for key, value in old.items():
+                collect(value, new[key], children[key])
+            added = [f"{json.dumps(key, ensure_ascii=False)}: {json.dumps(value, ensure_ascii=False)}"
+                     for key, value in new.items() if key not in old]
+        elif isinstance(old, list) and isinstance(new, list) and kind == "array":
+            if new[:len(old)] != old:
+                fail(f"Cannot safely merge Pi models in {path}")
+            added = [json.dumps(value, ensure_ascii=False) for value in new[len(old):]]
+        elif old == new:
+            return
+        else:
+            fail(f"Cannot safely merge Pi models in {path}")
+        if added:
+            previous = end - 1
+            while previous >= 0 and masked[previous] in " \t\r\n":
+                previous -= 1
+            has_trailing = any(previous < position < end for position in trailing)
+            inserts.append((end, ("," if old and not has_trailing else "") + newline +
+                            ("," + newline).join(added) + newline))
+
+    collect(original, desired, tree)
+    for position, addition in sorted(inserts, reverse=True):
+        text = text[:position] + addition + text[position:]
+    if pi_models_jsonc(text, path, allow_trailing=allow_trailing)[1] != desired:
+        fail(f"Pi models merge validation failed in {path}")
+    return text
+
+
+def pi_adapter_active(agent, settings, snapshots):
+    packages = settings.get("packages", [])
+    if not isinstance(packages, list):
+        fail(f"Expected Pi packages to be a list in {agent / 'settings.json'}")
+    found = False
+    for package in packages:
+        source = package.get("source") if isinstance(package, dict) else package
+        if not isinstance(source, str):
+            continue
+        if re.fullmatch(r"npm:pi-mcp-adapter(?:@[^/]+)?", source):
+            if isinstance(package, dict) and any(key != "source" for key in package):
+                fail("Cannot verify filtered Pi MCP adapter resources; resolve the package configuration manually.")
+            found = True
+    extensions = settings.get("extensions", [])
+    if any("pi-mcp-adapter" in entry for entry in extensions):
+        fail("Cannot verify a manually loaded Pi MCP adapter extension; configure Aperture manually.")
+    if not found:
+        return False
+    manifest_path = safe_path(agent / "npm/node_modules/pi-mcp-adapter/package.json")
+    content, manifest = pi_json(manifest_path)
+    snapshots.append((manifest_path, content))
+    if manifest.get("name") != "pi-mcp-adapter" or manifest.get("version") != "7.0.1":
+        fail(f"Pi MCP adapter must be installed as verified version 7.0.1 at {manifest_path}; preserve and resolve it manually.")
+    return True
+
+
+def check_pi_adapter_sources(home, agent, snapshots):
+    if os.environ.get("PI_MCP_CONFIG_MODE", "").strip().lower() == "exclusive":
+        fail("PI_MCP_CONFIG_MODE=exclusive prevents the adapter from reading Pi mcp.json; resolve it manually.")
+    if os.environ.get("MCP_OAUTH_DIR"):
+        fail("MCP_OAUTH_DIR enables an external adapter credential source; inspect and resolve it manually.")
+    cwd = Path.cwd()
+    paths = (
+        home / ".config/mcp/mcp.json",
+        home / ".agents/mcp.json",
+        home / ".agents/mcp/mcp.json",
+        agent / "mcp-adapter.json",
+        cwd / ".mcp.json",
+        cwd / ".pi/mcp.json",
+        cwd / ".pi/mcp-adapter.json",
+    )
+    for candidate in paths:
+        path = safe_path(candidate)
+        content = read_file(path)
+        snapshots.append((path, content))
+        if content is None:
+            continue
+        data = parse_jsonc(content, path, kind="Pi adapter")
+        for key in ("mcpServers", "mcp-servers"):
+            servers = data.get(key, {})
+            if not isinstance(servers, dict):
+                fail(f"Expected {key} to be an object in {path}")
+            if "aperture" in servers:
+                entry = servers["aperture"]
+                if (not isinstance(entry, dict) or not entry
+                        or any(name not in ("url", "auth") for name in entry)
+                        or ("url" in entry and entry["url"] != PI_MCP_SERVER["url"])
+                        or ("auth" in entry and entry["auth"] is not False)):
+                    fail(f"Conflicting Aperture adapter override in {path}; resolve it manually.")
+        if data.get("imports") or data.get("claudePlugins"):
+            fail(f"Pi adapter imports or plugins in {path} require manual inspection before Aperture setup.")
+        settings = data.get("settings", {})
+        if not isinstance(settings, dict):
+            fail(f"Expected adapter settings to be an object in {path}")
+        if (settings.get("hostConfigDiscovery") == "on" or settings.get("ancestorConfigRoots")
+                or settings.get("agentPluginPaths") or settings.get("oauthDir")):
+            fail(f"Pi adapter external sources in {path} require manual inspection before Aperture setup.")
+
+
 def plan_pi(home):
     agent = safe_path(Path(os.environ.get("PI_CODING_AGENT_DIR") or home / ".pi/agent"))
     for path in (agent, *agent.parents):
@@ -343,11 +634,12 @@ def plan_pi(home):
     _, desired = pi_json(desired_path)
     expected_providers = desired["providers"]
     snapshots = []
+    settings = {}
     for filename in ("settings.json", "auth.json", "mcp-auth.json", "mcp-adapter.json"):
         path = safe_path(agent / filename)
         if filename == "mcp-adapter.json":
             content = read_file(path)
-            data = {} if content is None else parse_jsonc(content, path)
+            data = {} if content is None else parse_jsonc(content, path, kind="Pi adapter")
             if not isinstance(data, dict):
                 fail(f"Expected a JSON object in {path}")
         elif filename == "mcp-auth.json":
@@ -357,11 +649,10 @@ def plan_pi(home):
             content, data = pi_json(path)
         snapshots.append((path, content))
         if filename == "settings.json":
+            settings = data
             extensions = data.get("extensions", [])
             if not isinstance(extensions, list) or not all(isinstance(item, str) for item in extensions):
                 fail(f"Expected extensions to be a list of strings in {path}")
-            if "-builtin:mcp" in extensions:
-                fail(f"Pi built-in MCP is disabled in {path}; enable it or configure Aperture manually with your adapter.")
         elif filename == "auth.json":
             if any(name in data for name in expected_providers):
                 fail(f"Existing Pi Aperture credentials in {path} override the supplied no-auth placeholder; resolve them manually.")
@@ -374,11 +665,24 @@ def plan_pi(home):
                 servers = data.get(key, {})
                 if not isinstance(servers, dict):
                     fail(f"Expected {key} to be an object in {path}")
-                if "aperture" in servers and servers["aperture"] != PI_MCP_SERVER:
-                    fail(f"Conflicting Aperture adapter override in {path}; resolve it manually.")
+                if "aperture" in servers:
+                    entry = servers["aperture"]
+                    if (not isinstance(entry, dict) or not entry
+                            or any(name not in ("url", "auth") for name in entry)
+                            or ("url" in entry and entry["url"] != PI_MCP_SERVER["url"])
+                            or ("auth" in entry and entry["auth"] is not False)):
+                        fail(f"Conflicting Aperture adapter override in {path}; resolve it manually.")
+
+    adapter_active = pi_adapter_active(agent, settings, snapshots)
+    if "-builtin:mcp" in settings.get("extensions", []) and not adapter_active:
+        fail(f"Pi built-in MCP is disabled in {agent / 'settings.json'} and no verified adapter is installed.")
+    if adapter_active:
+        check_pi_adapter_sources(home, agent, snapshots)
 
     path = safe_path(agent / "models.json")
-    existing, data = pi_json(path)
+    existing = read_file(path, preserve_newlines=True)
+    data = {} if existing is None else pi_models_jsonc(existing, path)[1]
+    original = copy.deepcopy(data)
     providers = data.get("providers", {})
     if not isinstance(providers, dict):
         fail(f"Expected providers to be an object in {path}")
@@ -426,7 +730,23 @@ def plan_pi(home):
     pending = []
     if changed:
         data["providers"] = providers
-        pending.append((path, json.dumps(data, indent=2, ensure_ascii=False) + "\n", existing))
+        content = (json.dumps(data, indent=2, ensure_ascii=False) + "\n" if existing is None
+                   else merge_pi_models_text(existing, path, original, data))
+        pending.append((path, content, existing))
+
+    if adapter_active:
+        path = safe_path(agent / "mcp-adapter.json")
+        existing = read_file(path, preserve_newlines=True)
+        data = {} if existing is None else pi_models_jsonc(existing, path, allow_trailing=True)[1]
+        original = copy.deepcopy(data)
+        key = "mcpServers" if "mcpServers" in data or "mcp-servers" not in data else "mcp-servers"
+        servers = data.setdefault(key, {})
+        aperture = servers.setdefault("aperture", {})
+        aperture["auth"] = False
+        if data != original:
+            content = (json.dumps(data, indent=2, ensure_ascii=False) + "\n" if existing is None
+                       else merge_pi_models_text(existing, path, original, data, allow_trailing=True))
+            pending.append((path, content, existing))
 
     path = safe_path(agent / "mcp.json")
     existing, data = pi_json(path)
@@ -451,8 +771,10 @@ def unique_object(pairs):
     return result
 
 
-def parse_jsonc(text, path):
+def parse_jsonc(text, path, *, kind="OpenCode"):
     chars = list(text)
+    if kind == "Pi adapter" and chars and chars[0] == "\ufeff":
+        chars[0] = " "
     index = 0
     in_string = False
     escaped = False
@@ -482,7 +804,7 @@ def parse_jsonc(text, path):
                 while end < len(chars) and text[end] not in "\r\n":
                     end += 1
             # File contents are substituted before parsing and can close a block comment.
-            if block and re.search(r"\{file:[^}]+\}", text[index:end]):
+            if kind == "OpenCode" and block and re.search(r"\{file:[^}]+\}", text[index:end]):
                 fail(f"Resolve OpenCode file substitutions in block comments in {path}")
             for position in range(index, end):
                 if chars[position] not in "\r\n":
@@ -516,9 +838,9 @@ def parse_jsonc(text, path):
         result = json.loads("".join(chars), object_pairs_hook=unique_object,
                             parse_constant=lambda value: fail(f"Invalid JSON constant: {value}"))
     except ValueError as error:
-        fail(f"Invalid OpenCode JSONC in {path}: {error}")
+        fail(f"Invalid {kind} JSONC in {path}: {error}")
     if not isinstance(result, dict):
-        fail(f"Expected an OpenCode configuration object in {path}")
+        fail(f"Expected a {kind} configuration object in {path}")
     return result
 
 
@@ -1317,7 +1639,8 @@ def write_file(path, content, expected=None):
                 info.st_mtime_ns, info.st_ctime_ns)
 
     identity = file_identity()
-    current = read_file(path)
+    preserve_newlines = bool(expected and "\r" in expected)
+    current = read_file(path, preserve_newlines=preserve_newlines)
     if current != expected or file_identity() != identity:
         fail(f"Configuration changed during setup; refusing to overwrite {path}")
     mode = stat.S_IMODE(identity[2]) if identity is not None else 0o600
@@ -1334,7 +1657,7 @@ def write_file(path, content, expected=None):
             if stat.S_IMODE(os.fstat(output.fileno()).st_mode) != mode:
                 fail(f"Could not preserve configuration mode: {path}")
         safe_path(path)
-        if (file_identity() != identity or read_file(path) != expected
+        if (file_identity() != identity or read_file(path, preserve_newlines=preserve_newlines) != expected
                 or file_identity() != identity):
             fail(f"Configuration changed during setup; refusing to overwrite {path}")
         os.replace(candidate, path)
@@ -1358,11 +1681,17 @@ def main():
     action.add_argument("--install-opencode", action="store_true")
     action.add_argument("--check-pi-install", action="store_true")
     action.add_argument("--install-pi", action="store_true")
+    action.add_argument("--probe-pi", metavar="EXECUTABLE")
     args = parser.parse_args()
     if args.defer_codex_check and (not args.check or not args.aperture):
         parser.error("--defer-codex-check requires --check --aperture")
 
     home = safe_path(Path(os.environ["HOME"]))
+    if args.probe_pi:
+        if args.aperture:
+            parser.error("Pi version probe cannot be combined with --aperture")
+        probe_pi(args.probe_pi)
+        return
     if args.check_pi_install or args.install_pi:
         if args.aperture:
             parser.error("Pi installation actions cannot be combined with --aperture")
