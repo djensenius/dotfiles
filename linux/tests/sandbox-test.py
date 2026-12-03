@@ -528,6 +528,106 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
         self.configure("--apply", "--aperture")
         self.assertEqual(generated.read_bytes(), before)
 
+    def test_opencode_missing_file_substitutions_fail_before_side_effects(self):
+        root = self.home / ".config/opencode"
+        root.mkdir(parents=True)
+        self.env["REFERENCE"] = "{file:missing.txt}"
+        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+            source = root / filename
+            for value in ("{file:missing.txt}", "{env:REFERENCE}"):
+                with self.subTest(filename=filename, value=value):
+                    content = json.dumps({"provider": {"other": {"options": {"apiKey": value}}}})
+                    source.write_text(content)
+                    result = self.configure("--check", "--aperture", success=False)
+                    self.assertIn("OpenCode file reference", result)
+                    result = self.install("--ai-sandbox", "--aperture", success=False)
+                    self.assertIn("OpenCode file reference", result)
+                    self.assertEqual(source.read_text(), content)
+                    self.assertEqual(list(root.iterdir()), [source])
+                    self.assertFalse(self.log.exists())
+                    self.assertFalse((self.home / ".local").exists())
+                    self.assertFalse((self.home / ".copilot").exists())
+            source.unlink()
+        source.write_text('// {file:missing.txt} is only a comment\n{}')
+        self.configure("--check", "--aperture")
+        self.assertEqual(list(root.iterdir()), [source])
+
+    def test_opencode_active_default_agent_model_conflicts(self):
+        root = self.home / ".config/opencode"
+        root.mkdir(parents=True)
+        cases = (
+            {"agent": {"build": {"model": "openai/gpt-5.4"}}},
+            {"default_agent": "custom", "agent": {"custom": {"model": "openai/gpt-5.4"}}},
+            {"agent": {"build": {"disable": True}, "plan": {"model": "openai/gpt-5.4"}}},
+            {"agent": {"build": {"hidden": True}, "plan": {"model": "openai/gpt-5.4"}}},
+            {"agent": {"build": {"mode": "subagent"}, "plan": {"model": "openai/gpt-5.4"}}},
+            {"agent": {"build": {"disable": True}, "plan": {"disable": True},
+                       "general": {"mode": "primary", "model": "openai/gpt-5.4"}}},
+            {"mode": {"build": {"model": "openai/gpt-5.4"}}},
+            {"agents": {"build": {"model": {"providerID": "openai", "model": "gpt-5.4"}}}},
+        )
+        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+            source = root / filename
+            for case in cases:
+                with self.subTest(filename=filename, case=case):
+                    content = json.dumps(case)
+                    source.write_text(content)
+                    result = self.configure("--check", "--aperture", success=False)
+                    self.assertIn("Conflicting OpenCode default agent model", result)
+                    result = self.install("--ai-sandbox", "--aperture", success=False)
+                    self.assertIn("Conflicting OpenCode default agent model", result)
+                    self.assertEqual(source.read_text(), content)
+                    self.assertEqual(list(root.iterdir()), [source])
+                    self.assertFalse(self.log.exists())
+                    self.assertFalse((self.home / ".local").exists())
+                    self.assertFalse((self.home / ".copilot").exists())
+            source.unlink()
+
+    def test_opencode_default_agent_preserves_unrelated_agents(self):
+        root = self.home / ".config/opencode"
+        root.mkdir(parents=True)
+        first = root / "config.json"
+        later = root / "opencode.jsonc"
+        matching = "aperture-anthropic/alibaba/qwen3.8-max"
+        first_content = json.dumps({"agent": {
+            "build": {"disable": True, "model": "openai/gpt-5.4"},
+            "plan": {"description": "keep", "model": matching},
+            "explore": {"model": "openai/gpt-5.4"},
+            "custom": {"model": "openai/gpt-5.4"},
+        }})
+        later_content = '{"default_agent":"plan"}'
+        first.write_text(first_content)
+        later.write_text(later_content)
+        self.configure("--check", "--aperture")
+        self.configure("--apply", "--aperture")
+        generated = root / "opencode.json"
+        before = generated.read_bytes()
+        self.configure("--apply", "--aperture")
+        self.assertEqual(first.read_text(), first_content)
+        self.assertEqual(later.read_text(), later_content)
+        self.assertEqual(generated.read_bytes(), before)
+        later.write_text('{"default_agent":"custom"}')
+        result = self.configure("--check", "--aperture", success=False)
+        self.assertIn("Conflicting OpenCode default agent model", result)
+        self.assertEqual(first.read_text(), first_content)
+        self.assertEqual(later.read_text(), '{"default_agent":"custom"}')
+        self.assertEqual(generated.read_bytes(), before)
+
+    def test_opencode_legacy_mode_precedence_preserves_config(self):
+        root = self.home / ".config/opencode"
+        root.mkdir(parents=True)
+        source = root / "config.json"
+        content = json.dumps({
+            "agent": {"build": {"model": "openai/gpt-5.4", "description": "keep"}},
+            "mode": {"build": {"model": "aperture-anthropic/alibaba/qwen3.8-max"}},
+            "agents": {"plan": {"model": {"providerID": "openai", "model": "gpt-5.4"}}},
+        })
+        source.write_text(content)
+        self.configure("--check", "--aperture")
+        self.configure("--apply", "--aperture")
+        self.assertEqual(source.read_text(), content)
+        self.configure("--check", "--aperture")
+
     def test_opencode_comment_expansion_cannot_hide_complete_catalog(self):
         for filename in ("config.json", "opencode.json", "opencode.jsonc"):
             with self.subTest(filename=filename):

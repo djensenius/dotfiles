@@ -257,9 +257,14 @@ exclude them; provider API and model ID, status, protocol and endpoint
 overrides that conflict with the supplied catalog are rejected.
 Resolve `{env:...}` and `{file:...}` substitutions in managed settings,
 provider/model/MCP keys, and provider filters before setup; unrelated
-substitutions are preserved. Current environment expansion must not add,
-remove, or change managed settings; later environment changes are not
-monitored. File substitutions in block comments are rejected.
+substitutions are preserved, but referenced files must be readable regular
+files. Current environment expansion must not add, remove, or change managed
+settings; later environment changes are not monitored. File substitutions in
+block comments are rejected.
+An explicit model on the default global JSON-configured agent must match the
+supplied OpenCode default; non-default agent models are preserved. A default
+agent defined only in an agent file cannot be verified and must be resolved
+explicitly.
 For reasoning-enabled models on the Anthropic API provider, setup uses supplied
 per-model output limits. For adaptive reasoning models, valid existing output
 limits are preserved instead. OpenCode requires a context value with each
@@ -270,8 +275,11 @@ the Aperture MCP server must be migrated to flat `enabled` entries first.
 Without an allowlist, setup does not create one. Setup refuses `--aperture`
 when `OPENCODE_CONFIG`, `OPENCODE_CONFIG_DIR` or `OPENCODE_CONFIG_CONTENT` is
 set; it does not change those variables. Project, environment and managed
-OpenCode configs can override global settings at runtime; check their
-precedence before using the gateway.
+OpenCode configs, agent files, resumed sessions and explicit CLI choices can
+override global settings at runtime; check their precedence before using the
+gateway. Setup checks JSONC syntax and managed conflicts, not the complete
+OpenCode or Codex schemas; unrelated invalid settings may still prevent either
+CLI from loading.
 New configuration files and the sandbox lock are created with mode `0600`,
 and newly created configuration directories with mode `0700`, even under a
 restrictive umask. Existing file and lock modes are preserved.

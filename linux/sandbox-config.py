@@ -401,7 +401,13 @@ def check_opencode_substitutions(data, path):
             if key in obj:
                 reject(obj[key])
 
-    fields(data, ("$schema", "model", "enabled_providers", "disabled_providers"))
+    fields(data, ("$schema", "model", "default_agent", "enabled_providers", "disabled_providers"))
+    for section in ("agent", "agents", "mode"):
+        agents = data.get(section, {})
+        fields(agents, ())
+        if isinstance(agents, dict):
+            for value in agents.values():
+                fields(value, ("disable", "disabled", "hidden", "mode"))
     providers = data.get("provider", {})
     fields(providers, ())
     if isinstance(providers, dict):
@@ -425,6 +431,30 @@ def check_opencode_substitutions(data, path):
     fields(mcp, ())
     if isinstance(mcp, dict):
         fields(mcp.get("aperture"), ("type", "url", "enabled", "disabled", "oauth"))
+
+
+def check_opencode_file_references(text, path):
+    for match in re.finditer(r"\{file:([^}]+)\}", text):
+        prefix = text[text.rfind("\n", 0, match.start()) + 1:match.start()].lstrip()
+        if prefix.startswith("//"):
+            continue
+        reference = match.group(1)
+        if reference.startswith("~/"):
+            reference = os.path.expanduser(reference)
+        target = Path(reference)
+        if not target.is_absolute():
+            target = path.parent / target
+        try:
+            if not stat.S_ISREG(target.stat().st_mode):
+                raise OSError("not a regular file")
+            fd = os.open(target, os.O_RDONLY | os.O_NONBLOCK)
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise OSError("not a regular file")
+            finally:
+                os.close(fd)
+        except OSError:
+            fail(f"Missing, unreadable or non-regular OpenCode file reference in {path}")
 
 
 def merge_opencode_layers(left, right):
@@ -522,6 +552,74 @@ def check_opencode_provider_selection(effective):
         fail("OpenCode disabled_providers disables an Aperture provider")
 
 
+def opencode_default_agent(layers, effective):
+    agents = {}
+    modes = {}
+    for data in layers:
+        legacy = data.get("agent", {})
+        aliases = data.get("agents", {})
+        mode = data.get("mode", {})
+        if not all(isinstance(item, dict) for item in (legacy, aliases, mode)):
+            fail("Invalid OpenCode agent configuration")
+        layer = dict(legacy)
+        for name, value in aliases.items():
+            if name in layer:
+                continue
+            if not isinstance(value, dict):
+                fail("Invalid OpenCode agent configuration")
+            item = {key: value[key] for key in ("model", "hidden", "mode") if key in value}
+            if "disabled" in value:
+                item["disable"] = value["disabled"]
+            selection = item.get("model")
+            if isinstance(selection, dict):
+                if isinstance(selection.get("providerID"), str) and isinstance(selection.get("model"), str):
+                    item["model"] = selection["providerID"] + "/" + selection["model"]
+            elif isinstance(selection, str):
+                item["model"] = selection.split("#", 1)[0]
+            layer[name] = item
+        agents = merge_opencode_layers(agents, layer)
+        modes = merge_opencode_layers(modes, mode)
+    for name, value in modes.items():
+        if not isinstance(value, dict):
+            fail("Invalid OpenCode mode configuration")
+        agents = merge_opencode_layers(agents, {name: {**value, "mode": "primary"}})
+
+    defaults = {
+        "build": ("primary", False), "plan": ("primary", False),
+        "general": ("subagent", False), "explore": ("subagent", False),
+        "compaction": ("primary", True), "title": ("primary", True), "summary": ("primary", True),
+    }
+    candidates = {}
+    for name in dict.fromkeys((*defaults, *agents)):
+        value = agents.get(name, {})
+        if not isinstance(value, dict):
+            fail("Invalid OpenCode agent configuration")
+        mode, hidden = defaults.get(name, ("all", False))
+        for field in ("disable", "hidden"):
+            if field in value and type(value[field]) is not bool:
+                fail("Invalid OpenCode default agent visibility or disable setting")
+        mode = value.get("mode", mode)
+        hidden = value.get("hidden", hidden)
+        if mode not in ("primary", "subagent", "all"):
+            fail("Invalid OpenCode default agent mode")
+        if not value.get("disable", False):
+            candidates[name] = (mode, hidden, value.get("model"))
+    selected = effective.get("default_agent")
+    if selected is not None and not isinstance(selected, str):
+        fail("Invalid OpenCode default_agent")
+    if not selected:
+        selected = next((name for name, (mode, hidden, _) in candidates.items()
+                         if mode != "subagent" and not hidden), None)
+    if selected not in candidates or candidates[selected][0] == "subagent" or candidates[selected][1]:
+        fail("Cannot verify OpenCode default agent; resolve its global configuration before using --aperture")
+    model = candidates[selected][2]
+    if model is not None and not isinstance(model, str):
+        fail("Invalid OpenCode default agent model")
+    if model and model != "aperture-anthropic/alibaba/qwen3.8-max":
+        fail("Conflicting OpenCode default agent model; resolve it before using --aperture")
+    return selected, model
+
+
 def plan_opencode(config):
     for name in ("OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR", "OPENCODE_CONFIG_CONTENT"):
         if os.environ.get(name):
@@ -538,6 +636,7 @@ def plan_opencode(config):
     snapshots = [(legacy, None)]
     effective = {}
     expanded_effective = {}
+    layers = []
     expanded_layers = []
     for path in paths:
         content = read_file(path)
@@ -547,6 +646,7 @@ def plan_opencode(config):
         if content is not None:
             # OpenCode inserts environment values into raw JSONC before parsing.
             text = re.sub(r"\{env:([^}]+)\}", lambda match: os.environ.get(match.group(1), ""), content)
+            check_opencode_file_references(text, path)
             if text != content:
                 try:
                     expanded = parse_jsonc(text, path)
@@ -554,6 +654,7 @@ def plan_opencode(config):
                     fail(f"OpenCode environment substitution produces invalid or ambiguous JSONC in {path}")
                 check_opencode_layer(expanded, desired, path)
         snapshots.append((path, content))
+        layers.append(data)
         expanded_layers.append(expanded)
         effective = merge_opencode_layers(effective, data)
         expanded_effective = merge_opencode_layers(expanded_effective, expanded)
@@ -568,6 +669,8 @@ def plan_opencode(config):
         }
     check_opencode_provider_selection(effective)
     check_opencode_provider_selection(expanded_effective)
+    if opencode_default_agent(layers, effective) != opencode_default_agent(expanded_layers, expanded_effective):
+        fail("OpenCode environment substitution changes the default agent; resolve it before using --aperture")
     if (not preserves_opencode_values(effective, expanded_effective, desired)
             or not preserves_opencode_values(expanded_effective, effective, desired)):
         fail("OpenCode environment substitution changes managed settings; resolve it before using --aperture")
