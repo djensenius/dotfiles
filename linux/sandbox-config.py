@@ -1873,8 +1873,13 @@ def unique_object(pairs):
 def _hermes_yaml(text, path):
     """Parse the safe YAML subset used by Hermes through Ruby's bundled Psych parser."""
     ruby = r"""
-require "json"
-require "psych"
+begin
+  require "json"
+  require "psych"
+rescue LoadError
+  warn "Ruby with the Psych YAML parser and JSON library is required"
+  exit 2
+end
 
 def scalar(node)
   case node.tag
@@ -1937,8 +1942,9 @@ end
         )
         data = json.loads(result.stdout)
     except (OSError, subprocess.SubprocessError, json.JSONDecodeError) as error:
-        if isinstance(error, OSError):
-            fail("Ruby with the Psych YAML parser is required for Hermes --aperture configuration")
+        if (isinstance(error, OSError) or
+                isinstance(error, subprocess.CalledProcessError) and error.returncode == 2):
+            fail("Ruby with the Psych YAML parser and JSON library is required for Hermes --aperture configuration")
         detail = (error.stderr or "").strip() if isinstance(error, subprocess.CalledProcessError) else str(error)
         fail(f"Invalid or unsupported Hermes YAML in {path}: {detail}")
     if not isinstance(data, dict):
@@ -2021,7 +2027,7 @@ def plan_hermes(home):
     _hermes_env_conflicts(hermes_home, snapshots)
     existing = read_file(path, preserve_newlines=True)
     snapshots.append((path, existing))
-    data = {} if existing is None else _hermes_yaml(existing, path)
+    data = _hermes_yaml(existing if existing is not None else "", path)
     desired = _hermes_desired()
     if existing is None:
         def indent_provider(block):

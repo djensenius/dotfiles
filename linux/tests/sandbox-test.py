@@ -1251,6 +1251,34 @@ assert os.umask(0o777) == 0o777
                 module.plan_hermes(self.home)
         self.assertFalse((self.home / ".hermes/config.yaml").exists())
 
+    def test_hermes_fresh_preflight_requires_ruby_before_writes(self):
+        module = self.hermes_module()
+        self.env["PATH"] = str(self.bin)
+        for key in ("HERMES_HOME", "OPENAI_API_KEY", "OPENAI_BASE_URL", "ANTHROPIC_API_KEY",
+                    "ANTHROPIC_TOKEN", "ANTHROPIC_BASE_URL", "HERMES_MODEL", "HERMES_PROVIDER"):
+            self.env.pop(key, None)
+        with mock.patch.dict(os.environ, self.env, clear=True), \
+             mock.patch.object(module.Path, "cwd", return_value=self.case):
+            for action in ("--check", "--apply"):
+                with self.subTest(action=action), \
+                     mock.patch.object(sys, "argv", ["sandbox-config.py", action, "--aperture"]):
+                    with self.assertRaisesRegex(ValueError, "Ruby with the Psych YAML parser"):
+                        module.main()
+                for directory in (".hermes", ".config", ".copilot", ".codex", ".pi", ".claude"):
+                    self.assertFalse((self.home / directory).exists(), directory)
+            with mock.patch.object(sys, "argv", ["sandbox-config.py", "--check"]):
+                module.main()
+
+    def test_hermes_missing_psych_reports_dependency_on_fresh_config(self):
+        module = self.hermes_module()
+        with mock.patch.dict(os.environ, self.env, clear=True), \
+             mock.patch.object(module.subprocess, "run",
+                               side_effect=subprocess.CalledProcessError(
+                                   2, ["ruby"], stderr="cannot load psych")):
+            with self.assertRaisesRegex(ValueError, "Ruby with the Psych YAML parser"):
+                module.plan_hermes(self.home)
+        self.assertFalse((self.home / ".hermes").exists())
+
     def test_hermes_custom_home_env_conflict_and_snapshot(self):
         module = self.hermes_module()
         custom = self.case / "custom-hermes"

@@ -260,8 +260,10 @@ It merges the owner-supplied Kilo V1 provider catalog, Pi catalog context/output
 limits and remote MCP server into `${XDG_CONFIG_HOME:-~/.config}/kilo/kilo.jsonc`.
 It also merges Hermes' three Aperture providers, 68-model catalogs, default route,
 and `mcp_servers.aperture` into `${HERMES_HOME:-~/.hermes}/config.yaml`.
-Hermes configuration requires Ruby with its standard Psych YAML parser on `PATH`
-only when `--aperture` is used; duplicate keys, aliases, unsupported YAML,
+Hermes configuration requires Ruby with its standard Psych YAML parser and JSON
+library on `PATH` before `--aperture` preflight, even for a fresh config.
+Install them first if missing; non-Aperture setup does not require Ruby.
+Duplicate keys, aliases, unsupported YAML,
 symlinks, conflicts, and concurrent edits fail closed without a write.
 Flow-style mappings at the document root or in the managed model, provider,
 and MCP sections must be converted to block-style mappings first; unrelated
