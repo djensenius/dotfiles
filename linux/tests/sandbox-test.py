@@ -338,7 +338,8 @@ else:
         project_settings = project / "settings.json"
         patterns = ["!extensions/[[:alpha:]]*.ts", "!builtin:tool-[[:alpha:]]*",
                     "!builtin:[[:digit:]]*.md", "!extensions/@(foo|bar).ts",
-                    "!extensions/{1..9}.ts", "!{*.ts,*.js}"]
+                    "!extensions/{1..9}.ts", "!{*.ts,*.js}",
+                    "!**/**/extensions/*.ts", "!**/**/builtin:tool-search"]
         for scope in ("global", "project"):
             with self.subTest(scope=scope):
                 settings = global_settings if scope == "global" else project_settings
@@ -358,6 +359,33 @@ else:
                 (agent / "mcp.json").unlink()
                 if scope == "project":
                     project_settings.unlink()
+
+    def test_pi_globstar_zero_directory_exclusions_fail_without_writes(self):
+        agent = self.home / ".pi/agent"
+        agent.mkdir(parents=True)
+        project = self.case / ".pi"
+        project.mkdir()
+        global_settings = agent / "settings.json"
+        project_settings = project / "settings.json"
+        patterns = (["!" + "**/" * count + "builtin:mcp" for count in range(1, 7)]
+                    + ["!**//**/builtin:mcp", "!{**/**/builtin:mcp,other}",
+                       "!**/**/builtin:[[:alpha:]]*", "!builtin:mcp/other/..",
+                       "!builtin:tool-search/../builtin:mcp"])
+        for scope in ("global", "project"):
+            settings = global_settings if scope == "global" else project_settings
+            for pattern in patterns:
+                with self.subTest(scope=scope, pattern=pattern):
+                    global_settings.write_text('{"extensions":["+builtin:mcp"],"keep":true}')
+                    content = json.dumps({"extensions": [pattern], "keep": True})
+                    settings.write_text(content)
+                    for mode in ("--check", "--apply"):
+                        result = self.configure(mode, "--aperture", cwd=self.case, success=False)
+                        self.assertIn("built-in MCP", result)
+                        self.assertEqual(settings.read_text(), content)
+                        self.assertFalse((agent / "models.json").exists())
+                        self.assertFalse((agent / "mcp.json").exists())
+                    if scope == "project":
+                        project_settings.unlink()
 
     def test_pi_force_include_uses_pi_exact_path_semantics(self):
         agent = self.home / ".pi/agent"

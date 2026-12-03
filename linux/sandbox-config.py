@@ -976,7 +976,20 @@ def pi_glob_may_match(pattern, candidates):
         else:
             broadened.append(char)
         index += 1
-    return any(fnmatch.fnmatchcase(candidate, "".join(broadened)) for candidate in candidates), uncertain
+    approximate = "".join(broadened)
+    if "//" in approximate:
+        approximate = re.sub(r"/+", "/", approximate)
+        uncertain = True
+    parts = approximate.split("/")
+    for index in range(len(parts) - 1, -1, -1):
+        if parts[index] in (".", ".."):
+            approximate = "*" + "/".join(parts[index + 1:])
+            uncertain = True
+            break
+    if "**/" in approximate:
+        approximate = approximate.replace("**/", "*")
+        uncertain = True
+    return any(fnmatch.fnmatchcase(candidate, approximate) for candidate in candidates), uncertain
 
 
 def pi_builtin_mcp_disabled(extensions, base, *, project=False):
