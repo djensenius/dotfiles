@@ -1317,7 +1317,7 @@ install_herdr_plugins() {
     # herdr-navigator <= v0.3.1 used the plugin id herdr-picker-plus, which
     # blocks the current plugin. The bootstrap never uninstalls, so report it.
     local legacy_navigator=false
-    if printf '%s\n' "$installed_ids" | grep -Fx -q herdr-picker-plus; then
+    if printf '%s\n' "$installed_ids" | grep -Fx herdr-picker-plus >/dev/null; then
         legacy_navigator=true
         warn "legacy Herdr plugin herdr-picker-plus blocks herdr-navigator; remove it with: herdr plugin uninstall herdr-picker-plus"
         $CHECK_MODE && DRIFT=1
@@ -1332,7 +1332,7 @@ install_herdr_plugins() {
         [ "$#" -eq 0 ] && continue
         plugin="$1"
         plugin_id="$(herdr_plugin_id "$plugin")"
-        if printf '%s\n' "$installed_ids" | grep -Fx -q "$plugin_id"; then
+        if printf '%s\n' "$installed_ids" | grep -Fx "$plugin_id" >/dev/null; then
             ok "Herdr plugin present: $plugin_id ($plugin)"
             continue
         fi

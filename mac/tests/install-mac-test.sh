@@ -168,7 +168,7 @@ missing/source ~/.config/optional optional
 EOF
 
     out="$(run_install "$repo" "$home" "$manifest")"
-    printf '%s\n' "$out" | grep -F -q 'already linked: ~/.config/correct' || fail_test 'correct relative link was not skipped'
+    printf '%s\n' "$out" | grep -F 'already linked: ~/.config/correct' >/dev/null || fail_test 'correct relative link was not skipped'
     assert_symlink_to "$home/.config/missing" "$repo/src/missing"
     assert_symlink_to "$home/.config/wrong" "$repo/src/wrong"
     assert_symlink_to "$home/.config/dangling" "$repo/src/dangling"
@@ -188,7 +188,7 @@ EOF
         fail_test 'all backups in one run should share a single timestamped directory'
 
     out="$(run_install "$repo" "$home" "$manifest")"
-    ! printf '%s\n' "$out" | grep -q '^change ' || fail_test "second run should be a no-op, got: $out"
+    ! printf '%s\n' "$out" | grep '^change ' >/dev/null || fail_test "second run should be a no-op, got: $out"
 
     set +e
     HOME="$home" INSTALL_MAC_LINKS_FILE="$manifest" "$repo/install-mac" --only links --check >/dev/null
@@ -355,7 +355,7 @@ EOF
     out="$(FAKE_LOG="$tmp/fake.log" FAKE_PGREP_STATUS=0 PATH="$bin:$PATH" run_install "$repo" "$home" "$manifest")"
     [ -L "$home/.config/herdr" ] || fail_test 'live Herdr socket repair should leave symlink in place'
     assert_file_contains "$repo/herdr/live.sock" 'sock'
-    printf '%s\n' "$out" | grep -F -q 'stop Herdr and re-run' || fail_test 'live Herdr warning missing'
+    printf '%s\n' "$out" | grep -F 'stop Herdr and re-run' >/dev/null || fail_test 'live Herdr warning missing'
 
     set +e
     FAKE_LOG="$tmp/fake.log" FAKE_PGREP_STATUS=0 PATH="$bin:$PATH" HOME="$home" INSTALL_MAC_LINKS_FILE="$manifest" \
@@ -390,14 +390,14 @@ EOF
     assert_symlink_to "$home/.gitconfig" "$repo/gitconfig"
     assert_file_contains "$home/.gitconfig.local" 'Local User'
     assert_file_contains "$home/.gitconfig.local" 'osxkeychain'
-    find "$home/.dotfiles-backup" -name .gitconfig.local -type f | grep -q . || fail_test 'existing .gitconfig.local was not backed up'
+    find "$home/.dotfiles-backup" -name .gitconfig.local -type f | grep . >/dev/null || fail_test 'existing .gitconfig.local was not backed up'
     [ "$(HOME="$home" git config --global --includes --get user.name)" = 'Local User' ] || fail_test 'effective git user.name was not preserved'
     after_helpers="$(HOME="$home" git config --global --includes --get-all credential.helper)"
     [ "$before_helpers" = "$after_helpers" ] || fail_test 'effective multi-valued credential.helper was not preserved'
     full_config="$(HOME="$home" git config --global --includes --list)"
-    printf '%s\n' "$full_config" | grep -Fx -q 'user.name=Local User' || fail_test 'git config --list did not include local user.name'
-    printf '%s\n' "$full_config" | grep -Fx -q 'credential.helper=osxkeychain' || fail_test 'git config --list did not include osxkeychain helper'
-    printf '%s\n' "$full_config" | grep -Fx -q 'credential.helper=store --file ~/.git-credentials-local' || fail_test 'git config --list did not include second credential.helper'
+    printf '%s\n' "$full_config" | grep -Fx 'user.name=Local User' >/dev/null || fail_test 'git config --list did not include local user.name'
+    printf '%s\n' "$full_config" | grep -Fx 'credential.helper=osxkeychain' >/dev/null || fail_test 'git config --list did not include osxkeychain helper'
+    printf '%s\n' "$full_config" | grep -Fx 'credential.helper=store --file ~/.git-credentials-local' >/dev/null || fail_test 'git config --list did not include second credential.helper'
     rm -rf "$tmp"
 }
 
@@ -417,7 +417,7 @@ test_gitconfig_real_file_without_adopt_reports_drift() {
     out="$(run_install "$repo" "$home" "$manifest")"
     after="$(snapshot_tree "$home")"
     [ "$before" = "$after" ] || fail_test 'gitconfig real file changed without --adopt-gitconfig'
-    printf '%s\n' "$out" | grep -F -q 'gitconfig drift' || fail_test 'gitconfig drift warning missing'
+    printf '%s\n' "$out" | grep -F 'gitconfig drift' >/dev/null || fail_test 'gitconfig drift warning missing'
 
     set +e
     HOME="$home" INSTALL_MAC_LINKS_FILE="$manifest" "$repo/install-mac" --only links --check >/dev/null
@@ -708,7 +708,7 @@ test_gitconfig_linked_without_local_warns() {
     ln -s "$repo/gitconfig" "$home/.gitconfig"
 
     out="$(run_install "$repo" "$home" "$manifest")"
-    printf '%s\n' "$out" | grep -F -q '.gitconfig.local is missing' || fail_test 'linked gitconfig without .gitconfig.local did not warn'
+    printf '%s\n' "$out" | grep -F '.gitconfig.local is missing' >/dev/null || fail_test 'linked gitconfig without .gitconfig.local did not warn'
     rm -rf "$tmp"
 }
 
@@ -742,7 +742,7 @@ test_herdr_plugins_only_missing_and_section_selection() {
         "$repo/install-mac" --only mise,nvim --skip nvim)"
     grep -F -q 'mise trust' "$log" || fail_test 'selected mise section did not run'
     ! grep -F -q 'nvim ' "$log" || fail_test 'skipped nvim section ran'
-    printf '%s\n' "$out" | grep -F -q 'skipping section: nvim' || fail_test 'skip output missing for nvim'
+    printf '%s\n' "$out" | grep -F 'skipping section: nvim' >/dev/null || fail_test 'skip output missing for nvim'
     rm -rf "$tmp"
 }
 
@@ -771,8 +771,8 @@ EOF
     status=$?
     set -e
     [ "$status" -eq 1 ] || fail_test "failed ln should make install-mac exit 1, got $status: $out"
-    printf '%s\n' "$out" | grep -F -q 'failed to link ~/.config/file' || fail_test 'failed ln did not report link failure'
-    ! printf '%s\n' "$out" | grep -F -q 'linked ~/.config/file' || fail_test 'failed ln was reported as a successful link'
+    printf '%s\n' "$out" | grep -F 'failed to link ~/.config/file' >/dev/null || fail_test 'failed ln did not report link failure'
+    ! printf '%s\n' "$out" | grep -F 'linked ~/.config/file' >/dev/null || fail_test 'failed ln was reported as a successful link'
     rm -rf "$tmp"
 }
 
@@ -799,8 +799,8 @@ EOF
     status=$?
     set -e
     [ "$status" -ne 0 ] || fail_test 'Brewfile/mise lint allowed backend-prefixed overlaps'
-    printf '%s\n' "$output" | grep -F -q 'tmuxinator' || fail_test 'Brewfile/mise lint did not report gem-prefixed overlap'
-    printf '%s\n' "$output" | grep -F -q 'shellcheck' || fail_test 'Brewfile/mise lint did not report scoped npm-prefixed overlap'
+    printf '%s\n' "$output" | grep -F 'tmuxinator' >/dev/null || fail_test 'Brewfile/mise lint did not report gem-prefixed overlap'
+    printf '%s\n' "$output" | grep -F 'shellcheck' >/dev/null || fail_test 'Brewfile/mise lint did not report scoped npm-prefixed overlap'
     rm -rf "$tmp"
 }
 
@@ -842,7 +842,7 @@ test_brew_check_uses_no_upgrade_and_noop() {
     grep -F -q 'brew bundle check --no-upgrade' "$log" || fail_test 'satisfied brew check did not use --no-upgrade'
     ! grep -F -q 'brew bundle install' "$log" || fail_test 'satisfied brew bundle should be a no-op without install'
     ! grep -F -q 'brew trust' "$log" || fail_test 'satisfied brew run should not call shell trust commands'
-    ! printf '%s\n' "$out" | grep -q '^change installed missing Homebrew items' || fail_test "satisfied brew run reported install change: $out"
+    ! printf '%s\n' "$out" | grep '^change installed missing Homebrew items' >/dev/null || fail_test "satisfied brew run reported install change: $out"
     rm -rf "$tmp"
 }
 
@@ -1034,14 +1034,14 @@ test_mise_cleanup_uninstalls_requested_actionlint_formula() {
     grep -F -q 'brew list --installed-on-request' "$log" || fail_test 'requested Homebrew formula guard was not checked'
     grep -F -q 'brew uninstall actionlint' "$log" || fail_test 'requested mise-owned Homebrew formula was not uninstalled'
     ! grep -F -q 'brew services' "$log" || fail_test 'mise-owned formula cleanup should not inspect or stop services'
-    printf '%s\n' "$out" | grep -F -q 'change uninstalled unexpected Homebrew formula actionlint (mise manages jactionlint)' || \
+    printf '%s\n' "$out" | grep -F 'change uninstalled unexpected Homebrew formula actionlint (mise manages jactionlint)' >/dev/null || \
         fail_test 'formula uninstall change was not reported'
 
     : >"$log"
     out="$(FAKE_LOG="$log" FAKE_BREW_FORMULAE_FILE="$formulae_file" FAKE_BREW_REQUESTED=actionlint HOME="$home" PATH="$bin:$PATH" INSTALL_MAC_LINKS_FILE="$manifest" \
         "$repo/install-mac" --only mise)"
     ! grep -F -q 'brew uninstall actionlint' "$log" || fail_test 'second run should not uninstall an already-removed formula'
-    printf '%s\n' "$out" | grep -F -q 'ok unexpected Homebrew formula absent: actionlint' || \
+    printf '%s\n' "$out" | grep -F 'ok unexpected Homebrew formula absent: actionlint' >/dev/null || \
         fail_test 'second run did not report actionlint cleanup as absent/no-op'
     rm -rf "$tmp"
 }
@@ -1076,9 +1076,9 @@ EOF
     grep -F -q 'brew list --installed-on-request' "$log" || fail_test 'requested Homebrew formula guard was not checked before availability gate'
     ! grep -F -q 'brew uninstall actionlint' "$log" || fail_test 'Homebrew actionlint was uninstalled without a verified mise replacement'
     grep -Fx -q 'actionlint' "$formulae_file" || fail_test 'Homebrew actionlint was removed from fake installed formula list'
-    printf '%s\n' "$out" | grep -F -q 'fail mise-managed replacement unavailable for actionlint: jactionlint resolves to' || \
+    printf '%s\n' "$out" | grep -F 'fail mise-managed replacement unavailable for actionlint: jactionlint resolves to' >/dev/null || \
         fail_test 'non-mise jactionlint replacement was not reported as a failure'
-    ! printf '%s\n' "$out" | grep -F -q 'change uninstalled unexpected Homebrew formula actionlint' || \
+    ! printf '%s\n' "$out" | grep -F 'change uninstalled unexpected Homebrew formula actionlint' >/dev/null || \
         fail_test 'unavailable mise replacement was reported as an uninstall change'
     rm -rf "$tmp"
 }
@@ -1099,7 +1099,7 @@ test_mise_cleanup_dependency_only_actionlint_no_drift() {
         "$repo/install-mac" --only mise)"
     grep -F -q 'brew list --installed-on-request' "$log" || fail_test 'dependency-only formula did not check installed-on-request'
     ! grep -F -q 'brew uninstall actionlint' "$log" || fail_test 'dependency-only actionlint should not be uninstalled'
-    printf '%s\n' "$out" | grep -F -q 'ok unexpected Homebrew formula is dependency-only; keeping actionlint' || \
+    printf '%s\n' "$out" | grep -F 'ok unexpected Homebrew formula is dependency-only; keeping actionlint' >/dev/null || \
         fail_test 'dependency-only skip was not reported'
 
     : >"$log"
@@ -1109,14 +1109,14 @@ test_mise_cleanup_dependency_only_actionlint_no_drift() {
     status=$?
     set -e
     [ "$status" -eq 0 ] || fail_test "dependency-only actionlint under --check should exit 0, got $status: $out"
-    ! printf '%s\n' "$out" | grep -F -q 'Homebrew formula drift: actionlint' || \
+    ! printf '%s\n' "$out" | grep -F 'Homebrew formula drift: actionlint' >/dev/null || \
         fail_test 'dependency-only actionlint was reported as check drift'
     ! grep -F -q 'brew uninstall actionlint' "$log" || fail_test '--check uninstalled dependency-only actionlint'
 
     : >"$log"
     out="$(FAKE_LOG="$log" FAKE_BREW_FORMULAE=actionlint HOME="$home" PATH="$bin:$PATH" INSTALL_MAC_LINKS_FILE="$manifest" \
         "$repo/install-mac" --only mise --dry-run)"
-    ! printf '%s\n' "$out" | grep -F -q 'would uninstall Homebrew formula actionlint' || \
+    ! printf '%s\n' "$out" | grep -F 'would uninstall Homebrew formula actionlint' >/dev/null || \
         fail_test 'dependency-only actionlint was reported as dry-run uninstall drift'
     ! grep -F -q 'brew uninstall actionlint' "$log" || fail_test '--dry-run uninstalled dependency-only actionlint'
     rm -rf "$tmp"
@@ -1143,9 +1143,9 @@ test_mise_cleanup_formula_probe_failure_marks_section_failed() {
     grep -Fx -q 'brew list --formula' "$log" || fail_test 'installed-formula probe was not attempted'
     ! grep -F -q 'brew list --installed-on-request' "$log" || fail_test 'installed-formula probe failure should not check installed-on-request'
     ! grep -F -q 'brew uninstall actionlint' "$log" || fail_test 'installed-formula probe failure should not uninstall actionlint'
-    printf '%s\n' "$out" | grep -F -q 'fail Homebrew installed-formula probe failed for actionlint; leaving formula untouched' || \
+    printf '%s\n' "$out" | grep -F 'fail Homebrew installed-formula probe failed for actionlint; leaving formula untouched' >/dev/null || \
         fail_test 'installed-formula probe failure was not reported as a failure'
-    ! printf '%s\n' "$out" | grep -F -q 'unexpected Homebrew formula absent: actionlint' || \
+    ! printf '%s\n' "$out" | grep -F 'unexpected Homebrew formula absent: actionlint' >/dev/null || \
         fail_test 'installed-formula probe failure was treated as absent'
 
     : >"$log"
@@ -1156,12 +1156,12 @@ test_mise_cleanup_formula_probe_failure_marks_section_failed() {
     set -e
     [ "$status" -eq 1 ] || fail_test "installed-formula probe failure under --check should exit 1, got $status: $out"
     grep -Fx -q 'brew list --formula' "$log" || fail_test '--check installed-formula probe was not attempted'
-    ! printf '%s\n' "$out" | grep -F -q 'Homebrew formula drift: actionlint' || \
+    ! printf '%s\n' "$out" | grep -F 'Homebrew formula drift: actionlint' >/dev/null || \
         fail_test 'installed-formula probe failure under --check was reported as drift instead of failure'
-    ! printf '%s\n' "$out" | grep -F -q 'unexpected Homebrew formula absent: actionlint' || \
+    ! printf '%s\n' "$out" | grep -F 'unexpected Homebrew formula absent: actionlint' >/dev/null || \
         fail_test '--check installed-formula probe failure was treated as absent'
     ! grep -F -q 'brew uninstall actionlint' "$log" || fail_test '--check installed-formula probe failure should not uninstall actionlint'
-    printf '%s\n' "$out" | grep -F -q 'fail Homebrew installed-formula probe failed for actionlint; leaving formula untouched' || \
+    printf '%s\n' "$out" | grep -F 'fail Homebrew installed-formula probe failed for actionlint; leaving formula untouched' >/dev/null || \
         fail_test '--check installed-formula probe failure was not reported as a failure'
     rm -rf "$tmp"
 }
@@ -1186,9 +1186,9 @@ test_mise_cleanup_requested_probe_failure_marks_section_failed() {
     [ "$status" -eq 1 ] || fail_test "installed-on-request probe failure should exit 1, got $status: $out"
     grep -F -q 'brew list --installed-on-request' "$log" || fail_test 'installed-on-request probe was not attempted'
     ! grep -F -q 'brew uninstall actionlint' "$log" || fail_test 'probe failure should not uninstall actionlint'
-    printf '%s\n' "$out" | grep -F -q 'fail Homebrew installed-on-request probe failed for actionlint; leaving formula untouched' || \
+    printf '%s\n' "$out" | grep -F 'fail Homebrew installed-on-request probe failed for actionlint; leaving formula untouched' >/dev/null || \
         fail_test 'installed-on-request probe failure was not reported as a failure'
-    ! printf '%s\n' "$out" | grep -F -q 'dependency-only; keeping actionlint' || \
+    ! printf '%s\n' "$out" | grep -F 'dependency-only; keeping actionlint' >/dev/null || \
         fail_test 'installed-on-request probe failure was treated as dependency-only'
 
     : >"$log"
@@ -1198,10 +1198,10 @@ test_mise_cleanup_requested_probe_failure_marks_section_failed() {
     status=$?
     set -e
     [ "$status" -eq 1 ] || fail_test "installed-on-request probe failure under --check should exit 1, got $status: $out"
-    ! printf '%s\n' "$out" | grep -F -q 'Homebrew formula drift: actionlint' || \
+    ! printf '%s\n' "$out" | grep -F 'Homebrew formula drift: actionlint' >/dev/null || \
         fail_test 'probe failure under --check was reported as drift instead of failure'
     ! grep -F -q 'brew uninstall actionlint' "$log" || fail_test '--check probe failure should not uninstall actionlint'
-    printf '%s\n' "$out" | grep -F -q 'fail Homebrew installed-on-request probe failed for actionlint; leaving formula untouched' || \
+    printf '%s\n' "$out" | grep -F 'fail Homebrew installed-on-request probe failed for actionlint; leaving formula untouched' >/dev/null || \
         fail_test '--check installed-on-request probe failure was not reported as a failure'
     rm -rf "$tmp"
 }
@@ -1221,7 +1221,7 @@ test_mise_cleanup_absent_actionlint_formula_noop() {
     out="$(FAKE_LOG="$log" HOME="$home" PATH="$bin:$PATH" INSTALL_MAC_LINKS_FILE="$manifest" \
         "$repo/install-mac" --only mise)"
     ! grep -F -q 'brew uninstall' "$log" || fail_test 'absent Homebrew formula should not be uninstalled'
-    ! printf '%s\n' "$out" | grep -q '^change uninstalled unexpected Homebrew formula' || \
+    ! printf '%s\n' "$out" | grep '^change uninstalled unexpected Homebrew formula' >/dev/null || \
         fail_test "absent formula reported an uninstall change: $out"
     rm -rf "$tmp"
 }
@@ -1242,9 +1242,9 @@ test_mise_cleanup_dry_run_reports_requested_actionlint_without_uninstall() {
         "$repo/install-mac" --only mise --dry-run)"
     grep -Fx -q 'brew list --formula' "$log" || fail_test '--dry-run did not probe installed Homebrew formulae'
     grep -F -q 'brew list --installed-on-request' "$log" || fail_test '--dry-run did not check installed-on-request guard'
-    printf '%s\n' "$out" | grep -F -q 'change would uninstall Homebrew formula actionlint after a successful mise install verifies jactionlint (mise manages jactionlint)' || \
+    printf '%s\n' "$out" | grep -F 'change would uninstall Homebrew formula actionlint after a successful mise install verifies jactionlint (mise manages jactionlint)' >/dev/null || \
         fail_test 'dry-run conditional Homebrew formula uninstall plan was not reported'
-    ! printf '%s\n' "$out" | grep -F -q 'fail mise repo config inactive for actionlint:' || \
+    ! printf '%s\n' "$out" | grep -F 'fail mise repo config inactive for actionlint:' >/dev/null || \
         fail_test '--dry-run required active mise config before reporting the conditional plan'
     ! grep -F -q 'brew uninstall actionlint' "$log" || fail_test '--dry-run uninstalled a Homebrew formula'
     rm -rf "$tmp"
@@ -1270,8 +1270,8 @@ test_mise_cleanup_check_reports_requested_actionlint_drift_without_uninstall() {
     status=$?
     set -e
     [ "$status" -eq 2 ] || fail_test "unexpected Homebrew formula under --check should exit 2, got $status"
-    printf '%s\n' "$out" | grep -F -q \
-        'change Homebrew formula drift: actionlint is installed by Homebrew but jactionlint is managed by mise' || \
+    printf '%s\n' "$out" | grep -F \
+        'change Homebrew formula drift: actionlint is installed by Homebrew but jactionlint is managed by mise' >/dev/null || \
         fail_test 'check-mode Homebrew formula drift was not reported'
     ! grep -F -q 'brew uninstall actionlint' "$log" || fail_test '--check uninstalled a Homebrew formula'
     rm -rf "$tmp"
@@ -1295,14 +1295,14 @@ test_mise_cleanup_check_reports_unavailable_jactionlint_without_cleanup_claim() 
     status=$?
     set -e
     [ "$status" -eq 1 ] || fail_test "unavailable mise replacement under --check should fail safely, got $status: $out"
-    printf '%s\n' "$out" | grep -F -q \
-        'change Homebrew formula drift: actionlint is installed by Homebrew, but mise-managed jactionlint is unavailable; leaving formula untouched' || \
+    printf '%s\n' "$out" | grep -F \
+        'change Homebrew formula drift: actionlint is installed by Homebrew, but mise-managed jactionlint is unavailable; leaving formula untouched' >/dev/null || \
         fail_test 'check-mode unavailable mise replacement drift was not reported safely'
-    ! printf '%s\n' "$out" | grep -F -q \
-        'Homebrew formula drift: actionlint is installed by Homebrew but jactionlint is managed by mise' || \
+    ! printf '%s\n' "$out" | grep -F \
+        'Homebrew formula drift: actionlint is installed by Homebrew but jactionlint is managed by mise' >/dev/null || \
         fail_test 'check-mode unavailable mise replacement claimed cleanup-ready drift'
     ! grep -F -q 'brew uninstall actionlint' "$log" || fail_test '--check unavailable replacement should not uninstall actionlint'
-    printf '%s\n' "$out" | grep -F -q 'fail mise repo config inactive for actionlint:' || \
+    printf '%s\n' "$out" | grep -F 'fail mise repo config inactive for actionlint:' >/dev/null || \
         fail_test '--check inactive repo mise config was not reported as a failure'
     rm -rf "$tmp"
 }
@@ -1323,7 +1323,7 @@ test_mise_cleanup_keeps_brewfile_owned_actionlint_formula() {
     out="$(FAKE_LOG="$log" FAKE_BREW_FORMULAE=actionlint FAKE_BREW_REQUESTED=actionlint HOME="$home" PATH="$bin:$PATH" INSTALL_MAC_LINKS_FILE="$manifest" \
         "$repo/install-mac" --only mise)"
     ! grep -F -q 'brew uninstall actionlint' "$log" || fail_test 'Brewfile-owned formula should never be uninstalled'
-    printf '%s\n' "$out" | grep -F -q 'ok Homebrew formula curated in Brewfile; keeping actionlint' || \
+    printf '%s\n' "$out" | grep -F 'ok Homebrew formula curated in Brewfile; keeping actionlint' >/dev/null || \
         fail_test 'Brewfile-owned formula skip was not reported'
     rm -rf "$tmp"
 }
@@ -1514,7 +1514,7 @@ test_legacy_herdr_plugin_and_invalid_tpm() {
     out="$(FAKE_LOG="$log" FAKE_HERDR_LEGACY=1 HOME="$home" PATH="$bin:$PATH" INSTALL_MAC_LINKS_FILE="$manifest" \
         "$repo/install-mac" --only herdr-plugins 2>&1)"
     ! grep -F -q 'herdr uninstall' "$log" || fail_test 'install-mac uninstalled a Herdr plugin'
-    printf '%s\n' "$out" | grep -F -q 'herdr plugin uninstall herdr-picker-plus' || fail_test 'legacy plugin warning missing'
+    printf '%s\n' "$out" | grep -F 'herdr plugin uninstall herdr-picker-plus' >/dev/null || fail_test 'legacy plugin warning missing'
     ! grep -F -q 'herdr install thanhdat77/herdr-navigator' "$log" || fail_test 'herdr-navigator installed while legacy plugin present'
     grep -F -q 'herdr install JanTvrdik/herdr-command-palette --yes' "$log" || fail_test 'other plugins were blocked by the legacy plugin'
     set +e

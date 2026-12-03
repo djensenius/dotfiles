@@ -626,7 +626,7 @@ install_herdr_plugins() {
     # herdr-navigator <= v0.3.1 shipped under the plugin id `herdr-picker-plus`.
     # The config binds `herdr-navigator.*`, so the stale id has to go or the
     # rebuilt plugin cannot claim its actions. install.sh does the same.
-    if ! $DRY_RUN && run_as_user herdr plugin list 2>/dev/null | grep -q '^- herdr-picker-plus '; then
+    if ! $DRY_RUN && run_as_user herdr plugin list 2>/dev/null | grep '^- herdr-picker-plus ' >/dev/null; then
         as_user_quiet herdr plugin uninstall herdr-picker-plus ||
             warn "Failed to remove the legacy herdr plugin herdr-picker-plus"
     fi
