@@ -204,6 +204,11 @@ not the user's Claude settings. No additional runtime or toolchain is installed.
 None of these CLI installations requires Node. An unusable
 existing `~/.local/bin/copilot`, `~/.local/bin/codex`, `~/.local/bin/opencode`, `~/.local/bin/pi`, `~/.local/bin/claude` or mise executable is
 preserved and reported as a conflict.
+Kilo uses the official [Kilo CLI v7.8.40 release archives](https://github.com/Kilo-Org/kilocode/releases/tag/v7.8.40),
+verified against `kilo-cli-SHA256SUMS`, for Linux x86_64 and aarch64. The
+standalone `kilo` executable is installed under
+`~/.local/share/dotfiles-sandbox/kilo-7.8.40` and exposed through
+`~/.local/bin/kilo`; existing or unrecognized installations are preserved.
 When no usable Codex is already installed, an existing standalone directory,
 including an incomplete prior installation, is a conflict; inspect and resolve
 it explicitly before retrying. Do not run another Codex installer concurrently.
@@ -251,6 +256,11 @@ and merges the Aperture provider and MCP server into
 providers, model catalog and remote MCP server under
 `${XDG_CONFIG_HOME:-~/.config}/opencode`. It also merges the supplied Pi
 provider catalog and MCP server into `${PI_CODING_AGENT_DIR:-~/.pi/agent}`.
+It merges the owner-supplied Kilo V1 provider catalog, enabled providers and
+remote MCP server into `${XDG_CONFIG_HOME:-~/.config}/kilo/kilo.jsonc`.
+An existing project-root `kilo.jsonc` is inspected and preserved so its
+project records and MCP entries remain authoritative. Kilo V2-only or mixed
+V1/V2 configuration is rejected rather than migrated or overwritten.
 The OpenCode default model is
 `aperture-anthropic/alibaba/qwen3.8-max`; the supplied `not-required` API key is
 a public no-auth placeholder, not a credential. The Codex provider uses the Responses API

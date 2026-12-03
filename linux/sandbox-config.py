@@ -67,6 +67,29 @@ CLAUDE_SETTINGS = {
     "apiKeyHelper": "echo '-'",
     "env": {"ANTHROPIC_BASE_URL": "https://ai.corp.ts.net", "ENABLE_TOOL_SEARCH": "auto"},
 }
+KILO_VERSION = "7.8.40"
+KILO_ASSETS = {
+    "x86_64": ("kilo-linux-x64.tar.gz",
+               "5ccdd8972f1b57306c28e613a1810b87a95224d966b381897a12bdae4d9bf0d1"),
+    "aarch64": ("kilo-linux-arm64.tar.gz",
+                "3e7b140cd446c09b1f48589085d7b4b975889e37255eb4d71ebf80b506f54661"),
+}
+KILO_PROVIDER_IDS = ("aperture-anthropic", "aperture-openai", "aperture-openai-compatible")
+KILO_V1_KEYS = {
+    "logLevel", "server", "command", "skills", "references", "reference", "watcher",
+    "snapshot", "retention", "plugin", "share", "autoshare", "autoupdate",
+    "disabled_providers", "enabled_providers", "remote_control", "auto_collapse_reasoning",
+    "reasoning_display", "shared_agent_board", "indexing", "console",
+    "terminal_command_display", "code_edit_display", "mcp_tool_display",
+    "hide_prompt_training_models", "privacy_mode", "sandbox", "model", "small_model",
+    "subagent_model", "subagent_variant", "subagent_variant_overrides", "memory_model",
+    "default_agent", "subagent_depth", "username", "mode", "agent", "provider", "mcp",
+    "formatter", "lsp", "permission", "tools", "attachment", "layout", "experimental",
+    "instructions", "compaction", "tool_output", "enterprise",
+}
+KILO_V2_KEYS = {
+    "providers", "permissions", "agents", "commands", "attachments", "snapshots", "plugins",
+}
 OPENCODE_MODELS = """
 alibaba/qwen3.8-max amazon/ergo-1.0 anthropic/claude-haiku-4.5 anthropic/claude-haiku-5.5
 anthropic/claude-opus-4.5 anthropic/claude-opus-4.6 anthropic/claude-opus-4.7
@@ -353,6 +376,182 @@ def plan_claude(home):
                 data[key] = value
         if data != original:
             pending.append((path, json.dumps(data, indent=2, ensure_ascii=False) + "\n", existing))
+    return snapshots, pending
+
+
+def check_kilo_install(home):
+    local_bin = safe_path(home / ".local/bin")
+    target = safe_path(local_bin / "kilo")
+    release_dir = safe_path(home / ".local/share/dotfiles-sandbox" / f"kilo-{KILO_VERSION}")
+    for path in (local_bin, release_dir.parent, *release_dir.parents):
+        if path.exists() and not path.is_dir():
+            fail(f"Expected a directory: {path}")
+    if target.exists() or release_dir.exists():
+        fail(f"Existing Kilo executable or incomplete installation: {target}, {release_dir}")
+    if os.uname().sysname != "Linux" or os.uname().machine not in KILO_ASSETS:
+        fail("Kilo requires Linux x86_64 or aarch64")
+    return local_bin, target, release_dir
+
+
+def probe_kilo(executable, *, staging=None):
+    executable = Path(executable).resolve(strict=True)
+    if not executable.is_file() or not os.access(executable, os.X_OK):
+        fail(f"Kilo executable is unavailable: {executable}")
+    root = Path(staging) if staging else Path("/proc/self")
+    env = {
+        "HOME": str(root), "XDG_CONFIG_HOME": str(root), "XDG_DATA_HOME": str(root),
+        "XDG_CACHE_HOME": str(root), "TMPDIR": str(root),
+        "PATH": os.environ.get("PATH", os.defpath),
+        "KILO_DISABLE_AUTO_UPDATE": "1",
+    }
+    result = subprocess.run([str(executable), "--version"], cwd=str(root), env=env,
+                            capture_output=True, text=True, check=True)
+    version = result.stdout.strip().removeprefix("kilo ")
+    if version != KILO_VERSION:
+        fail(f"Existing Kilo is unusable or incompatible; expected {KILO_VERSION}. "
+             "Preserving it; resolve the conflict before installing.")
+    return version
+
+
+def install_kilo(home):
+    local_bin, target, release_dir = check_kilo_install(home)
+    asset, expected = KILO_ASSETS[os.uname().machine]
+    ensure_private_directory(release_dir.parent)
+    ensure_private_directory(local_bin)
+    with private_creation_umask():
+        release_dir.mkdir(mode=0o700)
+    try:
+        archive = release_dir / "release.tar.gz"
+        url = f"https://github.com/Kilo-Org/kilocode/releases/download/v{KILO_VERSION}/{asset}"
+        subprocess.run(["curl", "-fsSL", "--output", str(archive), url], check=True)
+        digest = hashlib.sha256()
+        with archive.open("rb") as source:
+            for block in iter(lambda: source.read(1024 * 1024), b""):
+                digest.update(block)
+        if digest.hexdigest() != expected:
+            fail("Kilo release checksum mismatch; refusing to install")
+        binary = release_dir / "kilo"
+        with tarfile.open(archive, "r:gz") as release:
+            members = release.getmembers()
+            names = set()
+            total = 0
+            for entry in members:
+                parts = Path(entry.name).parts
+                if (not parts or entry.name.startswith("/") or ".." in parts
+                        or entry.name in names or not (entry.isdir() or entry.isfile())):
+                    fail("Unexpected or unsafe Kilo release archive contents")
+                names.add(entry.name)
+                total += entry.size
+                if total > 1024 * 1024 * 1024:
+                    fail("Kilo release archive is too large")
+            candidates = [member for member in release.getmembers() if member.name == "kilo"]
+            if len(candidates) != 1 or not candidates[0].isfile():
+                fail("Unexpected Kilo release archive contents")
+            member = candidates[0]
+            if member.name.startswith("/") or ".." in Path(member.name).parts:
+                fail("Unsafe Kilo release archive path")
+            source = release.extractfile(member)
+            if source is None:
+                fail("Kilo release executable is unreadable")
+            with source, binary.open("xb") as destination:
+                shutil.copyfileobj(source, destination)
+        binary.chmod(0o700)
+        probe_kilo(binary, staging=release_dir)
+        safe_path(target)
+        if target.exists() or target.is_symlink():
+            fail(f"Existing Kilo executable: {target}")
+        os.symlink(binary, target)
+        archive.unlink()
+    except BaseException:
+        shutil.rmtree(release_dir)
+        raise
+    print(f"Installed Kilo {KILO_VERSION} to {target}")
+
+
+def kilo_desired():
+    models = {
+        model: dict({"name": model, "tool_call": True},
+                    **({} if model in OPENCODE_NO_REASONING else {"reasoning": True}))
+        for model in OPENCODE_MODELS
+    }
+    providers = {
+        provider: {
+            "npm": npm, "name": name,
+            "options": {"baseURL": "https://ai.corp.ts.net/v1", "apiKey": "not-required"},
+            "models": copy.deepcopy(models),
+        }
+        for provider, (npm, name) in OPENCODE_PROVIDERS.items()
+    }
+    return {
+        "$schema": "https://app.kilo.ai/config.json",
+        "model": "aperture-anthropic/alibaba/qwen3.8-max",
+        "enabled_providers": list(KILO_PROVIDER_IDS),
+        "provider": providers,
+        "mcp": {"aperture": {"type": "remote", "url": "https://ai.corp.ts.net/v1/mcp"}},
+    }
+
+
+def merge_kilo_values(existing, desired, path):
+    if isinstance(desired, dict):
+        if not isinstance(existing, dict):
+            fail(f"Conflicting Kilo setting {path}")
+        result = copy.deepcopy(existing)
+        for key, value in desired.items():
+            if key in result:
+                result[key] = merge_kilo_values(result[key], value, f"{path}.{key}")
+            else:
+                result[key] = copy.deepcopy(value)
+        return result
+    if existing != desired:
+        fail(f"Conflicting Kilo setting {path}")
+    return copy.deepcopy(existing)
+
+
+def check_kilo_schema(data, path):
+    if not isinstance(data, dict):
+        fail(f"Expected a Kilo configuration object in {path}")
+    v1 = set(data).intersection(KILO_V1_KEYS)
+    v2 = set(data).intersection(KILO_V2_KEYS)
+    if v1 and v2:
+        fail(f"Ambiguous mixed Kilo V1/V2 configuration in {path}")
+    if v2:
+        fail(f"Kilo V2 configuration is not supported by this integration: {path}")
+
+
+def plan_kilo(home, config):
+    root = safe_path(config / "kilo")
+    for path in reversed((root, *root.parents)):
+        if path.exists() and not path.is_dir():
+            fail(f"Expected a directory: {path}")
+    snapshots = []
+    pending = []
+    desired = kilo_desired()
+    global_root = root
+    project_root = safe_path(Path.cwd())
+    paths = [
+        *((safe_path(global_root / name), name == "kilo.jsonc")
+          for name in ("config.json", "kilo.json", "kilo.jsonc")),
+        *((safe_path(project_root / name), False)
+          for name in ("config.json", "kilo.json", "kilo.jsonc")),
+    ]
+    for path, writable in paths:
+        content = read_file(path, preserve_newlines=True)
+        if content is None:
+            if writable:
+                pending.append((path, json.dumps(desired, indent=2, ensure_ascii=False) + "\n", content))
+            snapshots.append((path, content))
+            continue
+        source = content[1:] if content.startswith("\ufeff") else content
+        data = parse_jsonc(source, path, kind="Kilo")
+        check_kilo_schema(data, path)
+        snapshots.append((path, content))
+        if writable:
+            merged = merge_kilo_values(data, desired, str(path))
+            if merged != data:
+                bom = "\ufeff" if content.startswith("\ufeff") else ""
+                pending.append((path, bom + json.dumps(merged, indent=2, ensure_ascii=False) + "\n", content))
+        elif path.parent == global_root:
+            merge_kilo_values(data, desired, str(path))
     return snapshots, pending
 
 
@@ -2335,6 +2534,9 @@ def main():
     action.add_argument("--check-claude-install", action="store_true")
     action.add_argument("--install-claude", action="store_true")
     action.add_argument("--probe-claude", metavar="EXECUTABLE")
+    action.add_argument("--check-kilo-install", action="store_true")
+    action.add_argument("--install-kilo", action="store_true")
+    action.add_argument("--probe-kilo", metavar="EXECUTABLE")
     args = parser.parse_args()
     if args.defer_codex_check and (not args.check or not args.aperture):
         parser.error("--defer-codex-check requires --check --aperture")
@@ -2349,6 +2551,16 @@ def main():
             print(probe_claude(args.probe_claude))
         else:
             install_claude(home)
+        return
+    if args.check_kilo_install or args.install_kilo or args.probe_kilo:
+        if args.aperture:
+            parser.error("Kilo installation/probe actions cannot be combined with --aperture")
+        if args.check_kilo_install:
+            check_kilo_install(home)
+        elif args.probe_kilo:
+            print(probe_kilo(args.probe_kilo))
+        else:
+            install_kilo(home)
         return
     if args.probe_pi:
         if args.aperture:
@@ -2393,6 +2605,7 @@ def main():
         opencode_snapshots = []
         pi_snapshots = []
         claude_snapshots = []
+        kilo_snapshots = []
         for path, content in profiles:
             existing = read_file(path)
             if existing is not None and existing != content and not (
@@ -2405,6 +2618,8 @@ def main():
         if args.aperture:
             claude_snapshots, claude_pending = plan_claude(home)
             pending[0:0] = claude_pending
+            kilo_snapshots, kilo_pending = plan_kilo(home, config)
+            pending[0:0] = kilo_pending
             pi_snapshots, pi_pending = plan_pi(home)
             pending[0:0] = pi_pending
             opencode_snapshots, opencode_pending = plan_opencode(config)
@@ -2439,6 +2654,10 @@ def main():
                 safe_path(path)
                 if read_file(path, preserve_newlines=True) != expected:
                     fail(f"Claude Code configuration changed during setup; refusing to write: {path}")
+            for path, expected in kilo_snapshots:
+                safe_path(path)
+                if read_file(path, preserve_newlines=True) != expected:
+                    fail(f"Kilo configuration changed during setup; refusing to write: {path}")
             if args.aperture:
                 check_opencode_agent_files(config, home)
             for path, expected in opencode_snapshots:

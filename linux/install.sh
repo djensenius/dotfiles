@@ -114,7 +114,7 @@ setup-local — opt in to a minimal non-Codespaces Linux AI sandbox
 Usage: ./setup-local [--aperture] [--skip-packages] [--skip-mise]
                      [--skip-mise-tools] [--dry-run] [--yes]
 
-Installs Copilot, Codex, OpenCode, Pi and Claude Code CLIs and isolated Go/Rust.
+Installs Copilot, Codex, OpenCode, Pi, Claude Code and Kilo CLIs and isolated Go/Rust.
 --aperture explicitly enables the private providers and MCP servers.
 --skip-mise-tools installs mise without installing Go and Rust.
 --help shows this help.
@@ -576,6 +576,33 @@ check_claude_preflight() {
     fi
 }
 
+check_kilo_preflight() {
+    local executable
+    if [ -e "$HOME/.local/bin/kilo" ] || [ -L "$HOME/.local/bin/kilo" ]; then
+        executable="$HOME/.local/bin/kilo"
+    elif have kilo; then
+        executable="$(command -v kilo)"
+    else
+        case "$(uname -m)" in
+            x86_64|aarch64) ;;
+            *) die "Kilo requires Linux x86_64 or aarch64" ;;
+        esac
+        if [ -n "$SANDBOX_PYTHON" ]; then
+            "$SANDBOX_PYTHON" "$LINUX_DIR/sandbox-config.py" --check-kilo-install
+        else
+            warn "python3 is not installed; Kilo installation paths will be checked before CLI installation."
+        fi
+        return
+    fi
+    if [ -z "$SANDBOX_PYTHON" ]; then
+        warn "python3 is not installed; Kilo will be inspected before CLI installation."
+        return
+    fi
+    if ! "$SANDBOX_PYTHON" "$LINUX_DIR/sandbox-config.py" --probe-kilo "$executable" >/dev/null; then
+        die "Existing Kilo at $executable cannot be safely verified; preserving it. Resolve the conflict before installing."
+    fi
+}
+
 install_sandbox() {
     step "Installing Copilot CLI ($COPILOT_VERSION)"
     if [ -e "$HOME/.local/bin/copilot" ] || [ -L "$HOME/.local/bin/copilot" ]; then
@@ -673,6 +700,19 @@ install_sandbox() {
         have curl || die "curl is required for the Claude Code CLI"
         "$SANDBOX_PYTHON" "$LINUX_DIR/sandbox-config.py" --install-claude
         check_claude_preflight
+    fi
+    step "Installing Kilo CLI"
+    check_kilo_preflight
+    if [ -e "$HOME/.local/bin/kilo" ] || [ -L "$HOME/.local/bin/kilo" ]; then
+        skip "Using existing Kilo in ~/.local/bin"
+    elif have kilo; then
+        skip "Using Kilo from PATH ($(command -v kilo))"
+    elif $DRY_RUN; then
+        log "[dry-run] Download and verify the pinned Kilo release"
+    else
+        have curl || die "curl is required for the Kilo CLI"
+        "$SANDBOX_PYTHON" "$LINUX_DIR/sandbox-config.py" --install-kilo
+        check_kilo_preflight
     fi
     local -a config_args=(--apply)
     $APERTURE && config_args+=(--aperture)
@@ -1071,6 +1111,7 @@ main() {
         check_opencode_preflight
         check_pi_preflight
         check_claude_preflight
+        check_kilo_preflight
         if $SANDBOX_MISE && $DO_MISE; then
             check_sandbox_mise
         fi
@@ -1099,6 +1140,7 @@ main() {
         check_opencode_preflight
         check_pi_preflight
         check_claude_preflight
+        check_kilo_preflight
         install_sandbox
         if $SANDBOX_MISE; then
             install_sandbox_mise

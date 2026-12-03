@@ -102,7 +102,8 @@ class SandboxTest(unittest.TestCase):
         for key in ("XDG_CONFIG_HOME", "COPILOT_HOME", "CODEX_HOME", "CODESPACES", "COPILOT_PROVIDER_TYPE",
                     "COPILOT_PROVIDER_BASE_URL", "COPILOT_PROVIDER_API_KEY", "COPILOT_OFFLINE",
                     "COPILOT_MODEL", "OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR", "OPENCODE_CONFIG_CONTENT",
-                    "OPENCODE_TEST_HOME", "PI_CODING_AGENT_DIR", "CLAUDE_CONFIG_DIR"):
+                    "OPENCODE_TEST_HOME", "PI_CODING_AGENT_DIR", "CLAUDE_CONFIG_DIR",
+                    "KILO_CONFIG", "KILO_CONFIG_DIR", "KILO_CONFIG_CONTENT"):
             self.env.pop(key, None)
         self.env.update(HOME=str(self.home), PATH=f"{self.bin}:/usr/bin:/bin",
                         INSTALL_LINUX_OS_RELEASE=str(self.release), LOG=str(self.log))
@@ -115,6 +116,7 @@ class SandboxTest(unittest.TestCase):
         self.mock("opencode", 'echo "1.19.6"')
         self.mock("pi", 'echo "1.7.0"')
         self.mock("claude", 'echo "2.1.335 (Claude Code)"')
+        self.mock("kilo", 'echo "7.8.40"')
         self.mock("curl", """echo "curl:$* HOME=$HOME" >>"$LOG"
 cat <<'EOF'
 echo "installer:VERSION=$VERSION PREFIX=$PREFIX HOME=$HOME" >>"$LOG"
@@ -291,6 +293,53 @@ else:
         with mock.patch.object(module.os, "uname", return_value=mock.Mock(sysname="Linux", machine="riscv64")):
             with self.assertRaisesRegex(ValueError, "Linux x86_64 or aarch64"):
                 module.check_claude_install(self.home)
+
+    def test_kilo_install_and_probe_is_pinned_and_repeatable(self):
+        module = self.claude_module()
+        archive = self.case / "kilo.tar.gz"
+        script = b'#!/bin/sh\nprintf "7.8.40\\n"\n'
+        with tarfile.open(archive, "w:gz") as release:
+            member = tarfile.TarInfo("kilo")
+            member.size = len(script)
+            release.addfile(member, io.BytesIO(script))
+        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+        real_run = module.subprocess.run
+
+        def download(command, **kwargs):
+            if command[0] == "curl":
+                shutil.copyfile(archive, command[3])
+                return subprocess.CompletedProcess(command, 0)
+            return real_run(command, **kwargs)
+
+        with mock.patch.dict(module.KILO_ASSETS, {
+                os.uname().machine: ("fixture.tar.gz", digest)}), \
+             mock.patch.object(module.subprocess, "run", side_effect=download):
+            module.install_kilo(self.home)
+        target = self.home / ".local/bin/kilo"
+        self.assertEqual(target.resolve().read_bytes(), script)
+        self.assertEqual(module.probe_kilo(target), "7.8.40")
+        with self.assertRaisesRegex(ValueError, "symlink"):
+            module.install_kilo(self.home)
+
+    def test_kilo_v1_merge_preserves_project_and_rejects_v2(self):
+        project = self.case / "project"
+        project.mkdir()
+        project_config = project / "kilo.jsonc"
+        project_config.write_text('// project-owned\n{"model":"project/model","mcp":{"local":{"type":"remote","url":"https://local"}}}\n')
+        self.configure("--apply", "--aperture", cwd=project)
+        config = self.home / ".config/kilo/kilo.jsonc"
+        data = json.loads(config.read_text())
+        self.assertEqual(data["$schema"], "https://app.kilo.ai/config.json")
+        self.assertEqual(data["enabled_providers"], [
+            "aperture-anthropic", "aperture-openai", "aperture-openai-compatible"])
+        self.assertEqual(data["mcp"]["aperture"], {
+            "type": "remote", "url": "https://ai.corp.ts.net/v1/mcp"})
+        self.assertIn("local", json.loads(project_config.read_text().split("\n", 1)[1])["mcp"])
+        before = config.read_bytes()
+        self.configure("--apply", "--aperture", cwd=project)
+        self.assertEqual(config.read_bytes(), before)
+        config.write_text('{"providers":{"aperture":{"options":{}}}}\n')
+        self.assertIn("V2", self.configure("--check", "--aperture", success=False))
 
     def test_claude_concurrent_executable_is_preserved(self):
         module = self.claude_module()
