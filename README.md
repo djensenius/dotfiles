@@ -515,6 +515,9 @@ uses checksum-pinned mise 2026.12.0 with fresh isolated directories and unchange
 npm trust defaults, and logs the resolved public package versions. It verifies
 the native minimum with checksum-verified mise 2026.11.0 and 2026.11.15,
 including inheritance, manual config selection and preservation on failure.
+Native-test child Python processes disable bytecode writes so macOS framework
+caches cannot mutate the isolated HOME; full-home preservation assertions remain
+unchanged.
 These native checks do not replace the full installation/rendering gate.
 It also verifies
 the selected installer Node receipt and the actual `mmdc` interpreter while

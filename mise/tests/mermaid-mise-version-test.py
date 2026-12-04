@@ -66,6 +66,9 @@ class MermaidMiseVersionTest(unittest.TestCase):
             "HOME": str(self.home),
             "PATH": f"{self.bin}:/usr/bin:/bin:/usr/sbin:/sbin",
             "TMPDIR": str(self.directory / "scratch"),
+            # The parent's -B does not reach child /usr/bin/python3. Apple's
+            # interpreter otherwise writes framework bytecode into isolated HOME.
+            "PYTHONDONTWRITEBYTECODE": "1",
             "MISE_CONFIG_DIR": str(self.home / ".config/mise"),
             "MISE_GLOBAL_CONFIG_FILE": str(self.config),
             "MISE_SYSTEM_CONFIG_FILE": str(self.directory / "system.toml"),
@@ -166,6 +169,23 @@ exec "$@"
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn("mise version 2026.11.15 is required", result.stderr)
         self.assertIn("using 2026.11.0", result.stderr)
+
+    def test_child_python_cannot_populate_user_home_bytecode_cache(self):
+        (self.project / "fresh_module.py").write_text("value = 42\n")
+        cache = self.home / "Library/Caches/com.apple.python"
+        before = {str(file.relative_to(self.home)): file.read_bytes()
+                  for file in self.home.rglob("*") if file.is_file()}
+        result = self.run_command(
+            "python3", "-c",
+            "import sys; import fresh_module; "
+            "assert sys.dont_write_bytecode; assert fresh_module.value == 42",
+            env={"PYTHONPYCACHEPREFIX": str(cache)}
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse(cache.exists())
+        after = {str(file.relative_to(self.home)): file.read_bytes()
+                 for file in self.home.rglob("*") if file.is_file()}
+        self.assertEqual(after, before)
 
     def test_old_direct_loads_fail_for_production_test_and_extracted_configs(self):
         for body in (PRODUCTION, TEST_CONFIG, SCOPED):
