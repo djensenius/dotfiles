@@ -197,6 +197,16 @@ def safe_path(path):
     return path
 
 
+def fish_profile_directory(path):
+    path = safe_path(path)
+    existing = path
+    while not existing.exists():
+        existing = existing.parent
+    if not existing.is_dir() or existing.stat().st_uid != os.geteuid():
+        fail(f"Fish profile directory must have a user-owned directory ancestor: {existing}")
+    return path
+
+
 def read_file(path, *, preserve_newlines=False):
     if not path.exists():
         return None
@@ -3568,6 +3578,7 @@ def write_file(path, content, expected=None):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--aperture", action="store_true")
+    parser.add_argument("--fish-profile-dir", metavar="DIRECTORY", help=argparse.SUPPRESS)
     parser.add_argument("--defer-codex-check", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--defer-hermes-check", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--defer-hermes-dependencies", action="store_true", help=argparse.SUPPRESS)
@@ -3593,6 +3604,8 @@ def main():
     action.add_argument("--check-hermes-home", action="store_true")
     action.add_argument("--probe-hermes", metavar="EXECUTABLE")
     args = parser.parse_args()
+    if args.fish_profile_dir is not None and not (args.check or args.apply):
+        parser.error("--fish-profile-dir requires --check or --apply")
     if args.defer_codex_check and (not args.check or not args.aperture):
         parser.error("--defer-codex-check requires --check --aperture")
     if args.defer_hermes_check and (not args.check or not args.aperture):
@@ -3689,12 +3702,14 @@ def main():
             publish_codex_install(home)
         return
     config = safe_path(Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config"))
-    profiles = [(safe_path(config / "fish/conf.d/dotfiles-ai-sandbox.fish"), PATH_PROFILE)]
+    profile_dir = (fish_profile_directory(Path(args.fish_profile_dir))
+                   if args.fish_profile_dir is not None else config / "fish/conf.d")
+    profiles = [(safe_path(profile_dir / "dotfiles-ai-sandbox.fish"), PATH_PROFILE)]
     if args.aperture:
         selected_hermes_home(home)
         copilot = safe_path(Path(os.environ.get("COPILOT_HOME") or home / ".copilot"))
         codex = safe_path(Path(os.environ.get("CODEX_HOME") or home / ".codex"))
-        profiles.append((safe_path(config / "fish/conf.d/dotfiles-aperture.fish"), APERTURE_PROFILE))
+        profiles.append((safe_path(profile_dir / "dotfiles-aperture.fish"), APERTURE_PROFILE))
         check_kilo_active_org(home)
     lock = configuration_lock(home) if args.apply else nullcontext()
     with lock:
@@ -3788,6 +3803,8 @@ def main():
                 if changed:
                     fail("Pi configuration changed during setup; refusing to write.")
             for path, content, expected in pending:
+                if args.fish_profile_dir is not None and path.parent == profile_dir:
+                    fish_profile_directory(profile_dir)
                 write_file(path, content, expected)
                 print(f"Configured {path}")
             print(
