@@ -117,10 +117,10 @@ This copies the definition from the current client, rather than installing
 Ghostty's GUI on the remote host. See the [Ghostty terminfo documentation](https://ghostty.org/docs/help/terminfo)
 for details and alternatives.
 
-#### Minimal Linux AI sandbox
+#### Full local Linux setup and AI agents
 
-These entry points are opt-in and separate from the normal `install-linux`
-workstation and `--ai-tools` paths. On the target, run as a non-root user on a
+These entry points combine the normal shared dotfiles and AI agent setup, separate
+from the `--ai-tools` stack. On the target, run as a non-root user on a
 non-Codespaces Debian/Ubuntu- or Arch-family Linux system (not Raspberry Pi OS).
 Git is needed to obtain the repository; Bash, network access and interactive
 sudo for package installation are also needed.
@@ -155,15 +155,17 @@ with the expected HTTPS origin and is not a symlink. An unrelated directory,
 unexpected origin, missing Git, clone failure or setup failure stops the run.
 Update a reused checkout deliberately if it needs newer setup scripts.
 Remote setup forwards `--aperture`, `--skip-packages`, `--skip-mise`,
-`--skip-mise-tools`, `--dry-run` and `--yes` to `setup-local`; `--help`
+`--skip-mise-tools`, `--skip-shell`, `--force`, `--dry-run` and `--yes` to `setup-local`; `--help`
 shows remote usage. Remote `--dry-run` still connects over SSH and clones the
 repository if needed; only the `setup-local` installation is previewed.
 
-The local setup installs CA certificates, curl, Fish, Python 3, Git and build
-tools through apt or pacman, then sets up Go and Rust through a dedicated mise
-configuration at `~/.local/share/dotfiles-sandbox/mise.toml`. These are the
-only general-purpose toolchains selected; Ruby, Zig, Kubernetes tools and the
-full workstation tool list are not installed. Existing usable mise, Copilot, Codex, OpenCode, Pi and Claude Code
+The local setup installs the normal Linux baseline packages and links shared
+dotfiles under `~/.config` and the home directory. It links the repository's
+`mise/config.toml` and installs its full tool list. Claude is not installed by
+mise; the dedicated native installer below handles it. Existing non-Fish
+configuration paths are left in place unless `--force` backs them up; a
+conflicting mise configuration blocks tool installation unless replaced or
+`--skip-mise-tools` is used. Existing usable mise, Copilot, Codex, OpenCode, Pi and Claude Code
 executables are reused; OpenCode must report exactly `1.19.6`, the version
 verified for this setup. An incompatible or unrecognizable existing OpenCode
 is preserved and setup stops for manual resolution. Otherwise mise is installed user-locally and the
@@ -215,48 +217,31 @@ When no usable Codex is already installed, an existing standalone directory,
 including an incomplete prior installation, is a conflict; inspect and resolve
 it explicitly before retrying. Do not run another Codex installer concurrently.
 
-The sandbox uses an isolated mise configuration and disables automatic installs
-for its installer, version checks, tool installation and Fish path lookup, avoiding inherited global, system
-and repository mise config in those operations. Its empty
-`~/.local/share/dotfiles-sandbox/mise-system.toml` and empty `mise-config`
-directory are reserved for isolation; conflicting contents are preserved and
-setup stops. Sandbox mise processes start in `HOME` so project `.miserc.toml`
-settings are not loaded before mise processes `-C`; the caller's directory
-does not change. Installer options such as `MISE_VERSION` and proxy settings
-are retained without inheriting mise configuration settings. It does not replace your normal
-mise configuration or link workstation dotfiles. This is configuration
-isolation, not a security boundary: system packages, user-local binaries, mise
-tool storage and shell PATH can still be shared with other setups, and later
-ordinary mise commands can use their normal configuration.
+For the separate minimal flow, `./install-linux --ai-sandbox --sandbox-mise`
+retains its isolated Go/Rust mise profile and does not link workstation files.
+The isolated mise state from an older `setup-local` is left on disk but no
+longer activated by the full setup. Minimal setup reserves an empty
+`~/.local/share/dotfiles-sandbox/mise-system.toml` and `mise-config` directory,
+records its selected mise executable there, and rejects conflicting contents.
+Its mise operations ignore inherited global, system and project configuration.
+This is configuration isolation, not a security boundary: packages, binaries
+and tool storage can still be shared.
 
-The setup records its selected mise executable at
-`~/.local/share/dotfiles-sandbox/mise` (a symlink with a corresponding
-`mise-source` record), so Fish uses that executable for the sandbox Go lookup
-rather than whichever mise later appears on PATH. If it becomes unavailable or
-the managed record conflicts, resolve the conflict explicitly.
-
-Rust uses rustup's `rustc` and `cargo` proxies, not direct toolchain `bin`
-directories, so rustup can honor project toolchain selection. The installer and
-Fish look for proxies first in the isolated mise Rust location, including
-external directories, then in `${CARGO_HOME:-~/.cargo}/bin` or alongside
-`rustup` on PATH. They require all three commands to resolve to the same binary;
-Fish prioritizes the verified proxy directory. During tool installation, an
-existing rustup default is preserved; if none is configured, the installer
-sets it only when the isolated mise-selected numeric version or `stable`
-matches exactly one installed rustup toolchain. This changes the user's rustup
-default and may affect other projects without their own toolchain selection.
-The installer does not set a project override or `RUSTUP_TOOLCHAIN`. Its
-isolated mise install clears inherited `MISE_*` settings while preserving
-proxy, certificate and relevant Rust home/mirror variables for downloads.
-Live verification of actual tool downloads and mise's mirror fallback remains pending.
+The minimal installer uses rustup proxies and preserves an existing rustup
+default. If no default exists, it may set one only when the isolated
+mise-selected version matches exactly one installed rustup toolchain; this
+changes the user's default for other projects too.
 
 For `setup-local`, `--skip-packages` assumes the needed dependencies are
 already available; `--skip-mise` skips mise and its tools;
-`--skip-mise-tools` configures mise without installing Go or Rust; `--dry-run`
-previews changes, and `--yes` skips the installer confirmation. Sudo may still
+`--skip-mise-tools` configures mise without installing its tools;
+`--skip-shell` leaves the login shell unchanged; `--force` backs up conflicting
+configuration before linking. `--dry-run` previews changes, and `--yes` skips the installer confirmation. Sudo may still
 prompt. See `./setup-local --help`.
 
-The setup writes Fish profiles under `${XDG_CONFIG_HOME:-~/.config}/fish/conf.d`.
+The full setup writes generated Fish profiles under
+`~/.local/share/dotfiles-sandbox/fish`, outside the linked checkout. It requires
+`XDG_CONFIG_HOME` to be unset or `~/.config`.
 `--aperture` additionally selects the private provider in Fish, merges an
 unauthenticated HTTP MCP server into `${COPILOT_HOME:-~/.copilot}/mcp-config.json`,
 and merges the Aperture provider and MCP server into
@@ -572,7 +557,8 @@ Unrelated settings, project records and MCP servers are preserved. Different
 managed settings or any different `aperture` server (including extra auth
 fields) are conflicts, not overwritten. Unset `CLAUDE_CONFIG_DIR` before
 opting in: custom Claude configuration roots are not supported by this setup.
-Without `--aperture`, neither Claude configuration file is read or changed.
+Without `--aperture`, neither Claude configuration file is read or changed
+unless an earlier managed Aperture Fish profile keeps the opt-in active.
 This only configures user scope; project/local settings, environment variables,
 credentials or CLI flags may override it. Review those before use.
 
@@ -588,10 +574,10 @@ sandbox mise configuration, and symlinked configuration paths are rejected,
 not silently overwritten. Configuration roots (`HOME`, `XDG_CONFIG_HOME`,
 `COPILOT_HOME`, `CODEX_HOME` and `PI_CODING_AGENT_DIR`) must be absolute and cannot contain `..`
 components; use a direct path instead. Recognized earlier managed sandbox mise
-Fish profiles are migrated on rerun; custom profiles remain conflicts. For example, a Fish
-configuration symlinked to this repository
-must be replaced with a real user-owned directory before setup. Resolve
-conflicts explicitly and rerun; identical configuration is retained. Omitting
+Fish profiles are backed up and migrated on rerun; a managed-only old Fish
+directory is replaced by the repository link automatically. Custom Fish files
+require `--force`, which backs up the whole old directory without discarding it.
+Resolve conflicts explicitly and rerun; identical configuration is retained. Omitting
 `--aperture` on a later run does not undo an earlier opt-in: remove
 `dotfiles-aperture.fish`, the Copilot `aperture` MCP entry, and the managed
 Codex provider, MCP and `model_provider` settings, and the managed OpenCode
@@ -608,8 +594,8 @@ the replace, and its changes can be lost. Atomic replacement is not a
 conditional compare-and-swap.
 
 Start a new Fish shell (`fish`) to load the profiles, or source the installed
-`dotfiles-ai-sandbox.fish`, `dotfiles-sandbox-mise.fish` (if installed), and
-`dotfiles-aperture.fish` (if opted in) from the Fish `conf.d` directory in an
+`dotfiles-ai-sandbox.fish` and `dotfiles-aperture.fish` (if opted in) from
+`~/.local/share/dotfiles-sandbox/fish` in an
 existing shell. Fish startup files can override the resulting PATH or provider
 settings. In that shell, check `command -s copilot`, `command -s codex`, `command -s opencode`, `command -s pi`, `command -s claude`, `command -s go`,
 `command -s rustup`, `command -s cargo` and `command -s rustc` resolve to the
@@ -622,11 +608,10 @@ Rust version. When using Aperture, check the
 `COPILOT_PROVIDER_API_KEY` matches the profile. Resolve any overrides before
 proceeding. The placeholder `not-needed` is not a credential.
 
-Sandbox setup does not change your account's login shell. To opt in manually,
-first test `fish`, verify its absolute path with `command -v fish` and ensure
-that path is listed in `/etc/shells`. Then run `chsh -s /absolute/path/to/fish`
-for your own account, following your system's authentication policy. Keep an
-existing session open and verify a new SSH login before closing it; use
+Full local setup registers Fish in `/etc/shells` as needed and makes it the
+invoking non-root user's login shell by default, without replacing the current
+shell. Use `--skip-shell` to opt out. Keep an existing SSH session open and
+verify a new login before closing it; use
 `chsh -s /absolute/path/to/your/previous/shell` to revert if needed.
 
 With Aperture enabled and the private network/gateway reachable, run `copilot`,

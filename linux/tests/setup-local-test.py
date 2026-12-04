@@ -5,6 +5,7 @@ import re
 import shlex
 import configparser
 import hashlib
+import importlib.util
 import io
 from pathlib import Path
 import shutil
@@ -157,10 +158,156 @@ class LocalSetupTest(unittest.TestCase):
         path.chmod(0o755)
 
     def run_setup(self, *args, success=True):
-        result = subprocess.run([str(ROOT / "setup-local"), *args, "--yes"],
+        result = subprocess.run([str(ROOT / "linux/install.sh"), "--ai-sandbox",
+                                 "--sandbox-mise", *args, "--yes"],
                                 env=self.env, cwd=ROOT, text=True, capture_output=True)
         self.assertEqual(result.returncode == 0, success, result.stdout + result.stderr)
         return result.stdout + result.stderr
+
+    def run_full(self, *args, success=True):
+        preexec = None
+        if os.geteuid() == 0:
+            self.fixture.chmod(0o755)
+            for directory, dirs, files in os.walk(self.case, followlinks=False):
+                os.chown(directory, 65534, 65534)
+                for name in dirs + files:
+                    os.chown(Path(directory) / name, 65534, 65534, follow_symlinks=False)
+            def drop_privileges():
+                os.setgroups([])
+                os.setgid(65534)
+                os.setuid(65534)
+            preexec = drop_privileges
+        result = subprocess.run([str(ROOT / "setup-local"), *args, "--yes"],
+                                env=self.env, cwd=ROOT, text=True, capture_output=True,
+                                preexec_fn=preexec)
+        self.assertEqual(result.returncode == 0, success, result.stdout + result.stderr)
+        return result.stdout + result.stderr
+
+    def mock_login_shell(self, current="/bin/bash", fail=False):
+        self.mock("fish", "exit 0")
+        uid = 65534 if os.geteuid() == 0 else os.geteuid()
+        self.mock("getent", f'[ "$1" = passwd ] && [ "$2" = {uid} ]\necho "fixture:x:{uid}:{uid}:Fixture:{self.home}:{current}"')
+        self.mock("tee", f'cat >>"{self.case / "shells-log"}"')
+        self.mock("chsh", f'echo "$*" >>"{self.case / "chsh-log"}"\nexit {int(fail)}')
+
+    def test_full_links_mise_and_reuses_claude(self):
+        claude = self.home / ".local/bin/claude"
+        claude.parent.mkdir(parents=True)
+        claude.write_text("#!/bin/sh\nexit 99\n")
+        claude.chmod(0o755)
+        self.run_full("--skip-packages", "--skip-shell")
+        self.assertEqual((self.home / ".config/fish").resolve(), ROOT / "fish")
+        self.assertEqual((self.home / ".config/mise").resolve(), ROOT / "mise")
+        self.assertIn(f"trust {ROOT}/mise/config.toml", self.log.read_text())
+        self.assertIn("install -C " + str(self.home), self.log.read_text())
+        self.assertTrue((self.home / ".local/share/dotfiles-sandbox/fish/dotfiles-ai-sandbox.fish").is_file())
+        self.assertEqual(claude.read_text(), "#!/bin/sh\nexit 99\n")
+        self.assertFalse((ROOT / "fish/conf.d/dotfiles-ai-sandbox.fish").exists())
+        self.run_full("--skip-packages", "--skip-shell")
+
+    def test_full_migrates_old_managed_fish(self):
+        profiles = self.home / ".config/fish/conf.d"
+        profiles.mkdir(parents=True)
+        (profiles / "dotfiles-ai-sandbox.fish").write_text(
+            '# Linux AI sandbox: make the user-local Copilot CLI available.\nfish_add_path --path "$HOME/.local/bin"\n')
+        (profiles / "dotfiles-sandbox-mise.fish").write_text(OLD_MISE_PROFILE)
+        self.run_full("--skip-packages", "--skip-shell", "--skip-mise")
+        self.assertEqual((self.home / ".config/fish").resolve(), ROOT / "fish")
+        self.assertTrue((self.home / ".config/fish.backup/conf.d/dotfiles-sandbox-mise.fish").is_file())
+        external = self.home / ".local/share/dotfiles-sandbox/fish"
+        self.assertTrue((external / "dotfiles-ai-sandbox.fish").is_file())
+        self.assertFalse((external / "dotfiles-sandbox-mise.fish").exists())
+        self.run_full("--skip-packages", "--skip-shell", "--skip-mise")
+
+    @unittest.skipUnless(importlib.util.find_spec("tomlkit"), "tomlkit unavailable")
+    def test_full_migrates_prior_aperture_opt_in(self):
+        profiles = self.home / ".config/fish/conf.d"
+        profiles.mkdir(parents=True)
+        old = profiles / "dotfiles-aperture.fish"
+        old.write_text("""# Opt-in Copilot provider for the private Aperture gateway.
+set -gx COPILOT_PROVIDER_TYPE anthropic
+set -gx COPILOT_PROVIDER_BASE_URL https://ai.corp.ts.net
+set -gx COPILOT_PROVIDER_API_KEY not-needed
+set -gx COPILOT_OFFLINE true
+set -gx COPILOT_MODEL anthropic/claude-opus-5-5
+""")
+        self.run_full("--skip-packages", "--skip-shell", "--skip-mise")
+        self.assertEqual((self.home / ".local/share/dotfiles-sandbox/fish/dotfiles-aperture.fish").read_text(),
+                         (self.home / ".config/fish.backup/conf.d/dotfiles-aperture.fish").read_text())
+        self.run_full("--skip-packages", "--skip-shell", "--skip-mise")
+
+    def test_full_custom_fish_conflict_before_install_and_force_backup(self):
+        custom = self.home / ".config/fish/conf.d/custom.fish"
+        custom.parent.mkdir(parents=True)
+        custom.write_text("custom content\n")
+        output = self.run_full("--skip-shell", "--skip-mise", success=False)
+        self.assertIn("use --force", output)
+        self.assertFalse((self.case / "packages").exists())
+        self.assertEqual(custom.read_text(), "custom content\n")
+        self.run_full("--skip-packages", "--skip-shell", "--skip-mise", "--force")
+        self.assertEqual((self.home / ".config/fish.backup/conf.d/custom.fish").read_text(), "custom content\n")
+
+    def test_full_external_profile_conflict_precedes_install(self):
+        profile = self.home / ".local/share/dotfiles-sandbox/fish/dotfiles-ai-sandbox.fish"
+        profile.parent.mkdir(parents=True)
+        profile.write_text("custom\n")
+        self.assertIn("Conflicting Fish profile", self.run_full("--skip-shell", success=False))
+        self.assertFalse((self.case / "packages").exists())
+        self.assertEqual(profile.read_text(), "custom\n")
+
+    def test_full_managed_profile_tampering_is_rejected_even_with_force(self):
+        profile = self.home / ".config/fish/conf.d/dotfiles-ai-sandbox.fish"
+        profile.parent.mkdir(parents=True)
+        profile.write_text("custom\n")
+        self.assertIn("Conflicting Fish profile", self.run_full("--force", "--skip-shell", success=False))
+        self.assertFalse((self.case / "packages").exists())
+        self.assertEqual(profile.read_text(), "custom\n")
+
+    def test_full_external_profile_symlink_is_rejected_before_install(self):
+        profile = self.home / ".local/share/dotfiles-sandbox/fish/dotfiles-ai-sandbox.fish"
+        profile.parent.mkdir(parents=True)
+        victim = self.case / "victim"
+        victim.write_text("unchanged\n")
+        profile.symlink_to(victim)
+        self.assertIn("Refusing symlink", self.run_full("--skip-shell", success=False))
+        self.assertFalse((self.case / "packages").exists())
+        self.assertEqual(victim.read_text(), "unchanged\n")
+
+    def test_full_shell_default_skip_failure_and_dry_run(self):
+        self.mock_login_shell()
+        self.env.update(USER="root", LOGNAME="root")
+        self.run_full("--skip-packages", "--skip-mise", "--dry-run")
+        self.assertFalse((self.case / "chsh-log").exists())
+        self.assertFalse((self.case / "shells-log").exists())
+        self.run_full("--skip-packages", "--skip-mise", "--skip-shell")
+        self.assertFalse((self.case / "chsh-log").exists())
+        self.run_full("--skip-packages", "--skip-mise")
+        self.assertEqual((self.case / "chsh-log").read_text(),
+                         f"-s {self.bin / 'fish'} fixture\n")
+        self.mock_login_shell(fail=True)
+        self.assertIn("Could not set", self.run_full("--skip-packages", "--skip-mise", success=False))
+
+    def test_full_current_passwd_shell_needs_no_chsh(self):
+        self.mock_login_shell(current=str(self.bin / "fish"))
+        self.run_full("--skip-packages", "--skip-mise")
+        self.assertFalse((self.case / "chsh-log").exists())
+
+    def test_full_shell_registration_failure_is_reported(self):
+        self.mock_login_shell()
+        self.mock("tee", "exit 1")
+        output = self.run_full("--skip-packages", "--skip-mise", success=False)
+        self.assertIn("Could not register", output)
+        self.assertFalse((self.case / "chsh-log").exists())
+
+    def test_full_aperture_baseline_includes_dependencies(self):
+        for distro, packages in (("ubuntu", ("git-lfs", "libatomic1", "python3-tomlkit", "ruby-psych")),
+                                 ("arch", ("git-lfs", "base-devel", "python-tomlkit", "ruby"))):
+            with self.subTest(distro=distro):
+                self.release.write_text(f'ID={distro}\nPRETTY_NAME="{distro}"\n')
+                output = self.run_full("--aperture", "--skip-shell", "--skip-mise", "--dry-run")
+                for package in packages:
+                    self.assertIn(package, output)
+                self.assertFalse((self.case / "packages").exists())
 
     def mock_hermes_dependencies(self, *, libatomic_ready=False):
         (self.bin / "hermes").unlink(missing_ok=True)
@@ -540,8 +687,8 @@ esac""")
             with self.subTest(contents=contents):
                 miserc.write_text(contents)
                 result = subprocess.run(
-                    ["bash", "-c", 'set -e; "$1" --skip-packages --yes; printf "caller:%s\\n" "$PWD"',
-                     "bash", str(ROOT / "setup-local")],
+                    ["bash", "-c", 'set -e; "$1" --ai-sandbox --sandbox-mise --skip-packages --yes; printf "caller:%s\\n" "$PWD"',
+                     "bash", str(ROOT / "linux/install.sh")],
                     env=self.env, cwd=project, text=True, capture_output=True, check=True)
                 self.assertIn(f"caller:{project}\n", result.stdout)
                 self.assertEqual(miserc.read_text(), contents)
@@ -917,7 +1064,8 @@ case "$*" in *"where rust") echo "{mise_rust}";; *"where go") echo "{go_bin.pare
         self.mock("mise", f"""printf '%s|%s|%s|%s|%s|%s|%s\\n' "$PWD" "$MISE_CONFIG_DIR" "$MISE_SYSTEM_CONFIG_DIR" "${{MISE_NO_CONFIG-unset}}" "${{MISE_TRUSTED_CONFIG_PATHS-unset}}" "${{MISE_YES-unset}}" "$PATH" >>"{self.log}"
 exec {shlex.quote(real_mise)} "$@"
 """)
-        cmd = [str(ROOT / "setup-local"), "--skip-packages", "--skip-mise-tools", "--yes"]
+        cmd = [str(ROOT / "linux/install.sh"), "--ai-sandbox", "--sandbox-mise",
+               "--skip-packages", "--skip-mise-tools", "--yes"]
         subprocess.run(cmd, env=self.env, cwd=project, text=True, capture_output=True, check=True)
         sandbox = self.home / ".local/share/dotfiles-sandbox"
         (sandbox / "mise").unlink()
