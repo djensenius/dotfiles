@@ -456,6 +456,19 @@ its allowed range; inspect the resolved graph and trust evidence before
 installation or upgrades, and check Node and peer compatibility when revisiting
 the pin.
 
+The [Mermaid hosted validation](.github/workflows/mermaid-validation.yml) runs on
+affected pull requests using Ubuntu 22.04 and macOS 15 ARM64. It extracts the
+production Mermaid and Node declarations (and checks the test config agrees),
+uses checksum-pinned mise 2026.12.0 with fresh isolated directories and unchanged
+npm trust defaults, and logs the resolved public package versions. It verifies
+real SVG labels/geometry, PNG image data, PDF text, and Markdown rewriting.
+Chromium uses Puppeteer's freshly downloaded headless shell with its sandbox
+enabled; Ubuntu 22.04 avoids the newer AppArmor user-namespace restriction without
+disabling security controls. Installation, trust, browser, or rendering failures
+fail the job; hosted results are required before claiming live compatibility.
+The assertion tests can run without installing tools:
+`python3 -B mise/tests/mermaid-validation-test.py` (Python 3.11+).
+
 ## Overview
 
 This dotfiles collection includes configurations for:
