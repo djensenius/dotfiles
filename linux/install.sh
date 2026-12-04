@@ -1300,15 +1300,17 @@ configure_login_shell() {
     uid="$EUID"
     entry="$(getent passwd "$uid")" || die "Cannot look up the invoking UID $uid in the passwd database."
     IFS=: read -r user _ passwd_uid _ _ _ current <<<"$entry"
-    [ -n "$user" ] && [ "$passwd_uid" = "$uid" ] && [ "$uid" != 0 ] ||
+    if [ -z "$user" ] || [ "$passwd_uid" != "$uid" ] || [ "$uid" = 0 ]; then
         die "Cannot identify a non-root invoking account in the passwd database."
+    fi
     fish="$(command -v fish || true)"
     if [ -z "$fish" ] && $DRY_RUN && $DO_PACKAGES; then
         log "[dry-run] Register the installed Fish executable in /etc/shells and set it as $user's login shell."
         return
     fi
-    [[ "$fish" = /* ]] && [ -f "$fish" ] && [ -x "$fish" ] ||
+    if [[ "$fish" != /* ]] || [ ! -f "$fish" ] || [ ! -x "$fish" ]; then
         die "Fish is not an executable absolute path; install fish or use --skip-shell."
+    fi
     case "$fish" in
         *$'\n'*|*$'\r'*|*:*) die "Fish path cannot be safely registered in /etc/shells: $fish" ;;
     esac
