@@ -1,6 +1,8 @@
 import importlib.util
 import io
+import json
 from pathlib import Path
+import shutil
 import struct
 import tomllib
 import unittest
@@ -99,6 +101,9 @@ class MermaidValidationTest(unittest.TestCase):
         production = (repository / "mise/config.toml").read_text()
         test = (repository / "mise/config-test.toml").read_text()
         result = validation.scoped_config(production, test)
+        parsed = tomllib.loads(result)["tools"]
+        self.assertEqual(parsed["node"], "latest")
+        self.assertEqual(parsed[validation.TOOL]["node"], "24")
         self.assertIn(production[production.index("[settings]"):], result)
         self.assertNotIn("cargo:", result)
         version = tomllib.loads(production)["tools"][validation.TOOL]["version"]
@@ -112,6 +117,38 @@ class MermaidValidationTest(unittest.TestCase):
         altered = production.replace("[settings]", "[settings]\nnpm.shell_out = true")
         with self.assertRaises(ValueError):
             validation.scoped_config(altered, altered)
+
+    def test_scoped_runtime_rejects_global_pin_and_missing_or_wrong_binding(self):
+        repository = Path(__file__).resolve().parents[2]
+        production = (repository / "mise/config.toml").read_text()
+        for altered in (
+            production.replace("node = 'latest'", "node = '24'"),
+            production.replace('node = "24", ', ""),
+            production.replace('node = "24"', 'node = "26"'),
+        ):
+            with self.subTest(config=altered), self.assertRaises(ValueError):
+                validation.scoped_config(altered, altered)
+        with self.assertRaises(ValueError):
+            validation.scoped_config(
+                production, production.replace("node = 'latest'", "node = '24'")
+            )
+
+    def test_prepare_exports_exact_runtime_options_and_refuses_cache_reuse(self):
+        directory = Path(f".mermaid-prepare-test-{validation.os.getpid()}")
+        self.assertFalse(directory.exists())
+        try:
+            with patch.object(validation.sys, "stdout", io.StringIO()):
+                validation.prepare(directory)
+            config = tomllib.loads((directory / "config/mise/config.toml").read_text())
+            self.assertEqual(
+                json.loads((directory / "project/expected-tools.json").read_text()),
+                config["tools"],
+            )
+            with self.assertRaises(FileExistsError):
+                validation.prepare(directory)
+        finally:
+            if directory.exists():
+                shutil.rmtree(directory)
 
     def test_svg_requires_real_labels_and_geometry(self):
         svg = (b'<svg xmlns="http://www.w3.org/2000/svg"><path d="M0 0L1 1"/>'

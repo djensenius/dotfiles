@@ -102,11 +102,14 @@ jobs:
           mise install
           mise exec -- node --version
           mise exec -- mmdc --version
+          mise exec -- node \
+            "$GITHUB_WORKSPACE/mise/tests/mermaid-runtime-test.mjs"
           install_root="$(mise where npm:@mermaid-js/mermaid-cli)"
           mmdc="$(mise which mmdc)"
+          global_node_root="$(mise where node)"
           mise exec -- node \
             "$GITHUB_WORKSPACE/mise/tests/mermaid-inspect.mjs" \
-            "$install_root" "$mmdc"
+            "$install_root" "$mmdc" "$global_node_root"
       - name: Check downloaded browser and render all supported outputs
         working-directory: ${{ env.VALIDATION_DIR }}/project
         run: |

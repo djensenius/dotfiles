@@ -452,28 +452,34 @@ unreviewed `chromium-bidi` trust drift: its Puppeteer peer range excludes versio
 25, which can resolve `chromium-bidi` 157. The scoped `allow_builds` permits only
 Puppeteer's dependency script without enabling unrelated dependency scripts.
 Script approval and a successful mise exit do not prove browser provisioning.
-The peer version can still drift within
-its allowed range; inspect the resolved graph and trust evidence before
-installation or upgrades, and check Node and peer compatibility when revisiting
-the pin.
+The peer version can still drift within its allowed range; inspect the resolved
+graph and trust evidence before installation or upgrades, and check Node and
+peer compatibility when revisiting the pin.
 
-**Known provisioning blocker:** fresh hosted Linux and macOS ARM64 installs with
-mise 2026.12.0 and Puppeteer 24.43.1 download browser archives but report success
-before headless-shell extraction completes. The cache directory exists without
-the required executable, and the real `mmdc` launch fails with
-`Could not find Chrome`. The pinned aube runner awaits its lifecycle child and
-output; the precise extraction failure is not established. A Node-version change
-is not a verified fix. This configuration must not be considered a working fresh
-Mermaid installation until persistent provisioning and hosted rendering pass.
-No separate CI browser installation, trust exception, or sandbox bypass is used
-to hide this failure.
+**Scoped Node compatibility:** Mermaid's
+[`node = "24"` option](https://mise.jdx.dev/dev-tools/backends/npm.html#node),
+verified in mise 2026.12.0's embedded aube backend, selects Node 24
+for Puppeteer's install script and binds `mmdc` launchers to that runtime's
+absolute executable. Global `node = 'latest'` and the user's Node on `PATH` remain
+unchanged. This avoids an archive-specific Node 26 extraction failure involving
+`extract-zip` 2.0.1 and `yauzl` 2.10.0: the real Chrome for Testing headless-shell
+148.0.7778.97 archive silently stalls/exits on Node 26.13.0 but fully extracts on
+Node 24. Generic ZIP/ZIP64 fixtures did not reproduce that failure; the previous
+hosted Node 26.14.0 installs similarly left required executables missing.
+mise retains the private Node while Mermaid uses it; locked mode does not yet
+support this scoped npm Node option. Updated full hosted installation/rendering
+results are still required before claiming live compatibility. There is no
+global Node pin, separate CI browser provisioning, trust exception, or sandbox
+bypass.
 
 The [Mermaid hosted validation](.github/workflows/mermaid-validation.yml) runs on
 affected pull requests using Ubuntu 22.04 and macOS 15 ARM64. It extracts the
 production Mermaid and Node declarations (and checks the test config agrees),
 uses checksum-pinned mise 2026.12.0 with fresh isolated directories and unchanged
 npm trust defaults, and logs the resolved public package versions. It verifies
-real SVG labels/geometry, filter-decoded nonblank PNG pixels, PDF text, and
+the selected installer Node receipt and the actual `mmdc` interpreter while
+retaining global Node `latest`, alongside real SVG labels/geometry,
+filter-decoded nonblank PNG pixels, PDF text, and
 Markdown rewriting. Every mise command strips inherited mise/npm/pnpm/aube
 configuration overrides and enforces the default `no-downgrade` policy with no
 user-provided exclusions via aube's higher-precedence environment aliases.

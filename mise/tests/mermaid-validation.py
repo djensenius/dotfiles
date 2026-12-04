@@ -74,12 +74,16 @@ def scoped_config(production, test_config):
     tool = config["tools"][TOOL]
     if tool != test["tools"][TOOL]:
         raise ValueError("Production and test Mermaid configurations differ")
-    if set(tool) != {"version", "allow_builds"}:
+    if set(tool) != {"version", "node", "allow_builds"}:
         raise ValueError("Unexpected Mermaid options; trust exceptions are forbidden")
     if not re.fullmatch(r"\d+\.\d+\.\d+", tool["version"]):
         raise ValueError("Mermaid must use an exact version")
     if tool["allow_builds"] != ["puppeteer"]:
         raise ValueError("Only Puppeteer's dependency script may run")
+    if tool["node"] != "24":
+        raise ValueError("Mermaid's installer and CLI must use the scoped Node 24 runtime")
+    if config["tools"]["node"] != "latest" or test["tools"]["node"] != "latest":
+        raise ValueError("Global Node must remain latest, not inherit Mermaid's runtime pin")
     if config["settings"].get("npm", {}) or test["settings"].get("npm", {}):
         raise ValueError("npm must retain its default trust settings")
     # Preserve the actual production lines and settings, not a second CI pin.
@@ -205,6 +209,9 @@ def prepare(destination):
         (destination / file).write_text("")
     (destination / "project/diagram.mmd").write_text(DIAGRAM)
     (destination / "project/input.md").write_text(MARKDOWN)
+    (destination / "project/expected-tools.json").write_text(
+        json.dumps(tomllib.loads(config)["tools"])
+    )
     print("PASS: exact production Mermaid/Node configuration; no trust exceptions")
     print(json.dumps(tomllib.loads(config)["tools"]))
 

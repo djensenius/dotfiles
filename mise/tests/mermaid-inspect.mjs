@@ -4,6 +4,7 @@ import path from "node:path";
 import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
 import { execFileSync } from "node:child_process";
+import { verifyRuntimeBinding } from "./mermaid-runtime.mjs";
 
 const installRoot = fs.realpathSync(process.argv[2]);
 const rootRequire = createRequire(path.join(installRoot, "package.json"));
@@ -24,12 +25,24 @@ function metadata(entry, expectedName) {
 }
 
 const cli = metadata(cliEntry, "@mermaid-js/mermaid-cli");
-const config = fs.readFileSync(process.env.MISE_GLOBAL_CONFIG_FILE, "utf8");
-const expectedVersion = config.match(/version = "([^"]+)"/)[1];
-assert.equal(cli.version, expectedVersion);
+const expectedTools = JSON.parse(fs.readFileSync("expected-tools.json", "utf8"));
+const expected = expectedTools["npm:@mermaid-js/mermaid-cli"];
+assert.equal(expectedTools.node, "latest");
+assert.equal(expected.node, "24");
+assert.equal(cli.version, expected.version);
+const globalNodeRoot = fs.realpathSync(process.argv[4]);
+assert.ok(globalNodeRoot.startsWith(`${fs.realpathSync(process.env.MISE_DATA_DIR)}${path.sep}`));
+assert.ok(fs.realpathSync(process.execPath).startsWith(`${globalNodeRoot}${path.sep}`),
+  "Inspector must run on the globally selected latest Node, not Mermaid's private runtime");
 const mmdc = fs.realpathSync(process.argv[3]);
 assert.ok(mmdc.startsWith(`${installRoot}${path.sep}`), "mmdc must come from mise");
-assert.equal(execFileSync(mmdc, ["--version"], { encoding: "utf8" }).trim(), cli.version);
+console.log(JSON.stringify({
+  globalNode: process.versions.node,
+  ...verifyRuntimeBinding({
+    installRoot, mmdc, dataDir: process.env.MISE_DATA_DIR,
+    nodeRequest: expected.node, cliVersion: cli.version,
+  }),
+}));
 const puppeteerEntry = cliRequire.resolve("puppeteer");
 const puppeteerRequire = createRequire(puppeteerEntry);
 const coreEntry = puppeteerRequire.resolve("puppeteer-core");
