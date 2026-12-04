@@ -21,6 +21,7 @@ zig = 'latest'
 ## NPM packages
 "npm:@anthropic-ai/claude-code" = "latest"
 "npm:@githubnext/github-copilot-cli" = "latest"
+# Browser provisioning remains blocked in hosted validation; see README.
 "npm:@mermaid-js/mermaid-cli" = { version = "11.15.0", allow_builds = ["puppeteer"] }
 "npm:@tobilu/qmd" = "latest"
 "npm:corepack" = "latest"

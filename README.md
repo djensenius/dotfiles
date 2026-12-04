@@ -450,11 +450,23 @@ See the [install.sh](install.sh) script for the complete automated setup process
 The mise configurations intentionally pin Mermaid CLI to 11.15.0 to limit
 unreviewed `chromium-bidi` trust drift: its Puppeteer peer range excludes version
 25, which can resolve `chromium-bidi` 157. The scoped `allow_builds` permits only
-Puppeteer's dependency script, so fresh installs provision its browser without
-enabling unrelated dependency scripts. The peer version can still drift within
+Puppeteer's dependency script without enabling unrelated dependency scripts.
+Script approval and a successful mise exit do not prove browser provisioning.
+The peer version can still drift within
 its allowed range; inspect the resolved graph and trust evidence before
 installation or upgrades, and check Node and peer compatibility when revisiting
 the pin.
+
+**Known provisioning blocker:** fresh hosted Linux and macOS ARM64 installs with
+mise 2026.12.0 and Puppeteer 24.43.1 download browser archives but report success
+before headless-shell extraction completes. The cache directory exists without
+the required executable, and the real `mmdc` launch fails with
+`Could not find Chrome`. The pinned aube runner awaits its lifecycle child and
+output; the precise extraction failure is not established. A Node-version change
+is not a verified fix. This configuration must not be considered a working fresh
+Mermaid installation until persistent provisioning and hosted rendering pass.
+No separate CI browser installation, trust exception, or sandbox bypass is used
+to hide this failure.
 
 The [Mermaid hosted validation](.github/workflows/mermaid-validation.yml) runs on
 affected pull requests using Ubuntu 22.04 and macOS 15 ARM64. It extracts the
