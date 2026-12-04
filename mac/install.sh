@@ -1255,6 +1255,10 @@ install_mise_tools() {
         fail "mise not found on PATH after Homebrew section (select foundations or install mise first)"
         return 1
     fi
+    if ! bash "$DOTFILES_DIR/mise/require-mermaid-mise.sh"; then
+        fail "Mermaid mise prerequisite failed; no tools were installed"
+        return 1
+    fi
     if $CHECK_MODE; then
         local missing
         if missing="$(mise ls --missing --no-header -C "$HOME" 2>/dev/null)"; then

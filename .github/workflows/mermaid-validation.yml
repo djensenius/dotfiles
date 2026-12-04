@@ -5,7 +5,10 @@ on:  # yamllint disable-line rule:truthy
     paths:
       - mise/config.toml
       - mise/config-test.toml
+      - mise/require-mermaid-mise.sh
       - mise/tests/mermaid-*
+      - linux/install.sh
+      - mac/install.sh
       - .github/workflows/mermaid-validation.yml
 
 permissions:
@@ -47,7 +50,9 @@ jobs:
         with:
           python-version: '3.12'
       - name: Check validation assertions
-        run: python3 -B mise/tests/mermaid-validation-test.py
+        run: |
+          python3 -B mise/tests/mermaid-validation-test.py
+          python3 -B mise/tests/mermaid-mise-version-test.py
       - name: Check host and PDF inspection prerequisites
         env:
           EXPECTED_ARCH: ${{ matrix.arch }}
@@ -94,6 +99,8 @@ jobs:
             python3 -B "$GITHUB_WORKSPACE/mise/tests/mermaid-validation.py" \
               mise "$@"
           }
+          bash "$GITHUB_WORKSPACE/mise/require-mermaid-mise.sh" \
+            "$VALIDATION_DIR/bin/mise"
           mise trust "$VALIDATION_DIR/config/mise/config.toml"
           test "$(mise settings get npm.shell_out)" = false
           test "$(mise settings get npm.package_manager)" = auto

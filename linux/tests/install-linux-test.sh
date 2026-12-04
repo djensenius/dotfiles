@@ -78,7 +78,7 @@ MOCK
 #!/usr/bin/env bash
 set -euo pipefail
 if [ "\${1:-}" = "--version" ]; then
-    printf 'mise 2026.1.0\n'
+    printf 'mise 2026.11.15\n'
     exit 0
 fi
 printf 'mise:%s\n' "\$*" >>"$log"

@@ -22,6 +22,7 @@ zig = 'latest'
 "npm:@anthropic-ai/claude-code" = "latest"
 "npm:@githubnext/github-copilot-cli" = "latest"
 # Bind only Mermaid's installer and CLI to Node 24; global Node stays latest.
+# Requires mise >=2026.11.15; run require-mermaid-mise.sh before installing.
 "npm:@mermaid-js/mermaid-cli" = { version = "11.15.0", node = "24", allow_builds = ["puppeteer"] }
 "npm:@tobilu/qmd" = "latest"
 "npm:corepack" = "latest"

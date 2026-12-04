@@ -409,6 +409,9 @@ install_mise() {
         ok "mise installed to ~/.local/bin/mise"
     fi
 
+    if $DO_MISE_TOOLS; then
+        as_user bash "$DOTFILES_DIR/mise/require-mermaid-mise.sh"
+    fi
     link_config mise "$HOME/.config/mise"
     if ! $DRY_RUN && ! mise_config_points_to_repo; then
         if $DO_MISE_TOOLS; then

@@ -105,6 +105,7 @@ EOF
     cp "$ROOT/gitignore_local" "$repo/gitignore_local"
     cp "$ROOT/vale.ini" "$repo/vale.ini"
     mkdir -p "$repo/herdr" "$repo/gh" "$repo/gh-dash" "$repo/gopod" "$repo/scripts" "$repo/mise"
+    cp "$ROOT/mise/require-mermaid-mise.sh" "$repo/mise/require-mermaid-mise.sh"
     mkdir -p "$repo/herdr-app" "$repo/scripts/lib"
     cp "$ROOT/herdr-app/settings.json" "$repo/herdr-app/settings.json"
     cp "$ROOT/scripts/lib/herdr-app-settings.sh" "$repo/scripts/lib/herdr-app-settings.sh"
@@ -495,6 +496,10 @@ EOF
     cat >"$bin/mise" <<'EOF'
 #!/usr/bin/env bash
 printf 'mise %s\n' "$*" >>"$FAKE_LOG"
+if [ "${1:-}" = --version ]; then
+    printf '2026.11.15 linux-x64 (test)\n'
+    exit 0
+fi
 if [ "${1:-}" = install ] && [ "${FAKE_MISE_JACTIONLINT_SHIM:-0}" = 1 ]; then
     shim_dir="$HOME/.local/share/mise/shims"
     mkdir -p "$shim_dir"

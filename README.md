@@ -472,6 +472,21 @@ results are still required before claiming live compatibility. There is no
 global Node pin, separate CI browser provisioning, trust exception, or sandbox
 bypass.
 
+The scoped npm `node` option first shipped in **mise 2026.11.15** (2026.11.14
+does not contain it). Mermaid installation requires that stable release or newer;
+older mise must not be assumed to honor `node = "24"`. Linux and macOS repository
+tool-install paths run [a fail-closed preflight](mise/require-mermaid-mise.sh)
+before trusting/installing tools; Linux checks before linking the repository
+mise config. This does not upgrade or replace an existing mise binary, impose a
+global configuration minimum, or affect the separate Pi/sandbox profiles.
+Linux `--skip-mise-tools` and macOS sections excluding `mise` remain available
+for unrelated setup. For manual Mermaid installation, run
+`bash mise/require-mermaid-mise.sh` before `mise install npm:@mermaid-js/mermaid-cli`.
+Direct mise commands/automatic installation do not run the repository preflight:
+their operator must first satisfy this version requirement. A global
+`min_version` would also block unrelated tools, and older mise install hooks
+only warn on failure, so neither is used as a misleading per-tool guard.
+
 The [Mermaid hosted validation](.github/workflows/mermaid-validation.yml) runs on
 affected pull requests using Ubuntu 22.04 and macOS 15 ARM64. It extracts the
 production Mermaid and Node declarations (and checks the test config agrees),
