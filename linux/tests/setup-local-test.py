@@ -254,17 +254,59 @@ class LocalSetupTest(unittest.TestCase):
                 self.assertFalse((self.case / "downloads").exists())
                 local.unlink()
 
-    def test_full_path_mise_remains_selected_when_path_changes(self):
+    def test_full_rejects_unusable_local_mise_even_with_path_mise(self):
         local = self.home / ".local/bin/mise"
         local.parent.mkdir(parents=True)
-        local.write_text("#!/bin/sh\nexit 90\n")
-        local.chmod(0o755)
-        self.run_full("--skip-packages", "--skip-shell", "--dry-run")
-        self.assertFalse(self.log.exists())
-        self.run_full("--skip-packages", "--skip-shell")
-        self.assertIn(f"trust {ROOT}/mise/config.toml", self.log.read_text())
-        self.assertIn(f"install -C {self.home}", self.log.read_text())
-        self.assertEqual(local.read_text(), "#!/bin/sh\nexit 90\n")
+        for kind in ("dangling", "nonexecutable", "broken"):
+            with self.subTest(kind=kind):
+                if kind == "dangling":
+                    local.symlink_to(self.case / "missing")
+                else:
+                    local.write_text("#!/bin/sh\nexit 90\n")
+                    local.chmod(0o755 if kind == "broken" else 0o644)
+                self.run_full("--skip-packages", "--skip-shell", "--dry-run",
+                              success=kind == "broken")
+                output = self.run_full("--skip-packages", "--skip-shell", success=False)
+                self.assertIn("is not usable; preserving it", output)
+                self.assertTrue(local.is_symlink() if kind == "dangling" else local.is_file())
+                self.assertFalse(self.log.exists())
+                local.unlink()
+
+    @unittest.skipUnless(shutil.which("fish"), "Fish unavailable")
+    def test_full_selected_mise_matches_interactive_fish(self):
+        local = self.home / ".local/bin/mise"
+        local.parent.mkdir(parents=True)
+        calls = self.case / "selected-mise-calls"
+        script = ("#!/bin/sh\n"
+                  f'printf "%s %s\\n" "$0" "$*" >> {shlex.quote(str(calls))}\n'
+                  'if [ "$1" = --version ]; then echo "mise 2026"; fi\n')
+        # Exercise both PATH selection and local selection against a competing PATH.
+        for use_local in (False, True):
+            with self.subTest(use_local=use_local):
+                if use_local:
+                    local.write_text(script)
+                    local.chmod(0o755)
+                else:
+                    (self.bin / "mise").write_text(script)
+                    (self.bin / "mise").chmod(0o755)
+                self.run_full("--skip-packages", "--skip-shell")
+                selected = local if use_local else self.bin / "mise"
+                if use_local:
+                    self.mock("mise", f'echo competing >> {shlex.quote(str(self.log))}\nexit 90')
+                env = self.env.copy()
+                env["TERM"] = "dumb"
+                result = subprocess.run(
+                    [shutil.which("fish"), "-i", "-c", "command -s mise"],
+                    env=env, cwd=self.home, text=True, capture_output=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.strip(), str(selected))
+                lines = calls.read_text().splitlines()
+                self.assertIn(f"{selected} trust {ROOT}/mise/config.toml", lines)
+                self.assertIn(f"{selected} install -C {self.home}", lines)
+                self.assertIn(f"{selected} activate fish --no-hook-env", lines)
+                self.assertIn(f"{selected} hook-env -s fish", lines)
+                self.assertFalse(self.log.exists())
+                calls.unlink()
 
     def test_full_installs_missing_mise_once(self):
         (self.bin / "mise").unlink()
@@ -302,6 +344,8 @@ class LocalSetupTest(unittest.TestCase):
             MISE_CEILING_PATHS="/", MISE_EXEC_AUTO_INSTALL="true",
             MISE_OFFLINE="true", MISE_GITHUB_TOKEN="fixture-mise-token",
             MISE_CUSTOM_API_KEY="fixture-mise-key",
+            MISE_GITHUB_CREDENTIAL_COMMAND="gh auth token",
+            MISE_GITLAB_CREDENTIAL_COMMAND="fixture-credential-command",
             GH_TOKEN="fixture-gh-token", GITHUB_TOKEN="fixture-github-token",
             HTTP_PROXY="http://proxy.example:8080", CURL_CA_BUNDLE="/custom/bundle",
             RUSTUP_HOME=str(self.case / "rustup"),
@@ -313,17 +357,19 @@ test "$PWD" = "$HOME"
 test "$MISE_CONFIG_DIR" = "$HOME/.config/mise"
 test "$MISE_GLOBAL_CONFIG_FILE" = "$HOME/.config/mise/config.toml"
 test "$(readlink -f "$MISE_GLOBAL_CONFIG_FILE")" = {shlex.quote(str(ROOT / "mise/config.toml"))}
-test "$MISE_SYSTEM_CONFIG_DIR" = /dev/null
-test "$MISE_SYSTEM_CONFIG_FILE" = /dev/null
-test "$MISE_CEILING_PATHS" = "$HOME"
+test "${{MISE_SYSTEM_CONFIG_DIR-unset}}" = unset
+test "${{MISE_SYSTEM_CONFIG_FILE-unset}}" = unset
+test "${{MISE_CEILING_PATHS-unset}}" = unset
 test "${{MISE_ENV-unset}}" = unset
 test "${{MISE_GO_VERSION-unset}}" = unset
 test "${{MISE_EXEC_AUTO_INSTALL-unset}}" = unset
-test "$MISE_AUTO_INSTALL" = false
-test "$MISE_NOT_FOUND_AUTO_INSTALL" = false
+test "${{MISE_AUTO_INSTALL-unset}}" = unset
+test "${{MISE_NOT_FOUND_AUTO_INSTALL-unset}}" = unset
 test "$MISE_OFFLINE" = true
 test "$MISE_GITHUB_TOKEN" = fixture-mise-token
 test "$MISE_CUSTOM_API_KEY" = fixture-mise-key
+test "$MISE_GITHUB_CREDENTIAL_COMMAND" = "gh auth token"
+test "$MISE_GITLAB_CREDENTIAL_COMMAND" = fixture-credential-command
 test "$GH_TOKEN" = fixture-gh-token
 test "$GITHUB_TOKEN" = fixture-github-token
 test "$HTTPS_PROXY" = http://proxy.example:8080
@@ -333,9 +379,13 @@ test "$CURL_CA_BUNDLE" = /custom/bundle
 test "$CARGO_HOME" = {shlex.quote(str(self.case / "cargo"))}
 test "$RUSTUP_HOME" = {shlex.quote(str(self.case / "rustup"))}
 test "$XDG_CONFIG_HOME" = "$HOME/.config"
-test "$XDG_DATA_HOME" = "$HOME/.local/share"
-test "$XDG_CACHE_HOME" = "$HOME/.cache"
-test "$XDG_STATE_HOME" = "$HOME/.local/state"
+test "$XDG_DATA_HOME" = {shlex.quote(str(self.case / "hostile-data"))}
+test "$XDG_CACHE_HOME" = {shlex.quote(str(self.case / "hostile-cache"))}
+test "$XDG_STATE_HOME" = {shlex.quote(str(self.case / "hostile-state"))}
+mkdir -p "$XDG_DATA_HOME" "$XDG_CACHE_HOME" "$XDG_STATE_HOME"
+printf '%s\\n' "$1" >> "$XDG_DATA_HOME/mise-test"
+printf '%s\\n' "$1" >> "$XDG_CACHE_HOME/mise-test"
+printf '%s\\n' "$1" >> "$XDG_STATE_HOME/mise-test"
 printf '%s\\n' "$*" >> {shlex.quote(str(self.log))}""")
         self.run_full("--skip-packages", "--skip-shell")
         self.assertEqual(self.log.read_text().splitlines(), [
@@ -344,7 +394,41 @@ printf '%s\\n' "$*" >> {shlex.quote(str(self.log))}""")
         self.assertEqual((hostile / "config.toml").read_text(), "unchanged\n")
         self.assertEqual((self.home / ".config/fish.backup/conf.d/dotfiles-sandbox-mise.fish").read_text(),
                          OLD_MISE_PROFILE)
-        self.assertFalse((self.case / "hostile-data").exists())
+        for name in ("hostile-data", "hostile-cache", "hostile-state"):
+            self.assertEqual((self.case / name / "mise-test").read_text(), "trust\ninstall\n")
+
+    @unittest.skipUnless(os.environ.get("TEST_REAL_MISE"), "TEST_REAL_MISE not set")
+    def test_full_real_mise_config_discovery(self):
+        real_mise = os.environ["TEST_REAL_MISE"]
+        local = self.home / ".local/bin/mise"
+        local.parent.mkdir(parents=True)
+        config_output = self.case / "real-config.json"
+        tools_output = self.case / "real-tools.json"
+        (self.home / "mise.toml").write_text('[tools]\nnode = "22.1.0"\n')
+        (self.home / "mise.hostile.toml").write_text('[tools]\nnode = "19.0.0"\n')
+        self.env.update(MISE_OFFLINE="true",
+                        XDG_STATE_HOME=str(self.case / "state"),
+                        XDG_CACHE_HOME=str(self.case / "cache"),
+                        MISE_CEILING_PATHS=str(self.home))
+        local.write_text(
+            "#!/bin/sh\nset -eu\n"
+            f"real={shlex.quote(real_mise)}\n"
+            'if [ "$1" = install ]; then\n'
+            f'  "$real" -C "$HOME" config ls --json > {shlex.quote(str(config_output))}\n'
+            f'  "$real" -C "$HOME" ls node --current --json > {shlex.quote(str(tools_output))}\n'
+            'else\n  exec "$real" "$@"\nfi\n')
+        local.chmod(0o755)
+        self.run_full("--skip-packages", "--skip-shell")
+        paths = {entry["path"] for entry in json.loads(config_output.read_text())}
+        self.assertIn(str(self.home / ".config/mise/config.toml"), paths)
+        self.assertIn(str(self.home / "mise.toml"), paths)
+        self.assertNotIn(str(self.home / "mise.hostile.toml"), paths)
+        tools = json.loads(tools_output.read_text())
+        self.assertEqual(tools[0]["version"], "22.1.0")
+        self.assertEqual(tools[0]["source"]["path"], str(self.home / "mise.toml"))
+        self.assertTrue(tools[0]["install_path"].startswith(self.env["XDG_DATA_HOME"] + "/"))
+        self.assertTrue((self.case / "state/mise/trusted-configs").is_dir())
+        self.assertTrue((self.case / "cache/mise").is_dir())
 
     def test_full_rejects_redirected_xdg_config_before_changes(self):
         self.env["XDG_CONFIG_HOME"] = str(self.case / "hostile-config")
@@ -363,6 +447,19 @@ printf '%s\\n' "$*" >> {shlex.quote(str(self.log))}""")
                 expected = "mise could not trust the repo config" if failing == "trust" else \
                            "mise tool installation failed using"
                 self.assertIn(expected, output)
+
+    def test_full_mise_leaves_unset_xdg_directories_unset(self):
+        for name in ("XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"):
+            self.env.pop(name, None)
+        self.mock("mise", f"""if [ "$1" = --version ]; then exit 0; fi
+test "${{XDG_DATA_HOME-unset}}" = unset
+test "${{XDG_CACHE_HOME-unset}}" = unset
+test "${{XDG_STATE_HOME-unset}}" = unset
+printf '%s\\n' "$*" >> {shlex.quote(str(self.log))}""")
+        self.run_full("--skip-packages", "--skip-shell")
+        self.assertEqual(self.log.read_text().splitlines(), [
+            f"trust {ROOT}/mise/config.toml", f"install -C {self.home}",
+        ])
 
     def test_full_mise_installer_is_sanitized_and_errors_are_reported(self):
         (self.bin / "mise").unlink()

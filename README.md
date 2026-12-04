@@ -248,15 +248,16 @@ The shared mise manifest installs Starship, zoxide, fzf and Atuin before the
 login-shell change; macOS also uses mise rather than Homebrew for these tools.
 Existing Homebrew installations are not automatically removed.
 Skipping mise or its tools leaves them to you to install. Fish initializes each
-integration only when its command is available. An existing mise on PATH takes
-precedence over `~/.local/bin/mise`; an unusable local entry is preserved for
-manual inspection rather than overwritten.
+integration only when its command is available. Full setup prefers
+`~/.local/bin/mise`, matching Fish startup, over a different mise on PATH. An
+unusable local entry blocks setup and is preserved for manual inspection.
 
 For full setup, the mise installer, trust and install commands ignore inherited
-mise configuration overrides and use the linked global config, with standard
-home XDG directories. Proxy, certificate, Cargo/Rustup and authentication
-environment variables remain available, as do `MISE_OFFLINE` and mise token/API
-key variables. Direct `install-linux` retains its existing environment behavior.
+mise configuration overrides and use the linked global config. They retain the
+caller's XDG data, cache and state directories (or mise's defaults when unset),
+as well as proxy, certificate, Cargo/Rustup, `MISE_OFFLINE` and mise token, API
+key and credential-command variables. Normal system and project config discovery
+remains active. Direct `install-linux` retains its existing environment behavior.
 
 The full setup writes generated Fish profiles under
 `~/.local/share/dotfiles-sandbox/fish`, outside the linked checkout. It requires

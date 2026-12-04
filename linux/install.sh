@@ -464,15 +464,12 @@ full_mise_command() (
     local -a clean_env=(env)
     while IFS= read -r name; do
         case "$name" in
-            MISE_OFFLINE|MISE_TOKEN|MISE_*_TOKEN|MISE_*_API_KEY) ;;
+            MISE_OFFLINE|MISE_TOKEN|MISE_*_TOKEN|MISE_*_API_KEY|MISE_*_CREDENTIAL_COMMAND) ;;
             MISE_*) clean_env+=(-u "$name") ;;
         esac
     done < <(compgen -e)
-    clean_env+=("XDG_CONFIG_HOME=$HOME/.config" "XDG_DATA_HOME=$HOME/.local/share"
-        "XDG_CACHE_HOME=$HOME/.cache" "XDG_STATE_HOME=$HOME/.local/state"
-        "MISE_CONFIG_DIR=$HOME/.config/mise" "MISE_GLOBAL_CONFIG_FILE=$HOME/.config/mise/config.toml"
-        MISE_SYSTEM_CONFIG_DIR=/dev/null MISE_SYSTEM_CONFIG_FILE=/dev/null
-        "MISE_CEILING_PATHS=$HOME" MISE_AUTO_INSTALL=false MISE_NOT_FOUND_AUTO_INSTALL=false)
+    clean_env+=("XDG_CONFIG_HOME=$HOME/.config"
+        "MISE_CONFIG_DIR=$HOME/.config/mise" "MISE_GLOBAL_CONFIG_FILE=$HOME/.config/mise/config.toml")
     cd -- "$HOME" || die "Cannot enter HOME for mise: $HOME"
     as_user "${clean_env[@]}" "$@"
 )
@@ -482,7 +479,9 @@ install_mise() {
     local mise_bin="" local_mise="$HOME/.local/bin/mise"
     step "Installing mise"
 
-    if have mise; then
+    if $FULL_SETUP && { [ -e "$local_mise" ] || [ -L "$local_mise" ]; }; then
+        mise_bin="$local_mise"
+    elif have mise; then
         mise_bin="$(realpath -s -- "$(command -v mise)")"
     elif [ -e "$local_mise" ] || [ -L "$local_mise" ]; then
         mise_bin="$local_mise"
@@ -495,7 +494,9 @@ install_mise() {
             as_user bash -o pipefail -c 'curl -fsSL https://mise.run | sh'
         fi
         add_mise_paths_to_path
-        if have mise; then
+        if $FULL_SETUP && { [ -e "$local_mise" ] || [ -L "$local_mise" ]; }; then
+            mise_bin="$local_mise"
+        elif have mise; then
             mise_bin="$(realpath -s -- "$(command -v mise)")"
         elif ! $DRY_RUN; then
             die "mise install failed; check ~/.local/bin/mise and retry"
