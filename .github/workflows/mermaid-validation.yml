@@ -64,26 +64,8 @@ jobs:
           fi
           command -v pdftotext
       - name: Prepare fresh, narrowly scoped configuration
-        run: |
+        run: >-
           python3 -B mise/tests/mermaid-validation.py prepare "$VALIDATION_DIR"
-          config="$VALIDATION_DIR/config/mise/config.toml"
-          {
-            echo "HOME=$VALIDATION_DIR/home"
-            echo "XDG_CONFIG_HOME=$VALIDATION_DIR/config"
-            echo "XDG_CACHE_HOME=$VALIDATION_DIR/cache"
-            echo "XDG_DATA_HOME=$VALIDATION_DIR/data"
-            echo "XDG_STATE_HOME=$VALIDATION_DIR/state"
-            echo "MISE_CONFIG_DIR=$VALIDATION_DIR/config/mise"
-            echo "MISE_DATA_DIR=$VALIDATION_DIR/data/mise"
-            echo "MISE_CACHE_DIR=$VALIDATION_DIR/cache/mise"
-            echo "MISE_STATE_DIR=$VALIDATION_DIR/state/mise"
-            echo "MISE_GLOBAL_CONFIG_FILE=$config"
-            echo "MISE_SYSTEM_CONFIG_FILE=$VALIDATION_DIR/system.toml"
-            echo "MISE_OVERRIDE_CONFIG_FILENAMES=mermaid-validation-only.toml"
-            echo "NPM_CONFIG_USERCONFIG=$VALIDATION_DIR/home/.npmrc"
-            echo "NPM_CONFIG_GLOBALCONFIG=$VALIDATION_DIR/global.npmrc"
-            echo "PUPPETEER_CACHE_DIR=$VALIDATION_DIR/browser"
-          } >> "$GITHUB_ENV"
       - name: Install checksum-pinned official mise binary
         env:
           MISE_PLATFORM: ${{ matrix.mise_platform }}
@@ -104,16 +86,18 @@ jobs:
           print("PASS: official mise binary SHA256")
           PY
           chmod +x "$binary"
-          "$binary" --version
-          echo "$VALIDATION_DIR/bin" >> "$GITHUB_PATH"
+          python3 -B mise/tests/mermaid-validation.py mise --version
       - name: Install with unchanged npm trust defaults
         working-directory: ${{ env.VALIDATION_DIR }}/project
         run: |
-          mise trust "$MISE_GLOBAL_CONFIG_FILE"
+          mise() {
+            python3 -B "$GITHUB_WORKSPACE/mise/tests/mermaid-validation.py" \
+              mise "$@"
+          }
+          mise trust "$VALIDATION_DIR/config/mise/config.toml"
           test "$(mise settings get npm.shell_out)" = false
           test "$(mise settings get npm.package_manager)" = auto
           test "$(mise settings get npm.provenance)" = true
-          echo "Embedded aube: default no-downgrade; no trust exclusions."
           echo "Production config allows only Puppeteer's install script."
           mise install
           mise exec -- node --version
@@ -126,6 +110,10 @@ jobs:
       - name: Check downloaded browser and render all supported outputs
         working-directory: ${{ env.VALIDATION_DIR }}/project
         run: |
+          mise() {
+            python3 -B "$GITHUB_WORKSPACE/mise/tests/mermaid-validation.py" \
+              mise "$@"
+          }
           browser="$(cat browser-path.txt)"
           test -x "$browser"
           "$browser" --version

@@ -461,7 +461,12 @@ affected pull requests using Ubuntu 22.04 and macOS 15 ARM64. It extracts the
 production Mermaid and Node declarations (and checks the test config agrees),
 uses checksum-pinned mise 2026.12.0 with fresh isolated directories and unchanged
 npm trust defaults, and logs the resolved public package versions. It verifies
-real SVG labels/geometry, PNG image data, PDF text, and Markdown rewriting.
+real SVG labels/geometry, filter-decoded nonblank PNG pixels, PDF text, and
+Markdown rewriting. Every mise command strips inherited mise/npm/pnpm/aube
+configuration overrides and enforces the default `no-downgrade` policy with no
+user-provided exclusions via aube's higher-precedence environment aliases.
+Unexpected managed aube configuration fails validation; built-in exceptions
+remain unchanged.
 Chromium uses Puppeteer's freshly downloaded headless shell with its sandbox
 enabled; Ubuntu 22.04 avoids the newer AppArmor user-namespace restriction without
 disabling security controls. Installation, trust, browser, or rendering failures
