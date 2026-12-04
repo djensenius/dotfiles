@@ -275,7 +275,7 @@ preflight() {
 install_packages() {
     $DO_PACKAGES || { skip "Skipping baseline packages (--skip-packages)"; return; }
     step "Installing baseline packages"
-    setup_sudo
+    [ -n "$SUDO" ] || setup_sudo
 
     local -a toml_package=() sandbox_package=()
     $AI_SANDBOX && sandbox_package=(libatomic1)
@@ -314,6 +314,27 @@ install_packages() {
             ok "Installed Arch baseline packages"
             ;;
     esac
+}
+
+bootstrap_full_python() {
+    $DO_PACKAGES || die "python3 is required to preflight existing Fish configuration; install python3 or rerun without --skip-packages."
+    step "Bootstrapping Python for configuration preflights"
+    [ -n "$SUDO" ] || setup_sudo
+    case "$DISTRO_FAMILY" in
+        debian)
+            have apt-get || die "apt-get not found for Debian/Ubuntu family install"
+            as_root env DEBIAN_FRONTEND=noninteractive apt-get update
+            as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3
+            ;;
+        arch)
+            have pacman || die "pacman not found for Arch family install"
+            as_root pacman -Syu --needed --noconfirm python
+            ;;
+    esac
+    if ! $DRY_RUN; then
+        hash -r
+        have python3 || die "Python bootstrap did not provide python3; install it and retry."
+    fi
 }
 
 backup_path_for() {
@@ -1292,19 +1313,19 @@ configure_login_shell() {
         *$'\n'*|*$'\r'*|*:*) die "Fish path cannot be safely registered in /etc/shells: $fish" ;;
     esac
     if ! grep -Fxq -- "$fish" /etc/shells; then
-        setup_sudo
+        [ -n "$SUDO" ] || setup_sudo
         if $DRY_RUN; then
             log "[dry-run] Register $fish in /etc/shells"
         else
             printf '%s\n' "$fish" | as_root tee -a /etc/shells >/dev/null ||
                 die "Could not register $fish in /etc/shells; register it manually or use --skip-shell."
         fi
-        if [ "$current" = "$fish" ]; then
-            skip "Login shell is already $fish"
-            return
-        fi
-        [ -n "$SUDO" ] || setup_sudo
     fi
+    if [ "$current" = "$fish" ]; then
+        skip "Login shell is already $fish"
+        return
+    fi
+    [ -n "$SUDO" ] || setup_sudo
     as_root chsh -s "$fish" "$user" ||
         die "Could not set $user's login shell to $fish; check chsh policy or use --skip-shell."
     if $DRY_RUN; then
@@ -1362,12 +1383,16 @@ main() {
     preflight
     if $AI_SANDBOX; then
         if $FULL_SETUP; then
-            have python3 || die "python3 is required to preflight existing Fish configuration."
-            select_sandbox_python
-            check_full_fish
+            have python3 || bootstrap_full_python
+            if have python3; then
+                select_sandbox_python
+                check_full_fish
+            else
+                warn "python3 is not installed; Fish and configuration preflights are planned after bootstrap and cannot run in this dry run."
+            fi
         fi
         # Validate existing configuration before package or CLI installation.
-        if $APERTURE && ! have python3; then
+        if $APERTURE && ! have python3 && { ! $FULL_SETUP || ! $DRY_RUN; }; then
             die "python3 is required to inspect Kilo Cloud account state before --aperture installation"
         fi
         have python3 || { $DO_PACKAGES || die "python3 is required when using --skip-packages"; }
@@ -1442,7 +1467,11 @@ main() {
         check_hermes_preflight
         install_sandbox
         if $FULL_SETUP; then
-            migrate_full_fish
+            if $DRY_RUN && [ -z "$SANDBOX_PYTHON" ]; then
+                warn "Fish migration will be checked after Python bootstrap."
+            else
+                migrate_full_fish
+            fi
             link_configs
             install_mise
             configure_login_shell

@@ -233,7 +233,11 @@ mise-selected version matches exactly one installed rustup toolchain; this
 changes the user's default for other projects too.
 
 For `setup-local`, `--skip-packages` assumes the needed dependencies are
-already available; `--skip-mise` skips mise and its tools;
+already available, including Python 3. If Python 3 is missing and packages are
+enabled, setup first installs Python alone so it can check existing
+configuration before installing the remaining baseline packages, agents, or
+linking Fish. A Python-free dry run previews this bootstrap and reports checks
+that cannot yet run. `--skip-mise` skips mise and its tools;
 `--skip-mise-tools` configures mise without installing its tools;
 `--skip-shell` leaves the login shell unchanged; `--force` backs up conflicting
 configuration before linking. `--dry-run` previews changes, and `--yes` skips the installer confirmation. Sudo may still

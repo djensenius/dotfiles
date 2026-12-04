@@ -292,6 +292,110 @@ set -gx COPILOT_MODEL anthropic/claude-opus-5-5
         self.run_full("--skip-packages", "--skip-mise")
         self.assertFalse((self.case / "chsh-log").exists())
 
+    def test_registered_fish_current_shell_needs_no_sudo_or_chsh(self):
+        self.mock_login_shell(current=str(self.bin / "fish"))
+        self.mock("grep", '[ "$*" = "-Fxq -- ' + str(self.bin / "fish") + ' /etc/shells" ] && exit 0\nexec /usr/bin/grep "$@"')
+        self.mock("sudo", f'echo "$*" >>"{self.case / "sudo-log"}"\nexit 1')
+        self.assertIn("Login shell is already", self.run_full("--skip-packages", "--skip-mise"))
+        self.assertFalse((self.case / "sudo-log").exists())
+        self.assertFalse((self.case / "chsh-log").exists())
+        self.assertFalse((self.case / "shells-log").exists())
+
+    def test_registered_fish_changed_shell_uses_sudo_with_skipped_packages(self):
+        self.mock_login_shell()
+        self.mock("grep", '[ "$*" = "-Fxq -- ' + str(self.bin / "fish") + ' /etc/shells" ] && exit 0\nexec /usr/bin/grep "$@"')
+        self.mock("sudo", f'echo "$*" >>"{self.case / "sudo-log"}"\n'
+                          'if [ "$1" = -n ]; then exit 0; fi\nexec "$@"')
+        self.run_full("--skip-packages", "--skip-mise")
+        self.assertIn(f"chsh -s {self.bin / 'fish'} fixture\n", (self.case / "sudo-log").read_text())
+        self.assertEqual((self.case / "chsh-log").read_text(), f"-s {self.bin / 'fish'} fixture\n")
+        self.assertFalse((self.case / "shells-log").exists())
+
+    def hide_python_from_path(self):
+        for name in ("bash", "dirname", "uname", "tr", "grep", "env", "mkdir",
+                     "ln", "readlink", "cmp", "cat", "sort", "head", "tail", "mv"):
+            (self.bin / name).symlink_to(shutil.which(name))
+        self.env["PATH"] = str(self.bin)
+
+    def test_full_python_bootstrap_precedes_checks_and_baseline(self):
+        self.hide_python_from_path()
+        events = self.case / "bootstrap-events"
+        wrapper = self.case / "python-wrapper"
+        wrapper.write_text(f"""#!/bin/sh
+echo "python $*" >>"{events}"
+case "$*" in *--probe-kilo*|*--probe-hermes*) exit 0;; esac
+exec /usr/bin/python3 "$@"
+""")
+        wrapper.chmod(0o755)
+        for distro, manager, bootstrap in (("ubuntu", "apt-get", "python3"),
+                                           ("arch", "pacman", "python")):
+            with self.subTest(distro=distro):
+                self.release.write_text(f'ID={distro}\nPRETTY_NAME="{distro}"\n')
+                self.mock(manager, f'echo "package $*" >>"{events}"\n'
+                                   f'case "$*" in *" {bootstrap}") ln -s "{wrapper}" "{self.bin / "python3"}";; esac')
+                self.run_full("--skip-shell", "--skip-mise")
+                lines = events.read_text().splitlines()
+                bootstrap_index = next(i for i, line in enumerate(lines) if line.startswith("package ") and line.endswith(f" {bootstrap}"))
+                fish_index = next(i for i, line in enumerate(lines) if line.startswith("python - "))
+                check_index = next(i for i, line in enumerate(lines) if "sandbox-config.py --check " in line)
+                baseline_index = next(i for i, line in enumerate(lines) if line.startswith("package ") and "git-lfs" in line)
+                self.assertLess(bootstrap_index, fish_index)
+                self.assertLess(fish_index, check_index)
+                self.assertLess(check_index, baseline_index)
+                self.assertEqual(sum("git-lfs" in line for line in lines), 1)
+                self.assertTrue((self.home / ".config/fish").is_symlink())
+                (self.bin / "python3").unlink()
+                events.unlink()
+
+    def test_full_python_bootstrap_stops_on_conflict_before_baseline(self):
+        self.hide_python_from_path()
+        conflict = self.home / ".config/fish/custom.fish"
+        conflict.parent.mkdir(parents=True)
+        conflict.write_text("keep\n")
+        self.mock("apt-get", f'echo "$*" >>"{self.case / "packages"}"\n'
+                             f'case "$*" in *" python3") ln -s /usr/bin/python3 "{self.bin / "python3"}";; esac')
+        output = self.run_full("--skip-shell", "--skip-mise", success=False)
+        self.assertIn("Custom Fish configuration", output)
+        self.assertNotIn("git-lfs", (self.case / "packages").read_text())
+        self.assertEqual(conflict.read_text(), "keep\n")
+        self.assertFalse((self.home / ".local").exists())
+
+    def test_full_python_bootstrap_checks_external_profile_before_baseline(self):
+        self.hide_python_from_path()
+        profile = self.home / ".local/share/dotfiles-sandbox/fish/dotfiles-ai-sandbox.fish"
+        profile.parent.mkdir(parents=True)
+        profile.write_text("custom\n")
+        self.mock("apt-get", f'echo "$*" >>"{self.case / "packages"}"\n'
+                             f'case "$*" in *" python3") ln -s /usr/bin/python3 "{self.bin / "python3"}";; esac')
+        output = self.run_full("--skip-shell", "--skip-mise", success=False)
+        self.assertIn("Conflicting Fish profile", output)
+        self.assertNotIn("git-lfs", (self.case / "packages").read_text())
+        self.assertEqual(profile.read_text(), "custom\n")
+        self.assertFalse((self.home / ".config/fish").exists())
+
+    def test_full_python_bootstrap_failure_stops_setup(self):
+        self.hide_python_from_path()
+        output = self.run_full("--skip-shell", "--skip-mise", success=False)
+        self.assertIn("Python bootstrap did not provide python3", output)
+        self.assertNotIn("git-lfs", (self.case / "packages").read_text())
+        self.assertFalse((self.home / ".config").exists())
+
+    def test_python_free_skip_packages_and_dry_run(self):
+        self.hide_python_from_path()
+        output = self.run_full("--skip-packages", "--skip-shell", success=False)
+        self.assertIn("install python3 or rerun without --skip-packages", output)
+        self.assertFalse((self.case / "packages").exists())
+        self.assertFalse((self.home / ".config").exists())
+        output = self.run_full("--aperture", "--skip-shell", "--skip-mise", "--dry-run")
+        self.assertIn("Bootstrapping Python", output)
+        self.assertIn("apt-get install -y --no-install-recommends python3", output)
+        self.assertIn("preflights are planned after bootstrap", output)
+        self.assertIn("configuration conflict checks will run after package installation", output)
+        self.assertFalse((self.case / "packages").exists())
+        self.assertFalse((self.home / ".config").exists())
+        output = self.run_setup("--aperture", "--dry-run", success=False)
+        self.assertIn("python3 is required to inspect Kilo Cloud account state", output)
+
     def test_full_shell_registration_failure_is_reported(self):
         self.mock_login_shell()
         self.mock("tee", "exit 1")
