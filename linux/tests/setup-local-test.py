@@ -413,15 +413,34 @@ else:
         self.assertEqual(len(downloads.read_text().splitlines()), 1)
         self.assertEqual({path: (path.read_bytes(), path.stat().st_ino) for path in before}, before)
 
+    def test_user_local_claude_native_symlink_is_reused_off_path(self):
+        (self.bin / "claude").unlink()
+        binary = self.home / ".local/share/claude/versions/current"
+        binary.parent.mkdir(parents=True)
+        binary.write_text("#!/bin/sh\nexit 42\n")
+        binary.chmod(0o755)
+        target = self.home / ".local/bin/claude"
+        target.parent.mkdir(parents=True)
+        target.symlink_to(binary)
+        output = self.run_setup("--skip-packages", "--skip-mise")
+        self.assertIn("Using existing Claude Code CLI in ~/.local/bin", output)
+        self.assertTrue(target.is_symlink())
+        self.assertEqual(target.resolve(), binary)
+        self.assertEqual(binary.read_text(), "#!/bin/sh\nexit 42\n")
+
     def test_claude_conflict_stops_setup_before_packages(self):
         settings = self.home / ".claude/settings.json"
         settings.parent.mkdir()
         original = '{"apiKeyHelper":"keep"}'
         settings.write_text(original)
+        local_claude = self.home / ".local/bin/claude"
+        local_claude.parent.mkdir(parents=True)
+        local_claude.write_text("#!/bin/sh\nexit 42\n")
+        local_claude.chmod(0o755)
         self.assertIn("Conflicting Claude Code", self.run_setup("--aperture", success=False))
         self.assertEqual(settings.read_text(), original)
+        self.assertEqual(local_claude.read_text(), "#!/bin/sh\nexit 42\n")
         self.assertFalse((self.case / "packages").exists())
-        self.assertFalse((self.home / ".local").exists())
         self.assertFalse((self.home / ".claude.json").exists())
 
     def test_claude_non_directory_stops_setup_before_packages(self):

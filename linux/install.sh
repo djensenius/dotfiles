@@ -593,6 +593,9 @@ check_pi_preflight() {
 
 check_claude_preflight() {
     local executable
+    if [ -f "$HOME/.local/bin/claude" ] && [ -x "$HOME/.local/bin/claude" ]; then
+        return
+    fi
     if [ -e "$HOME/.local/bin/claude" ] || [ -L "$HOME/.local/bin/claude" ]; then
         executable="$HOME/.local/bin/claude"
     elif have claude; then

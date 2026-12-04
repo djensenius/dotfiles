@@ -198,9 +198,11 @@ pinned to `v2.1.335` for x86_64 and aarch64. The SHA-256 values are pinned
 from that release's published `SHASUMS256.txt` and checked before extraction.
 The single binary is installed to `~/.local/bin/claude` without replacing
 existing files or running the floating `claude.ai` installer. Existing Claude
-Code must report `2.1.335 (Claude Code)`; incompatible or unusable executables
-are preserved and setup stops. Version probes use an isolated environment,
-not the user's Claude settings. No additional runtime or toolchain is installed.
+Code at `~/.local/bin/claude` is reused when it is an executable file, including
+a native symlink installation, even if it is not on PATH. Other existing Claude
+executables on PATH must report `2.1.335 (Claude Code)`; incompatible or unusable
+executables are preserved and setup stops. Version probes use an isolated
+environment, not the user's Claude settings. No additional runtime or toolchain is installed.
 None of these CLI installations requires Node. An unusable
 existing `~/.local/bin/copilot`, `~/.local/bin/codex`, `~/.local/bin/opencode`, `~/.local/bin/pi`, `~/.local/bin/claude` or mise executable is
 preserved and reported as a conflict.
