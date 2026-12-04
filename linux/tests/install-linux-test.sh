@@ -81,6 +81,20 @@ if [ "\${1:-}" = "--version" ]; then
     printf 'mise 2026.11.15\n'
     exit 0
 fi
+if [ "\${1:-}" = config ]; then
+    case "\${2:-}:\${4:-}" in
+        ls:*)
+            python3 -c 'import json, os; print(json.dumps([{
+                "path": os.environ["MISE_GLOBAL_CONFIG_FILE"],
+                "tools": ["node", "npm:@mermaid-js/mermaid-cli"]
+            }]))' ;;
+        get:'tools."npm:@mermaid-js/mermaid-cli".version') printf '11.15.0\n' ;;
+        get:'tools."npm:@mermaid-js/mermaid-cli"')
+            printf 'version = "11.15.0"\nnode = "24"\nallow_builds = ["puppeteer"]\n' ;;
+        *) exit 1 ;;
+    esac
+    exit 0
+fi
 printf 'mise:%s\n' "\$*" >>"$log"
 MOCK
     chmod 755 "$bin"/*
