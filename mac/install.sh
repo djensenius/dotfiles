@@ -513,6 +513,25 @@ is_correct_link() {
     same_resolved_path "$target" "$source"
 }
 
+check_mise_config_adoption() {
+    local source_rel="$1" target_raw="$2" mode="${3:-link}" source target
+    [ "$source_rel" = mise ] || return 0
+    if $DRY_RUN || $CHECK_MODE; then
+        return 0
+    fi
+    source="$DOTFILES_DIR/mise"
+    target="$(expand_home_path "$target_raw")"
+    is_correct_link "$source" "$target" && return 0
+    if [ "$mode" = realdir ] ||
+        { [ "$mode" = link-if-absent ] && { [ -e "$target" ] || [ -L "$target" ]; }; }; then
+        return 0
+    fi
+    if ! bash "$DOTFILES_DIR/mise/check-config.sh" "$source/config.toml"; then
+        fail "managed mise config is incompatible; existing configuration kept"
+        return 1
+    fi
+}
+
 link_config() {
     local source_rel="$1" target_raw="$2" mode="${3:-link}" source target
     target="$(expand_home_path "$target_raw")"
@@ -541,6 +560,7 @@ link_config() {
         return 1
     fi
 
+    check_mise_config_adoption "$source_rel" "$target_raw" "$mode" || return 1
     ensure_real_parent_dirs "$target" || return 1
 
     if [ "$mode" = "link-if-absent" ] && { [ -e "$target" ] || [ -L "$target" ]; }; then
@@ -572,7 +592,7 @@ link_config() {
 }
 
 process_links_manifest() {
-    local line source target mode status old_flags
+    local line source target mode status old_flags action="${1:-link}"
     [ -f "$LINKS_FILE" ] || { fail "missing links manifest: $LINKS_FILE"; return 1; }
     status=0
 
@@ -603,8 +623,14 @@ process_links_manifest() {
                 continue
                 ;;
         esac
-        if ! link_config "$source" "$target" "$mode"; then
-            status=1
+        if [ "$action" = preflight ]; then
+            if ! check_mise_config_adoption "$source" "$target" "$mode"; then
+                status=1
+            fi
+        else
+            if ! link_config "$source" "$target" "$mode"; then
+                status=1
+            fi
         fi
     done <"$LINKS_FILE"
     return "$status"
@@ -786,6 +812,7 @@ install_herdr_app_settings() {
 
 install_links() {
     section "links"
+    process_links_manifest preflight || return 1
     ensure_real_dir "$HOME/.config"
     ensure_real_dir "$HOME/.local/bin"
     repair_herdr_symlink_dir
