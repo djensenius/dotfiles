@@ -420,8 +420,10 @@ link_config() {
     ok "Linked ${target/#$HOME/\~} -> $rel"
 }
 
-link_configs() {
+link_configs() (
     $DO_LINKS || { skip "Skipping symlinks (--skip-links)"; return; }
+    # Keep new linking directories private and usable regardless of the caller's umask.
+    umask 077
     step "Linking common dotfiles"
 
     as_user mkdir -p "$HOME/.config" "$HOME/.local/bin"
@@ -455,7 +457,7 @@ link_configs() {
 
     # Desktop Herdr App is separate from the TUI; own only its settings file.
     link_herdr_app_settings "$DOTFILES_DIR" "$FORCE" as_user
-}
+)
 
 install_mise() {
     $DO_MISE || { skip "Skipping mise (--skip-mise)"; return; }

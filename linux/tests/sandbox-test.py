@@ -5778,7 +5778,7 @@ else:
         config = self.home / ".pi/agent/settings.json"
         config.parent.mkdir(parents=True)
         config.write_text('{"keep":true}\n')
-        args = [str(ROOT / "setup-local"), "--skip-packages", "--skip-mise", "--yes"]
+        args = [str(ROOT / "setup-local"), "--skip-packages", "--skip-mise", "--skip-shell", "--yes"]
         for _ in range(2):
             result = subprocess.run(args, env=self.env, text=True, capture_output=True,
                                     preexec_fn=lambda: os.umask(0o777))
@@ -5788,6 +5788,8 @@ else:
         self.assertEqual(subprocess.check_output([target, "--version"], text=True).strip(), "1.7.0")
         self.assertEqual(self.log.read_text().count("download"), 1)
         self.assertEqual(config.read_text(), '{"keep":true}\n')
+        self.assertEqual((self.home / ".config/fish").resolve(), ROOT / "fish")
+        self.assertTrue((self.home / ".local/share/dotfiles-sandbox/fish/dotfiles-ai-sandbox.fish").is_file())
         self.assertEqual((target.resolve().parent / "docs/models.md").read_text(), "docs")
         self.assertEqual(target.resolve().parent.stat().st_mode & 0o777, 0o700)
 
@@ -5858,7 +5860,7 @@ else:
         self.mock("copilot", "echo 1")
         script = self.mock_opencode_download()
         (self.home / ".bashrc").write_text("keep\n")
-        args = [str(ROOT / "setup-local"), "--skip-packages", "--skip-mise", "--yes"]
+        args = [str(ROOT / "setup-local"), "--skip-packages", "--skip-mise", "--skip-shell", "--yes"]
         for _ in range(2):
             result = subprocess.run(args, env=self.env, text=True, capture_output=True)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -5866,6 +5868,8 @@ else:
         self.assertEqual(target.read_bytes(), script)
         self.assertEqual(self.log.read_text().count("download"), 1)
         self.assertEqual((self.home / ".bashrc").read_text(), "keep\n")
+        self.assertEqual((self.home / ".config/fish").resolve(), ROOT / "fish")
+        self.assertTrue((self.home / ".local/share/dotfiles-sandbox/fish/dotfiles-ai-sandbox.fish").is_file())
 
     def test_opencode_install_as_nonroot_with_restrictive_umask(self):
         (self.bin / "opencode").unlink()
@@ -5893,7 +5897,7 @@ else:
             if os.geteuid() == 0:
                 raise RuntimeError("test must run as a non-root user")
 
-        args = [str(ROOT / "setup-local"), "--skip-packages", "--skip-mise", "--yes"]
+        args = [str(ROOT / "setup-local"), "--skip-packages", "--skip-mise", "--skip-shell", "--yes"]
         for _ in range(2):
             result = subprocess.run(args, env=self.env, text=True, capture_output=True,
                                     preexec_fn=nonroot_with_umask)
@@ -5902,6 +5906,11 @@ else:
         self.assertEqual(target.read_bytes(), script)
         self.assertEqual(self.log.read_text().count("download"), 1)
         self.assertEqual(local_dir.stat().st_mode & 0o777, 0o750)
+        self.assertEqual((self.home / ".config/fish").resolve(), ROOT / "fish")
+        self.assertTrue((self.home / ".local/share/dotfiles-sandbox/fish/dotfiles-ai-sandbox.fish").is_file())
+        for relative in (".config", ".config/gh", ".config/gh-dash",
+                         ".config/herdr", ".config/herdr-app"):
+            self.assertEqual((self.home / relative).stat().st_mode & 0o777, 0o700, relative)
         self.assertEqual(target.stat().st_mode & 0o777, 0o755)
         self.assertEqual(list(target.parent.glob(".opencode-install-*")), [])
 

@@ -177,8 +177,9 @@ execution; it selects the current release by default. It runs with a private
 home and binary directory under `${CODEX_HOME:-~/.codex}/packages/standalone`
 so it cannot rewrite the user's shell profiles or clean unrelated files in
 `~/.local/bin`. Setup publishes `~/.local/bin/codex` as a symlink without
-replacing an existing path. New installer directories use private permissions,
-including under restrictive umasks; existing directory modes are unchanged.
+replacing an existing path. New installer and common-dotfile linking directories
+use private, usable permissions even under restrictive umasks; existing directory
+modes are unchanged.
 OpenCode uses the official Linux release archives pinned to `v1.19.6`, with
 SHA-256 verification before extraction. It installs to `~/.local/bin/opencode`
 without modifying shell files or replacing an existing path; x86_64 uses the
