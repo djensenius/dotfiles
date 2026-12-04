@@ -341,6 +341,11 @@ link_config() {
         return
     fi
 
+    if [ "$rel" = mise ] && ! $DRY_RUN; then
+        if $FORCE || { [ ! -e "$target" ] && [ ! -L "$target" ]; }; then
+            as_user bash "$DOTFILES_DIR/mise/check-config.sh" "$src/config.toml"
+        fi
+    fi
     if [ -e "$target" ] || [ -L "$target" ]; then
         if ! $FORCE; then
             warn "Leaving existing ${target/#$HOME/\~} in place (use --force to replace)"
@@ -409,9 +414,6 @@ install_mise() {
         ok "mise installed to ~/.local/bin/mise"
     fi
 
-    if $DO_MISE_TOOLS; then
-        as_user bash "$DOTFILES_DIR/mise/require-mermaid-mise.sh"
-    fi
     link_config mise "$HOME/.config/mise"
     if ! $DRY_RUN && ! mise_config_points_to_repo; then
         if $DO_MISE_TOOLS; then

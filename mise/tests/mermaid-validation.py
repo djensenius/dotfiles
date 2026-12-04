@@ -71,6 +71,9 @@ def run_mise(arguments):
 def scoped_config(production, test_config):
     config = tomllib.loads(production)
     test = tomllib.loads(test_config)
+    if (config.get("min_version") != "2026.11.15"
+            or test.get("min_version") != config["min_version"]):
+        raise ValueError("Both managed configs must enforce the same hard mise minimum")
     tool = config["tools"][TOOL]
     if tool != test["tools"][TOOL]:
         raise ValueError("Production and test Mermaid configurations differ")
@@ -94,7 +97,10 @@ def scoped_config(production, test_config):
     ]
     if len(selected) != 2:
         raise ValueError("Expected single-line Node and Mermaid tool declarations")
-    result = "[tools]\n" + "\n".join(selected) + "\n\n"
+    minimum = [line for line in lines if re.match(r"^min_version\s*=", line)]
+    if len(minimum) != 1:
+        raise ValueError("Expected one single-line native mise minimum")
+    result = minimum[0] + "\n\n[tools]\n" + "\n".join(selected) + "\n\n"
     result += production[production.index("[settings]"):]
     parsed = tomllib.loads(result)
     if parsed["tools"] != {"node": config["tools"]["node"], TOOL: tool}:

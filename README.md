@@ -473,25 +473,45 @@ global Node pin, separate CI browser provisioning, trust exception, or sandbox
 bypass.
 
 The scoped npm `node` option first shipped in **mise 2026.11.15** (2026.11.14
-does not contain it). Mermaid installation requires that stable release or newer;
-older mise must not be assumed to honor `node = "24"`. Linux and macOS repository
-tool-install paths run [a fail-closed preflight](mise/require-mermaid-mise.sh)
-before trusting/installing tools; Linux checks before linking the repository
-mise config. This does not upgrade or replace an existing mise binary, impose a
-global configuration minimum, or affect the separate Pi/sandbox profiles.
-Linux `--skip-mise-tools` and macOS sections excluding `mise` remain available
-for unrelated setup. For manual Mermaid installation, run
-`bash mise/require-mermaid-mise.sh` before `mise install npm:@mermaid-js/mermaid-cli`.
-Direct mise commands/automatic installation do not run the repository preflight:
-their operator must first satisfy this version requirement. A global
-`min_version` would also block unrelated tools, and older mise install hooks
-only warn on failure, so neither is used as a misleading per-tool guard.
+does not contain it). Both repository-managed configs therefore declare native
+`min_version = "2026.11.15"`. **Older mise cannot use these managed configs for
+any tool until upgraded**, including direct commands and automatic missing-tool
+installation. This deliberate config-wide requirement is preferred to silently
+ignoring Mermaid's Node binding or removing Mermaid's default availability.
+It does not upgrade your binary or modify separate user configs or Pi/sandbox
+profiles. Linux and macOS check native compatibility only before adopting a
+managed config, preserving existing configs when that check fails.
+Linux `--skip-mise` avoids adopting it; `--skip-mise-tools` can leave a separate
+existing config alone. macOS `--only mise` can still use a separate active user
+config on older mise; selecting links adopts the managed config and requires a
+compatible binary. Skipped sections do not introduce a global version guard.
+
+For a manual Mermaid install from the repository root, explicitly select this
+config rather than accidentally using an unrelated active config or project
+override. The initial native load must succeed before trusting/installing:
+
+```bash
+repo="$(pwd -P)"
+mise_repo() {
+  env MISE_CONFIG_DIR="$repo/mise" \
+    MISE_GLOBAL_CONFIG_FILE="$repo/mise/config.toml" \
+    MISE_OVERRIDE_CONFIG_FILENAMES=mermaid-manual-only.toml \
+    mise -C "$HOME" "$@"
+}
+mise_repo config ls &&
+  mise_repo trust "$repo/mise/config.toml" &&
+  mise_repo install npm:@mermaid-js/mermaid-cli
+```
 
 The [Mermaid hosted validation](.github/workflows/mermaid-validation.yml) runs on
 affected pull requests using Ubuntu 22.04 and macOS 15 ARM64. It extracts the
-production Mermaid and Node declarations (and checks the test config agrees),
+production hard minimum, Mermaid and Node declarations (checking test parity),
 uses checksum-pinned mise 2026.12.0 with fresh isolated directories and unchanged
 npm trust defaults, and logs the resolved public package versions. It verifies
+the native minimum with checksum-verified mise 2026.11.0 and 2026.11.15,
+including inheritance, manual config selection and preservation on failure.
+These native checks do not replace the full installation/rendering gate.
+It also verifies
 the selected installer Node receipt and the actual `mmdc` interpreter while
 retaining global Node `latest`, alongside real SVG labels/geometry,
 filter-decoded nonblank PNG pixels, PDF text, and

@@ -105,7 +105,7 @@ EOF
     cp "$ROOT/gitignore_local" "$repo/gitignore_local"
     cp "$ROOT/vale.ini" "$repo/vale.ini"
     mkdir -p "$repo/herdr" "$repo/gh" "$repo/gh-dash" "$repo/gopod" "$repo/scripts" "$repo/mise"
-    cp "$ROOT/mise/require-mermaid-mise.sh" "$repo/mise/require-mermaid-mise.sh"
+    cp "$ROOT/mise/check-config.sh" "$repo/mise/check-config.sh"
     mkdir -p "$repo/herdr-app" "$repo/scripts/lib"
     cp "$ROOT/herdr-app/settings.json" "$repo/herdr-app/settings.json"
     cp "$ROOT/scripts/lib/herdr-app-settings.sh" "$repo/scripts/lib/herdr-app-settings.sh"

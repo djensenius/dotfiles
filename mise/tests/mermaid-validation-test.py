@@ -133,6 +133,23 @@ class MermaidValidationTest(unittest.TestCase):
                 production, production.replace("node = 'latest'", "node = '24'")
             )
 
+    def test_scoped_config_preserves_hard_minimum_and_rejects_missing_soft_or_mismatched(self):
+        repository = Path(__file__).resolve().parents[2]
+        production = (repository / "mise/config.toml").read_text()
+        test = (repository / "mise/config-test.toml").read_text()
+        result = tomllib.loads(validation.scoped_config(production, test))
+        self.assertEqual(result["min_version"], tomllib.loads(production)["min_version"])
+        for replacement in ("", 'min_version = { soft = "2026.11.15" }',
+                            'min_version = "2026.11.0"'):
+            altered = production.replace('min_version = "2026.11.15"', replacement)
+            with self.subTest(replacement=replacement), self.assertRaises(ValueError):
+                validation.scoped_config(altered, altered)
+        with self.assertRaises(ValueError):
+            validation.scoped_config(
+                production, test.replace('min_version = "2026.11.15"',
+                                         'min_version = "2026.11.16"')
+            )
+
     def test_prepare_exports_exact_runtime_options_and_refuses_cache_reuse(self):
         directory = Path(f".mermaid-prepare-test-{validation.os.getpid()}")
         self.assertFalse(directory.exists())

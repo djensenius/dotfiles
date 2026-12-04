@@ -5,7 +5,7 @@ on:  # yamllint disable-line rule:truthy
     paths:
       - mise/config.toml
       - mise/config-test.toml
-      - mise/require-mermaid-mise.sh
+      - mise/check-config.sh
       - mise/tests/mermaid-*
       - linux/install.sh
       - mac/install.sh
@@ -28,11 +28,19 @@ jobs:
             mise_platform: linux-x64
             mise_sha256: >-
               b917962e5d89fb23b9b7ae313bcae836b8270f52a8627b2c62451bb36db0615c
+            old_mise_sha256: >-
+              71eb4f1b66b8bd69eb44cedcf0b22205859ea1ae2b2f557e48b35656079a94a9
+            supported_mise_sha256: >-
+              e73c31d180fce11e0852f354f112b1b0d7412f666d725fe3fbb39d1dfb147676
           - os: macos-15
             arch: arm64
             mise_platform: macos-arm64
             mise_sha256: >-
               0236d4bd4865644b7979679e3c930c45ff8b548635b8d68da07f2e2c282afabd
+            old_mise_sha256: >-
+              0eee88353f31cf6f598084eb5fcd81191ae40e0a918ca449c45041d50ab81fcc
+            supported_mise_sha256: >-
+              ea7a9f1d75156348bfd334c784c9a6e5c29f9e9edf4567555d552ce3d48a571d
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     defaults:
@@ -52,7 +60,6 @@ jobs:
       - name: Check validation assertions
         run: |
           python3 -B mise/tests/mermaid-validation-test.py
-          python3 -B mise/tests/mermaid-mise-version-test.py
       - name: Check host and PDF inspection prerequisites
         env:
           EXPECTED_ARCH: ${{ matrix.arch }}
@@ -92,6 +99,34 @@ jobs:
           PY
           chmod +x "$binary"
           python3 -B mise/tests/mermaid-validation.py mise --version
+      - name: Verify native minimum with actual old and supported mise
+        env:
+          MISE_PLATFORM: ${{ matrix.mise_platform }}
+          OLD_SHA256: ${{ matrix.old_mise_sha256 }}
+          SUPPORTED_SHA256: ${{ matrix.supported_mise_sha256 }}
+          MERMAID_MISE_OLD: ${{ env.VALIDATION_DIR }}/bin/mise-2026.11.0
+          MERMAID_MISE_SUPPORTED: ${{ env.VALIDATION_DIR }}/bin/mise-2026.11.15
+        run: |
+          for version in 2026.11.0 2026.11.15; do
+            binary="$VALIDATION_DIR/bin/mise-$version"
+            url="https://github.com/jdx/mise/releases/download/v$version"
+            curl --fail --silent --show-error --location \
+              "$url/mise-v$version-$MISE_PLATFORM" --output "$binary"
+            case "$version" in
+              2026.11.0) digest="$OLD_SHA256" ;;
+              2026.11.15) digest="$SUPPORTED_SHA256" ;;
+            esac
+            python3 - "$binary" "$digest" <<'PY'
+          import hashlib
+          import pathlib
+          import sys
+          data = pathlib.Path(sys.argv[1]).read_bytes()
+          if hashlib.sha256(data).hexdigest() != sys.argv[2]:
+              raise SystemExit("native mise fixture checksum mismatch")
+          PY
+            chmod +x "$binary"
+          done
+          python3 -B mise/tests/mermaid-mise-version-test.py -v
       - name: Install with unchanged npm trust defaults
         working-directory: ${{ env.VALIDATION_DIR }}/project
         run: |
@@ -99,8 +134,6 @@ jobs:
             python3 -B "$GITHUB_WORKSPACE/mise/tests/mermaid-validation.py" \
               mise "$@"
           }
-          bash "$GITHUB_WORKSPACE/mise/require-mermaid-mise.sh" \
-            "$VALIDATION_DIR/bin/mise"
           mise trust "$VALIDATION_DIR/config/mise/config.toml"
           test "$(mise settings get npm.shell_out)" = false
           test "$(mise settings get npm.package_manager)" = auto
