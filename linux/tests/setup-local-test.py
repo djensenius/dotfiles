@@ -288,6 +288,122 @@ class LocalSetupTest(unittest.TestCase):
             "--version", f"trust {ROOT}/mise/config.toml", f"install -C {self.home}",
         ])
 
+    def test_full_mise_commands_use_shared_config_and_preserve_network(self):
+        profile = self.home / ".config/fish/conf.d/dotfiles-sandbox-mise.fish"
+        profile.parent.mkdir(parents=True)
+        profile.write_text(OLD_MISE_PROFILE)
+        hostile = self.case / "hostile-config"
+        hostile.mkdir()
+        (hostile / "config.toml").write_text("unchanged\n")
+        self.env.update(
+            MISE_CONFIG_DIR=str(hostile),
+            MISE_GLOBAL_CONFIG_FILE=str(self.case / "hostile.toml"),
+            MISE_SYSTEM_CONFIG_DIR=str(self.case / "hostile-system"),
+            MISE_CEILING_PATHS="/", MISE_EXEC_AUTO_INSTALL="true",
+            MISE_OFFLINE="true", MISE_GITHUB_TOKEN="fixture-mise-token",
+            MISE_CUSTOM_API_KEY="fixture-mise-key",
+            GH_TOKEN="fixture-gh-token", GITHUB_TOKEN="fixture-github-token",
+            HTTP_PROXY="http://proxy.example:8080", CURL_CA_BUNDLE="/custom/bundle",
+            RUSTUP_HOME=str(self.case / "rustup"),
+            XDG_CACHE_HOME=str(self.case / "hostile-cache"),
+            XDG_STATE_HOME=str(self.case / "hostile-state"),
+        )
+        self.mock("mise", f"""if [ "$1" = --version ]; then exit 0; fi
+test "$PWD" = "$HOME"
+test "$MISE_CONFIG_DIR" = "$HOME/.config/mise"
+test "$MISE_GLOBAL_CONFIG_FILE" = "$HOME/.config/mise/config.toml"
+test "$(readlink -f "$MISE_GLOBAL_CONFIG_FILE")" = {shlex.quote(str(ROOT / "mise/config.toml"))}
+test "$MISE_SYSTEM_CONFIG_DIR" = /dev/null
+test "$MISE_SYSTEM_CONFIG_FILE" = /dev/null
+test "$MISE_CEILING_PATHS" = "$HOME"
+test "${{MISE_ENV-unset}}" = unset
+test "${{MISE_GO_VERSION-unset}}" = unset
+test "${{MISE_EXEC_AUTO_INSTALL-unset}}" = unset
+test "$MISE_AUTO_INSTALL" = false
+test "$MISE_NOT_FOUND_AUTO_INSTALL" = false
+test "$MISE_OFFLINE" = true
+test "$MISE_GITHUB_TOKEN" = fixture-mise-token
+test "$MISE_CUSTOM_API_KEY" = fixture-mise-key
+test "$GH_TOKEN" = fixture-gh-token
+test "$GITHUB_TOKEN" = fixture-github-token
+test "$HTTPS_PROXY" = http://proxy.example:8080
+test "$HTTP_PROXY" = http://proxy.example:8080
+test "$SSL_CERT_FILE" = /custom/ca.pem
+test "$CURL_CA_BUNDLE" = /custom/bundle
+test "$CARGO_HOME" = {shlex.quote(str(self.case / "cargo"))}
+test "$RUSTUP_HOME" = {shlex.quote(str(self.case / "rustup"))}
+test "$XDG_CONFIG_HOME" = "$HOME/.config"
+test "$XDG_DATA_HOME" = "$HOME/.local/share"
+test "$XDG_CACHE_HOME" = "$HOME/.cache"
+test "$XDG_STATE_HOME" = "$HOME/.local/state"
+printf '%s\\n' "$*" >> {shlex.quote(str(self.log))}""")
+        self.run_full("--skip-packages", "--skip-shell")
+        self.assertEqual(self.log.read_text().splitlines(), [
+            f"trust {ROOT}/mise/config.toml", f"install -C {self.home}",
+        ])
+        self.assertEqual((hostile / "config.toml").read_text(), "unchanged\n")
+        self.assertEqual((self.home / ".config/fish.backup/conf.d/dotfiles-sandbox-mise.fish").read_text(),
+                         OLD_MISE_PROFILE)
+        self.assertFalse((self.case / "hostile-data").exists())
+
+    def test_full_rejects_redirected_xdg_config_before_changes(self):
+        self.env["XDG_CONFIG_HOME"] = str(self.case / "hostile-config")
+        output = self.run_full("--skip-packages", "--skip-shell", success=False)
+        self.assertIn("Full setup requires XDG_CONFIG_HOME", output)
+        self.assertFalse(self.log.exists())
+        self.assertFalse((self.home / ".config").exists())
+        self.assertFalse((self.case / "hostile-config").exists())
+
+    def test_full_mise_reports_trust_and_install_failures(self):
+        for failing in ("trust", "install"):
+            with self.subTest(failing=failing):
+                self.mock("mise", f"""if [ "$1" = {failing} ]; then exit 23; fi
+printf '%s\\n' "$*" >> {shlex.quote(str(self.log))}""")
+                output = self.run_full("--skip-packages", "--skip-shell", success=False)
+                expected = "mise could not trust the repo config" if failing == "trust" else \
+                           "mise tool installation failed using"
+                self.assertIn(expected, output)
+
+    def test_full_mise_installer_is_sanitized_and_errors_are_reported(self):
+        (self.bin / "mise").unlink()
+        self.env.update(MISE_CONFIG_DIR="/hostile", MISE_INSTALL_PATH="/hostile/mise",
+                        MISE_OFFLINE="true", GITHUB_TOKEN="fixture-token")
+        local = self.home / ".local/bin/mise"
+        self.mock("curl", f"""cat <<'INSTALLER'
+set -eu
+test "$PWD" = "$HOME"
+test "$MISE_CONFIG_DIR" = "$HOME/.config/mise"
+test "${{MISE_INSTALL_PATH-unset}}" = unset
+test "${{MISE_ENV-unset}}" = unset
+test "$MISE_OFFLINE" = true
+test "$GITHUB_TOKEN" = fixture-token
+test "$HTTPS_PROXY" = http://proxy.example:8080
+test "$SSL_CERT_FILE" = /custom/ca.pem
+printf '#!/bin/sh\\nexit 0\\n' > {shlex.quote(str(local))}
+chmod +x {shlex.quote(str(local))}
+INSTALLER""")
+        self.run_full("--skip-packages", "--skip-shell", "--skip-mise-tools")
+        self.assertTrue(local.is_file())
+        local.unlink()
+        self.mock("curl", "exit 12")
+        output = self.run_full("--skip-packages", "--skip-shell", success=False)
+        self.assertIn("mise installer failed; check the network and retry", output)
+
+    def test_direct_linux_mise_environment_is_unchanged(self):
+        self.mock("mise", f"""if [ "$1" = --version ]; then exit 0; fi
+test "$MISE_ENV" = hostile
+test "$MISE_GO_VERSION" = old
+test "$MISE_AUTO_INSTALL" = true
+test "$XDG_DATA_HOME" = {shlex.quote(str(self.case / "hostile-data"))}
+printf '%s\\n' "$*" >> {shlex.quote(str(self.log))}""")
+        result = subprocess.run(
+            [str(ROOT / "install-linux"), "--skip-packages", "--skip-links", "--yes"],
+            env=self.env, cwd=ROOT, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.log.read_text().splitlines(), [
+            f"trust {ROOT}/mise/config.toml", f"install -C {self.home}",
+        ])
+
     @unittest.skipUnless(shutil.which("fish"), "Fish unavailable")
     def test_interactive_fish_optional_integrations(self):
         env = {"HOME": str(self.home), "PATH": str(self.bin), "TERM": "dumb",

@@ -252,6 +252,12 @@ integration only when its command is available. An existing mise on PATH takes
 precedence over `~/.local/bin/mise`; an unusable local entry is preserved for
 manual inspection rather than overwritten.
 
+For full setup, the mise installer, trust and install commands ignore inherited
+mise configuration overrides and use the linked global config, with standard
+home XDG directories. Proxy, certificate, Cargo/Rustup and authentication
+environment variables remain available, as do `MISE_OFFLINE` and mise token/API
+key variables. Direct `install-linux` retains its existing environment behavior.
+
 The full setup writes generated Fish profiles under
 `~/.local/share/dotfiles-sandbox/fish`, outside the linked checkout. It requires
 `XDG_CONFIG_HOME` to be unset or `~/.config`.

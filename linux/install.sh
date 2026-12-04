@@ -459,6 +459,24 @@ link_configs() (
     link_herdr_app_settings "$DOTFILES_DIR" "$FORCE" as_user
 )
 
+full_mise_command() (
+    local name
+    local -a clean_env=(env)
+    while IFS= read -r name; do
+        case "$name" in
+            MISE_OFFLINE|MISE_TOKEN|MISE_*_TOKEN|MISE_*_API_KEY) ;;
+            MISE_*) clean_env+=(-u "$name") ;;
+        esac
+    done < <(compgen -e)
+    clean_env+=("XDG_CONFIG_HOME=$HOME/.config" "XDG_DATA_HOME=$HOME/.local/share"
+        "XDG_CACHE_HOME=$HOME/.cache" "XDG_STATE_HOME=$HOME/.local/state"
+        "MISE_CONFIG_DIR=$HOME/.config/mise" "MISE_GLOBAL_CONFIG_FILE=$HOME/.config/mise/config.toml"
+        MISE_SYSTEM_CONFIG_DIR=/dev/null MISE_SYSTEM_CONFIG_FILE=/dev/null
+        "MISE_CEILING_PATHS=$HOME" MISE_AUTO_INSTALL=false MISE_NOT_FOUND_AUTO_INSTALL=false)
+    cd -- "$HOME" || die "Cannot enter HOME for mise: $HOME"
+    as_user "${clean_env[@]}" "$@"
+)
+
 install_mise() {
     $DO_MISE || { skip "Skipping mise (--skip-mise)"; return; }
     local mise_bin="" local_mise="$HOME/.local/bin/mise"
@@ -470,7 +488,12 @@ install_mise() {
         mise_bin="$local_mise"
     else
         have curl || $DRY_RUN || die "curl is required to install mise; install packages first or provide mise on PATH"
-        as_user bash -o pipefail -c 'curl -fsSL https://mise.run | sh'
+        if $FULL_SETUP; then
+            full_mise_command bash -o pipefail -c 'curl -fsSL https://mise.run | sh' ||
+                die "mise installer failed; check the network and retry"
+        else
+            as_user bash -o pipefail -c 'curl -fsSL https://mise.run | sh'
+        fi
         add_mise_paths_to_path
         if have mise; then
             mise_bin="$(realpath -s -- "$(command -v mise)")"
@@ -505,8 +528,15 @@ install_mise() {
 
     $DO_MISE_TOOLS || { skip "Skipping mise tools (--skip-mise-tools)"; return; }
     log "Running mise install from ~/.config/mise/config.toml"
-    as_user "$mise_bin" trust "$DOTFILES_DIR/mise/config.toml"
-    as_user "$mise_bin" install -C "$HOME"
+    if $FULL_SETUP; then
+        full_mise_command "$mise_bin" trust "$DOTFILES_DIR/mise/config.toml" ||
+            die "mise could not trust the repo config: $DOTFILES_DIR/mise/config.toml"
+        full_mise_command "$mise_bin" install -C "$HOME" ||
+            die "mise tool installation failed using $HOME/.config/mise/config.toml"
+    else
+        as_user "$mise_bin" trust "$DOTFILES_DIR/mise/config.toml"
+        as_user "$mise_bin" install -C "$HOME"
+    fi
     add_mise_paths_to_path
     ok "mise tools installed"
 }
