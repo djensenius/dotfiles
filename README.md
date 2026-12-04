@@ -467,6 +467,8 @@ configuration overrides and enforces the default `no-downgrade` policy with no
 user-provided exclusions via aube's higher-precedence environment aliases.
 Unexpected managed aube configuration fails validation; built-in exceptions
 remain unchanged.
+Browser failures include downloader tracing, both isolated browser-cache
+inventories, and a real `mmdc` launch before the predicted-path assertion.
 Chromium uses Puppeteer's freshly downloaded headless shell with its sandbox
 enabled; Ubuntu 22.04 avoids the newer AppArmor user-namespace restriction without
 disabling security controls. Installation, trust, browser, or rendering failures

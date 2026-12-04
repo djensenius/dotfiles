@@ -59,6 +59,7 @@ def run_mise(arguments):
         raise ValueError("Unexpected managed aube configuration on hosted runner")
     env = isolated_environment(os.environ, destination)
     if arguments[0] == "install":
+        env["DEBUG"] = "puppeteer:browsers:install"
         print("Verified installer inputs: trustPolicy=no-downgrade; "
               "trustPolicyExclude=[]; no ignore-after override or managed config.",
               file=sys.stderr)

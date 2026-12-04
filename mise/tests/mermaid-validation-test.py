@@ -1,4 +1,5 @@
 import importlib.util
+import io
 from pathlib import Path
 import struct
 import tomllib
@@ -77,6 +78,21 @@ class MermaidValidationTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "managed aube configuration"):
                 validation.run_mise(["install"])
         run.assert_not_called()
+
+    def test_install_traces_only_browser_downloader_and_preserves_failure(self):
+        inherited = {"VALIDATION_DIR": ".mermaid-validation", "DEBUG": "*"}
+        with patch.dict(validation.os.environ, inherited, clear=True), \
+                patch.object(Path, "exists", return_value=False), \
+                patch.object(validation.subprocess, "run") as run, \
+                patch.object(validation.sys, "stderr", io.StringIO()):
+            run.return_value.returncode = 7
+            with self.assertRaises(SystemExit) as raised:
+                validation.run_mise(["install"])
+        self.assertEqual(raised.exception.code, 7)
+        env = run.call_args.kwargs["env"]
+        self.assertEqual(env["DEBUG"], "puppeteer:browsers:install")
+        self.assertEqual(env["NPM_CONFIG_TRUST_POLICY"], "no-downgrade")
+        self.assertEqual(env["NPM_CONFIG_TRUST_POLICY_EXCLUDE"], "[]")
 
     def test_scoped_config_preserves_production_and_rejects_bypasses(self):
         repository = Path(__file__).resolve().parents[2]

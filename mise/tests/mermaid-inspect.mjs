@@ -54,6 +54,27 @@ for (const { name, version, engines, peerDependencies } of packages) {
   console.log(JSON.stringify({ name, version, engines, peerDependencies }));
 }
 const puppeteer = (await import(pathToFileURL(puppeteerEntry))).default;
+const { getInstalledBrowsers } = await import(
+  pathToFileURL(puppeteerRequire.resolve("@puppeteer/browsers"))
+);
+for (const [name, directory] of [
+  ["configured", process.env.PUPPETEER_CACHE_DIR],
+  ["home-default", path.join(process.env.HOME, ".cache", "puppeteer")],
+]) {
+  const installed = await getInstalledBrowsers({ cacheDir: directory });
+  console.log(JSON.stringify({
+    browserCache: name,
+    directory,
+    cacheExists: fs.existsSync(directory),
+    installed: installed.map(({ browser, buildId, platform, executablePath }) => ({
+      browser, buildId, platform, executablePath,
+      executableExists: fs.existsSync(executablePath),
+    })),
+  }));
+}
+// Exercise the real CLI before asserting the inspector's predicted location.
+// This distinguishes a launch failure from a resolver/inspection mismatch.
+execFileSync(mmdc, ["-i", "diagram.mmd", "-o", "preflight.svg"], { stdio: "inherit" });
 const browser = fs.realpathSync(puppeteer.executablePath({ headless: "shell" }));
 const cache = fs.realpathSync(process.env.PUPPETEER_CACHE_DIR);
 assert.ok(browser.startsWith(`${cache}${path.sep}`), "Browser must be freshly downloaded");
