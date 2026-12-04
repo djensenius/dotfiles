@@ -214,13 +214,14 @@ including an incomplete prior installation, is a conflict; inspect and resolve
 it explicitly before retrying. Do not run another Codex installer concurrently.
 
 The sandbox uses an isolated mise configuration and disables automatic installs
-for its own install and Fish path lookup, avoiding inherited global, system
+for its installer, version checks, tool installation and Fish path lookup, avoiding inherited global, system
 and repository mise config in those operations. Its empty
 `~/.local/share/dotfiles-sandbox/mise-system.toml` and empty `mise-config`
 directory are reserved for isolation; conflicting contents are preserved and
 setup stops. Sandbox mise processes start in `HOME` so project `.miserc.toml`
 settings are not loaded before mise processes `-C`; the caller's directory
-does not change. It does not replace your normal
+does not change. Installer options such as `MISE_VERSION` and proxy settings
+are retained without inheriting mise configuration settings. It does not replace your normal
 mise configuration or link workstation dotfiles. This is configuration
 isolation, not a security boundary: system packages, user-local binaries, mise
 tool storage and shell PATH can still be shared with other setups, and later

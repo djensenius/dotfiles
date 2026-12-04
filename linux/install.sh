@@ -1026,26 +1026,54 @@ check_sandbox_mise() {
 install_sandbox_mise() {
     $DO_MISE || { skip "Skipping sandbox mise (--skip-mise)"; return; }
     local sandbox="$HOME/.local/share/dotfiles-sandbox" mise_bin name
-    local -a network_env=()
+    local -a network_env=() installer_env=()
     local profile="${XDG_CONFIG_HOME:-$HOME/.config}/fish/conf.d/dotfiles-sandbox-mise.fish"
     step "Installing isolated sandbox mise"
+    check_sandbox_mise
+    for name in HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy \
+        SSL_CERT_FILE SSL_CERT_DIR CURL_CA_BUNDLE REQUESTS_CA_BUNDLE GIT_SSL_CAINFO GIT_SSL_CAPATH \
+        CARGO_HOME RUSTUP_HOME RUSTUP_DIST_SERVER RUSTUP_UPDATE_ROOT; do
+        if printenv "$name" >/dev/null; then
+            network_env+=("$name=$(printenv "$name")")
+        fi
+    done
+    local -a mise_env=(env -i HOME="$HOME" PATH="$PATH" "${network_env[@]}"
+        MISE_CONFIG_DIR="$sandbox/mise-config" \
+        MISE_GLOBAL_CONFIG_FILE="$sandbox/mise.toml" \
+        MISE_SYSTEM_CONFIG_FILE="$sandbox/mise-system.toml" MISE_SYSTEM_CONFIG_DIR="$sandbox/mise-config" \
+        MISE_CEILING_PATHS="$HOME" MISE_AUTO_INSTALL=false MISE_NOT_FOUND_AUTO_INSTALL=false)
     if [ -L "$sandbox/mise" ]; then
         mise_bin="$sandbox/mise"
     elif have mise; then
         mise_bin="$(command -v mise)"
     else
         if [ -e "$HOME/.local/bin/mise" ] || [ -L "$HOME/.local/bin/mise" ]; then
-            if [ ! -x "$HOME/.local/bin/mise" ] || ! (cd -- "$HOME" && "$HOME/.local/bin/mise" --version >/dev/null 2>&1); then
+            if [ ! -x "$HOME/.local/bin/mise" ] || ! (cd -- "$HOME" && "${mise_env[@]}" "$HOME/.local/bin/mise" --version >/dev/null 2>&1); then
                 die "Existing ~/.local/bin/mise is not usable; preserving it."
             fi
             export PATH="$HOME/.local/bin:$PATH"
+            mise_env[3]="PATH=$PATH"
             mise_bin="$HOME/.local/bin/mise"
         fi
     fi
     if [ -z "${mise_bin:-}" ]; then
         have curl || $DRY_RUN || die "curl is required to install mise"
-        (cd -- "$HOME" && as_user bash -o pipefail -c 'curl -fsSL https://mise.run | sh')
+        if $DRY_RUN; then
+            as_user bash -o pipefail -c 'curl -fsSL https://mise.run | sh'
+        else
+            # Retain installer options without inheriting mise's configuration settings.
+            for name in MISE_VERSION MISE_SELF_UPDATE_MINIMUM_RELEASE_AGE MISE_MINIMUM_RELEASE_AGE \
+                MISE_INSTALL_OS MISE_INSTALL_ARCH MISE_INSTALL_EXT MISE_INSTALL_MUSL MISE_INSTALL_PATH \
+                MISE_INSTALL_FROM_GITHUB MISE_TARBALL_URL MISE_INSTALL_SKIP_IF_EXISTS \
+                MISE_INSTALL_HELP MISE_DEBUG MISE_QUIET SHELL ZDOTDIR TMPDIR; do
+                if printenv "$name" >/dev/null; then
+                    installer_env+=("$name=$(printenv "$name")")
+                fi
+            done
+            (cd -- "$HOME" && "${mise_env[@]}" "${installer_env[@]}" bash -o pipefail -c 'curl -fsSL https://mise.run | sh')
+        fi
         add_mise_paths_to_path
+        mise_env[3]="PATH=$PATH"
         have mise || $DRY_RUN || die "mise install failed"
         if have mise; then mise_bin="$(command -v mise)"; fi
     fi
@@ -1055,7 +1083,7 @@ install_sandbox_mise() {
     fi
     check_sandbox_mise
     mise_bin="$(realpath -s -- "$mise_bin")"
-    if [ ! -x "$mise_bin" ] || ! (cd -- "$HOME" && "$mise_bin" --version >/dev/null 2>&1); then
+    if [ ! -x "$mise_bin" ] || ! (cd -- "$HOME" && "${mise_env[@]}" "$mise_bin" --version >/dev/null 2>&1); then
         die "Selected sandbox mise is not usable: $mise_bin"
     fi
     mkdir -p "$sandbox/mise-config" "$(dirname "$profile")"
@@ -1083,18 +1111,6 @@ install_sandbox_mise() {
         mv -- "$updated" "$profile"
     fi
     $DO_MISE_TOOLS || { skip "Skipping sandbox mise tools (--skip-mise-tools)"; return; }
-    for name in HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy \
-        SSL_CERT_FILE SSL_CERT_DIR CURL_CA_BUNDLE REQUESTS_CA_BUNDLE GIT_SSL_CAINFO GIT_SSL_CAPATH \
-        CARGO_HOME RUSTUP_HOME RUSTUP_DIST_SERVER RUSTUP_UPDATE_ROOT; do
-        if printenv "$name" >/dev/null; then
-            network_env+=("$name=$(printenv "$name")")
-        fi
-    done
-    local -a mise_env=(env -i HOME="$HOME" PATH="$PATH" "${network_env[@]}"
-        MISE_CONFIG_DIR="$sandbox/mise-config" \
-        MISE_GLOBAL_CONFIG_FILE="$sandbox/mise.toml" \
-        MISE_SYSTEM_CONFIG_FILE="$sandbox/mise-system.toml" MISE_SYSTEM_CONFIG_DIR="$sandbox/mise-config" \
-        MISE_CEILING_PATHS="$HOME" MISE_AUTO_INSTALL=false MISE_NOT_FOUND_AUTO_INSTALL=false)
     (cd -- "$HOME" && "${mise_env[@]}" "$sandbox/mise" -C "$HOME" install)
     local rustup_bin="" default_result version toolchain installed rust_dir candidate path_rustup
     local -a matching_toolchains=()

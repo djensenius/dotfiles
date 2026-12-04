@@ -475,6 +475,32 @@ else:
         output = self.run_setup("--skip-packages", success=False)
         self.assertNotIn("Installed sandbox Go and Rust", output)
 
+    def test_mise_version_failure_propagates(self):
+        self.mock("mise", "exit 7")
+        output = self.run_setup("--skip-packages", "--skip-mise-tools", success=False)
+        self.assertIn("Selected sandbox mise is not usable", output)
+        self.assertFalse((self.home / ".config/fish/conf.d/dotfiles-sandbox-mise.fish").exists())
+
+    def test_mise_installer_uses_isolated_environment_and_updated_path(self):
+        (self.bin / "mise").unlink()
+        self.env["MISE_VERSION"] = "2026.12.1"
+        self.mock("curl", f"""cat <<'INSTALLER'
+printf '%s\\n' "$MISE_SYSTEM_CONFIG_DIR" "$MISE_CONFIG_DIR" "${{MISE_ENV-unset}}" "$HTTPS_PROXY" "$MISE_VERSION" "$MISE_AUTO_INSTALL" >"{self.log}"
+mkdir -p "$HOME/.local/bin"
+cat >"$HOME/.local/bin/mise" <<'MISE'
+#!/bin/sh
+printf '%s\\n' "$PATH" >"{self.case}/version-path"
+echo "mise 2026"
+MISE
+chmod +x "$HOME/.local/bin/mise"
+INSTALLER""")
+        self.run_setup("--skip-packages", "--skip-mise-tools")
+        sandbox = self.home / ".local/share/dotfiles-sandbox"
+        self.assertEqual(self.log.read_text().splitlines(), [
+            str(sandbox / "mise-config"), str(sandbox / "mise-config"),
+            "unset", "http://proxy.example:8080", "2026.12.1", "false"])
+        self.assertIn(str(self.home / ".local/bin"), (self.case / "version-path").read_text().split(":"))
+
     def test_setup_mise_processes_start_in_home(self):
         project = self.case / "project"
         project.mkdir()
@@ -838,6 +864,59 @@ case "$*" in *"where rust") echo "{mise_rust}";; *"where go") echo "{go_bin.pare
                                 env=self.env, cwd=project, text=True, capture_output=True, check=True)
         self.assertIn("stable-", result.stdout)
         self.assertIn("rust-toolchain.toml", result.stdout)
+
+    @unittest.skipUnless(shutil.which("mise"), "real mise unavailable")
+    def test_real_mise_version_probes_ignore_hostile_configs(self):
+        real_mise = shutil.which("mise")
+        user = self.home / ".config/mise/miserc.toml"
+        user.parent.mkdir(parents=True)
+        user.write_text("[settings\n")
+        home_miserc = self.home / ".miserc.toml"
+        home_miserc.write_text("[settings\n")
+        system = self.case / "system/miserc.toml"
+        system.parent.mkdir()
+        system.write_text("[settings\n")
+        project = self.case / "project"
+        project.mkdir()
+        project_miserc = project / ".miserc.toml"
+        project_miserc.write_text("[settings\n")
+        unsafe_env = {"HOME": str(self.home), "PATH": os.defpath,
+                      "MISE_SYSTEM_CONFIG_DIR": str(system.parent)}
+        unsafe = subprocess.run([real_mise, "--version"], env=unsafe_env, cwd=self.home,
+                                capture_output=True, text=True)
+        self.assertNotEqual(unsafe.returncode, 0)
+        self.assertIn(str(system), unsafe.stderr)
+        system.write_text("")
+        unsafe = subprocess.run([real_mise, "--version"], env=unsafe_env, cwd=self.home,
+                                capture_output=True, text=True)
+        self.assertNotEqual(unsafe.returncode, 0)
+        self.assertIn(".config/mise/miserc.toml", unsafe.stderr)
+        system.write_text("[settings\n")
+        self.env["MISE_SYSTEM_CONFIG_DIR"] = str(system.parent)
+        self.env["MISE_CONFIG_DIR"] = str(user.parent)
+        self.env.update(MISE_NO_CONFIG="true", MISE_TRUSTED_CONFIG_PATHS="/", MISE_YES="1")
+        self.mock("mise", f"""printf '%s|%s|%s|%s|%s|%s|%s\\n' "$PWD" "$MISE_CONFIG_DIR" "$MISE_SYSTEM_CONFIG_DIR" "${{MISE_NO_CONFIG-unset}}" "${{MISE_TRUSTED_CONFIG_PATHS-unset}}" "${{MISE_YES-unset}}" "$PATH" >>"{self.log}"
+exec {shlex.quote(real_mise)} "$@"
+""")
+        cmd = [str(ROOT / "setup-local"), "--skip-packages", "--skip-mise-tools", "--yes"]
+        subprocess.run(cmd, env=self.env, cwd=project, text=True, capture_output=True, check=True)
+        sandbox = self.home / ".local/share/dotfiles-sandbox"
+        (sandbox / "mise").unlink()
+        (sandbox / "mise-source").unlink()
+        local_mise = self.home / ".local/bin/mise"
+        local_mise.parent.mkdir(parents=True, exist_ok=True)
+        (self.bin / "mise").rename(local_mise)
+        subprocess.run(cmd, env=self.env, cwd=project, text=True, capture_output=True, check=True)
+        lines = [line.split("|") for line in self.log.read_text().splitlines()]
+        self.assertEqual(len(lines), 3)
+        for cwd, config, system_config, no_config, trusted, yes, path in lines:
+            self.assertEqual((cwd, config, system_config, no_config, trusted, yes),
+                             (str(self.home), str(sandbox / "mise-config"),
+                              str(sandbox / "mise-config"), "unset", "unset", "unset"))
+        self.assertNotIn(str(local_mise.parent), lines[1][6].split(":"))
+        self.assertEqual(lines[2][6].split(":")[0], str(local_mise.parent))
+        for path in (user, system, home_miserc, project_miserc):
+            self.assertEqual(path.read_text(), "[settings\n")
 
     @unittest.skipUnless(shutil.which("mise"), "real mise unavailable")
     def test_real_mise_effective_configuration(self):
