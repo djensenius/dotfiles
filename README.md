@@ -244,6 +244,14 @@ that cannot yet run. `--skip-mise` skips mise and its tools;
 configuration before linking. `--dry-run` previews changes, and `--yes` skips the installer confirmation. Sudo may still
 prompt. See `./setup-local --help`.
 
+The shared mise manifest installs Starship, zoxide, fzf and Atuin before the
+login-shell change; macOS also uses mise rather than Homebrew for these tools.
+Existing Homebrew installations are not automatically removed.
+Skipping mise or its tools leaves them to you to install. Fish initializes each
+integration only when its command is available. An existing mise on PATH takes
+precedence over `~/.local/bin/mise`; an unusable local entry is preserved for
+manual inspection rather than overwritten.
+
 The full setup writes generated Fish profiles under
 `~/.local/share/dotfiles-sandbox/fish`, outside the linked checkout. It requires
 `XDG_CONFIG_HOME` to be unset or `~/.config`.
@@ -909,7 +917,7 @@ Fastfetch is a neofetch-like tool for fetching system information.
 
 ### [fzf](https://github.com/junegunn/fzf)
 Fzf is a command-line fuzzy finder for files, commands, and more.
-- **Installation**: Via git clone to `~/.fzf`
+- **Installation**: Via mise on local Linux and macOS; Codespaces uses `~/.fzf`.
 
 ### [fd](https://github.com/sharkdp/fd)
 Fd is a simple, fast and user-friendly alternative to find.

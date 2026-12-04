@@ -461,18 +461,38 @@ link_configs() (
 
 install_mise() {
     $DO_MISE || { skip "Skipping mise (--skip-mise)"; return; }
+    local mise_bin="" local_mise="$HOME/.local/bin/mise"
     step "Installing mise"
 
     if have mise; then
-        ok "mise already installed ($(mise --version 2>/dev/null | head -1))"
+        mise_bin="$(realpath -s -- "$(command -v mise)")"
+    elif [ -e "$local_mise" ] || [ -L "$local_mise" ]; then
+        mise_bin="$local_mise"
     else
-        have curl || die "curl is required to install mise; install packages first or provide mise on PATH"
-        as_user bash -c 'curl -fsSL https://mise.run | sh'
+        have curl || $DRY_RUN || die "curl is required to install mise; install packages first or provide mise on PATH"
+        as_user bash -o pipefail -c 'curl -fsSL https://mise.run | sh'
         add_mise_paths_to_path
-        if ! have mise && ! $DRY_RUN; then
-            die "mise install failed"
+        if have mise; then
+            mise_bin="$(realpath -s -- "$(command -v mise)")"
+        elif ! $DRY_RUN; then
+            die "mise install failed; check ~/.local/bin/mise and retry"
         fi
-        ok "mise installed to ~/.local/bin/mise"
+    fi
+
+    if [ -n "$mise_bin" ]; then
+        if [ ! -f "$mise_bin" ] || [ ! -x "$mise_bin" ]; then
+            die "Existing mise at $mise_bin is not usable; preserving it. Inspect or move it before retrying."
+        fi
+        if ! $DRY_RUN && ! (cd -- "$HOME" && env -i HOME="$HOME" PATH="$PATH" \
+            MISE_CONFIG_DIR=/dev/null MISE_GLOBAL_CONFIG_FILE=/dev/null \
+            MISE_SYSTEM_CONFIG_DIR=/dev/null MISE_SYSTEM_CONFIG_FILE=/dev/null \
+            MISE_CEILING_PATHS="$HOME" MISE_AUTO_INSTALL=false MISE_NOT_FOUND_AUTO_INSTALL=false \
+            "$mise_bin" --version >/dev/null 2>&1); then
+            die "Existing mise at $mise_bin is not usable; preserving it. Inspect or move it before retrying."
+        fi
+        ok "Using mise at $mise_bin"
+    else
+        mise_bin="$local_mise"
     fi
 
     link_config mise "$HOME/.config/mise"
@@ -484,13 +504,9 @@ install_mise() {
     fi
 
     $DO_MISE_TOOLS || { skip "Skipping mise tools (--skip-mise-tools)"; return; }
-    if ! have mise && ! $DRY_RUN; then
-        warn "mise not on PATH; skipping tool install"
-        return 0
-    fi
     log "Running mise install from ~/.config/mise/config.toml"
-    as_user mise trust "$DOTFILES_DIR/mise/config.toml"
-    as_user mise install -C "$HOME"
+    as_user "$mise_bin" trust "$DOTFILES_DIR/mise/config.toml"
+    as_user "$mise_bin" install -C "$HOME"
     add_mise_paths_to_path
     ok "mise tools installed"
 }

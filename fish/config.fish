@@ -49,25 +49,25 @@ end
 
 if status is-interactive
     # Codespace path reconstruction (fixes PATH issues in GitHub Codespaces)
-    if test -d /workspaces
+    if test -d /workspaces; and functions -q __fish_reconstruct_path
         __fish_reconstruct_path
     end
 
     # Prompt and tools that hook into the interactive shell
-    starship init fish | source
-    zoxide init fish | source
-    fzf --fish | source
+    command -q starship; and starship init fish | source
+    command -q zoxide; and zoxide init fish | source
+    command -q fzf; and fzf --fish | source
 
     # Atuin (login once on Codespaces; then init every interactive shell)
-    if test -d /workspaces
-        if command -q atuin
+    if command -q atuin
+        if test -d /workspaces; and test -x ~/.cargo/bin/atuin
             # Check if already logged in by looking for Username in status
             if not ~/.cargo/bin/atuin status | grep -q "Username:"
                 ~/.cargo/bin/atuin login -u $ATUIN_USERNAME -p $ATUIN_PASSWORD -k $ATUIN_KEY
             end
         end
+        atuin init fish | source
     end
-    atuin init fish | source
 
     # Optional extra plugin
     command -q pay-respects; and pay-respects fish | source

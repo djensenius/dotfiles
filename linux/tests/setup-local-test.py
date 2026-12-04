@@ -205,6 +205,146 @@ class LocalSetupTest(unittest.TestCase):
         self.assertFalse((ROOT / "fish/conf.d/dotfiles-ai-sandbox.fish").exists())
         self.run_full("--skip-packages", "--skip-shell")
 
+    def test_full_reuses_off_path_mise_and_reruns(self):
+        (self.bin / "mise").unlink()
+        local = self.home / ".local/bin/mise"
+        local.parent.mkdir(parents=True)
+        target = self.case / "native-mise"
+        calls = self.case / "local-mise-calls"
+        version_env = self.case / "version-env"
+        target.write_text("#!/bin/sh\n"
+                          f'printf "%s\\n" "$*" >> {shlex.quote(str(calls))}\n'
+                          f'if [ "$1" = --version ]; then env | sort > {shlex.quote(str(version_env))}; echo "mise 2026"; fi\n')
+        target.chmod(0o755)
+        local.symlink_to(target)
+        self.mock("curl", f'echo download >> {shlex.quote(str(self.case / "downloads"))}\nexit 1')
+        before = target.read_bytes()
+        self.run_full("--skip-packages", "--skip-shell", "--dry-run")
+        self.assertFalse(calls.exists())
+        self.assertTrue(local.is_symlink())
+        self.assertEqual(target.read_bytes(), before)
+        for _ in range(2):
+            self.run_full("--skip-packages", "--skip-shell")
+        self.assertEqual(target.read_bytes(), before)
+        self.assertTrue(local.is_symlink())
+        self.assertFalse((self.case / "downloads").exists())
+        self.assertIn("MISE_GLOBAL_CONFIG_FILE=/dev/null", version_env.read_text())
+        self.assertNotIn("MISE_ENV=hostile", version_env.read_text())
+        self.assertNotIn("MISE_GO_VERSION=old", version_env.read_text())
+        self.assertEqual(calls.read_text().splitlines(), [
+            "--version", f"trust {ROOT}/mise/config.toml", f"install -C {self.home}",
+            "--version", f"trust {ROOT}/mise/config.toml", f"install -C {self.home}",
+        ])
+
+    def test_full_preserves_unusable_off_path_mise(self):
+        (self.bin / "mise").unlink()
+        local = self.home / ".local/bin/mise"
+        local.parent.mkdir(parents=True)
+        self.mock("curl", f'echo download >> {shlex.quote(str(self.case / "downloads"))}\nexit 1')
+        for kind in ("dangling", "nonexecutable", "broken"):
+            with self.subTest(kind=kind):
+                if kind == "dangling":
+                    local.symlink_to(self.case / "missing")
+                else:
+                    local.write_text("#!/bin/sh\nexit 1\n")
+                    local.chmod(0o755 if kind == "broken" else 0o644)
+                output = self.run_full("--skip-packages", "--skip-shell", success=False)
+                self.assertIn("is not usable; preserving it", output)
+                self.assertTrue(local.is_symlink() if kind == "dangling" else local.is_file())
+                self.assertFalse((self.case / "downloads").exists())
+                local.unlink()
+
+    def test_full_path_mise_remains_selected_when_path_changes(self):
+        local = self.home / ".local/bin/mise"
+        local.parent.mkdir(parents=True)
+        local.write_text("#!/bin/sh\nexit 90\n")
+        local.chmod(0o755)
+        self.run_full("--skip-packages", "--skip-shell", "--dry-run")
+        self.assertFalse(self.log.exists())
+        self.run_full("--skip-packages", "--skip-shell")
+        self.assertIn(f"trust {ROOT}/mise/config.toml", self.log.read_text())
+        self.assertIn(f"install -C {self.home}", self.log.read_text())
+        self.assertEqual(local.read_text(), "#!/bin/sh\nexit 90\n")
+
+    def test_full_installs_missing_mise_once(self):
+        (self.bin / "mise").unlink()
+        local = self.home / ".local/bin/mise"
+        downloaded = self.case / "downloaded-mise"
+        downloaded.write_text("#!/bin/sh\n"
+                              f'printf "%s\\n" "$*" >> {shlex.quote(str(self.log))}\n')
+        downloaded.chmod(0o755)
+        downloads = self.case / "downloads"
+        installer = f"cp {shlex.quote(str(downloaded))} {shlex.quote(str(local))}"
+        self.mock("curl", f'echo download >> {shlex.quote(str(downloads))}\n'
+                          f'printf "%s\\n" {shlex.quote(installer)}')
+        self.run_full("--skip-packages", "--skip-shell", "--dry-run")
+        self.assertFalse(downloads.exists())
+        self.assertFalse(local.exists())
+        self.run_full("--skip-packages", "--skip-shell")
+        self.run_full("--skip-packages", "--skip-shell")
+        self.assertEqual(downloads.read_text(), "download\n")
+        self.assertEqual(self.log.read_text().splitlines(), [
+            "--version", f"trust {ROOT}/mise/config.toml", f"install -C {self.home}",
+            "--version", f"trust {ROOT}/mise/config.toml", f"install -C {self.home}",
+        ])
+
+    @unittest.skipUnless(shutil.which("fish"), "Fish unavailable")
+    def test_interactive_fish_optional_integrations(self):
+        env = {"HOME": str(self.home), "PATH": str(self.bin), "TERM": "dumb",
+               "XDG_CONFIG_HOME": str(self.home / ".config"),
+               "XDG_DATA_HOME": str(self.home / ".local/share"),
+               "XDG_CACHE_HOME": str(self.home / ".cache")}
+        (self.bin / "mise").unlink()
+        fish = shutil.which("fish")
+        command = f"source {shlex.quote(str(ROOT / 'fish/config.fish'))}; " \
+                  "printf 'initialized:%s\\n' $integration_initialized"
+        def run_fish():
+            return subprocess.run([fish, "--no-config", "-i", "-c", command],
+                                  env=env, cwd=self.home, text=True, capture_output=True)
+
+        missing = run_fish()
+        self.assertEqual(missing.returncode, 0, missing.stderr)
+        self.assertEqual(missing.stderr, "")
+        self.assertEqual(missing.stdout, "initialized:\n")
+
+        calls = self.case / "fish-integrations"
+        for tool in ("starship", "zoxide", "fzf", "atuin", "pay-respects"):
+            self.mock(tool, f'printf "%s %s\\n" {shlex.quote(tool)} "$*" >> {shlex.quote(str(calls))}\n'
+                            f'printf "set -ga integration_initialized %s\\n" {shlex.quote(tool)}')
+        installed = run_fish()
+        self.assertEqual(installed.returncode, 0, installed.stderr)
+        self.assertEqual(installed.stderr, "")
+        self.assertEqual(installed.stdout.splitlines(), [
+            "initialized:starship", "initialized:zoxide", "initialized:fzf",
+            "initialized:atuin", "initialized:pay-respects",
+        ])
+        self.assertEqual(calls.read_text().splitlines(), [
+            "starship init fish", "zoxide init fish", "fzf --fish",
+            "atuin init fish", "pay-respects fish",
+        ])
+        if Path("/workspaces").is_dir():
+            cargo_atuin = self.home / ".cargo/bin/atuin"
+            cargo_atuin.parent.mkdir(parents=True)
+            cargo_atuin.write_text("#!/bin/sh\n"
+                                   f'printf "cargo-atuin %s\\n" "$*" >> {shlex.quote(str(calls))}\n'
+                                   'if [ "$1" = status ]; then echo "Username: fixture"; fi\n')
+            cargo_atuin.chmod(0o755)
+            (self.bin / "grep").symlink_to("/usr/bin/grep")
+            calls.unlink()
+            logged_in = run_fish()
+            self.assertEqual(logged_in.returncode, 0, logged_in.stderr)
+            self.assertEqual(logged_in.stderr, "")
+            self.assertIn("cargo-atuin status", calls.read_text())
+            self.assertNotIn("cargo-atuin login", calls.read_text())
+            cargo_atuin.write_text("#!/bin/sh\n"
+                                   f'printf "cargo-atuin %s\\n" "$*" >> {shlex.quote(str(calls))}\n')
+            env.update(ATUIN_USERNAME="user", ATUIN_PASSWORD="pass", ATUIN_KEY="key")
+            calls.unlink()
+            login = run_fish()
+            self.assertEqual(login.returncode, 0, login.stderr)
+            self.assertEqual(login.stderr, "")
+            self.assertIn("cargo-atuin login -u user -p pass -k key", calls.read_text())
+
     def test_full_migrates_old_managed_fish(self):
         profiles = self.home / ".config/fish/conf.d"
         profiles.mkdir(parents=True)
