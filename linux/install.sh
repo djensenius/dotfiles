@@ -793,6 +793,37 @@ set -l mise_bin "$sandbox/mise"
 if not test -x "$mise_bin"
     echo "Sandbox mise is unavailable at $mise_bin; rerun setup-local." >&2
 else
+    set -l go_dir (env -i HOME="$HOME" PATH="$PATH" MISE_CONFIG_DIR="$sandbox/mise-config" MISE_GLOBAL_CONFIG_FILE="$sandbox/mise.toml" MISE_SYSTEM_CONFIG_FILE="$sandbox/mise-system.toml" MISE_SYSTEM_CONFIG_DIR="$sandbox/mise-config" MISE_CEILING_PATHS="$HOME" MISE_AUTO_INSTALL=false MISE_NOT_FOUND_AUTO_INSTALL=false sh -c 'cd "$HOME" && exec "$@"' sh "$mise_bin" -C "$HOME" where go)
+    if test $status -eq 0; and test -d "$go_dir/bin"
+        fish_add_path --path --move "$go_dir/bin"
+    else
+        echo "Sandbox Go is unavailable; rerun setup-local to install it." >&2
+    end
+end
+set -l proxy_dir "$sandbox/rust-proxies"
+set -l unexpected invalid
+if test -d "$proxy_dir"; and not test -L "$proxy_dir"
+    set unexpected (command find "$proxy_dir" -mindepth 1 -maxdepth 1 ! -name rustup ! -name cargo ! -name rustc -print -quit)
+    if test $status -ne 0
+        set unexpected invalid
+    end
+end
+if test (count $unexpected) -eq 0; and test -L "$proxy_dir/rustup"; and test -L "$proxy_dir/cargo"; and test -L "$proxy_dir/rustc"; and test -x "$proxy_dir/rustup"; and test -x "$proxy_dir/cargo"; and test -x "$proxy_dir/rustc"; and test "$proxy_dir/rustup" -ef "$proxy_dir/cargo"; and test "$proxy_dir/rustup" -ef "$proxy_dir/rustc"
+    fish_add_path --path --move "$proxy_dir"
+else
+    echo "Sandbox Rust proxies are unavailable; check rustup or rerun setup-local." >&2
+end
+EOF
+}
+
+sandbox_mise_profile_pre_cwd() {
+    cat <<'EOF'
+# Isolated mise Go/Rust paths for the Linux AI sandbox.
+set -l sandbox "$HOME/.local/share/dotfiles-sandbox"
+set -l mise_bin "$sandbox/mise"
+if not test -x "$mise_bin"
+    echo "Sandbox mise is unavailable at $mise_bin; rerun setup-local." >&2
+else
     set -l go_dir (env -i HOME="$HOME" PATH="$PATH" MISE_CONFIG_DIR="$sandbox/mise-config" MISE_GLOBAL_CONFIG_FILE="$sandbox/mise.toml" MISE_SYSTEM_CONFIG_FILE="$sandbox/mise-system.toml" MISE_SYSTEM_CONFIG_DIR="$sandbox/mise-config" MISE_CEILING_PATHS="$HOME" MISE_AUTO_INSTALL=false MISE_NOT_FOUND_AUTO_INSTALL=false "$mise_bin" -C "$HOME" where go)
     if test $status -eq 0; and test -d "$go_dir/bin"
         fish_add_path --path --move "$go_dir/bin"
@@ -918,7 +949,8 @@ EOF
 }
 
 sandbox_mise_profile_is_old() {
-    cmp -s "$1" <(sandbox_mise_profile | sed 's@MISE_SYSTEM_CONFIG_FILE="\$sandbox/mise-system.toml"@MISE_SYSTEM_CONFIG_FILE=/dev/null@') ||
+    cmp -s "$1" <(sandbox_mise_profile_pre_cwd) ||
+        cmp -s "$1" <(sandbox_mise_profile_pre_cwd | sed 's@MISE_SYSTEM_CONFIG_FILE="\$sandbox/mise-system.toml"@MISE_SYSTEM_CONFIG_FILE=/dev/null@') ||
         cmp -s "$1" <(sandbox_mise_profile_recent) ||
         cmp -s "$1" <(sandbox_mise_profile_legacy) ||
         cmp -s "$1" <(sandbox_mise_profile_5178)
@@ -1003,7 +1035,7 @@ install_sandbox_mise() {
         mise_bin="$(command -v mise)"
     else
         if [ -e "$HOME/.local/bin/mise" ] || [ -L "$HOME/.local/bin/mise" ]; then
-            if [ ! -x "$HOME/.local/bin/mise" ] || ! "$HOME/.local/bin/mise" --version >/dev/null 2>&1; then
+            if [ ! -x "$HOME/.local/bin/mise" ] || ! (cd -- "$HOME" && "$HOME/.local/bin/mise" --version >/dev/null 2>&1); then
                 die "Existing ~/.local/bin/mise is not usable; preserving it."
             fi
             export PATH="$HOME/.local/bin:$PATH"
@@ -1012,7 +1044,7 @@ install_sandbox_mise() {
     fi
     if [ -z "${mise_bin:-}" ]; then
         have curl || $DRY_RUN || die "curl is required to install mise"
-        as_user bash -o pipefail -c 'curl -fsSL https://mise.run | sh'
+        (cd -- "$HOME" && as_user bash -o pipefail -c 'curl -fsSL https://mise.run | sh')
         add_mise_paths_to_path
         have mise || $DRY_RUN || die "mise install failed"
         if have mise; then mise_bin="$(command -v mise)"; fi
@@ -1023,7 +1055,7 @@ install_sandbox_mise() {
     fi
     check_sandbox_mise
     mise_bin="$(realpath -s -- "$mise_bin")"
-    if [ ! -x "$mise_bin" ] || ! "$mise_bin" --version >/dev/null 2>&1; then
+    if [ ! -x "$mise_bin" ] || ! (cd -- "$HOME" && "$mise_bin" --version >/dev/null 2>&1); then
         die "Selected sandbox mise is not usable: $mise_bin"
     fi
     mkdir -p "$sandbox/mise-config" "$(dirname "$profile")"
@@ -1063,11 +1095,11 @@ install_sandbox_mise() {
         MISE_GLOBAL_CONFIG_FILE="$sandbox/mise.toml" \
         MISE_SYSTEM_CONFIG_FILE="$sandbox/mise-system.toml" MISE_SYSTEM_CONFIG_DIR="$sandbox/mise-config" \
         MISE_CEILING_PATHS="$HOME" MISE_AUTO_INSTALL=false MISE_NOT_FOUND_AUTO_INSTALL=false)
-    "${mise_env[@]}" "$sandbox/mise" -C "$HOME" install
+    (cd -- "$HOME" && "${mise_env[@]}" "$sandbox/mise" -C "$HOME" install)
     local rustup_bin="" default_result version toolchain installed rust_dir candidate path_rustup
     local -a matching_toolchains=()
     local -a candidates=()
-    if rust_dir="$("${mise_env[@]}" "$sandbox/mise" -C "$HOME" where rust)" && [ -n "$rust_dir" ]; then
+    if rust_dir="$(cd -- "$HOME" && "${mise_env[@]}" "$sandbox/mise" -C "$HOME" where rust)" && [ -n "$rust_dir" ]; then
         candidates+=("$rust_dir" "$rust_dir/bin")
     fi
     candidates+=("${CARGO_HOME:-$HOME/.cargo}/bin")
@@ -1106,7 +1138,7 @@ install_sandbox_mise() {
     else
         [ "$default_result" = "error: no default toolchain is configured" ] ||
             die "Cannot determine rustup default: $default_result"
-        version="$("${mise_env[@]}" "$sandbox/mise" -C "$HOME" current rust)" ||
+        version="$(cd -- "$HOME" && "${mise_env[@]}" "$sandbox/mise" -C "$HOME" current rust)" ||
             die "Cannot determine the selected sandbox Rust version"
         [[ "$version" = stable || "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([+-][a-zA-Z0-9.-]+)?$ ]] ||
             die "Unexpected sandbox Rust version '$version'; refusing to set a default"

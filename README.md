@@ -218,7 +218,9 @@ for its own install and Fish path lookup, avoiding inherited global, system
 and repository mise config in those operations. Its empty
 `~/.local/share/dotfiles-sandbox/mise-system.toml` and empty `mise-config`
 directory are reserved for isolation; conflicting contents are preserved and
-setup stops. It does not replace your normal
+setup stops. Sandbox mise processes start in `HOME` so project `.miserc.toml`
+settings are not loaded before mise processes `-C`; the caller's directory
+does not change. It does not replace your normal
 mise configuration or link workstation dotfiles. This is configuration
 isolation, not a security boundary: system packages, user-local binaries, mise
 tool storage and shell PATH can still be shared with other setups, and later
@@ -582,8 +584,8 @@ settings or a disabled Aperture MCP server, conflicting managed profiles or
 sandbox mise configuration, and symlinked configuration paths are rejected,
 not silently overwritten. Configuration roots (`HOME`, `XDG_CONFIG_HOME`,
 `COPILOT_HOME`, `CODEX_HOME` and `PI_CODING_AGENT_DIR`) must be absolute and cannot contain `..`
-components; use a direct path instead. The exact immediately previous managed
-sandbox mise Fish profile is migrated on rerun; custom profiles remain conflicts. For example, a Fish
+components; use a direct path instead. Recognized earlier managed sandbox mise
+Fish profiles are migrated on rerun; custom profiles remain conflicts. For example, a Fish
 configuration symlinked to this repository
 must be replaced with a real user-owned directory before setup. Resolve
 conflicts explicitly and rerun; identical configuration is retained. Omitting

@@ -475,6 +475,36 @@ else:
         output = self.run_setup("--skip-packages", success=False)
         self.assertNotIn("Installed sandbox Go and Rust", output)
 
+    def test_setup_mise_processes_start_in_home(self):
+        project = self.case / "project"
+        project.mkdir()
+        miserc = project / ".miserc.toml"
+        self.mock("mise", f"""printf '%s|%s\\n' "$PWD" "$*" >>"{self.log}"
+test "$PWD" = "$HOME" || exit 9
+case "$*" in
+    --version) echo "mise 2026";;
+    *"current rust") echo "1.94.0";;
+esac""")
+        self.mock("rustup", """case "$*" in
+    default) echo "error: no default toolchain is configured" >&2; exit 1;;
+    "toolchain list") echo "1.94.0-x86_64-unknown-linux-gnu";;
+    "default 1.94.0-x86_64-unknown-linux-gnu") exit 0;;
+    *) exit 1;;
+esac""")
+        for contents in ('env = ["hostile"]\n', '[settings\n'):
+            with self.subTest(contents=contents):
+                miserc.write_text(contents)
+                result = subprocess.run(
+                    ["bash", "-c", 'set -e; "$1" --skip-packages --yes; printf "caller:%s\\n" "$PWD"',
+                     "bash", str(ROOT / "setup-local")],
+                    env=self.env, cwd=project, text=True, capture_output=True, check=True)
+                self.assertIn(f"caller:{project}\n", result.stdout)
+                self.assertEqual(miserc.read_text(), contents)
+        lines = self.log.read_text().splitlines()
+        for command in ("--version", "install", "where rust", "current rust"):
+            self.assertEqual(sum(line.startswith(f"{self.home}|") and line.endswith(command)
+                                 for line in lines), 2)
+
     def test_arch_and_skip_tools(self):
         self.release.write_text('ID=arch\nPRETTY_NAME="Arch"\n')
         self.run_setup("--skip-mise-tools")
@@ -496,9 +526,11 @@ else:
         self.run_setup("--skip-packages", "--skip-mise-tools")
         profile = self.home / ".config/fish/conf.d/dotfiles-sandbox-mise.fish"
         expected = profile.read_text()
-        broken_profile = expected.replace('MISE_SYSTEM_CONFIG_FILE="$sandbox/mise-system.toml"',
-                                          "MISE_SYSTEM_CONFIG_FILE=/dev/null")
-        for old in (broken_profile, OLD_MISE_PROFILE, PROFILE_5178):
+        pre_cwd = expected.replace("""sh -c 'cd "$HOME" && exec "$@"' sh "$mise_bin" """,
+                                   '"$mise_bin" ')
+        broken_profile = pre_cwd.replace('MISE_SYSTEM_CONFIG_FILE="$sandbox/mise-system.toml"',
+                                         "MISE_SYSTEM_CONFIG_FILE=/dev/null")
+        for old in (pre_cwd, broken_profile, OLD_MISE_PROFILE, PROFILE_5178):
             with self.subTest(old=old):
                 profile.write_text(old)
                 profile.chmod(0o640)
@@ -689,7 +721,8 @@ esac""")
         for name in ("cargo", "rustc"):
             self.mock(name, f'echo system-{name}')
         self.env["PATH"] += f":{cargo_bin}"
-        self.mock("mise", f"""if [ "$1" = --version ]; then echo "mise 2026"; exit; fi
+        self.mock("mise", f"""test "$PWD" = "$HOME" || exit 9
+if [ "$1" = --version ]; then echo "mise 2026"; exit; fi
 env | sort >"{self.log}"
 case "$*" in
     *"where go") echo "{self.case}/go";;
@@ -824,7 +857,15 @@ case "$*" in *"where rust") echo "{mise_rust}";; *"where go") echo "{go_bin.pare
             "MISE_AUTO_INSTALL": "false", "MISE_NOT_FOUND_AUTO_INSTALL": "false",
         }
         cmd = [shutil.which("mise"), "-C", str(self.home)]
-        result = subprocess.run([*cmd, "config", "ls", "--json"], cwd=ROOT, env=env,
+        project = self.case / "hostile-project"
+        project.mkdir()
+        miserc = project / ".miserc.toml"
+        miserc.write_text("[settings\n")
+        unsafe = subprocess.run([*cmd, "config", "ls", "--json"], cwd=project, env=env,
+                                text=True, capture_output=True)
+        self.assertNotEqual(unsafe.returncode, 0)
+        self.assertIn(".miserc.toml", unsafe.stderr)
+        result = subprocess.run([*cmd, "config", "ls", "--json"], cwd=self.home, env=env,
                                 text=True, capture_output=True, check=True)
         config = json.dumps(json.loads(result.stdout))
         self.assertIn(str(sandbox / "mise.toml"), config)
@@ -834,19 +875,19 @@ case "$*" in *"where rust") echo "{mise_rust}";; *"where go") echo "{go_bin.pare
         for tool in ("ruby", "zig"):
             self.assertNotIn(tool, config)
         for setting in ("auto_install", "not_found_auto_install"):
-            value = subprocess.run([*cmd, "settings", "get", setting], cwd=ROOT, env=env,
+            value = subprocess.run([*cmd, "settings", "get", setting], cwd=self.home, env=env,
                                    text=True, capture_output=True, check=True)
             self.assertEqual(value.stdout.strip(), "false")
         for tool, version in (("go", "1.26.0"), ("rust", "1.90.0")):
             (self.home / f".local/share/mise/installs/{tool}/{version}/bin").mkdir(parents=True)
-        where = subprocess.run([*cmd, "where", "go"], cwd=ROOT, env=env,
+        where = subprocess.run([*cmd, "where", "go"], cwd=self.home, env=env,
                                text=True, capture_output=True, check=True)
         self.assertEqual(where.stdout.strip(), str(self.home / ".local/share/mise/installs/go/1.26.0"))
         self.assertNotIn("unknown config file type", where.stderr)
         self.assertEqual((self.home / ".config/mise/config.toml").read_text(),
                          '[tools]\nruby = "latest"\n')
         self.run_setup("--skip-packages", "--skip-mise-tools")
-        subprocess.run([*cmd, "config", "ls", "--json"], cwd=ROOT, env=env,
+        subprocess.run([*cmd, "config", "ls", "--json"], cwd=self.home, env=env,
                        text=True, capture_output=True, check=True)
         if shutil.which("fish"):
             self.run_setup("--skip-packages")
@@ -855,12 +896,17 @@ case "$*" in *"where rust") echo "{mise_rust}";; *"where go") echo "{go_bin.pare
             go.chmod(0o755)
             (self.bin / "mise").unlink()
             (self.bin / "mise").symlink_to(shutil.which("mise"))
-            fish = subprocess.run(["fish", "-c", "command go; command rustc"],
-                                  cwd=ROOT, env=self.env, text=True, capture_output=True, check=True)
-            self.assertEqual(fish.stdout.splitlines(), ["fixture-go", "stable (default)"])
-            self.assertNotIn("unknown config file type", fish.stderr)
-            self.assertNotIn("Sandbox Go is unavailable", fish.stderr)
-            self.assertNotIn("Sandbox Rust proxies are unavailable", fish.stderr)
+            for contents in ('env = ["hostile"]\n', '[settings\n'):
+                with self.subTest(contents=contents):
+                    miserc.write_text(contents)
+                    fish = subprocess.run(["fish", "-c", "command go; command rustc; pwd"],
+                                          cwd=project, env=self.env, text=True, capture_output=True, check=True)
+                    self.assertEqual(fish.stdout.splitlines(), ["fixture-go", "stable (default)", str(project)])
+                    self.assertNotIn("unknown config file type", fish.stderr)
+                    self.assertNotIn(".miserc.toml", fish.stderr)
+                    self.assertNotIn("Sandbox Go is unavailable", fish.stderr)
+                    self.assertNotIn("Sandbox Rust proxies are unavailable", fish.stderr)
+                    self.assertEqual(miserc.read_text(), contents)
 
 
 if __name__ == "__main__":
