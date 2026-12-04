@@ -488,20 +488,25 @@ compatible binary. Skipped sections do not introduce a global version guard.
 
 For a manual Mermaid install from the repository root, explicitly select this
 config rather than accidentally using an unrelated active config or project
-override. The initial native load must succeed before trusting/installing:
+override. The shared checker must verify the loaded candidate and fixed Mermaid
+options before each operation:
 
 ```bash
 repo="$(pwd -P)"
-mise_repo() {
-  env MISE_CONFIG_DIR="$repo/mise" \
-    MISE_GLOBAL_CONFIG_FILE="$repo/mise/config.toml" \
-    MISE_OVERRIDE_CONFIG_FILENAMES=mermaid-manual-only.toml \
-    mise -C "$HOME" "$@"
-}
-mise_repo config ls &&
-  mise_repo trust "$repo/mise/config.toml" &&
-  mise_repo install npm:@mermaid-js/mermaid-cli
+bash mise/check-config.sh "$repo/mise/config.toml" mise --trust &&
+  bash mise/check-config.sh "$repo/mise/config.toml" mise --install-mermaid
 ```
+
+The checker uses Python 3's standard-library JSON parser and native mise queries;
+it does not infer success from `config ls`'s exit status alone. Child invocations
+reset `MISE_IGNORED_CONFIG_PATHS` (including miserc fallback ignores),
+`MISE_NO_CONFIG`, the `MISE_CONFIG_FILE`/`MISE_SYSTEM_DIR` aliases, config roots,
+default/override config and tool-version filenames, `MISE_ENV`, `MISE_AUTO_ENV`,
+`MISE_ENV_CONF_D`, `MISE_USE_TOML`, and ceiling paths. Parent values and persisted
+ignore/trust entries are unchanged. A persisted refusal of the candidate or its
+project causes a fail-closed refusal; selecting it as global config cannot evade
+that refusal. There is no automatic unignore or latest-version fallback.
+Trust-policy settings are not disabled or relaxed.
 
 The [Mermaid hosted validation](.github/workflows/mermaid-validation.yml) runs on
 affected pull requests using Ubuntu 22.04 and macOS 15 ARM64. It extracts the

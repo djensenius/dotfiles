@@ -2,6 +2,7 @@
 
 import hashlib
 import importlib.util
+import json
 import os
 from pathlib import Path
 import platform
@@ -77,6 +78,7 @@ class MermaidMiseVersionTest(unittest.TestCase):
             "MISE_OFFLINE": "true",
             "MISE_AUTO_INSTALL": "false",
             "FAKE_LOG": str(self.log),
+            "FAKE_SELECTION": str(self.directory / "selection.json"),
             "REAL_MISE": str(self.binaries[1]),
             "INSTALL_MAC_HOMEBREW_PREFIXES": str(self.directory / "no-homebrew"),
         }
@@ -84,7 +86,12 @@ class MermaidMiseVersionTest(unittest.TestCase):
         # Only installation/trust actions are mocked; config loads use real mise.
         self.write_mock("mise", """case "${1:-}" in
     config|--version) exec "$REAL_MISE" "$@" ;;
-    install) "$REAL_MISE" config ls >/dev/null ;;
+    install)
+        "$REAL_MISE" config ls >/dev/null
+        if [ "${2:-}" = npm:@mermaid-js/mermaid-cli ]; then
+            "$REAL_MISE" config ls --json >"$FAKE_SELECTION"
+            "$REAL_MISE" config get --global 'tools."npm:@mermaid-js/mermaid-cli"' >>"$FAKE_LOG"
+        fi ;;
 esac
 printf '%s\\n' "$*" >>"$FAKE_LOG"
 """)
@@ -144,6 +151,17 @@ exec "$@"
         self.assertFalse((self.directory / "data/installs").exists())
         return result
 
+    def managed(self, *operations, old=False, env=None, candidate=None):
+        before = self.config_snapshot()
+        result = self.run_command(
+            "bash", str(REPOSITORY / "mise/check-config.sh"),
+            str(candidate or REPOSITORY / "mise/config.toml"), "mise", *operations,
+            old=old, env=env
+        )
+        self.assertEqual(self.config_snapshot(), before)
+        self.assertFalse((self.directory / "data/installs").exists())
+        return result
+
     def require_native_failure(self, result):
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn("mise version 2026.11.15 is required", result.stderr)
@@ -177,30 +195,157 @@ exec "$@"
         result = self.native("ls", "node", "--current", old=True)
         self.assertEqual(result.returncode, 0, result.stderr)
 
-    def test_manual_context_selects_pinned_config_not_user_or_project_overrides(self):
+    def test_manual_operations_isolate_ignore_and_all_alternate_selectors(self):
         self.config.write_text('[tools]\nnode = "26.14.0"\n')
-        (self.home / "mise.toml").write_text(
+        candidate = self.directory / 'selected config "quoted"/config.toml'
+        candidate.parent.mkdir()
+        candidate.write_text(SCOPED)
+        shadow = (
             '[tools]\n"npm:@mermaid-js/mermaid-cli" = "latest"\n'
         )
-        context = {
-            "MISE_CONFIG_DIR": str(REPOSITORY / "mise"),
-            "MISE_GLOBAL_CONFIG_FILE": str(REPOSITORY / "mise/config.toml"),
-            "MISE_OVERRIDE_CONFIG_FILENAMES": "mermaid-manual-only.toml",
-        }
-        self.require_native_failure(
-            self.native("-C", str(self.home), "config", "ls", old=True, env=context)
+        for name in ("mise.toml", "shadow.toml", "mise.shadow.toml"):
+            (self.project / name).write_text(shadow)
+        (self.project / "shadow.versions").write_text("mermaid-cli latest\n")
+        (candidate.parent / "miserc.toml").write_text(
+            f"ignored_config_paths = [{json.dumps(str(candidate.parent))}]\n"
+            'env = ["shadow"]\nauto_env = true\nenv_conf_d = true\n'
+            'override_config_filenames = ["shadow.toml"]\n'
+            'override_tool_versions_filenames = ["shadow.versions"]\n'
         )
-        result = self.native("-C", str(self.home), "ls", validation.TOOL,
-                             "--current", "--no-header", env=context)
+        # Authentic old mise silently succeeds when the explicit candidate is hidden.
+        invisible = self.native("config", "ls", "--json", old=True, env={
+            "MISE_CONFIG_DIR": str(candidate.parent),
+            "MISE_GLOBAL_CONFIG_FILE": str(candidate),
+            "MISE_IGNORED_CONFIG_PATHS": str(candidate.parent),
+        })
+        self.assertEqual(invisible.returncode, 0, invisible.stderr)
+        self.assertNotIn(str(candidate), [row["path"] for row in json.loads(invisible.stdout)])
+        hostile = {
+            "MISE_IGNORED_CONFIG_PATHS": str(candidate.parent),
+            "MISE_NO_CONFIG": "true",
+            "MISE_CONFIG_DIR": str(self.config.parent),
+            "MISE_GLOBAL_CONFIG_FILE": str(self.config),
+            "MISE_CONFIG_FILE": str(self.config),
+            "MISE_GLOBAL_CONFIG_ROOT": str(self.project),
+            "MISE_SYSTEM_CONFIG_FILE": str(self.config),
+            "MISE_SYSTEM_CONFIG_DIR": str(self.config.parent),
+            "MISE_SYSTEM_DIR": str(self.config.parent),
+            "MISE_OVERRIDE_CONFIG_FILENAMES": "shadow.toml",
+            "MISE_DEFAULT_CONFIG_FILENAME": "shadow.toml",
+            "MISE_OVERRIDE_TOOL_VERSIONS_FILENAMES": "shadow.versions",
+            "MISE_DEFAULT_TOOL_VERSIONS_FILENAME": "shadow.versions",
+            "MISE_USE_TOML": "false",
+            "MISE_ENV": "shadow",
+            "MISE_AUTO_ENV": "true",
+            "MISE_ENV_CONF_D": "true",
+            "MISE_CEILING_PATHS": str(candidate.parent),
+        }
+        for old in (True, False):
+            for operation in ("--trust", "--install-mermaid"):
+                with self.subTest(operation=operation, old=old):
+                    result = self.managed(operation, old=old, env=hostile, candidate=candidate)
+                    if old:
+                        self.require_native_failure(result)
+                        self.assertEqual(self.log.read_text(), "")
+                    else:
+                        self.assertEqual(result.returncode, 0, result.stderr)
+        selected = json.loads((self.directory / "selection.json").read_text())
+        self.assertEqual([row["path"] for row in selected],
+                         [str(candidate), str(self.project / ".env")])
+        self.assertEqual(selected[1]["tools"], [])
+        self.assertIn('version = "11.15.0"', self.log.read_text())
+        self.assertIn('node = "24"', self.log.read_text())
+        self.assertIn('allow_builds = ["puppeteer"]', self.log.read_text())
+        self.assertIn(f"install {validation.TOOL}", self.log.read_text())
+
+    def test_miserc_fallback_ignores_cannot_hide_selected_candidate(self):
+        candidate = self.directory / "selected/config.toml"
+        candidate.parent.mkdir()
+        candidate.write_text(SCOPED)
+        (candidate.parent / "miserc.toml").write_text(
+            f"ignored_config_paths = [{json.dumps(str(candidate.parent))}]\n"
+        )
+        self.require_native_failure(self.managed(old=True, candidate=candidate))
+        result = self.managed(candidate=candidate)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("11.15.0", result.stdout)
+
+    def test_persisted_ignore_is_refused_without_unignore_or_operations(self):
+        candidate = REPOSITORY / "mise/config.toml"
+        context = {"MISE_TRUSTED_CONFIG_PATHS": ""}
+        ignored = self.native("trust", "--ignore", str(candidate), env=context)
+        self.assertEqual(ignored.returncode, 0, ignored.stderr)
+        state = self.directory / "state/ignored-configs"
+        before = {file.name: os.readlink(file) for file in state.iterdir()}
+        self.assertTrue(before)
+        for old in (True, False):
+            for operation in ("check", "--trust", "--install-mermaid"):
+                with self.subTest(old=old, operation=operation):
+                    result = self.managed(operation, old=old, env=context)
+                    self.assertNotEqual(result.returncode, 0, result.stdout)
+                    self.assertIn("has a persisted ignore", result.stderr)
+                    self.assertEqual({file.name: os.readlink(file) for file in state.iterdir()},
+                                     before)
+                    self.assertEqual(self.log.read_text(), "")
+
+    def test_unexpected_loaded_system_config_blocks_manual_operations(self):
+        candidate = self.directory / "selected/config.toml"
+        candidate.parent.mkdir()
+        candidate.write_text(SCOPED)
+        (candidate.parent / ".compatibility-system.toml").write_text(
+            '[tools]\n"npm:@mermaid-js/mermaid-cli" = "latest"\n'
+        )
+        for operation in ("--trust", "--install-mermaid"):
+            result = self.managed(operation, candidate=candidate)
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertIn("not exclusively loaded", result.stderr)
+            self.assertEqual(self.log.read_text(), "")
+
+    def test_persisted_ignore_uses_native_state_directory_fallbacks(self):
+        candidate = REPOSITORY / "mise/config.toml"
+        cases = (
+            {"MISE_STATE_DIR": "", "XDG_STATE_HOME": str(self.directory / "xdg-state")},
+            {"MISE_STATE_DIR": "~/refused-state"},
+            {"MISE_STATE_DIR": "../relative-state"},
+            {"MISE_STATE_DIR": "", "XDG_STATE_HOME": ""},
+        )
+        for state_environment in cases:
+            with self.subTest(environment=state_environment):
+                context = {"MISE_TRUSTED_CONFIG_PATHS": "", **state_environment}
+                ignored = self.native("trust", "--ignore", str(candidate), env=context)
+                self.assertEqual(ignored.returncode, 0, ignored.stderr)
+                result = self.managed("--install-mermaid", env=context)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn("has a persisted ignore", result.stderr)
+                self.assertEqual(self.log.read_text(), "")
+
+    def test_exact_options_are_type_checked_without_order_dependency(self):
+        candidate = self.directory / "selected.toml"
+        options = 'version = "11.15.0", node = "24", allow_builds = ["puppeteer"]'
+        reordered = 'allow_builds = ["puppeteer"], node = "24", version = "11.15.0"'
+        for valid in (reordered, options.replace('"', "'")):
+            candidate.write_text(SCOPED.replace(options, valid))
+            result = self.managed(candidate=candidate)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        for invalid in (
+            options.replace('"11.15.0"', '"latest"'),
+            options.replace('node = "24"', 'node = 24'),
+            options.replace('node = "24"', 'node = "26"'),
+            options.replace('["puppeteer"]', '["*"]'),
+            options + ', trust_policy_exclude = ["*"]',
+        ):
+            with self.subTest(options=invalid):
+                candidate.write_text(SCOPED.replace(options, invalid))
+                result = self.managed("--install-mermaid", candidate=candidate)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertEqual(self.log.read_text(), "")
 
     def test_linux_rejects_incompatible_adoption_before_replacing_user_config(self):
         self.config.write_text('[tools]\nnode = "26.14.0"\n')
         before = self.config_snapshot()
         result = self.run_command(
             "bash", str(REPOSITORY / "linux/install.sh"), "--skip-packages",
-            "--skip-links", "--force", "--yes", old=True
+            "--skip-links", "--force", "--yes", old=True,
+            env={"MISE_IGNORED_CONFIG_PATHS": str(REPOSITORY)}
         )
         self.require_native_failure(result)
         self.assertEqual(self.config_snapshot(), before)
@@ -236,7 +381,8 @@ exec "$@"
                   for file in self.home.rglob("*") if file.is_file()}
         result = self.run_command(
             "bash", str(REPOSITORY / "mac/install.sh"), "--only", "links", old=True,
-            env={"FAKE_OS": "Darwin", "INSTALL_MAC_LINKS_FILE": str(manifest)}
+            env={"FAKE_OS": "Darwin", "INSTALL_MAC_LINKS_FILE": str(manifest),
+                 "MISE_IGNORED_CONFIG_PATHS": str(REPOSITORY)}
         )
         self.require_native_failure(result)
         after = {str(file.relative_to(self.home)): file.read_bytes()
