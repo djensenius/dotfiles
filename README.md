@@ -214,8 +214,14 @@ including an incomplete prior installation, is a conflict; inspect and resolve
 it explicitly before retrying. Do not run another Codex installer concurrently.
 
 The sandbox uses an isolated mise configuration and disables automatic installs
-for its own install and Fish path lookup, avoiding inherited global, system
-and repository mise config in those operations. It does not replace your normal
+for its installer, version checks, tool installation and Fish path lookup, avoiding inherited global, system
+and repository mise config in those operations. Its empty
+`~/.local/share/dotfiles-sandbox/mise-system.toml` and empty `mise-config`
+directory are reserved for isolation; conflicting contents are preserved and
+setup stops. Sandbox mise processes start in `HOME` so project `.miserc.toml`
+settings are not loaded before mise processes `-C`; the caller's directory
+does not change. Installer options such as `MISE_VERSION` and proxy settings
+are retained without inheriting mise configuration settings. It does not replace your normal
 mise configuration or link workstation dotfiles. This is configuration
 isolation, not a security boundary: system packages, user-local binaries, mise
 tool storage and shell PATH can still be shared with other setups, and later
@@ -240,7 +246,7 @@ default and may affect other projects without their own toolchain selection.
 The installer does not set a project override or `RUSTUP_TOOLCHAIN`. Its
 isolated mise install clears inherited `MISE_*` settings while preserving
 proxy, certificate and relevant Rust home/mirror variables for downloads.
-Live verification with real mise and its mirror fallback remains pending.
+Live verification of actual tool downloads and mise's mirror fallback remains pending.
 
 For `setup-local`, `--skip-packages` assumes the needed dependencies are
 already available; `--skip-mise` skips mise and its tools;
@@ -579,8 +585,8 @@ settings or a disabled Aperture MCP server, conflicting managed profiles or
 sandbox mise configuration, and symlinked configuration paths are rejected,
 not silently overwritten. Configuration roots (`HOME`, `XDG_CONFIG_HOME`,
 `COPILOT_HOME`, `CODEX_HOME` and `PI_CODING_AGENT_DIR`) must be absolute and cannot contain `..`
-components; use a direct path instead. The exact immediately previous managed
-sandbox mise Fish profile is migrated on rerun; custom profiles remain conflicts. For example, a Fish
+components; use a direct path instead. Recognized earlier managed sandbox mise
+Fish profiles are migrated on rerun; custom profiles remain conflicts. For example, a Fish
 configuration symlinked to this repository
 must be replaced with a real user-owned directory before setup. Resolve
 conflicts explicitly and rerun; identical configuration is retained. Omitting
@@ -613,6 +619,13 @@ Rust version. When using Aperture, check the
 `COPILOT_MODEL` values against `dotfiles-aperture.fish`; also check that
 `COPILOT_PROVIDER_API_KEY` matches the profile. Resolve any overrides before
 proceeding. The placeholder `not-needed` is not a credential.
+
+Sandbox setup does not change your account's login shell. To opt in manually,
+first test `fish`, verify its absolute path with `command -v fish` and ensure
+that path is listed in `/etc/shells`. Then run `chsh -s /absolute/path/to/fish`
+for your own account, following your system's authentication policy. Keep an
+existing session open and verify a new SSH login before closing it; use
+`chsh -s /absolute/path/to/your/previous/shell` to revert if needed.
 
 With Aperture enabled and the private network/gateway reachable, run `copilot`,
 send `Hi Aperture`, and verify the request in Aperture's gateway logs or

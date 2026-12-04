@@ -88,6 +88,8 @@ class LocalSetupTest(unittest.TestCase):
         self.home.mkdir(parents=True)
         self.bin.mkdir()
         (self.bin / "ruby").symlink_to(self.ruby)
+        if shutil.which("fish"):
+            (self.bin / "fish").symlink_to(shutil.which("fish"))
         self.log = self.case / "mise-env"
         self.release = self.case / "release"
         self.release.write_text('ID=ubuntu\nPRETTY_NAME="Ubuntu"\n')
@@ -300,6 +302,20 @@ else:
         self.assertFalse((self.home / ".config").exists())
 
     def test_isolated_tools_and_rerun(self):
+        user_config = self.home / ".config/mise/config.toml"
+        user_config.parent.mkdir(parents=True)
+        user_config.write_text('[tools]\nruby = "latest"\n')
+        project_config = self.home / "mise.toml"
+        project_config.write_text('[tools]\nzig = "latest"\n')
+        self.env.update(MISE_CONFIG_DIR="/hostile-config",
+                        MISE_GLOBAL_CONFIG_FILE="/hostile-global.toml",
+                        MISE_SYSTEM_CONFIG_DIR="/hostile-system")
+        self.mock("mise", f"""if [ "$1" = --version ]; then echo "mise 2026"; exit; fi
+case "$MISE_SYSTEM_CONFIG_FILE" in *.toml) ;; *) exit 9;; esac
+test -r "$MISE_SYSTEM_CONFIG_FILE" && test ! -s "$MISE_SYSTEM_CONFIG_FILE"
+test -d "$MISE_SYSTEM_CONFIG_DIR" && test -z "$(ls -A "$MISE_SYSTEM_CONFIG_DIR")"
+env | sort >>"{self.log}"
+printf "%s\\n" "$*" >>"{self.log}" """)
         for username in ("ubuntu", "alice"):
             with self.subTest(username=username):
                 self.env["USER"] = username
@@ -315,7 +331,10 @@ else:
         self.assertIn(f"MISE_GLOBAL_CONFIG_FILE={sandbox}/mise.toml\n", env)
         self.assertIn(f"MISE_CONFIG_DIR={sandbox}/mise-config\n", env)
         self.assertIn(f"MISE_CEILING_PATHS={self.home}\n", env)
-        self.assertIn("MISE_SYSTEM_CONFIG_FILE=/dev/null\n", env)
+        self.assertIn(f"MISE_SYSTEM_CONFIG_FILE={sandbox}/mise-system.toml\n", env)
+        self.assertIn(f"MISE_SYSTEM_CONFIG_DIR={sandbox}/mise-config\n", env)
+        self.assertEqual((sandbox / "mise-system.toml").read_bytes(), b"")
+        self.assertEqual((sandbox / "mise-system.toml").stat().st_mode & 0o777, 0o600)
         self.assertIn("MISE_AUTO_INSTALL=false\n", env)
         self.assertIn("MISE_NOT_FOUND_AUTO_INSTALL=false\n", env)
         self.assertNotIn("MISE_ENV=", env)
@@ -325,13 +344,15 @@ else:
         self.assertIn("SSL_CERT_FILE=/custom/ca.pem\n", env)
         self.assertIn(f"CARGO_HOME={self.case}/cargo\n", env)
         self.assertIn(f"-C {self.home} install\n", env)
+        self.assertEqual(env.count(f"-C {self.home} install\n"), 2)
         data = configparser.ConfigParser()
         data.read(ROOT / "linux/sandbox-mise.toml")
         self.assertEqual(dict(data["tools"]), {"go": '"latest"', "rust": '"latest"'})
         self.assertFalse(data.getboolean("settings", "auto_install"))
         self.assertFalse(data.getboolean("settings", "not_found_auto_install"))
         self.assertTrue((self.home / ".copilot/mcp-config.json").is_file())
-        self.assertFalse((self.home / ".config/mise").exists())
+        self.assertEqual(user_config.read_text(), '[tools]\nruby = "latest"\n')
+        self.assertEqual(project_config.read_text(), '[tools]\nzig = "latest"\n')
 
     def test_missing_ruby_deferred_and_rechecked_before_agents(self):
         self.mock("ruby", "exit 1")
@@ -451,7 +472,64 @@ else:
 
     def test_mise_failure_propagates(self):
         self.mock("mise", 'if [ "$1" = --version ]; then echo "mise 2026"; exit; fi; exit 7')
-        self.run_setup("--skip-packages", success=False)
+        output = self.run_setup("--skip-packages", success=False)
+        self.assertNotIn("Installed sandbox Go and Rust", output)
+
+    def test_mise_version_failure_propagates(self):
+        self.mock("mise", "exit 7")
+        output = self.run_setup("--skip-packages", "--skip-mise-tools", success=False)
+        self.assertIn("Selected sandbox mise is not usable", output)
+        self.assertFalse((self.home / ".config/fish/conf.d/dotfiles-sandbox-mise.fish").exists())
+
+    def test_mise_installer_uses_isolated_environment_and_updated_path(self):
+        (self.bin / "mise").unlink()
+        self.env["MISE_VERSION"] = "2026.12.1"
+        self.mock("curl", f"""cat <<'INSTALLER'
+printf '%s\\n' "$MISE_SYSTEM_CONFIG_DIR" "$MISE_CONFIG_DIR" "${{MISE_ENV-unset}}" "$HTTPS_PROXY" "$MISE_VERSION" "$MISE_AUTO_INSTALL" >"{self.log}"
+mkdir -p "$HOME/.local/bin"
+cat >"$HOME/.local/bin/mise" <<'MISE'
+#!/bin/sh
+printf '%s\\n' "$PATH" >"{self.case}/version-path"
+echo "mise 2026"
+MISE
+chmod +x "$HOME/.local/bin/mise"
+INSTALLER""")
+        self.run_setup("--skip-packages", "--skip-mise-tools")
+        sandbox = self.home / ".local/share/dotfiles-sandbox"
+        self.assertEqual(self.log.read_text().splitlines(), [
+            str(sandbox / "mise-config"), str(sandbox / "mise-config"),
+            "unset", "http://proxy.example:8080", "2026.12.1", "false"])
+        self.assertIn(str(self.home / ".local/bin"), (self.case / "version-path").read_text().split(":"))
+
+    def test_setup_mise_processes_start_in_home(self):
+        project = self.case / "project"
+        project.mkdir()
+        miserc = project / ".miserc.toml"
+        self.mock("mise", f"""printf '%s|%s\\n' "$PWD" "$*" >>"{self.log}"
+test "$PWD" = "$HOME" || exit 9
+case "$*" in
+    --version) echo "mise 2026";;
+    *"current rust") echo "1.94.0";;
+esac""")
+        self.mock("rustup", """case "$*" in
+    default) echo "error: no default toolchain is configured" >&2; exit 1;;
+    "toolchain list") echo "1.94.0-x86_64-unknown-linux-gnu";;
+    "default 1.94.0-x86_64-unknown-linux-gnu") exit 0;;
+    *) exit 1;;
+esac""")
+        for contents in ('env = ["hostile"]\n', '[settings\n'):
+            with self.subTest(contents=contents):
+                miserc.write_text(contents)
+                result = subprocess.run(
+                    ["bash", "-c", 'set -e; "$1" --skip-packages --yes; printf "caller:%s\\n" "$PWD"',
+                     "bash", str(ROOT / "setup-local")],
+                    env=self.env, cwd=project, text=True, capture_output=True, check=True)
+                self.assertIn(f"caller:{project}\n", result.stdout)
+                self.assertEqual(miserc.read_text(), contents)
+        lines = self.log.read_text().splitlines()
+        for command in ("--version", "install", "where rust", "current rust"):
+            self.assertEqual(sum(line.startswith(f"{self.home}|") and line.endswith(command)
+                                 for line in lines), 2)
 
     def test_arch_and_skip_tools(self):
         self.release.write_text('ID=arch\nPRETTY_NAME="Arch"\n')
@@ -474,7 +552,11 @@ else:
         self.run_setup("--skip-packages", "--skip-mise-tools")
         profile = self.home / ".config/fish/conf.d/dotfiles-sandbox-mise.fish"
         expected = profile.read_text()
-        for old in (OLD_MISE_PROFILE, PROFILE_5178):
+        pre_cwd = expected.replace("""sh -c 'cd "$HOME" && exec "$@"' sh "$mise_bin" """,
+                                   '"$mise_bin" ')
+        broken_profile = pre_cwd.replace('MISE_SYSTEM_CONFIG_FILE="$sandbox/mise-system.toml"',
+                                         "MISE_SYSTEM_CONFIG_FILE=/dev/null")
+        for old in (pre_cwd, broken_profile, OLD_MISE_PROFILE, PROFILE_5178):
             with self.subTest(old=old):
                 profile.write_text(old)
                 profile.chmod(0o640)
@@ -485,6 +567,26 @@ else:
         self.assertIn("Conflicting sandbox mise Fish profile",
                       self.run_setup("--skip-packages", success=False))
         self.assertEqual(profile.read_text(), OLD_MISE_PROFILE + "\n")
+
+    def test_conflicting_system_config_is_preserved(self):
+        system = self.home / ".local/share/dotfiles-sandbox/mise-system.toml"
+        system.parent.mkdir(parents=True)
+        for kind in ("file", "symlink", "directory"):
+            with self.subTest(kind=kind):
+                if kind == "file":
+                    system.write_text('[tools]\nruby = "latest"\n')
+                elif kind == "symlink":
+                    system.symlink_to(self.case / "missing")
+                else:
+                    system.mkdir()
+                self.assertIn("Conflicting sandbox mise system config", self.run_setup(success=False))
+                self.assertFalse((self.case / "packages").exists())
+                if kind == "file":
+                    self.assertEqual(system.read_text(), '[tools]\nruby = "latest"\n')
+                if kind == "directory":
+                    system.rmdir()
+                else:
+                    system.unlink()
 
     def test_unowned_mise_path_conflicts_without_config(self):
         target = self.home / ".local/share/dotfiles-sandbox"
@@ -645,7 +747,8 @@ esac""")
         for name in ("cargo", "rustc"):
             self.mock(name, f'echo system-{name}')
         self.env["PATH"] += f":{cargo_bin}"
-        self.mock("mise", f"""if [ "$1" = --version ]; then echo "mise 2026"; exit; fi
+        self.mock("mise", f"""test "$PWD" = "$HOME" || exit 9
+if [ "$1" = --version ]; then echo "mise 2026"; exit; fi
 env | sort >"{self.log}"
 case "$*" in
     *"where go") echo "{self.case}/go";;
@@ -671,6 +774,8 @@ esac""")
         self.assertNotIn("MISE_ENV=", env)
         self.assertNotIn("MISE_GO_VERSION=", env)
         self.assertIn(f"MISE_CEILING_PATHS={self.home}\n", env)
+        self.assertIn(f"MISE_SYSTEM_CONFIG_FILE={self.home}/.local/share/dotfiles-sandbox/mise-system.toml\n", env)
+        self.assertIn(f"MISE_SYSTEM_CONFIG_DIR={self.home}/.local/share/dotfiles-sandbox/mise-config\n", env)
         self.assertIn("MISE_AUTO_INSTALL=false\n", env)
 
     @unittest.skipUnless(shutil.which("fish"), "fish unavailable")
@@ -761,36 +866,126 @@ case "$*" in *"where rust") echo "{mise_rust}";; *"where go") echo "{go_bin.pare
         self.assertIn("rust-toolchain.toml", result.stdout)
 
     @unittest.skipUnless(shutil.which("mise"), "real mise unavailable")
+    def test_real_mise_version_probes_ignore_hostile_configs(self):
+        real_mise = shutil.which("mise")
+        user = self.home / ".config/mise/miserc.toml"
+        user.parent.mkdir(parents=True)
+        user.write_text("[settings\n")
+        home_miserc = self.home / ".miserc.toml"
+        home_miserc.write_text("[settings\n")
+        system = self.case / "system/miserc.toml"
+        system.parent.mkdir()
+        system.write_text("[settings\n")
+        project = self.case / "project"
+        project.mkdir()
+        project_miserc = project / ".miserc.toml"
+        project_miserc.write_text("[settings\n")
+        unsafe_env = {"HOME": str(self.home), "PATH": os.defpath,
+                      "MISE_SYSTEM_CONFIG_DIR": str(system.parent)}
+        unsafe = subprocess.run([real_mise, "--version"], env=unsafe_env, cwd=self.home,
+                                capture_output=True, text=True)
+        self.assertNotEqual(unsafe.returncode, 0)
+        self.assertIn(str(system), unsafe.stderr)
+        system.write_text("")
+        unsafe = subprocess.run([real_mise, "--version"], env=unsafe_env, cwd=self.home,
+                                capture_output=True, text=True)
+        self.assertNotEqual(unsafe.returncode, 0)
+        self.assertIn(".config/mise/miserc.toml", unsafe.stderr)
+        system.write_text("[settings\n")
+        self.env["MISE_SYSTEM_CONFIG_DIR"] = str(system.parent)
+        self.env["MISE_CONFIG_DIR"] = str(user.parent)
+        self.env.update(MISE_NO_CONFIG="true", MISE_TRUSTED_CONFIG_PATHS="/", MISE_YES="1")
+        self.mock("mise", f"""printf '%s|%s|%s|%s|%s|%s|%s\\n' "$PWD" "$MISE_CONFIG_DIR" "$MISE_SYSTEM_CONFIG_DIR" "${{MISE_NO_CONFIG-unset}}" "${{MISE_TRUSTED_CONFIG_PATHS-unset}}" "${{MISE_YES-unset}}" "$PATH" >>"{self.log}"
+exec {shlex.quote(real_mise)} "$@"
+""")
+        cmd = [str(ROOT / "setup-local"), "--skip-packages", "--skip-mise-tools", "--yes"]
+        subprocess.run(cmd, env=self.env, cwd=project, text=True, capture_output=True, check=True)
+        sandbox = self.home / ".local/share/dotfiles-sandbox"
+        (sandbox / "mise").unlink()
+        (sandbox / "mise-source").unlink()
+        local_mise = self.home / ".local/bin/mise"
+        local_mise.parent.mkdir(parents=True, exist_ok=True)
+        (self.bin / "mise").rename(local_mise)
+        subprocess.run(cmd, env=self.env, cwd=project, text=True, capture_output=True, check=True)
+        lines = [line.split("|") for line in self.log.read_text().splitlines()]
+        self.assertEqual(len(lines), 3)
+        for cwd, config, system_config, no_config, trusted, yes, path in lines:
+            self.assertEqual((cwd, config, system_config, no_config, trusted, yes),
+                             (str(self.home), str(sandbox / "mise-config"),
+                              str(sandbox / "mise-config"), "unset", "unset", "unset"))
+        self.assertNotIn(str(local_mise.parent), lines[1][6].split(":"))
+        self.assertEqual(lines[2][6].split(":")[0], str(local_mise.parent))
+        for path in (user, system, home_miserc, project_miserc):
+            self.assertEqual(path.read_text(), "[settings\n")
+
+    @unittest.skipUnless(shutil.which("mise"), "real mise unavailable")
     def test_real_mise_effective_configuration(self):
-        config_dir = self.case / "config"
-        config_dir.mkdir()
+        self.run_setup("--skip-packages", "--skip-mise-tools")
+        sandbox = self.home / ".local/share/dotfiles-sandbox"
+        config_dir = sandbox / "mise-config"
         (self.home / ".config/mise").mkdir(parents=True)
         (self.home / ".config/mise/config.toml").write_text('[tools]\nruby = "latest"\n')
         (self.home / "mise.toml").write_text('[tools]\nzig = "latest"\n')
-        system = self.case / "system.toml"
-        system.write_text('[tools]\nkubectl = "latest"\n')
         env = {
             "HOME": str(self.home), "PATH": os.environ["PATH"],
             "MISE_CONFIG_DIR": str(config_dir),
-            "MISE_GLOBAL_CONFIG_FILE": str(ROOT / "linux/sandbox-mise.toml"),
-            "MISE_SYSTEM_CONFIG_FILE": "/dev/null",
+            "MISE_GLOBAL_CONFIG_FILE": str(sandbox / "mise.toml"),
+            "MISE_SYSTEM_CONFIG_FILE": str(sandbox / "mise-system.toml"),
             "MISE_SYSTEM_CONFIG_DIR": str(config_dir),
             "MISE_CEILING_PATHS": str(self.home),
             "MISE_AUTO_INSTALL": "false", "MISE_NOT_FOUND_AUTO_INSTALL": "false",
         }
         cmd = [shutil.which("mise"), "-C", str(self.home)]
-        result = subprocess.run([*cmd, "config", "ls", "--json"], cwd=ROOT, env=env,
+        project = self.case / "hostile-project"
+        project.mkdir()
+        miserc = project / ".miserc.toml"
+        miserc.write_text("[settings\n")
+        unsafe = subprocess.run([*cmd, "config", "ls", "--json"], cwd=project, env=env,
+                                text=True, capture_output=True)
+        self.assertNotEqual(unsafe.returncode, 0)
+        self.assertIn(".miserc.toml", unsafe.stderr)
+        result = subprocess.run([*cmd, "config", "ls", "--json"], cwd=self.home, env=env,
                                 text=True, capture_output=True, check=True)
         config = json.dumps(json.loads(result.stdout))
-        self.assertIn("sandbox-mise.toml", config)
+        self.assertIn(str(sandbox / "mise.toml"), config)
+        self.assertIn(str(sandbox / "mise-system.toml"), config)
         self.assertIn("go", config)
         self.assertIn("rust", config)
-        for tool in ("ruby", "zig", "kubectl"):
+        for tool in ("ruby", "zig"):
             self.assertNotIn(tool, config)
         for setting in ("auto_install", "not_found_auto_install"):
-            value = subprocess.run([*cmd, "settings", "get", setting], cwd=ROOT, env=env,
+            value = subprocess.run([*cmd, "settings", "get", setting], cwd=self.home, env=env,
                                    text=True, capture_output=True, check=True)
             self.assertEqual(value.stdout.strip(), "false")
+        for tool, version in (("go", "1.26.0"), ("rust", "1.90.0")):
+            (self.home / f".local/share/mise/installs/{tool}/{version}/bin").mkdir(parents=True)
+        where = subprocess.run([*cmd, "where", "go"], cwd=self.home, env=env,
+                               text=True, capture_output=True, check=True)
+        self.assertEqual(where.stdout.strip(), str(self.home / ".local/share/mise/installs/go/1.26.0"))
+        self.assertNotIn("unknown config file type", where.stderr)
+        self.assertEqual((self.home / ".config/mise/config.toml").read_text(),
+                         '[tools]\nruby = "latest"\n')
+        self.run_setup("--skip-packages", "--skip-mise-tools")
+        subprocess.run([*cmd, "config", "ls", "--json"], cwd=self.home, env=env,
+                       text=True, capture_output=True, check=True)
+        if shutil.which("fish"):
+            self.run_setup("--skip-packages")
+            go = self.home / ".local/share/mise/installs/go/1.26.0/bin/go"
+            go.write_text("#!/bin/sh\necho fixture-go\n")
+            go.chmod(0o755)
+            (self.bin / "mise").unlink()
+            (self.bin / "mise").symlink_to(shutil.which("mise"))
+            for contents in ('env = ["hostile"]\n', '[settings\n'):
+                with self.subTest(contents=contents):
+                    miserc.write_text(contents)
+                    fish = subprocess.run(["fish", "-c", "command go; command rustc; pwd"],
+                                          cwd=project, env=self.env, text=True, capture_output=True, check=True)
+                    self.assertEqual(fish.stdout.splitlines(), ["fixture-go", "stable (default)", str(project)])
+                    self.assertNotIn("unknown config file type", fish.stderr)
+                    self.assertNotIn(".miserc.toml", fish.stderr)
+                    self.assertNotIn("Sandbox Go is unavailable", fish.stderr)
+                    self.assertNotIn("Sandbox Rust proxies are unavailable", fish.stderr)
+                    self.assertEqual(miserc.read_text(), contents)
 
 
 if __name__ == "__main__":

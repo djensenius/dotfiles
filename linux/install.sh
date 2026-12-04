@@ -793,7 +793,38 @@ set -l mise_bin "$sandbox/mise"
 if not test -x "$mise_bin"
     echo "Sandbox mise is unavailable at $mise_bin; rerun setup-local." >&2
 else
-    set -l go_dir (env -i HOME="$HOME" PATH="$PATH" MISE_CONFIG_DIR="$sandbox/mise-config" MISE_GLOBAL_CONFIG_FILE="$sandbox/mise.toml" MISE_SYSTEM_CONFIG_FILE=/dev/null MISE_SYSTEM_CONFIG_DIR="$sandbox/mise-config" MISE_CEILING_PATHS="$HOME" MISE_AUTO_INSTALL=false MISE_NOT_FOUND_AUTO_INSTALL=false "$mise_bin" -C "$HOME" where go)
+    set -l go_dir (env -i HOME="$HOME" PATH="$PATH" MISE_CONFIG_DIR="$sandbox/mise-config" MISE_GLOBAL_CONFIG_FILE="$sandbox/mise.toml" MISE_SYSTEM_CONFIG_FILE="$sandbox/mise-system.toml" MISE_SYSTEM_CONFIG_DIR="$sandbox/mise-config" MISE_CEILING_PATHS="$HOME" MISE_AUTO_INSTALL=false MISE_NOT_FOUND_AUTO_INSTALL=false sh -c 'cd "$HOME" && exec "$@"' sh "$mise_bin" -C "$HOME" where go)
+    if test $status -eq 0; and test -d "$go_dir/bin"
+        fish_add_path --path --move "$go_dir/bin"
+    else
+        echo "Sandbox Go is unavailable; rerun setup-local to install it." >&2
+    end
+end
+set -l proxy_dir "$sandbox/rust-proxies"
+set -l unexpected invalid
+if test -d "$proxy_dir"; and not test -L "$proxy_dir"
+    set unexpected (command find "$proxy_dir" -mindepth 1 -maxdepth 1 ! -name rustup ! -name cargo ! -name rustc -print -quit)
+    if test $status -ne 0
+        set unexpected invalid
+    end
+end
+if test (count $unexpected) -eq 0; and test -L "$proxy_dir/rustup"; and test -L "$proxy_dir/cargo"; and test -L "$proxy_dir/rustc"; and test -x "$proxy_dir/rustup"; and test -x "$proxy_dir/cargo"; and test -x "$proxy_dir/rustc"; and test "$proxy_dir/rustup" -ef "$proxy_dir/cargo"; and test "$proxy_dir/rustup" -ef "$proxy_dir/rustc"
+    fish_add_path --path --move "$proxy_dir"
+else
+    echo "Sandbox Rust proxies are unavailable; check rustup or rerun setup-local." >&2
+end
+EOF
+}
+
+sandbox_mise_profile_pre_cwd() {
+    cat <<'EOF'
+# Isolated mise Go/Rust paths for the Linux AI sandbox.
+set -l sandbox "$HOME/.local/share/dotfiles-sandbox"
+set -l mise_bin "$sandbox/mise"
+if not test -x "$mise_bin"
+    echo "Sandbox mise is unavailable at $mise_bin; rerun setup-local." >&2
+else
+    set -l go_dir (env -i HOME="$HOME" PATH="$PATH" MISE_CONFIG_DIR="$sandbox/mise-config" MISE_GLOBAL_CONFIG_FILE="$sandbox/mise.toml" MISE_SYSTEM_CONFIG_FILE="$sandbox/mise-system.toml" MISE_SYSTEM_CONFIG_DIR="$sandbox/mise-config" MISE_CEILING_PATHS="$HOME" MISE_AUTO_INSTALL=false MISE_NOT_FOUND_AUTO_INSTALL=false "$mise_bin" -C "$HOME" where go)
     if test $status -eq 0; and test -d "$go_dir/bin"
         fish_add_path --path --move "$go_dir/bin"
     else
@@ -918,7 +949,9 @@ EOF
 }
 
 sandbox_mise_profile_is_old() {
-    cmp -s "$1" <(sandbox_mise_profile_recent) ||
+    cmp -s "$1" <(sandbox_mise_profile_pre_cwd) ||
+        cmp -s "$1" <(sandbox_mise_profile_pre_cwd | sed "s@MISE_SYSTEM_CONFIG_FILE=\"\\\$sandbox/mise-system.toml\"@MISE_SYSTEM_CONFIG_FILE=/dev/null@") ||
+        cmp -s "$1" <(sandbox_mise_profile_recent) ||
         cmp -s "$1" <(sandbox_mise_profile_legacy) ||
         cmp -s "$1" <(sandbox_mise_profile_5178)
 }
@@ -963,6 +996,12 @@ check_sandbox_mise() {
             die "Conflicting sandbox mise config: $sandbox/mise.toml"
         fi
     fi
+    if [ -e "$sandbox/mise-system.toml" ] || [ -L "$sandbox/mise-system.toml" ]; then
+        if [ -L "$sandbox/mise-system.toml" ] || [ ! -f "$sandbox/mise-system.toml" ] ||
+            [ ! -r "$sandbox/mise-system.toml" ] || [ -s "$sandbox/mise-system.toml" ]; then
+            die "Conflicting sandbox mise system config: $sandbox/mise-system.toml"
+        fi
+    fi
     if [ -e "$sandbox/mise" ] || [ -L "$sandbox/mise" ]; then
         if [ ! -L "$sandbox/mise" ] || [ ! -x "$sandbox/mise" ] ||
             [ -L "$sandbox/mise-source" ] || [ ! -f "$sandbox/mise-source" ] ||
@@ -987,26 +1026,54 @@ check_sandbox_mise() {
 install_sandbox_mise() {
     $DO_MISE || { skip "Skipping sandbox mise (--skip-mise)"; return; }
     local sandbox="$HOME/.local/share/dotfiles-sandbox" mise_bin name
-    local -a network_env=()
+    local -a network_env=() installer_env=()
     local profile="${XDG_CONFIG_HOME:-$HOME/.config}/fish/conf.d/dotfiles-sandbox-mise.fish"
     step "Installing isolated sandbox mise"
+    check_sandbox_mise
+    for name in HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy \
+        SSL_CERT_FILE SSL_CERT_DIR CURL_CA_BUNDLE REQUESTS_CA_BUNDLE GIT_SSL_CAINFO GIT_SSL_CAPATH \
+        CARGO_HOME RUSTUP_HOME RUSTUP_DIST_SERVER RUSTUP_UPDATE_ROOT; do
+        if printenv "$name" >/dev/null; then
+            network_env+=("$name=$(printenv "$name")")
+        fi
+    done
+    local -a mise_env=(env -i HOME="$HOME" PATH="$PATH" "${network_env[@]}"
+        MISE_CONFIG_DIR="$sandbox/mise-config" \
+        MISE_GLOBAL_CONFIG_FILE="$sandbox/mise.toml" \
+        MISE_SYSTEM_CONFIG_FILE="$sandbox/mise-system.toml" MISE_SYSTEM_CONFIG_DIR="$sandbox/mise-config" \
+        MISE_CEILING_PATHS="$HOME" MISE_AUTO_INSTALL=false MISE_NOT_FOUND_AUTO_INSTALL=false)
     if [ -L "$sandbox/mise" ]; then
         mise_bin="$sandbox/mise"
     elif have mise; then
         mise_bin="$(command -v mise)"
     else
         if [ -e "$HOME/.local/bin/mise" ] || [ -L "$HOME/.local/bin/mise" ]; then
-            if [ ! -x "$HOME/.local/bin/mise" ] || ! "$HOME/.local/bin/mise" --version >/dev/null 2>&1; then
+            if [ ! -x "$HOME/.local/bin/mise" ] || ! (cd -- "$HOME" && "${mise_env[@]}" "$HOME/.local/bin/mise" --version >/dev/null 2>&1); then
                 die "Existing ~/.local/bin/mise is not usable; preserving it."
             fi
             export PATH="$HOME/.local/bin:$PATH"
+            mise_env[3]="PATH=$PATH"
             mise_bin="$HOME/.local/bin/mise"
         fi
     fi
     if [ -z "${mise_bin:-}" ]; then
         have curl || $DRY_RUN || die "curl is required to install mise"
-        as_user bash -o pipefail -c 'curl -fsSL https://mise.run | sh'
+        if $DRY_RUN; then
+            as_user bash -o pipefail -c 'curl -fsSL https://mise.run | sh'
+        else
+            # Retain installer options without inheriting mise's configuration settings.
+            for name in MISE_VERSION MISE_SELF_UPDATE_MINIMUM_RELEASE_AGE MISE_MINIMUM_RELEASE_AGE \
+                MISE_INSTALL_OS MISE_INSTALL_ARCH MISE_INSTALL_EXT MISE_INSTALL_MUSL MISE_INSTALL_PATH \
+                MISE_INSTALL_FROM_GITHUB MISE_TARBALL_URL MISE_INSTALL_SKIP_IF_EXISTS \
+                MISE_INSTALL_HELP MISE_DEBUG MISE_QUIET SHELL ZDOTDIR TMPDIR; do
+                if printenv "$name" >/dev/null; then
+                    installer_env+=("$name=$(printenv "$name")")
+                fi
+            done
+            (cd -- "$HOME" && "${mise_env[@]}" "${installer_env[@]}" bash -o pipefail -c 'curl -fsSL https://mise.run | sh')
+        fi
         add_mise_paths_to_path
+        mise_env[3]="PATH=$PATH"
         have mise || $DRY_RUN || die "mise install failed"
         if have mise; then mise_bin="$(command -v mise)"; fi
     fi
@@ -1016,11 +1083,16 @@ install_sandbox_mise() {
     fi
     check_sandbox_mise
     mise_bin="$(realpath -s -- "$mise_bin")"
-    if [ ! -x "$mise_bin" ] || ! "$mise_bin" --version >/dev/null 2>&1; then
+    if [ ! -x "$mise_bin" ] || ! (cd -- "$HOME" && "${mise_env[@]}" "$mise_bin" --version >/dev/null 2>&1); then
         die "Selected sandbox mise is not usable: $mise_bin"
     fi
     mkdir -p "$sandbox/mise-config" "$(dirname "$profile")"
     [ -L "$sandbox/mise.toml" ] || ln -s "$LINUX_DIR/sandbox-mise.toml" "$sandbox/mise.toml"
+    if [ ! -e "$sandbox/mise-system.toml" ] && [ ! -L "$sandbox/mise-system.toml" ]; then
+        (umask 077; set -o noclobber; : >"$sandbox/mise-system.toml") ||
+            die "Cannot create sandbox mise system config"
+    fi
+    check_sandbox_mise
     if [ ! -L "$sandbox/mise" ]; then
         (set -o noclobber; printf '%s\n' "$mise_bin" >"$sandbox/mise-source") ||
             die "Cannot create sandbox mise executable record"
@@ -1039,23 +1111,11 @@ install_sandbox_mise() {
         mv -- "$updated" "$profile"
     fi
     $DO_MISE_TOOLS || { skip "Skipping sandbox mise tools (--skip-mise-tools)"; return; }
-    for name in HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy \
-        SSL_CERT_FILE SSL_CERT_DIR CURL_CA_BUNDLE REQUESTS_CA_BUNDLE GIT_SSL_CAINFO GIT_SSL_CAPATH \
-        CARGO_HOME RUSTUP_HOME RUSTUP_DIST_SERVER RUSTUP_UPDATE_ROOT; do
-        if printenv "$name" >/dev/null; then
-            network_env+=("$name=$(printenv "$name")")
-        fi
-    done
-    local -a mise_env=(env -i HOME="$HOME" PATH="$PATH" "${network_env[@]}"
-        MISE_CONFIG_DIR="$sandbox/mise-config" \
-        MISE_GLOBAL_CONFIG_FILE="$sandbox/mise.toml" \
-        MISE_SYSTEM_CONFIG_FILE=/dev/null MISE_SYSTEM_CONFIG_DIR="$sandbox/mise-config" \
-        MISE_CEILING_PATHS="$HOME" MISE_AUTO_INSTALL=false MISE_NOT_FOUND_AUTO_INSTALL=false)
-    "${mise_env[@]}" "$sandbox/mise" -C "$HOME" install
+    (cd -- "$HOME" && "${mise_env[@]}" "$sandbox/mise" -C "$HOME" install)
     local rustup_bin="" default_result version toolchain installed rust_dir candidate path_rustup
     local -a matching_toolchains=()
     local -a candidates=()
-    if rust_dir="$("${mise_env[@]}" "$sandbox/mise" -C "$HOME" where rust)" && [ -n "$rust_dir" ]; then
+    if rust_dir="$(cd -- "$HOME" && "${mise_env[@]}" "$sandbox/mise" -C "$HOME" where rust)" && [ -n "$rust_dir" ]; then
         candidates+=("$rust_dir" "$rust_dir/bin")
     fi
     candidates+=("${CARGO_HOME:-$HOME/.cargo}/bin")
@@ -1094,7 +1154,7 @@ install_sandbox_mise() {
     else
         [ "$default_result" = "error: no default toolchain is configured" ] ||
             die "Cannot determine rustup default: $default_result"
-        version="$("${mise_env[@]}" "$sandbox/mise" -C "$HOME" current rust)" ||
+        version="$(cd -- "$HOME" && "${mise_env[@]}" "$sandbox/mise" -C "$HOME" current rust)" ||
             die "Cannot determine the selected sandbox Rust version"
         [[ "$version" = stable || "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([+-][a-zA-Z0-9.-]+)?$ ]] ||
             die "Unexpected sandbox Rust version '$version'; refusing to set a default"
