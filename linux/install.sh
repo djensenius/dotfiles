@@ -793,7 +793,7 @@ set -l mise_bin "$sandbox/mise"
 if not test -x "$mise_bin"
     echo "Sandbox mise is unavailable at $mise_bin; rerun setup-local." >&2
 else
-    set -l go_dir (env -i HOME="$HOME" PATH="$PATH" MISE_CONFIG_DIR="$sandbox/mise-config" MISE_GLOBAL_CONFIG_FILE="$sandbox/mise.toml" MISE_SYSTEM_CONFIG_FILE=/dev/null MISE_SYSTEM_CONFIG_DIR="$sandbox/mise-config" MISE_CEILING_PATHS="$HOME" MISE_AUTO_INSTALL=false MISE_NOT_FOUND_AUTO_INSTALL=false "$mise_bin" -C "$HOME" where go)
+    set -l go_dir (env -i HOME="$HOME" PATH="$PATH" MISE_CONFIG_DIR="$sandbox/mise-config" MISE_GLOBAL_CONFIG_FILE="$sandbox/mise.toml" MISE_SYSTEM_CONFIG_FILE="$sandbox/mise-system.toml" MISE_SYSTEM_CONFIG_DIR="$sandbox/mise-config" MISE_CEILING_PATHS="$HOME" MISE_AUTO_INSTALL=false MISE_NOT_FOUND_AUTO_INSTALL=false "$mise_bin" -C "$HOME" where go)
     if test $status -eq 0; and test -d "$go_dir/bin"
         fish_add_path --path --move "$go_dir/bin"
     else
@@ -918,7 +918,8 @@ EOF
 }
 
 sandbox_mise_profile_is_old() {
-    cmp -s "$1" <(sandbox_mise_profile_recent) ||
+    cmp -s "$1" <(sandbox_mise_profile | sed 's@MISE_SYSTEM_CONFIG_FILE="\$sandbox/mise-system.toml"@MISE_SYSTEM_CONFIG_FILE=/dev/null@') ||
+        cmp -s "$1" <(sandbox_mise_profile_recent) ||
         cmp -s "$1" <(sandbox_mise_profile_legacy) ||
         cmp -s "$1" <(sandbox_mise_profile_5178)
 }
@@ -961,6 +962,12 @@ check_sandbox_mise() {
     if [ -e "$sandbox/mise.toml" ] || [ -L "$sandbox/mise.toml" ]; then
         if [ ! -L "$sandbox/mise.toml" ] || [ "$(readlink "$sandbox/mise.toml")" != "$LINUX_DIR/sandbox-mise.toml" ]; then
             die "Conflicting sandbox mise config: $sandbox/mise.toml"
+        fi
+    fi
+    if [ -e "$sandbox/mise-system.toml" ] || [ -L "$sandbox/mise-system.toml" ]; then
+        if [ -L "$sandbox/mise-system.toml" ] || [ ! -f "$sandbox/mise-system.toml" ] ||
+            [ ! -r "$sandbox/mise-system.toml" ] || [ -s "$sandbox/mise-system.toml" ]; then
+            die "Conflicting sandbox mise system config: $sandbox/mise-system.toml"
         fi
     fi
     if [ -e "$sandbox/mise" ] || [ -L "$sandbox/mise" ]; then
@@ -1021,6 +1028,11 @@ install_sandbox_mise() {
     fi
     mkdir -p "$sandbox/mise-config" "$(dirname "$profile")"
     [ -L "$sandbox/mise.toml" ] || ln -s "$LINUX_DIR/sandbox-mise.toml" "$sandbox/mise.toml"
+    if [ ! -e "$sandbox/mise-system.toml" ] && [ ! -L "$sandbox/mise-system.toml" ]; then
+        (umask 077; set -o noclobber; : >"$sandbox/mise-system.toml") ||
+            die "Cannot create sandbox mise system config"
+    fi
+    check_sandbox_mise
     if [ ! -L "$sandbox/mise" ]; then
         (set -o noclobber; printf '%s\n' "$mise_bin" >"$sandbox/mise-source") ||
             die "Cannot create sandbox mise executable record"
@@ -1049,7 +1061,7 @@ install_sandbox_mise() {
     local -a mise_env=(env -i HOME="$HOME" PATH="$PATH" "${network_env[@]}"
         MISE_CONFIG_DIR="$sandbox/mise-config" \
         MISE_GLOBAL_CONFIG_FILE="$sandbox/mise.toml" \
-        MISE_SYSTEM_CONFIG_FILE=/dev/null MISE_SYSTEM_CONFIG_DIR="$sandbox/mise-config" \
+        MISE_SYSTEM_CONFIG_FILE="$sandbox/mise-system.toml" MISE_SYSTEM_CONFIG_DIR="$sandbox/mise-config" \
         MISE_CEILING_PATHS="$HOME" MISE_AUTO_INSTALL=false MISE_NOT_FOUND_AUTO_INSTALL=false)
     "${mise_env[@]}" "$sandbox/mise" -C "$HOME" install
     local rustup_bin="" default_result version toolchain installed rust_dir candidate path_rustup
