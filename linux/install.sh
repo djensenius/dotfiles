@@ -950,7 +950,7 @@ EOF
 
 sandbox_mise_profile_is_old() {
     cmp -s "$1" <(sandbox_mise_profile_pre_cwd) ||
-        cmp -s "$1" <(sandbox_mise_profile_pre_cwd | sed 's@MISE_SYSTEM_CONFIG_FILE="\$sandbox/mise-system.toml"@MISE_SYSTEM_CONFIG_FILE=/dev/null@') ||
+        cmp -s "$1" <(sandbox_mise_profile_pre_cwd | sed "s@MISE_SYSTEM_CONFIG_FILE=\"\\\$sandbox/mise-system.toml\"@MISE_SYSTEM_CONFIG_FILE=/dev/null@") ||
         cmp -s "$1" <(sandbox_mise_profile_recent) ||
         cmp -s "$1" <(sandbox_mise_profile_legacy) ||
         cmp -s "$1" <(sandbox_mise_profile_5178)
