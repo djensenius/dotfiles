@@ -2,14 +2,14 @@
 set -euo pipefail
 
 usage() {
-    printf 'Usage: %s [--aperture] [--skip-packages] [--skip-mise] [--skip-mise-tools] [--dry-run] [--yes]\n' "${0##*/}"
+    printf 'Usage: %s [--aperture] [--skip-packages] [--skip-mise] [--skip-mise-tools] [--skip-shell] [--force] [--dry-run] [--yes]\n' "${0##*/}"
     printf 'Options are passed to setup-local; --dry-run does not prevent the remote clone.\n'
 }
 
 options=()
 while (($#)); do
     case "$1" in
-        --aperture|--skip-packages|--skip-mise|--skip-mise-tools|--dry-run|--yes)
+        --aperture|--skip-packages|--skip-mise|--skip-mise-tools|--skip-shell|--force|--dry-run|--yes)
             options+=("$1") ;;
         --help|-h) usage; exit 0 ;;
         *) usage >&2; printf 'Unknown option: %s\n' "$1" >&2; exit 2 ;;

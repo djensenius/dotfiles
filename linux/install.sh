@@ -19,6 +19,9 @@ ASSUME_YES=false
 FORCE=false
 AI_SANDBOX=false
 SANDBOX_MISE=false
+FULL_SETUP=false
+DO_SHELL=true
+MIGRATE_FISH=false
 APERTURE=false
 SANDBOX_PYTHON=""
 COPILOT_VERSION="v1.0.119"
@@ -107,18 +110,29 @@ select_sandbox_python() {
 }
 
 show_help() {
-    if $SANDBOX_MISE; then
+    if $FULL_SETUP; then
         cat <<'EOF'
-setup-local — opt in to a minimal non-Codespaces Linux AI sandbox
+setup-local — full Linux dotfiles and AI setup
 
 Usage: ./setup-local [--aperture] [--skip-packages] [--skip-mise]
-                     [--skip-mise-tools] [--dry-run] [--yes]
+                     [--skip-mise-tools] [--skip-shell] [--force] [--dry-run] [--yes]
 
-Installs Copilot, Codex, OpenCode, Pi, Claude Code, Kilo and Hermes CLIs and isolated Go/Rust.
+Links shared dotfiles, installs their packages and mise tools, and installs AI CLIs.
 --aperture explicitly enables the private providers and MCP servers.
---skip-mise-tools installs mise without installing Go and Rust.
+Fish becomes your login shell by default; --skip-shell leaves it unchanged.
+Keep an existing SSH session open until a new login works. The current shell is not replaced.
+--force backs up conflicting config paths; --skip-mise-tools skips mise tool installation.
 --skip-packages requires existing Git and libatomic.so.1 for a new Hermes install.
 --help shows this help.
+EOF
+        return
+    fi
+    if $SANDBOX_MISE; then
+        cat <<'EOF'
+install-linux --ai-sandbox --sandbox-mise — minimal Linux AI sandbox
+
+Installs AI CLIs and an isolated Go/Rust mise profile without shared dotfile links.
+Options: --aperture --skip-packages --skip-mise --skip-mise-tools --dry-run --yes
 EOF
         return
     fi
@@ -204,7 +218,7 @@ setup_sudo() {
     if [ "$(id -u)" -eq 0 ]; then
         die "Do not run install-linux as root or with sudo; run it as your normal user so dotfiles are installed in your home directory. The installer uses sudo only for package-manager commands."
     fi
-    have sudo || die "sudo is not installed. Install sudo or install baseline packages separately and re-run with --skip-packages."
+    have sudo || die "sudo is not installed. Install sudo, or install packages separately with --skip-packages and use --skip-shell to leave the login shell unchanged."
     SUDO="sudo"
     if sudo -n true 2>/dev/null; then
         ok "sudo available without a password prompt"
@@ -261,9 +275,10 @@ preflight() {
 install_packages() {
     $DO_PACKAGES || { skip "Skipping baseline packages (--skip-packages)"; return; }
     step "Installing baseline packages"
-    setup_sudo
+    [ -n "$SUDO" ] || setup_sudo
 
-    local -a toml_package=()
+    local -a toml_package=() sandbox_package=()
+    $AI_SANDBOX && sandbox_package=(libatomic1)
     if $AI_SANDBOX && $APERTURE; then
         case "$DISTRO_FAMILY" in
             debian) toml_package=(python3-tomlkit ruby ruby-psych) ;;
@@ -274,31 +289,52 @@ install_packages() {
         debian)
             have apt-get || die "apt-get not found for Debian/Ubuntu family install"
             as_root env DEBIAN_FRONTEND=noninteractive apt-get update
-            if $AI_SANDBOX; then
+            if $AI_SANDBOX && ! $FULL_SETUP; then
                 if $SANDBOX_MISE; then
                     as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl fish python3 git build-essential libatomic1 "${toml_package[@]}"
                 else
                     as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl fish python3 git libatomic1 "${toml_package[@]}"
                 fi
             else
-                as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${DEBIAN_PACKAGES[@]}"
+                as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${DEBIAN_PACKAGES[@]}" "${toml_package[@]}" "${sandbox_package[@]}"
             fi
             ok "Installed Debian/Ubuntu baseline packages"
             ;;
         arch)
             have pacman || die "pacman not found for Arch family install"
-            if $AI_SANDBOX; then
+            if $AI_SANDBOX && ! $FULL_SETUP; then
                 if $SANDBOX_MISE; then
                     as_root pacman -Syu --needed --noconfirm ca-certificates curl fish python git base-devel gcc-libs "${toml_package[@]}"
                 else
                     as_root pacman -Syu --needed --noconfirm ca-certificates curl fish python git gcc-libs "${toml_package[@]}"
                 fi
             else
-                as_root pacman -Syu --needed --noconfirm "${ARCH_PACKAGES[@]}"
+                as_root pacman -Syu --needed --noconfirm "${ARCH_PACKAGES[@]}" "${toml_package[@]}"
             fi
             ok "Installed Arch baseline packages"
             ;;
     esac
+}
+
+bootstrap_full_python() {
+    $DO_PACKAGES || die "python3 is required to preflight existing Fish configuration; install python3 or rerun without --skip-packages."
+    step "Bootstrapping Python for configuration preflights"
+    [ -n "$SUDO" ] || setup_sudo
+    case "$DISTRO_FAMILY" in
+        debian)
+            have apt-get || die "apt-get not found for Debian/Ubuntu family install"
+            as_root env DEBIAN_FRONTEND=noninteractive apt-get update
+            as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3
+            ;;
+        arch)
+            have pacman || die "pacman not found for Arch family install"
+            as_root pacman -Syu --needed --noconfirm python
+            ;;
+    esac
+    if ! $DRY_RUN; then
+        hash -r
+        have python3 || die "Python bootstrap did not provide python3; install it and retry."
+    fi
 }
 
 backup_path_for() {
@@ -359,6 +395,10 @@ link_config() {
     local rel="$1" target="$2" src backup
     src="$DOTFILES_DIR/$rel"
     [ -e "$src" ] || { warn "Missing in repo, not linked: $rel"; return; }
+    if $DRY_RUN && $FULL_SETUP && $MIGRATE_FISH && [ "$rel" = fish ]; then
+        log "[dry-run] Link $target -> $src after backing up the existing Fish configuration"
+        return
+    fi
 
     if [ -L "$target" ] && [ "$(readlink "$target")" = "$src" ]; then
         skip "Already linked: ${target/#$HOME/\~}"
@@ -385,8 +425,10 @@ link_config() {
     ok "Linked ${target/#$HOME/\~} -> $rel"
 }
 
-link_configs() {
+link_configs() (
     $DO_LINKS || { skip "Skipping symlinks (--skip-links)"; return; }
+    # Keep new linking directories private and usable regardless of the caller's umask.
+    umask 077
     step "Linking common dotfiles"
 
     as_user mkdir -p "$HOME/.config" "$HOME/.local/bin"
@@ -420,22 +462,66 @@ link_configs() {
 
     # Desktop Herdr App is separate from the TUI; own only its settings file.
     link_herdr_app_settings "$DOTFILES_DIR" "$FORCE" as_user
-}
+)
+
+full_mise_command() (
+    local name
+    local -a clean_env=(env)
+    while IFS= read -r name; do
+        case "$name" in
+            MISE_OFFLINE|MISE_TOKEN|MISE_*_TOKEN|MISE_*_API_KEY|MISE_*_CREDENTIAL_COMMAND) ;;
+            MISE_*) clean_env+=(-u "$name") ;;
+        esac
+    done < <(compgen -e)
+    clean_env+=("XDG_CONFIG_HOME=$HOME/.config"
+        "MISE_CONFIG_DIR=$HOME/.config/mise" "MISE_GLOBAL_CONFIG_FILE=$HOME/.config/mise/config.toml")
+    cd -- "$HOME" || die "Cannot enter HOME for mise: $HOME"
+    as_user "${clean_env[@]}" "$@"
+)
 
 install_mise() {
     $DO_MISE || { skip "Skipping mise (--skip-mise)"; return; }
+    local mise_bin="" local_mise="$HOME/.local/bin/mise"
     step "Installing mise"
 
-    if have mise; then
-        ok "mise already installed ($(mise --version 2>/dev/null | head -1))"
+    if $FULL_SETUP && { [ -e "$local_mise" ] || [ -L "$local_mise" ]; }; then
+        mise_bin="$local_mise"
+    elif have mise; then
+        mise_bin="$(realpath -s -- "$(command -v mise)")"
+    elif [ -e "$local_mise" ] || [ -L "$local_mise" ]; then
+        mise_bin="$local_mise"
     else
-        have curl || die "curl is required to install mise; install packages first or provide mise on PATH"
-        as_user bash -c 'curl -fsSL https://mise.run | sh'
-        add_mise_paths_to_path
-        if ! have mise && ! $DRY_RUN; then
-            die "mise install failed"
+        have curl || $DRY_RUN || die "curl is required to install mise; install packages first or provide mise on PATH"
+        if $FULL_SETUP; then
+            full_mise_command bash -o pipefail -c 'curl -fsSL https://mise.run | sh' ||
+                die "mise installer failed; check the network and retry"
+        else
+            as_user bash -o pipefail -c 'curl -fsSL https://mise.run | sh'
         fi
-        ok "mise installed to ~/.local/bin/mise"
+        add_mise_paths_to_path
+        if $FULL_SETUP && { [ -e "$local_mise" ] || [ -L "$local_mise" ]; }; then
+            mise_bin="$local_mise"
+        elif have mise; then
+            mise_bin="$(realpath -s -- "$(command -v mise)")"
+        elif ! $DRY_RUN; then
+            die "mise install failed; check ~/.local/bin/mise and retry"
+        fi
+    fi
+
+    if [ -n "$mise_bin" ]; then
+        if [ ! -f "$mise_bin" ] || [ ! -x "$mise_bin" ]; then
+            die "Existing mise at $mise_bin is not usable; preserving it. Inspect or move it before retrying."
+        fi
+        if ! $DRY_RUN && ! (cd -- "$HOME" && env -i HOME="$HOME" PATH="$PATH" \
+            MISE_CONFIG_DIR=/dev/null MISE_GLOBAL_CONFIG_FILE=/dev/null \
+            MISE_SYSTEM_CONFIG_DIR=/dev/null MISE_SYSTEM_CONFIG_FILE=/dev/null \
+            MISE_CEILING_PATHS="$HOME" MISE_AUTO_INSTALL=false MISE_NOT_FOUND_AUTO_INSTALL=false \
+            "$mise_bin" --version >/dev/null 2>&1); then
+            die "Existing mise at $mise_bin is not usable; preserving it. Inspect or move it before retrying."
+        fi
+        ok "Using mise at $mise_bin"
+    else
+        mise_bin="$local_mise"
     fi
 
     link_config mise "$HOME/.config/mise"
@@ -447,13 +533,16 @@ install_mise() {
     fi
 
     $DO_MISE_TOOLS || { skip "Skipping mise tools (--skip-mise-tools)"; return; }
-    if ! have mise && ! $DRY_RUN; then
-        warn "mise not on PATH; skipping tool install"
-        return 0
-    fi
     log "Running mise install from ~/.config/mise/config.toml"
-    as_user mise trust "$DOTFILES_DIR/mise/config.toml"
-    as_user mise install -C "$HOME"
+    if $FULL_SETUP; then
+        full_mise_command "$mise_bin" trust "$DOTFILES_DIR/mise/config.toml" ||
+            die "mise could not trust the repo config: $DOTFILES_DIR/mise/config.toml"
+        full_mise_command "$mise_bin" install -C "$HOME" ||
+            die "mise tool installation failed using $HOME/.config/mise/config.toml"
+    else
+        as_user "$mise_bin" trust "$DOTFILES_DIR/mise/config.toml"
+        as_user "$mise_bin" install -C "$HOME"
+    fi
     add_mise_paths_to_path
     ok "mise tools installed"
 }
@@ -598,6 +687,9 @@ check_pi_preflight() {
 
 check_claude_preflight() {
     local executable
+    if [ -f "$HOME/.local/bin/claude" ] && [ -x "$HOME/.local/bin/claude" ]; then
+        return
+    fi
     if [ -e "$HOME/.local/bin/claude" ] || [ -L "$HOME/.local/bin/claude" ]; then
         executable="$HOME/.local/bin/claude"
     elif have claude; then
@@ -643,6 +735,10 @@ check_kilo_preflight() {
     fi
     if [ -z "$SANDBOX_PYTHON" ]; then
         warn "python3 is not installed; Kilo will be inspected before CLI installation."
+        return
+    fi
+    if $FULL_SETUP && $DRY_RUN; then
+        warn "Existing Kilo at $executable was not version-checked in this dry run; it will be verified before use."
         return
     fi
     if ! "$SANDBOX_PYTHON" "$LINUX_DIR/sandbox-config.py" --probe-kilo "$executable" >/dev/null; then
@@ -783,6 +879,7 @@ install_sandbox() {
     fi
     local -a config_args=(--apply)
     $APERTURE && config_args+=(--aperture)
+    $FULL_SETUP && config_args+=(--fish-profile-dir "$HOME/.local/share/dotfiles-sandbox/fish")
     if $DRY_RUN; then
         log "[dry-run] Configure sandbox Fish profile"
     else
@@ -1178,6 +1275,122 @@ install_sandbox_mise() {
     log "Rust uses rustup proxies and respects project toolchains."
 }
 
+check_full_fish() {
+    local fish="$HOME/.config/fish" profile="$HOME/.config/fish/conf.d/dotfiles-sandbox-mise.fish"
+    MIGRATE_FISH=false
+    if [ "${XDG_CONFIG_HOME:-$HOME/.config}" != "$HOME/.config" ]; then
+        die "Full setup requires XDG_CONFIG_HOME to be unset or $HOME/.config; resolve the configuration location first."
+    fi
+    "$SANDBOX_PYTHON" - "$LINUX_DIR/sandbox-config.py" "$HOME/.config" <<'PY'
+import runpy, sys
+from pathlib import Path
+runpy.run_path(sys.argv[1])["safe_path"](Path(sys.argv[2]))
+PY
+    if [ -L "$fish" ] && [ "$(readlink "$fish")" = "$DOTFILES_DIR/fish" ]; then
+        :
+    elif [ -e "$fish" ] || [ -L "$fish" ]; then
+        MIGRATE_FISH=true
+        if [ -d "$fish" ] && [ ! -L "$fish" ]; then
+            "$SANDBOX_PYTHON" - "$LINUX_DIR/sandbox-config.py" "$fish" "$FORCE" <<'PY'
+import runpy, sys
+from pathlib import Path
+m = runpy.run_path(sys.argv[1])
+fish = m["safe_path"](Path(sys.argv[2]))
+force = sys.argv[3] == "true"
+conf = fish / "conf.d"
+unknown = [p for p in fish.iterdir() if p.name != "conf.d"]
+if conf.exists() or conf.is_symlink():
+    if conf.is_symlink() or not conf.is_dir():
+        unknown.append(conf)
+    else:
+        for p in conf.iterdir():
+            if p.name == "dotfiles-sandbox-mise.fish":
+                continue
+            if p.name not in ("dotfiles-ai-sandbox.fish", "dotfiles-aperture.fish"):
+                unknown.append(p)
+                continue
+            content = m["read_file"](m["safe_path"](p))
+            allowed = (m["PATH_PROFILE"], m["OLD_PATH_PROFILE"]) if p.name == "dotfiles-ai-sandbox.fish" else (m["APERTURE_PROFILE"],)
+            if content not in allowed:
+                sys.exit(f"Conflicting Fish profile: {p}")
+if unknown and not force:
+    sys.exit(f"Custom Fish configuration at {unknown[0]}; use --force to back up the entire Fish directory before linking.")
+PY
+            if [ ! -L "$fish/conf.d" ] && { [ -e "$profile" ] || [ -L "$profile" ]; }; then
+                if [ -L "$profile" ] || [ ! -f "$profile" ] ||
+                    { ! cmp -s "$profile" <(sandbox_mise_profile) && ! sandbox_mise_profile_is_old "$profile"; }; then
+                    die "Conflicting sandbox mise Fish profile: $profile"
+                fi
+            fi
+            if [ ! -L "$fish/conf.d" ] && { [ -e "$fish/conf.d/dotfiles-aperture.fish" ] || [ -L "$fish/conf.d/dotfiles-aperture.fish" ]; }; then
+                APERTURE=true
+            fi
+        elif ! $FORCE; then
+            die "Conflicting Fish configuration: $fish; use --force to back it up before linking."
+        fi
+    fi
+    if [ -e "$HOME/.local/share/dotfiles-sandbox/fish/dotfiles-aperture.fish" ] ||
+        [ -L "$HOME/.local/share/dotfiles-sandbox/fish/dotfiles-aperture.fish" ]; then
+        APERTURE=true
+    fi
+}
+
+migrate_full_fish() {
+    local previously_aperture="$APERTURE"
+    check_full_fish
+    if [ "$previously_aperture" = false ] && $APERTURE; then
+        die "Aperture Fish profile appeared during setup; retry to preflight its configuration."
+    fi
+    $MIGRATE_FISH || return 0
+    local fish="$HOME/.config/fish" backup
+    backup="$(backup_path_for "$fish")"
+    as_user mv "$fish" "$backup"
+    log "Backed up previous Fish configuration to $backup"
+}
+
+configure_login_shell() {
+    $DO_SHELL || { skip "Leaving login shell unchanged (--skip-shell)"; return; }
+    local uid entry user current fish passwd_uid
+    uid="$EUID"
+    entry="$(getent passwd "$uid")" || die "Cannot look up the invoking UID $uid in the passwd database."
+    IFS=: read -r user _ passwd_uid _ _ _ current <<<"$entry"
+    if [ -z "$user" ] || [ "$passwd_uid" != "$uid" ] || [ "$uid" = 0 ]; then
+        die "Cannot identify a non-root invoking account in the passwd database."
+    fi
+    fish="$(command -v fish || true)"
+    if [ -z "$fish" ] && $DRY_RUN && $DO_PACKAGES; then
+        log "[dry-run] Register the installed Fish executable in /etc/shells and set it as $user's login shell."
+        return
+    fi
+    if [[ "$fish" != /* ]] || [ ! -f "$fish" ] || [ ! -x "$fish" ]; then
+        die "Fish is not an executable absolute path; install fish or use --skip-shell."
+    fi
+    case "$fish" in
+        *$'\n'*|*$'\r'*|*:*) die "Fish path cannot be safely registered in /etc/shells: $fish" ;;
+    esac
+    if ! grep -Fxq -- "$fish" /etc/shells; then
+        [ -n "$SUDO" ] || setup_sudo
+        if $DRY_RUN; then
+            log "[dry-run] Register $fish in /etc/shells"
+        else
+            printf '%s\n' "$fish" | as_root tee -a /etc/shells >/dev/null ||
+                die "Could not register $fish in /etc/shells; register it manually or use --skip-shell."
+        fi
+    fi
+    if [ "$current" = "$fish" ]; then
+        skip "Login shell is already $fish"
+        return
+    fi
+    [ -n "$SUDO" ] || setup_sudo
+    as_root chsh -s "$fish" "$user" ||
+        die "Could not set $user's login shell to $fish; check chsh policy or use --skip-shell."
+    if $DRY_RUN; then
+        log "[dry-run] Login shell would be set to $fish; the current shell would be unchanged."
+    else
+        ok "Login shell set to $fish; the current shell is unchanged."
+    fi
+}
+
 main() {
     while [ $# -gt 0 ]; do
         case "$1" in
@@ -1188,6 +1401,8 @@ main() {
             --ai-tools)        DO_AI_TOOLS=true ;;
             --ai-sandbox)      AI_SANDBOX=true ;;
             --sandbox-mise)    SANDBOX_MISE=true ;;
+            --full-setup)      FULL_SETUP=true ;;
+            --skip-shell)      DO_SHELL=false ;;
             --aperture)        APERTURE=true ;;
             --force)           FORCE=true ;;
             --dry-run)         DRY_RUN=true ;;
@@ -1204,6 +1419,12 @@ main() {
     if $SANDBOX_MISE && ! $AI_SANDBOX; then
         die "--sandbox-mise requires --ai-sandbox"
     fi
+    if $FULL_SETUP && { ! $AI_SANDBOX || $SANDBOX_MISE; }; then
+        die "--full-setup requires --ai-sandbox and cannot be combined with --sandbox-mise"
+    fi
+    if $FULL_SETUP && ! $DO_LINKS; then
+        die "--full-setup requires shared links; omit --skip-links."
+    fi
     if $SANDBOX_MISE && [[ "$HOME" == *:* ]]; then
         die "Sandbox mise does not support a HOME containing ':'"
     fi
@@ -1212,19 +1433,29 @@ main() {
         if [ -n "${CODESPACES:-}" ] || [ -d /workspaces/github ]; then
             die "--ai-sandbox is for non-Codespaces Linux only"
         fi
-        DO_LINKS=false
+        $FULL_SETUP || DO_LINKS=false
     fi
     printf '%s🐧 install-linux — Linux dotfiles setup%s\n' "$C_BOLD" "$C_RESET"
     preflight
     if $AI_SANDBOX; then
+        if $FULL_SETUP; then
+            have python3 || bootstrap_full_python
+            if have python3; then
+                select_sandbox_python
+                check_full_fish
+            else
+                warn "python3 is not installed; Fish and configuration preflights are planned after bootstrap and cannot run in this dry run."
+            fi
+        fi
         # Validate existing configuration before package or CLI installation.
-        if $APERTURE && ! have python3; then
+        if $APERTURE && ! have python3 && { ! $FULL_SETUP || ! $DRY_RUN; }; then
             die "python3 is required to inspect Kilo Cloud account state before --aperture installation"
         fi
         have python3 || { $DO_PACKAGES || die "python3 is required when using --skip-packages"; }
         if have python3; then
             select_sandbox_python
             config_args=(--check)
+            $FULL_SETUP && config_args+=(--fish-profile-dir "$HOME/.local/share/dotfiles-sandbox/fish")
             if $APERTURE; then
                 if select_sandbox_python tomlkit; then
                     config_args+=(--aperture)
@@ -1260,6 +1491,7 @@ main() {
         if have python3; then
             select_sandbox_python
             config_args=(--check)
+            $FULL_SETUP && config_args+=(--fish-profile-dir "$HOME/.local/share/dotfiles-sandbox/fish")
             if $APERTURE; then
                 if select_sandbox_python tomlkit; then
                     config_args+=(--aperture)
@@ -1290,6 +1522,16 @@ main() {
         check_kilo_preflight
         check_hermes_preflight
         install_sandbox
+        if $FULL_SETUP; then
+            if $DRY_RUN && [ -z "$SANDBOX_PYTHON" ]; then
+                warn "Fish migration will be checked after Python bootstrap."
+            else
+                migrate_full_fish
+            fi
+            link_configs
+            install_mise
+            configure_login_shell
+        fi
         if $SANDBOX_MISE; then
             install_sandbox_mise
         fi

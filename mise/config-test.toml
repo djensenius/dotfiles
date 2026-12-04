@@ -3,7 +3,9 @@ min_version = "2026.11.15"
 [tools]
 # global tool versions go here
 # you can set these with `mise use -g`
+atuin = 'latest'
 deno = 'latest'
+fzf = 'latest'
 go = 'latest'
 jq = 'latest'
 kubectl = 'latest'
@@ -11,11 +13,12 @@ node = 'latest'
 python = 'latest'
 ruby = 'latest'
 rust = 'latest'
+starship = 'latest'
 yq = 'latest'
 zig = 'latest'
+zoxide = 'latest'
 
 ## NPM packages
-"npm:@anthropic-ai/claude-code" = "latest"
 "npm:@githubnext/github-copilot-cli" = "latest"
 # Bind only Mermaid's installer and CLI to Node 24; global Node stays latest.
 # The config-wide minimum above prevents older mise ignoring this Node binding.
