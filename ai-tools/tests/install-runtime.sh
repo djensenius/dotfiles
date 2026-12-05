@@ -1285,6 +1285,56 @@ JSON
   assert_no_runtime_markers "$name" "$root"
 }
 
+run_mcp_adapter_kept_for_symlinked_mcp_config() {
+  local name="mcp-adapter-kept-for-symlinked-mcp-config"
+  local root="$tmp/$name"
+  local log="$root/mise.log"
+  local output="$root/install.out"
+
+  setup_fixture "$root" "no" "no"
+  mkdir -p "$root/pi-agent"
+  cat > "$root/custom-mcp.json" <<'JSON'
+{
+  "mcpServers": {
+    "existing": {
+      "command": "existing"
+    }
+  }
+}
+JSON
+  ln -s "$root/custom-mcp.json" "$root/pi-agent/mcp.json"
+  cat > "$root/pi-agent/mcp-adapter.json" <<'JSON'
+{
+  "mcpServers": {
+    "legacyOnly": {
+      "command": "legacy-only"
+    }
+  }
+}
+JSON
+  cp "$root/custom-mcp.json" "$root/custom-mcp.before"
+  cp "$root/pi-agent/mcp-adapter.json" "$root/mcp-adapter.before"
+
+  if ! run_installer "$root" "Linux" 0 "$MCP_ADAPTER_SOURCE" >"$output" 2>&1; then
+    cat "$output" >&2
+    fail "$name installer run failed"
+  fi
+
+  assert_count 0 "exec:node migrate-mcp-adapter:mcp-adapter.json" "$log"
+  assert_count 0 "exec:pi remove:$MCP_ADAPTER_SOURCE" "$log"
+  assert_contains "Pi mcp.json is a symlink or not a regular file; left unchanged" "$output"
+  assert_contains "keeping $MCP_ADAPTER_SOURCE because legacy mcp-adapter.json was not migrated" "$output"
+  assert_contains "Pi hindsight MCP server: skipped (Pi mcp.json is a symlink or not a regular file)" "$output"
+  assert_not_contains "removed $MCP_ADAPTER_SOURCE" "$output"
+  assert_symlink_to "$root/custom-mcp.json" "$root/pi-agent/mcp.json"
+  cmp -s "$root/custom-mcp.before" "$root/custom-mcp.json" ||
+    fail "$name changed the symlinked mcp.json target"
+  cmp -s "$root/mcp-adapter.before" "$root/pi-agent/mcp-adapter.json" ||
+    fail "$name changed the unmigrated legacy adapter config"
+  assert_no_runtime_markers "$name" "$root"
+  printf '%s passed\n' "$name"
+}
+
 run_symlink_preserves_local_files() {
   local name="symlink-preserves-local-files"
   local root="$tmp/$name"
@@ -1800,6 +1850,7 @@ run_migration "legacy-maxedapps-migration" "$LEGACY_SOURCE"
 run_migration "pinned-version-migration" "npm:pi-subagents@0.73.1"
 run_memctx_upgrade_migration
 run_mcp_adapter_upgrade_migration
+run_mcp_adapter_kept_for_symlinked_mcp_config
 run_symlink_preserves_local_files
 run_copilot_agents_directory_migration
 run_copilot_defaults_preservation

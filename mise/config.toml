@@ -1,3 +1,5 @@
+min_version = "2026.11.15"
+
 [tools]
 # global tool versions go here
 # you can set these with `mise use -g`
@@ -24,7 +26,9 @@ zoxide = 'latest'
 
 ## NPM packages
 "npm:@githubnext/github-copilot-cli" = "latest"
-"npm:@mermaid-js/mermaid-cli" = "latest"
+# Bind only Mermaid's installer and CLI to Node 24; global Node stays latest.
+# The config-wide minimum above prevents older mise ignoring this Node binding.
+"npm:@mermaid-js/mermaid-cli" = { version = "11.15.0", node = "24", allow_builds = ["puppeteer"] }
 "npm:@tobilu/qmd" = "latest"
 "npm:corepack" = "latest"
 "npm:eslint_d" = "latest"

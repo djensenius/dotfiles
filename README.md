@@ -854,6 +854,96 @@ For local installation, most configurations can be symlinked to your `~/.config`
 
 See the [install.sh](install.sh) script for the complete automated setup process used in GitHub Codespaces.
 
+The mise configurations intentionally pin Mermaid CLI to 11.15.0 to limit
+unreviewed `chromium-bidi` trust drift: its Puppeteer peer range excludes version
+25, which can resolve `chromium-bidi` 157. The scoped `allow_builds` permits only
+Puppeteer's dependency script without enabling unrelated dependency scripts.
+Script approval and a successful mise exit do not prove browser provisioning.
+The peer version can still drift within its allowed range; inspect the resolved
+graph and trust evidence before installation or upgrades, and check Node and
+peer compatibility when revisiting the pin.
+
+**Scoped Node compatibility:** Mermaid's
+[`node = "24"` option](https://mise.jdx.dev/dev-tools/backends/npm.html#node),
+verified in mise 2026.12.0's embedded aube backend, selects Node 24
+for Puppeteer's install script and binds `mmdc` launchers to that runtime's
+absolute executable. Global `node = 'latest'` and the user's Node on `PATH` remain
+unchanged. This avoids an archive-specific Node 26 extraction failure involving
+`extract-zip` 2.0.1 and `yauzl` 2.10.0: the real Chrome for Testing headless-shell
+148.0.7778.97 archive silently stalls/exits on Node 26.13.0 but fully extracts on
+Node 24. Generic ZIP/ZIP64 fixtures did not reproduce that failure; the previous
+hosted Node 26.14.0 installs similarly left required executables missing.
+mise retains the private Node while Mermaid uses it; locked mode does not yet
+support this scoped npm Node option. Updated full hosted installation/rendering
+results are still required before claiming live compatibility. There is no
+global Node pin, separate CI browser provisioning, trust exception, or sandbox
+bypass.
+
+The scoped npm `node` option first shipped in **mise 2026.11.15** (2026.11.14
+does not contain it). Both repository-managed configs therefore declare native
+`min_version = "2026.11.15"`. **Older mise cannot use these managed configs for
+any tool until upgraded**, including direct commands and automatic missing-tool
+installation. This deliberate config-wide requirement is preferred to silently
+ignoring Mermaid's Node binding or removing Mermaid's default availability.
+It does not upgrade your binary or modify separate user configs or Pi/sandbox
+profiles. Linux and macOS check native compatibility only before adopting a
+managed config, preserving existing configs when that check fails.
+Linux `--skip-mise` avoids adopting it; `--skip-mise-tools` can leave a separate
+existing config alone. macOS `--only mise` can still use a separate active user
+config on older mise; selecting links adopts the managed config and requires a
+compatible binary. Skipped sections do not introduce a global version guard.
+
+For a manual Mermaid install from the repository root, explicitly select this
+config rather than accidentally using an unrelated active config or project
+override. The shared checker must verify the loaded candidate and fixed Mermaid
+options before each operation:
+
+```bash
+repo="$(pwd -P)"
+bash mise/check-config.sh "$repo/mise/config.toml" mise --trust &&
+  bash mise/check-config.sh "$repo/mise/config.toml" mise --install-mermaid
+```
+
+The checker uses Python 3's standard-library JSON parser and native mise queries;
+it does not infer success from `config ls`'s exit status alone. Child invocations
+reset `MISE_IGNORED_CONFIG_PATHS` (including miserc fallback ignores),
+`MISE_NO_CONFIG`, the `MISE_CONFIG_FILE`/`MISE_SYSTEM_DIR` aliases, config roots,
+default/override config and tool-version filenames, `MISE_ENV`, `MISE_AUTO_ENV`,
+`MISE_ENV_CONF_D`, `MISE_USE_TOML`, and ceiling paths. Parent values and persisted
+ignore/trust entries are unchanged. A persisted refusal of the candidate or its
+project causes a fail-closed refusal; selecting it as global config cannot evade
+that refusal. There is no automatic unignore or latest-version fallback.
+Trust-policy settings are not disabled or relaxed.
+
+The [Mermaid hosted validation](.github/workflows/mermaid-validation.yml) runs on
+affected pull requests using Ubuntu 22.04 and macOS 15 ARM64. It extracts the
+production hard minimum, Mermaid and Node declarations (checking test parity),
+uses checksum-pinned mise 2026.12.0 with fresh isolated directories and unchanged
+npm trust defaults, and logs the resolved public package versions. It verifies
+the native minimum with checksum-verified mise 2026.11.0 and 2026.11.15,
+including inheritance, manual config selection and preservation on failure.
+Native-test child Python processes disable bytecode writes so macOS framework
+caches cannot mutate the isolated HOME; full-home preservation assertions remain
+unchanged.
+These native checks do not replace the full installation/rendering gate.
+It also verifies
+the selected installer Node receipt and the actual `mmdc` interpreter while
+retaining global Node `latest`, alongside real SVG labels/geometry,
+filter-decoded nonblank PNG pixels, PDF text, and
+Markdown rewriting. Every mise command strips inherited mise/npm/pnpm/aube
+configuration overrides and enforces the default `no-downgrade` policy with no
+user-provided exclusions via aube's higher-precedence environment aliases.
+Unexpected managed aube configuration fails validation; built-in exceptions
+remain unchanged.
+Browser failures include downloader tracing, both isolated browser-cache
+inventories, and a real `mmdc` launch before the predicted-path assertion.
+Chromium uses Puppeteer's freshly downloaded headless shell with its sandbox
+enabled; Ubuntu 22.04 avoids the newer AppArmor user-namespace restriction without
+disabling security controls. Installation, trust, browser, or rendering failures
+fail the job; hosted results are required before claiming live compatibility.
+The assertion tests can run without installing tools:
+`python3 -B mise/tests/mermaid-validation-test.py` (Python 3.11+).
+
 ## Overview
 
 This dotfiles collection includes configurations for:
@@ -1282,6 +1372,55 @@ head, and `gh pr merge --merge --match-head-commit <full-head-SHA>`.
 Missing/pending/skipped checks or stale reviews block merge; permissions are
 never bypassed. No Copilot models or budgets are pinned.
 
+#### Shared Hindsight memory guidance
+
+[`ai-tools/memory/hindsight-memory.md`](ai-tools/memory/hindsight-memory.md) is
+the single source of guidance for using the shared Hindsight memory (what to
+recall and retain, tags, privacy). It also asks agents to pair the memory
+writes they make themselves with the harness's own memory, best effort and only
+for facts both stores permit. This is guidance, not synchronisation: nothing
+monitors or imports background native memory updates (such as Claude account
+memory), and when a native store or write tool is unavailable the agent saves
+to Hindsight only and says so. The installer symlinks it as additive user-level
+instructions:
+
+| Harness | Destination |
+| --- | --- |
+| Copilot CLI | `${COPILOT_HOME:-~/.copilot}/instructions/hindsight-memory.instructions.md` |
+| Claude Code | `${CLAUDE_CONFIG_DIR:-~/.claude}/rules/hindsight-memory.md` |
+| Pi | `${PI_CODING_AGENT_DIR:-~/.pi/agent}/AGENTS.md` |
+
+As with the other managed links, an existing different file at the Copilot or
+Claude Code destination is moved aside to `.backup` (then numbered backups)
+before linking; it is never deleted. Claude Code's `CLAUDE.md`, `~/.claude.json`
+and settings are not touched. Pi
+loads only one of `AGENTS.override.md`, `AGENTS.md` or `CLAUDE.md` from its agent
+directory, so the Pi link is made only when none of them exists (or `AGENTS.md`
+already links here); otherwise the personal file is left unchanged and the
+installer warns you to add the guidance to it manually.
+
+For Claude web and desktop, paste
+[`ai-tools/claude/claude-app-instructions.md`](ai-tools/claude/claude-app-instructions.md)
+into Settings → Your Claude → Instructions yourself. That is an account setting,
+so the installer does not install it. The FluxHaus memory connector those
+instructions use is being implemented separately
+([FluxHaus-Server#411](https://github.com/djensenius/FluxHaus-Server/issues/411));
+installing these dotfiles does not make it available.
+
+Pi's `hindsight` MCP server is registered only when both owner-only files
+exist (regular files, mode `600`, owned by you) in
+`${HINDSIGHT_CONFIG_DIR:-~/.config/hindsight}`: `pi.key` (the API key) and
+`mcp-url` (an `https://…/mcp/<bank>/` URL; plain `http` only for localhost).
+Neither file belongs in the repository. The installer replaces any existing
+`hindsight` entry in Pi's `mcp.json` with the managed shape, keeps other servers,
+and keeps the file at mode `600`. The key is not written to `mcp.json`: its
+`Authorization` header is a Pi `!command` that reads `pi.key` when Pi connects.
+The installer never prints the key or URL; if either file is missing it says
+Hindsight was not configured, and insecure or invalid files, or a symlinked or
+non-regular `mcp.json`, are skipped with a warning and left unchanged. Copilot CLI and Claude Code register their Hindsight MCP servers
+separately with `hindsight/install-clients.py` from the `docker-images`
+repository.
+
 #### Optional Jev delegation advice
 
 The installer links the source-owned [`jev-route` launcher](ai-tools/bin/jev-route) into
@@ -1409,6 +1548,12 @@ merges in two stdio servers and preserves any other servers:
   as browser automation and page inspection through Playwright using Firefox.
 - `context7`: `npx -y @upstash/context7-mcp@latest`, described as current
   library documentation lookup through Context7.
+
+It also adds a `hindsight` server when its local key and URL files exist; see
+[Shared Hindsight memory guidance](#shared-hindsight-memory-guidance). If
+`mcp.json` is a symlink or another non-regular path, the installer leaves it
+untouched and skips the legacy adapter migration and every MCP merge, with a
+warning.
 
 On upgrade from the old `npm:pi-mcp-adapter` package, the installer copies any
 servers from `~/.pi/agent/mcp-adapter.json` into the built-in `mcp.json` when
