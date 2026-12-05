@@ -589,7 +589,7 @@ main() {
   install_pi_mcp_config
   # Legacy-only servers still load through the adapter until its config can be
   # migrated, so keep the adapter while that migration was skipped.
-  if false &&
+  if $PI_MCP_CONFIG_SKIPPED &&
     { [ -e "$LEGACY_MCP_ADAPTER_CONFIG_PATH" ] || [ -L "$LEGACY_MCP_ADAPTER_CONFIG_PATH" ]; } &&
     grep -Eq "^$MCP_ADAPTER_SOURCE(@|$)" <<<"$stale_sources"; then
     stale_sources="$(grep -Ev "^$MCP_ADAPTER_SOURCE(@|$)" <<<"$stale_sources" || true)"
