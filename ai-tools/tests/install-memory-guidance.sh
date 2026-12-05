@@ -83,7 +83,7 @@ run_functions() {
     COPILOT_HOME="$root/copilot" \
     CLAUDE_CONFIG_DIR="$root/claude" \
     PI_CODING_AGENT_DIR="$root/pi" \
-    HINDSIGHT_CONFIG_DIR="$root/home/.config/hindsight" \
+    HINDSIGHT_CONFIG_DIR="${TEST_HINDSIGHT_DIR:-$root/home/.config/hindsight}" \
     MOCK_MISE="$tmp/bin/mise" \
     bash -c '
       installer="$1"
@@ -99,7 +99,7 @@ run_functions() {
 
 write_hindsight_files() {
   local root="$1" key_mode="$2" url_mode="$3" url="${4:-$URL}"
-  local config="$root/home/.config/hindsight"
+  local config="${TEST_HINDSIGHT_DIR:-$root/home/.config/hindsight}"
   mkdir -p "$config"
   printf '%s\n' "$KEY" > "$config/pi.key"
   printf '%s\n' "$url" > "$config/mcp-url"
@@ -194,6 +194,39 @@ cp "$root/pi/mcp.json" "$root/mcp-before"
 run_functions "$root" install_pi_hindsight_mcp
 assert_contains "mcp.json is up to date" "$root/out"
 cmp -s "$root/mcp-before" "$root/pi/mcp.json" || fail "second merge changed mcp.json"
+
+# A symlinked mcp.json is refused and left pointing at its unchanged target.
+root="$tmp/mcp-symlink"
+write_existing_mcp "$root"
+mv "$root/pi/mcp.json" "$root/custom-mcp.json"
+ln -s "$root/custom-mcp.json" "$root/pi/mcp.json"
+cp "$root/custom-mcp.json" "$root/mcp-before"
+write_hindsight_files "$root" 600 600
+run_functions "$root" install_pi_hindsight_mcp
+assert_contains "Pi mcp.json is a symlink or not a regular file; left unchanged" "$root/out"
+assert_symlink_to "$root/custom-mcp.json" "$root/pi/mcp.json"
+cmp -s "$root/mcp-before" "$root/custom-mcp.json" || fail "symlinked mcp.json target changed"
+assert_not_contains "$KEY" "$root/out"
+assert_not_contains "$URL" "$root/out"
+
+# A key path outside HOME with shell metacharacters is quoted literally: the
+# header yields the bearer token and runs nothing embedded in the path.
+root="$tmp/hostile"
+TEST_HINDSIGHT_DIR="$root/outside dir/it's \$(touch pwned) \`touch pwned\` \"q\""
+write_hindsight_files "$root" 600 600
+run_functions "$root" install_pi_hindsight_mcp
+assert_contains "configured Pi hindsight MCP server" "$root/out"
+assert_not_contains "$KEY" "$root/pi/mcp.json"
+# shellcheck disable=SC2016
+header="$(cd "$root" && HOME="$root/home" node -e '
+  const command = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"))
+    .mcpServers.hindsight.headers.Authorization.slice(1);
+  const output = require("child_process").execSync(command, { encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"] });
+  process.stdout.write(output.trim() === `Bearer ${process.argv[2]}` ? "ok" : "mismatch");
+' "$root/pi/mcp.json" "$KEY")"
+[ "$header" = ok ] || fail "hostile key path did not produce the bearer header"
+[ ! -e "$root/pwned" ] || fail "hostile key path executed an embedded command"
+unset TEST_HINDSIGHT_DIR
 
 # Loopback http is accepted.
 root="$tmp/loopback"

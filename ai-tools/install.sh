@@ -265,7 +265,7 @@ install_pi_memory_guidance() {
 # read by Pi at connect time and never written to mcp.json.
 install_pi_hindsight_mcp() {
   local config_dir="${HINDSIGHT_CONFIG_DIR:-$HOME/.config/hindsight}"
-  local key_file url_file result
+  local key_file url_file result status
 
   key_file="$config_dir/pi.key"
   url_file="$config_dir/mcp-url"
@@ -289,18 +289,18 @@ install_pi_hindsight_mcp() {
     PI_HINDSIGHT_STATUS="configured"
     ok "configured Pi hindsight MCP server (mcp.json ${result##*$'\n'})"
     return 0
+  else
+    status=$?
   fi
-  # The helper's last line is a fixed message without the URL or key.
+  # The helper's last line is a fixed message without the URL or key; exit
+  # status 3 means the inputs or mcp.json path were refused and left unchanged.
   result="${result##*$'\n'}"
-  case "$result" in
-    Hindsight*)
-      PI_HINDSIGHT_STATUS="skipped (see warning)"
-      warn "$result; skipped Pi hindsight MCP server"
-      ;;
-    *)
-      die "failed to configure Pi hindsight MCP server: $result"
-      ;;
-  esac
+  if [ "$status" -eq 3 ]; then
+    PI_HINDSIGHT_STATUS="skipped (see warning)"
+    warn "$result; skipped Pi hindsight MCP server"
+    return 0
+  fi
+  die "failed to configure Pi hindsight MCP server: $result"
 }
 
 # Links the whole repository agents directory so new profiles are picked up

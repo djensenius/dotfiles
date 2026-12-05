@@ -4,7 +4,7 @@
 // argument: Pi reads it from the key file at connect time through a `!command`
 // header. Messages never include the URL or key. Any existing `hindsight`
 // entry is replaced by the managed shape; other servers are preserved.
-import { chmodSync, closeSync, existsSync, fchmodSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, fchmodSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { randomBytes } from "node:crypto";
 
@@ -130,8 +130,20 @@ const server = {
   },
 };
 
+// Like the Copilot settings preflight, never replace a symlinked (possibly
+// dangling) or otherwise non-regular config with a regular file.
+let targetStat = null;
 try {
-  const existingText = existsSync(target) ? readFileSync(target, "utf8") : null;
+  targetStat = lstatSync(target);
+} catch (error) {
+  if (error?.code !== "ENOENT") skip("Pi mcp.json could not be inspected; left unchanged");
+}
+if (targetStat && !targetStat.isFile()) {
+  skip("Pi mcp.json is a symlink or not a regular file; left unchanged");
+}
+
+try {
+  const existingText = targetStat ? readFileSync(target, "utf8") : null;
   let config = {};
   if (existingText !== null) {
     try {
