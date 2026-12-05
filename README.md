@@ -1543,7 +1543,10 @@ merges in two stdio servers and preserves any other servers:
   library documentation lookup through Context7.
 
 It also adds a `hindsight` server when its local key and URL files exist; see
-[Shared Hindsight memory guidance](#shared-hindsight-memory-guidance).
+[Shared Hindsight memory guidance](#shared-hindsight-memory-guidance). If
+`mcp.json` is a symlink or another non-regular path, the installer leaves it
+untouched and skips the legacy adapter migration and every MCP merge, with a
+warning.
 
 On upgrade from the old `npm:pi-mcp-adapter` package, the installer copies any
 servers from `~/.pi/agent/mcp-adapter.json` into the built-in `mcp.json` when

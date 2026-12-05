@@ -303,6 +303,22 @@ install_pi_hindsight_mcp() {
   die "failed to configure Pi hindsight MCP server: $result"
 }
 
+# Every writer below replaces mcp.json with a regular file, so a symlinked
+# (possibly dangling) or other non-regular Pi mcp.json is left untouched and
+# all of them are skipped.
+install_pi_mcp_config() {
+  if [ -L "$MCP_CONFIG_PATH" ] ||
+    { [ -e "$MCP_CONFIG_PATH" ] && [ ! -f "$MCP_CONFIG_PATH" ]; }; then
+    PI_HINDSIGHT_STATUS="skipped (Pi mcp.json is a symlink or not a regular file)"
+    warn "Pi mcp.json is a symlink or not a regular file; left unchanged. Skipped legacy MCP adapter migration, shared MCP servers and the hindsight MCP server"
+    return 0
+  fi
+
+  migrate_legacy_mcp_adapter_config
+  merge_json_file "$MCP_CONFIG_FILE" "$MCP_CONFIG_PATH" "mcp.json"
+  install_pi_hindsight_mcp
+}
+
 # Links the whole repository agents directory so new profiles are picked up
 # automatically. Per-file links from earlier installs are removed; any other
 # existing content is moved aside to a backup, never deleted.
@@ -568,9 +584,7 @@ main() {
   log "Installing shared Pi configuration"
   merge_json_file "$SETTINGS_FILE" "$PI_AGENT_DIR/settings.json" "settings.json"
   merge_json_file "$SUBAGENT_CONFIG_FILE" "$SUBAGENT_CONFIG_PATH" "subagent config.json"
-  migrate_legacy_mcp_adapter_config
-  merge_json_file "$MCP_CONFIG_FILE" "$MCP_CONFIG_PATH" "mcp.json"
-  install_pi_hindsight_mcp
+  install_pi_mcp_config
   link_file "$FOOTER_FILE" "$PI_AGENT_DIR/catppuccin-footer.json"
   log "Installing shared memory guidance for Pi"
   install_pi_memory_guidance

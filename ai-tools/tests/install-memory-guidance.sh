@@ -209,6 +209,32 @@ cmp -s "$root/mcp-before" "$root/custom-mcp.json" || fail "symlinked mcp.json ta
 assert_not_contains "$KEY" "$root/out"
 assert_not_contains "$URL" "$root/out"
 
+# The main-path Pi MCP step also leaves a symlinked mcp.json untouched, skipping
+# every writer, and still installs into a regular mcp.json.
+root="$tmp/main-mcp-symlink"
+write_existing_mcp "$root"
+mv "$root/pi/mcp.json" "$root/custom-mcp.json"
+ln -s "$root/custom-mcp.json" "$root/pi/mcp.json"
+cp "$root/custom-mcp.json" "$root/mcp-before"
+write_hindsight_files "$root" 600 600
+run_functions "$root" install_pi_mcp_config
+assert_contains "Pi mcp.json is a symlink or not a regular file; left unchanged. Skipped" "$root/out"
+assert_not_contains "mcp.json created" "$root/out"
+assert_not_contains "mcp.json updated" "$root/out"
+assert_not_contains "configured Pi hindsight MCP server" "$root/out"
+assert_symlink_to "$root/custom-mcp.json" "$root/pi/mcp.json"
+cmp -s "$root/mcp-before" "$root/custom-mcp.json" || fail "main-path mcp.json target changed"
+assert_not_contains "$KEY" "$root/out"
+assert_not_contains "$URL" "$root/out"
+
+root="$tmp/main-mcp-regular"
+write_existing_mcp "$root"
+write_hindsight_files "$root" 600 600
+run_functions "$root" install_pi_mcp_config
+assert_contains "configured Pi hindsight MCP server" "$root/out"
+assert_json "$root/pi/mcp.json" 'value.mcpServers.personal.command === "personal-mcp" && value.mcpServers.playwright.command === "npx" && value.mcpServers.context7.command === "npx" && value.mcpServers.hindsight.url === "'"$URL"'"' \
+  "main-path Pi MCP step must merge shared and hindsight servers"
+
 # A key path outside HOME with shell metacharacters is quoted literally: the
 # header yields the bearer token and runs nothing embedded in the path.
 root="$tmp/hostile"
