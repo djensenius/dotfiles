@@ -350,6 +350,71 @@ exit 99""")
                 self.assertFalse(self.log.exists())
                 local.unlink()
 
+    def check_full_skip_mise_fish_startup(self, option):
+        # A separate PATH keeps host integrations and the fixture's Copilot and
+        # mise mocks out of Fish startup. npm is stubbed because the workspaces
+        # profile probes it; no repository conf.d scripts are replaced.
+        startup_bin = self.case / "startup-bin"
+        startup_bin.mkdir()
+        npm = startup_bin / "npm"
+        npm.write_text("#!/bin/sh\nexit 0\n")
+        npm.chmod(0o755)
+        env = {
+            "HOME": str(self.home), "USER": "fixture",
+            "PATH": str(startup_bin), "TERM": "dumb",
+            "XDG_CONFIG_HOME": str(self.home / ".config"),
+            "XDG_DATA_HOME": str(self.home / ".local/share"),
+            "XDG_CACHE_HOME": str(self.home / ".cache"),
+            "XDG_STATE_HOME": str(self.home / ".local/state"),
+        }
+        fish = shutil.which("fish")
+        cargo_env = self.home / ".cargo/env.fish"
+        self.run_full("--skip-packages", "--skip-shell", option)
+        self.assertEqual((self.home / ".config/fish").resolve(), ROOT / "fish")
+        self.assertFalse(cargo_env.exists())
+
+        def startup():
+            return subprocess.run(
+                [fish, "-i", "-c",
+                 "printf 'cargo:%s\\neditor:%s\\n' \"$cargo_fixture\" \"$EDITOR\"; "
+                 "functions -q __copilot_git-assist; and echo copilot-function; "
+                 "for tool in mise starship zoxide fzf atuin pay-respects copilot; "
+                 "command -q $tool; and echo unexpected:$tool; end; true"],
+                env=env, cwd=self.home, text=True, capture_output=True)
+
+        missing = startup()
+        self.assertEqual(missing.returncode, 0, missing.stderr)
+        # Fish 3.7 lacks the existing --command abbreviation option; verify
+        # that this known diagnostic is the only one, rather than masking it.
+        if missing.stderr:
+            lines = missing.stderr.splitlines()
+            self.assertEqual(len(lines), 11, missing.stderr)
+            self.assertEqual(lines[0], "abbr: --command: unknown option")
+            self.assertRegex(lines[2], r"20-abbr\.fish \(line \d+\):")
+            self.assertIn("abbr --add sudoedit-editor --command", lines[3])
+            self.assertEqual(lines[5], "from sourcing file ~/.config/fish/conf.d/20-abbr.fish")
+            self.assertEqual(lines[-1], "(Type 'help abbr' for related documentation)")
+        self.assertEqual(missing.stdout, "cargo:\neditor:nvim\ncopilot-function\n")
+
+        cargo_env.parent.mkdir(exist_ok=True)
+        cargo_env.write_text("set -g cargo_fixture loaded\n")
+        present = startup()
+        self.assertEqual(present.returncode, 0, present.stderr)
+        self.assertEqual(present.stderr, missing.stderr)
+        self.assertEqual(present.stdout, "cargo:loaded\neditor:nvim\ncopilot-function\n")
+
+        cargo_env.write_text("echo cargo-env-failure >&2\nfalse\n")
+        failed = startup()
+        self.assertIn("cargo-env-failure", failed.stderr)
+
+    @unittest.skipUnless(shutil.which("fish"), "Fish unavailable")
+    def test_full_skip_mise_fish_startup(self):
+        self.check_full_skip_mise_fish_startup("--skip-mise")
+
+    @unittest.skipUnless(shutil.which("fish"), "Fish unavailable")
+    def test_full_skip_mise_tools_fish_startup(self):
+        self.check_full_skip_mise_fish_startup("--skip-mise-tools")
+
     @unittest.skipUnless(shutil.which("fish"), "Fish unavailable")
     def test_full_selected_mise_matches_interactive_fish(self):
         local = self.home / ".local/bin/mise"
