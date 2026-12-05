@@ -31,6 +31,7 @@ FOOTER_FILE="$DIR/catppuccin-footer.json"
 MEMORY_GUIDANCE_FILE="$DIR/memory/hindsight-memory.md"
 PI_MEMORY_GUIDANCE_STATUS="not installed"
 PI_HINDSIGHT_STATUS="not configured"
+PI_MCP_CONFIG_SKIPPED=false
 # nicobailon/pi-subagents, deliberately unpinned: Pi and Herdr float at latest
 # through mise, so the extension tracks latest too and is updated on every run.
 SUBAGENTS_PACKAGE="pi-subagents"
@@ -309,6 +310,7 @@ install_pi_hindsight_mcp() {
 install_pi_mcp_config() {
   if [ -L "$MCP_CONFIG_PATH" ] ||
     { [ -e "$MCP_CONFIG_PATH" ] && [ ! -f "$MCP_CONFIG_PATH" ]; }; then
+    PI_MCP_CONFIG_SKIPPED=true
     PI_HINDSIGHT_STATUS="skipped (Pi mcp.json is a symlink or not a regular file)"
     warn "Pi mcp.json is a symlink or not a regular file; left unchanged. Skipped legacy MCP adapter migration, shared MCP servers and the hindsight MCP server"
     return 0
@@ -585,6 +587,14 @@ main() {
   merge_json_file "$SETTINGS_FILE" "$PI_AGENT_DIR/settings.json" "settings.json"
   merge_json_file "$SUBAGENT_CONFIG_FILE" "$SUBAGENT_CONFIG_PATH" "subagent config.json"
   install_pi_mcp_config
+  # Legacy-only servers still load through the adapter until its config can be
+  # migrated, so keep the adapter while that migration was skipped.
+  if false &&
+    { [ -e "$LEGACY_MCP_ADAPTER_CONFIG_PATH" ] || [ -L "$LEGACY_MCP_ADAPTER_CONFIG_PATH" ]; } &&
+    grep -Eq "^$MCP_ADAPTER_SOURCE(@|$)" <<<"$stale_sources"; then
+    stale_sources="$(grep -Ev "^$MCP_ADAPTER_SOURCE(@|$)" <<<"$stale_sources" || true)"
+    warn "keeping $MCP_ADAPTER_SOURCE because legacy mcp-adapter.json was not migrated; make Pi mcp.json a regular file and re-run to migrate"
+  fi
   link_file "$FOOTER_FILE" "$PI_AGENT_DIR/catppuccin-footer.json"
   log "Installing shared memory guidance for Pi"
   install_pi_memory_guidance
