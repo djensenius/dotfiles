@@ -371,14 +371,16 @@ resolved_path() {
     (cd -P "$dir" && printf '%s/%s\n' "$(pwd -P)" "$base")
 }
 
-selected_command_path() (
-    local path="$1" dir base
-    [ -e "$path" ] || [ -L "$path" ] || return 1
-    dir="$(dirname "$path")"
-    base="$(basename "$path")"
-    CDPATH='' cd -P . && CDPATH='' cd -L -- "$dir" && dir="$(pwd -L)" &&
-        printf '%s/%s\n' "${dir%/}" "$base"
-)
+selected_command_path() {
+    local path="$1"
+    [[ "$path" == */* ]] || return 1
+    [ -f "$path" ] && [ -x "$path" ] || return 1
+    if [[ "$path" != /* ]]; then
+        [[ "${PWD:-}" == /* ]] && [ "$PWD" -ef . ] || return 1
+        path="${PWD%/}/$path"
+    fi
+    printf '%s\n' "$path"
+}
 
 mise_config_points_to_repo() {
     local active_config="$HOME/.config/mise/config.toml" repo_config="$DOTFILES_DIR/mise/config.toml"
@@ -511,7 +513,8 @@ install_mise() {
     if $FULL_SETUP && { [ -e "$local_mise" ] || [ -L "$local_mise" ]; }; then
         mise_bin="$local_mise"
     elif have mise; then
-        mise_bin="$(selected_command_path "$(command -v mise)")"
+        mise_bin="$(selected_command_path "$(command -v mise)")" ||
+            die "Selected mise command is not a usable path; inspect PATH and retry."
     elif [ -e "$local_mise" ] || [ -L "$local_mise" ]; then
         mise_bin="$local_mise"
     else
@@ -526,7 +529,8 @@ install_mise() {
         if $FULL_SETUP && { [ -e "$local_mise" ] || [ -L "$local_mise" ]; }; then
             mise_bin="$local_mise"
         elif have mise; then
-            mise_bin="$(selected_command_path "$(command -v mise)")"
+            mise_bin="$(selected_command_path "$(command -v mise)")" ||
+                die "Selected mise command is not a usable path; inspect PATH and retry."
         elif ! $DRY_RUN; then
             die "mise install failed; check ~/.local/bin/mise and retry"
         fi

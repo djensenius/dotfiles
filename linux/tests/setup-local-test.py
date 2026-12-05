@@ -243,22 +243,24 @@ class LocalSetupTest(unittest.TestCase):
         selected.symlink_to(wrapper)
         marker = self.case / "real-mise-called"
         real = self.case / "real-mise"
+        relative_bin = os.path.relpath(self.bin, ROOT)
+        expected = f"{ROOT}/{relative_bin}/mise"
         real.write_text(f'#!/bin/sh\nprintf called > {shlex.quote(str(marker))}\n')
         real.chmod(0o755)
         wrapper.write_text('#!/bin/sh\n'
-                           f'[ "$0" = {shlex.quote(str(selected))} ] || exit 1\n'
+                           f'[ "$0" = {shlex.quote(expected)} ] || exit 1\n'
                            'exec "$REAL_MISE" "$@"\n')
         wrapper.chmod(0o755)
         self.mock("realpath", 'echo "realpath: illegal option -- s" >&2\nexit 1')
         (self.home / ".config/mise").mkdir(parents=True)
-        self.env.update(PATH=f"{os.path.relpath(self.bin, ROOT)}:/usr/bin:/bin",
+        self.env.update(PATH=f"{relative_bin}:/usr/bin:/bin",
                         REAL_MISE=str(real))
         result = subprocess.run(
             [str(ROOT / "linux/install.sh"), "--skip-packages", "--skip-links",
              "--skip-mise-tools", "--yes"],
             env=self.env, cwd=ROOT, text=True, capture_output=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn(f"Using mise at {selected}", result.stdout)
+        self.assertIn(f"Using mise at {expected}", result.stdout)
         self.assertEqual(marker.read_text(), "called")
         self.assertTrue(selected.is_symlink())
         self.assertEqual(os.readlink(selected), str(wrapper))
@@ -276,20 +278,13 @@ class LocalSetupTest(unittest.TestCase):
         (distractor / "linked bin").mkdir(parents=True)
         self.env["CDPATH"] = str(distractor)
 
-        realpath = shutil.which("realpath")
-        version = subprocess.run([realpath, "--version"], text=True, capture_output=True) if realpath else None
-
         for path_dir, cwd in ((str(link), ROOT), ("linked bin/../linked bin/.", self.case)):
             with self.subTest(path_dir=path_dir):
-                expected = link / "mise" if os.path.isabs(path_dir) else self.case.resolve() / "linked bin/mise"
+                expected = (path_dir if os.path.isabs(path_dir) else f"{cwd.resolve()}/{path_dir}") + "/mise"
                 wrapper.write_text('#!/bin/sh\n'
                                    f'[ "$0" = {shlex.quote(str(expected))} ] || exit 1\n'
                                    f'printf called >> {shlex.quote(str(marker))}\n')
                 wrapper.chmod(0o755)
-                if version and version.returncode == 0 and "GNU coreutils" in version.stdout:
-                    actual = subprocess.check_output([realpath, "-s", path_dir + "/mise"],
-                                                     cwd=cwd, text=True).strip()
-                    self.assertEqual(actual, str(expected))
                 self.env["PATH"] = f"{path_dir}:/usr/bin:/bin"
                 result = subprocess.run(
                     [str(ROOT / "linux/install.sh"), "--skip-packages", "--skip-links",
@@ -298,6 +293,33 @@ class LocalSetupTest(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertIn(f"Using mise at {expected}", result.stdout)
         self.assertEqual(marker.read_text(), "calledcalled")
+
+    def test_mise_path_keeps_dotdot_traversal_through_directory_symlink(self):
+        target = self.case / "other parent/tree"
+        (target / "leaf").mkdir(parents=True)
+        (target / "bin").mkdir()
+        link = self.case / "linked tree"
+        link.symlink_to(target / "leaf", target_is_directory=True)
+        marker = self.case / "selected-calls"
+        wrapper = target / "bin/mise"
+        (self.home / ".config/mise").mkdir(parents=True)
+
+        for path_dir in (f"{link}/../bin", "linked tree/../bin"):
+            with self.subTest(path_dir=path_dir):
+                expected = (path_dir if os.path.isabs(path_dir) else f"{self.case.resolve()}/{path_dir}") + "/mise"
+                wrapper.write_text('#!/bin/sh\n'
+                                   f'[ "$0" = {shlex.quote(expected)} ] || exit 1\n'
+                                   f'[ "$PWD" = {shlex.quote(str(self.home))} ] || exit 1\n'
+                                   f'printf selected >> {shlex.quote(str(marker))}\n')
+                wrapper.chmod(0o755)
+                self.env["PATH"] = f"{path_dir}:{self.bin}:/usr/bin:/bin"
+                result = subprocess.run(
+                    [str(ROOT / "linux/install.sh"), "--skip-packages", "--skip-links",
+                     "--skip-mise-tools", "--yes"],
+                    env=self.env, cwd=self.case, text=True, capture_output=True)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn(f"Using mise at {expected}", result.stdout)
+        self.assertEqual(marker.read_text(), "selectedselected")
 
     def test_mise_probe_rejects_exported_functions_and_wrapper_controls(self):
         wrapper = self.bin / "mise"
@@ -328,6 +350,18 @@ class LocalSetupTest(unittest.TestCase):
             cwd=ROOT, text=True, capture_output=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(marker.read_text(), "called")
+
+    def test_mise_lookup_rejects_function_even_with_cwd_executable(self):
+        executable = self.case / "mise"
+        executable.write_text("#!/bin/sh\nexit 0\n")
+        executable.chmod(0o755)
+        result = subprocess.run(
+            [str(ROOT / "linux/install.sh"), "--skip-packages", "--skip-links",
+             "--skip-mise-tools", "--yes"],
+            env={**self.env, "BASH_FUNC_mise%%": "() { return 0; }"},
+            cwd=self.case, text=True, capture_output=True)
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Selected mise command is not a usable path", result.stdout + result.stderr)
 
     @unittest.skipUnless(os.environ.get("TEST_REAL_MISE"), "TEST_REAL_MISE not set")
     def test_full_and_direct_mise_probe_isolates_configs_and_supports_wrappers(self):
