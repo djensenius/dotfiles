@@ -502,7 +502,7 @@ install_mise() {
     if $FULL_SETUP && { [ -e "$local_mise" ] || [ -L "$local_mise" ]; }; then
         mise_bin="$local_mise"
     elif have mise; then
-        mise_bin="$(realpath -s -- "$(command -v mise)")"
+        mise_bin="$(resolved_path "$(command -v mise)")"
     elif [ -e "$local_mise" ] || [ -L "$local_mise" ]; then
         mise_bin="$local_mise"
     else
@@ -517,7 +517,7 @@ install_mise() {
         if $FULL_SETUP && { [ -e "$local_mise" ] || [ -L "$local_mise" ]; }; then
             mise_bin="$local_mise"
         elif have mise; then
-            mise_bin="$(realpath -s -- "$(command -v mise)")"
+            mise_bin="$(resolved_path "$(command -v mise)")"
         elif ! $DRY_RUN; then
             die "mise install failed; check ~/.local/bin/mise and retry"
         fi

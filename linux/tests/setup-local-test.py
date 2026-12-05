@@ -236,6 +236,33 @@ class LocalSetupTest(unittest.TestCase):
             "--version", f"trust {ROOT}/mise/config.toml", f"install -C {self.home}",
         ])
 
+    def test_mise_path_lookup_is_portable_and_preserves_relative_symlink_wrapper(self):
+        wrapper = self.case / "mise-wrapper"
+        selected = self.bin / "mise"
+        selected.unlink()
+        selected.symlink_to(wrapper)
+        marker = self.case / "real-mise-called"
+        real = self.case / "real-mise"
+        real.write_text(f'#!/bin/sh\nprintf called > {shlex.quote(str(marker))}\n')
+        real.chmod(0o755)
+        wrapper.write_text('#!/bin/sh\n'
+                           f'[ "$0" = {shlex.quote(str(selected))} ] || exit 1\n'
+                           'exec "$REAL_MISE" "$@"\n')
+        wrapper.chmod(0o755)
+        self.mock("realpath", 'echo "realpath: illegal option -- s" >&2\nexit 1')
+        (self.home / ".config/mise").mkdir(parents=True)
+        self.env.update(PATH=f"{os.path.relpath(self.bin, ROOT)}:/usr/bin:/bin",
+                        REAL_MISE=str(real))
+        result = subprocess.run(
+            [str(ROOT / "linux/install.sh"), "--skip-packages", "--skip-links",
+             "--skip-mise-tools", "--yes"],
+            env=self.env, cwd=ROOT, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(f"Using mise at {selected}", result.stdout)
+        self.assertEqual(marker.read_text(), "called")
+        self.assertTrue(selected.is_symlink())
+        self.assertEqual(os.readlink(selected), str(wrapper))
+
     def test_mise_probe_rejects_exported_functions_and_wrapper_controls(self):
         wrapper = self.bin / "mise"
         wrapper.write_text('#!/usr/bin/env bash\n'
