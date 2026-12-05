@@ -7,6 +7,9 @@
 #   SKIP_HERDR_SKILL=1          Skip Herdr skill installation and migration.
 #   PI_CODING_AGENT_DIR=path    Override Pi's agent directory.
 #   COPILOT_HOME=path           Override Copilot's personal directory (~/.copilot).
+#   CLAUDE_CONFIG_DIR=path      Override Claude Code's user directory (~/.claude).
+#   HINDSIGHT_CONFIG_DIR=path   Directory holding Pi's Hindsight pi.key and
+#                               mcp-url files (~/.config/hindsight).
 #   BIN_DIR=path                Override the wrapper installation directory.
 set -euo pipefail
 
@@ -25,6 +28,9 @@ SETTINGS_FILE="$DIR/settings.json"
 SUBAGENT_CONFIG_FILE="$DIR/subagent-config.json"
 MCP_CONFIG_FILE="$DIR/mcp.json"
 FOOTER_FILE="$DIR/catppuccin-footer.json"
+MEMORY_GUIDANCE_FILE="$DIR/memory/hindsight-memory.md"
+PI_MEMORY_GUIDANCE_STATUS="not installed"
+PI_HINDSIGHT_STATUS="not configured"
 # nicobailon/pi-subagents, deliberately unpinned: Pi and Herdr float at latest
 # through mise, so the extension tracks latest too and is updated on every run.
 SUBAGENTS_PACKAGE="pi-subagents"
@@ -215,6 +221,86 @@ install_copilot_defaults() {
     "$home/instructions/dotfiles-coordinator.instructions.md"
   link_file "$DIR/copilot/prompts/coordinator-tick.md" \
     "$home/prompts/coordinator-tick.md"
+  link_file "$MEMORY_GUIDANCE_FILE" \
+    "$home/instructions/hindsight-memory.instructions.md"
+}
+
+# Claude Code loads every user-level rules/*.md file; CLAUDE.md, ~/.claude.json
+# and settings are left alone.
+install_claude_memory_guidance() {
+  local home="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+
+  mkdir -p "$home/rules"
+  link_file "$MEMORY_GUIDANCE_FILE" "$home/rules/hindsight-memory.md"
+}
+
+# Pi loads only the first of these context files in its agent directory, so
+# linking AGENTS.md is safe only when no personal instruction file exists that
+# it would replace or that would replace it. Personal files are never moved.
+install_pi_memory_guidance() {
+  local dst="$PI_AGENT_DIR/AGENTS.md" name path conflicts=""
+
+  for name in AGENTS.override.md AGENTS.md AGENTS.MD CLAUDE.md CLAUDE.MD; do
+    path="$PI_AGENT_DIR/$name"
+    if { [ -e "$path" ] || [ -L "$path" ]; } && ! [ "$path" -ef "$MEMORY_GUIDANCE_FILE" ]; then
+      # Case-insensitive file systems report AGENTS.MD for AGENTS.md.
+      [ "$name" = AGENTS.MD ] && [ "$path" -ef "$dst" ] && continue
+      conflicts="${conflicts:+$conflicts, }$name"
+    fi
+  done
+
+  if [ -n "$conflicts" ]; then
+    PI_MEMORY_GUIDANCE_STATUS="not linked: personal instructions kept ($conflicts)"
+    warn "Pi already has personal instructions ($conflicts) in $PI_AGENT_DIR; left unchanged. Add the shared memory guidance manually from $MEMORY_GUIDANCE_FILE"
+    return 0
+  fi
+
+  mkdir -p "$PI_AGENT_DIR"
+  link_file "$MEMORY_GUIDANCE_FILE" "$dst"
+  PI_MEMORY_GUIDANCE_STATUS="linked"
+}
+
+# Registers the managed `hindsight` server in Pi's mcp.json only when both
+# owner-only local files exist. The URL and key are never printed; the key is
+# read by Pi at connect time and never written to mcp.json.
+install_pi_hindsight_mcp() {
+  local config_dir="${HINDSIGHT_CONFIG_DIR:-$HOME/.config/hindsight}"
+  local key_file url_file result
+
+  key_file="$config_dir/pi.key"
+  url_file="$config_dir/mcp-url"
+  if { [ ! -e "$key_file" ] && [ ! -L "$key_file" ]; } ||
+    { [ ! -e "$url_file" ] && [ ! -L "$url_file" ]; }; then
+    PI_HINDSIGHT_STATUS="not configured"
+    log "Hindsight was not configured for Pi; to enable it, create $key_file and $url_file (mode 600) and re-run"
+    return 0
+  fi
+  case "$config_dir" in
+    /*) ;;
+    *)
+      PI_HINDSIGHT_STATUS="skipped (HINDSIGHT_CONFIG_DIR must be absolute)"
+      warn "HINDSIGHT_CONFIG_DIR must be an absolute path; skipped Pi hindsight MCP server"
+      return 0
+      ;;
+  esac
+
+  if result="$(mise_exec node "$DIR/bin/merge-hindsight-mcp.mjs" \
+    "$MCP_CONFIG_PATH" "$key_file" "$url_file" 2>&1)"; then
+    PI_HINDSIGHT_STATUS="configured"
+    ok "configured Pi hindsight MCP server (mcp.json ${result##*$'\n'})"
+    return 0
+  fi
+  # The helper's last line is a fixed message without the URL or key.
+  result="${result##*$'\n'}"
+  case "$result" in
+    Hindsight*)
+      PI_HINDSIGHT_STATUS="skipped (see warning)"
+      warn "$result; skipped Pi hindsight MCP server"
+      ;;
+    *)
+      die "failed to configure Pi hindsight MCP server: $result"
+      ;;
+  esac
 }
 
 # Links the whole repository agents directory so new profiles are picked up
@@ -484,7 +570,10 @@ main() {
   merge_json_file "$SUBAGENT_CONFIG_FILE" "$SUBAGENT_CONFIG_PATH" "subagent config.json"
   migrate_legacy_mcp_adapter_config
   merge_json_file "$MCP_CONFIG_FILE" "$MCP_CONFIG_PATH" "mcp.json"
+  install_pi_hindsight_mcp
   link_file "$FOOTER_FILE" "$PI_AGENT_DIR/catppuccin-footer.json"
+  log "Installing shared memory guidance for Pi"
+  install_pi_memory_guidance
 
   log "Installing repository-managed Pi packages"
   while IFS= read -r package_source; do
@@ -587,6 +676,8 @@ main() {
   install_copilot_agents
   log "Installing Copilot CLI personal defaults (schedule remains opt-in)"
   install_copilot_defaults
+  log "Installing shared memory guidance for Claude Code"
+  install_claude_memory_guidance
 
   log "Installing repository-owned Pi extensions"
   mkdir -p "$PI_AGENT_DIR/extensions"
@@ -660,6 +751,17 @@ Scheduling is opt-in: enable --experimental or /settings experimental on, then:
   /every 10m Read ${COPILOT_HOME:-$HOME/.copilot}/prompts/coordinator-tick.md and execute one tick for the authorized repositories and objective recorded in this session.
 The tick file is explicitly read prompt text, not a native prompt command.
 No schedule was started.
+
+Shared Hindsight memory guidance ($MEMORY_GUIDANCE_FILE):
+  Copilot:     ${COPILOT_HOME:-$HOME/.copilot}/instructions/hindsight-memory.instructions.md
+  Claude Code: ${CLAUDE_CONFIG_DIR:-$HOME/.claude}/rules/hindsight-memory.md
+  Pi:          $PI_AGENT_DIR/AGENTS.md ($PI_MEMORY_GUIDANCE_STATUS)
+Claude web/desktop: paste $DIR/claude/claude-app-instructions.md into
+  Settings > Your Claude > Instructions (account setting; not installed).
+Pi hindsight MCP server: $PI_HINDSIGHT_STATUS
+  (enable with owner-only ${HINDSIGHT_CONFIG_DIR:-$HOME/.config/hindsight}/pi.key and mcp-url files).
+Copilot CLI and Claude Code register Hindsight MCP separately (docker-images
+hindsight/install-clients.py).
 
 Enable the coordinator workflow in a repository (land this setup through a PR,
 because Copilot reads instructions from the base branch):
