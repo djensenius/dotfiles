@@ -263,6 +263,42 @@ class LocalSetupTest(unittest.TestCase):
         self.assertTrue(selected.is_symlink())
         self.assertEqual(os.readlink(selected), str(wrapper))
 
+    def test_mise_path_preserves_symlinked_parent_for_absolute_and_relative_path(self):
+        wrapper = self.case / "mise-wrapper"
+        selected = self.bin / "mise"
+        selected.unlink()
+        selected.symlink_to(wrapper)
+        link = self.case / "linked bin"
+        link.symlink_to(self.bin, target_is_directory=True)
+        marker = self.case / "wrapper-calls"
+        (self.home / ".config/mise").mkdir(parents=True)
+        distractor = self.case / "cdpath"
+        (distractor / "linked bin").mkdir(parents=True)
+        self.env["CDPATH"] = str(distractor)
+
+        realpath = shutil.which("realpath")
+        version = subprocess.run([realpath, "--version"], text=True, capture_output=True) if realpath else None
+
+        for path_dir, cwd in ((str(link), ROOT), ("linked bin/../linked bin/.", self.case)):
+            with self.subTest(path_dir=path_dir):
+                expected = link / "mise" if os.path.isabs(path_dir) else self.case.resolve() / "linked bin/mise"
+                wrapper.write_text('#!/bin/sh\n'
+                                   f'[ "$0" = {shlex.quote(str(expected))} ] || exit 1\n'
+                                   f'printf called >> {shlex.quote(str(marker))}\n')
+                wrapper.chmod(0o755)
+                if version and version.returncode == 0 and "GNU coreutils" in version.stdout:
+                    actual = subprocess.check_output([realpath, "-s", path_dir + "/mise"],
+                                                     cwd=cwd, text=True).strip()
+                    self.assertEqual(actual, str(expected))
+                self.env["PATH"] = f"{path_dir}:/usr/bin:/bin"
+                result = subprocess.run(
+                    [str(ROOT / "linux/install.sh"), "--skip-packages", "--skip-links",
+                     "--skip-mise-tools", "--yes"],
+                    env=self.env, cwd=cwd, text=True, capture_output=True)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn(f"Using mise at {expected}", result.stdout)
+        self.assertEqual(marker.read_text(), "calledcalled")
+
     def test_mise_probe_rejects_exported_functions_and_wrapper_controls(self):
         wrapper = self.bin / "mise"
         wrapper.write_text('#!/usr/bin/env bash\n'
