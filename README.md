@@ -1369,8 +1369,13 @@ never bypassed. No Copilot models or budgets are pinned.
 
 [`ai-tools/memory/hindsight-memory.md`](ai-tools/memory/hindsight-memory.md) is
 the single source of guidance for using the shared Hindsight memory (what to
-recall and retain, tags, privacy) and for mirroring it with each harness's own
-memory. The installer symlinks it as additive user-level instructions:
+recall and retain, tags, privacy). It also asks agents to pair the memory
+writes they make themselves with the harness's own memory, best effort and only
+for facts both stores permit. This is guidance, not synchronisation: nothing
+monitors or imports background native memory updates (such as Claude account
+memory), and when a native store or write tool is unavailable the agent saves
+to Hindsight only and says so. The installer symlinks it as additive user-level
+instructions:
 
 | Harness | Destination |
 | --- | --- |
@@ -1378,7 +1383,10 @@ memory. The installer symlinks it as additive user-level instructions:
 | Claude Code | `${CLAUDE_CONFIG_DIR:-~/.claude}/rules/hindsight-memory.md` |
 | Pi | `${PI_CODING_AGENT_DIR:-~/.pi/agent}/AGENTS.md` |
 
-Claude Code's `CLAUDE.md`, `~/.claude.json` and settings are not touched. Pi
+As with the other managed links, an existing different file at the Copilot or
+Claude Code destination is moved aside to `.backup` (then numbered backups)
+before linking; it is never deleted. Claude Code's `CLAUDE.md`, `~/.claude.json`
+and settings are not touched. Pi
 loads only one of `AGENTS.override.md`, `AGENTS.md` or `CLAUDE.md` from its agent
 directory, so the Pi link is made only when none of them exists (or `AGENTS.md`
 already links here); otherwise the personal file is left unchanged and the
@@ -1386,8 +1394,11 @@ installer warns you to add the guidance to it manually.
 
 For Claude web and desktop, paste
 [`ai-tools/claude/claude-app-instructions.md`](ai-tools/claude/claude-app-instructions.md)
-into Settings → Your Claude → Instructions. That is an account setting, so the
-installer does not install it.
+into Settings → Your Claude → Instructions yourself. That is an account setting,
+so the installer does not install it. The FluxHaus memory connector those
+instructions use is being implemented separately
+([FluxHaus-Server#411](https://github.com/djensenius/FluxHaus-Server/issues/411));
+installing these dotfiles does not make it available.
 
 Pi's `hindsight` MCP server is registered only when both owner-only files
 exist (regular files, mode `600`, owned by you) in
@@ -1398,8 +1409,8 @@ Neither file belongs in the repository. The installer replaces any existing
 and keeps the file at mode `600`. The key is not written to `mcp.json`: its
 `Authorization` header is a Pi `!command` that reads `pi.key` when Pi connects.
 The installer never prints the key or URL; if either file is missing it says
-Hindsight was not configured, and insecure or invalid files are skipped with a
-warning. Copilot CLI and Claude Code register their Hindsight MCP servers
+Hindsight was not configured, and insecure or invalid files, or a symlinked or
+non-regular `mcp.json`, are skipped with a warning and left unchanged. Copilot CLI and Claude Code register their Hindsight MCP servers
 separately with `hindsight/install-clients.py` from the `docker-images`
 repository.
 
