@@ -474,6 +474,31 @@ full_mise_command() (
     as_user "${clean_env[@]}" "$@"
 )
 
+probe_mise_version() (
+    local name upper
+    local -a clean_env=(env)
+    # Keep wrapper-specific variables while stripping config and credential-like variables.
+    while IFS= read -r name; do
+        upper="$(printf '%s' "$name" | tr '[:lower:]' '[:upper:]')"
+        case "$upper" in
+            MISE_*|XDG_CONFIG_HOME|XDG_DATA_HOME|XDG_CACHE_HOME|XDG_STATE_HOME|\
+            BASH_ENV|ENV|BASH_FUNC_*|LD_*|DYLD_*|PYTHON*|PERL*|RUBYOPT|NODE_OPTIONS|\
+            *TOKEN*|*SECRET*|*PASS*|*KEY*|*AUTH*|*COOKIE*|*CREDENTIAL*|*_PAT|*_PROXY)
+                clean_env+=(-u "$name") ;;
+        esac
+    done < <(compgen -e)
+    # Paths beneath /dev/null cannot contain config or leave state on disk.
+    clean_env+=(
+        XDG_CONFIG_HOME=/dev/null/config XDG_DATA_HOME=/dev/null/data
+        XDG_CACHE_HOME=/dev/null/cache XDG_STATE_HOME=/dev/null/state
+        MISE_CONFIG_DIR=/dev/null/mise MISE_GLOBAL_CONFIG_FILE=/dev/null/config.toml
+        MISE_SYSTEM_CONFIG_DIR=/dev/null/system MISE_SYSTEM_CONFIG_FILE=/dev/null/system.toml
+        "MISE_CEILING_PATHS=$HOME" MISE_AUTO_INSTALL=false MISE_NOT_FOUND_AUTO_INSTALL=false
+    )
+    cd -- "$HOME" || return 1
+    "${clean_env[@]}" "$1" --version >/dev/null 2>&1
+)
+
 install_mise() {
     $DO_MISE || { skip "Skipping mise (--skip-mise)"; return; }
     local mise_bin="" local_mise="$HOME/.local/bin/mise"
@@ -507,11 +532,7 @@ install_mise() {
         if [ ! -f "$mise_bin" ] || [ ! -x "$mise_bin" ]; then
             die "Existing mise at $mise_bin is not usable; preserving it. Inspect or move it before retrying."
         fi
-        if ! $DRY_RUN && ! (cd -- "$HOME" && env -i HOME="$HOME" PATH="$PATH" \
-            MISE_CONFIG_DIR=/dev/null MISE_GLOBAL_CONFIG_FILE=/dev/null \
-            MISE_SYSTEM_CONFIG_DIR=/dev/null MISE_SYSTEM_CONFIG_FILE=/dev/null \
-            MISE_CEILING_PATHS="$HOME" MISE_AUTO_INSTALL=false MISE_NOT_FOUND_AUTO_INSTALL=false \
-            "$mise_bin" --version >/dev/null 2>&1); then
+        if ! $DRY_RUN && ! probe_mise_version "$mise_bin"; then
             die "Existing mise at $mise_bin is not usable; preserving it. Inspect or move it before retrying."
         fi
         ok "Using mise at $mise_bin"

@@ -228,13 +228,61 @@ class LocalSetupTest(unittest.TestCase):
         self.assertEqual(target.read_bytes(), before)
         self.assertTrue(local.is_symlink())
         self.assertFalse((self.case / "downloads").exists())
-        self.assertIn("MISE_GLOBAL_CONFIG_FILE=/dev/null", version_env.read_text())
+        self.assertIn("MISE_GLOBAL_CONFIG_FILE=/dev/null/config.toml\n", version_env.read_text())
         self.assertNotIn("MISE_ENV=hostile", version_env.read_text())
         self.assertNotIn("MISE_GO_VERSION=old", version_env.read_text())
         self.assertEqual(calls.read_text().splitlines(), [
             "--version", f"trust {ROOT}/mise/config.toml", f"install -C {self.home}",
             "--version", f"trust {ROOT}/mise/config.toml", f"install -C {self.home}",
         ])
+
+    @unittest.skipUnless(os.environ.get("TEST_REAL_MISE"), "TEST_REAL_MISE not set")
+    def test_full_and_direct_mise_probe_isolates_configs_and_supports_wrappers(self):
+        real = self.case / "real/bin/mise"
+        real.parent.mkdir(parents=True)
+        shutil.copyfile(os.environ["TEST_REAL_MISE"], real)
+        real.chmod(0o755)
+        probe_env = self.case / "probe-env"
+        self.env.update(REAL_MISE=str(real), EXAMPLE_TOKEN="private-token",
+                        HTTPS_PROXY="http://user:password@proxy.example:8080",
+                        AWS_ACCESS_KEY_ID="private-key", GITHUB_PAT="private-pat",
+                        BASH_ENV=str(self.case / "hostile-bash-env"),
+                        NODE_OPTIONS="--require=hostile")
+        for directory in ("user-config", "system-config"):
+            path = self.case / directory
+            path.mkdir()
+            (path / "miserc.toml").write_text("[settings\n")
+        self.env.update(MISE_CONFIG_DIR=str(self.case / "user-config"),
+                        MISE_SYSTEM_CONFIG_DIR=str(self.case / "system-config"))
+        for name in (".miserc.toml", "mise.toml"):
+            (self.home / name).write_text("[settings\n")
+        self.mock("mise", f"""if [ "$1" = --version ]; then
+    env | sort >> {shlex.quote(str(probe_env))}
+    exec "$REAL_MISE" "$@"
+fi
+exit 99""")
+        self.run_full("--skip-packages", "--skip-shell", "--skip-mise-tools", "--dry-run")
+        self.assertFalse(probe_env.exists())
+        result = subprocess.run(
+            [str(ROOT / "linux/install.sh"), "--skip-packages", "--skip-links",
+             "--skip-mise-tools", "--yes"],
+            env=self.env, cwd=ROOT, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.run_full("--skip-packages", "--skip-shell", "--skip-mise-tools")
+        captured = probe_env.read_text()
+        self.assertEqual(captured.count(f"REAL_MISE={real}\n"), 2)
+        self.assertNotIn("EXAMPLE_TOKEN=", captured)
+        self.assertNotIn("HTTPS_PROXY=", captured)
+        self.assertNotIn("AWS_ACCESS_KEY_ID=", captured)
+        self.assertNotIn("GITHUB_PAT=", captured)
+        self.assertNotIn("BASH_ENV=", captured)
+        self.assertNotIn("NODE_OPTIONS=", captured)
+        self.assertNotIn("MISE_ENV=hostile", captured)
+        self.assertEqual(captured.count("MISE_SYSTEM_CONFIG_FILE=/dev/null/system.toml\n"), 2)
+        for path in (self.home / ".miserc.toml", self.home / "mise.toml",
+                     self.case / "user-config/miserc.toml",
+                     self.case / "system-config/miserc.toml"):
+            self.assertEqual(path.read_text(), "[settings\n")
 
     def test_full_preserves_unusable_off_path_mise(self):
         (self.bin / "mise").unlink()
