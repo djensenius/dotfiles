@@ -236,6 +236,36 @@ class LocalSetupTest(unittest.TestCase):
             "--version", f"trust {ROOT}/mise/config.toml", f"install -C {self.home}",
         ])
 
+    def test_mise_probe_rejects_exported_functions_and_wrapper_controls(self):
+        wrapper = self.bin / "mise"
+        wrapper.write_text('#!/usr/bin/env bash\n'
+                           'if [ "${PROBE_BYPASS:-}" = yes ]; then exit 0; fi\n'
+                           'exec "$REAL_MISE" "$@"\n')
+        wrapper.chmod(0o755)
+        self.env["REAL_MISE"] = "/bin/false"
+        for injected in ({"BASH_FUNC_exec%%": "() { return 0; }"},
+                         {"PROBE_BYPASS": "yes"}):
+            with self.subTest(injected=injected):
+                result = subprocess.run(
+                    [str(ROOT / "linux/install.sh"), "--skip-packages", "--skip-links",
+                     "--skip-mise-tools", "--yes"],
+                    env={**self.env, **injected}, cwd=ROOT, text=True, capture_output=True)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("is not usable; preserving it", result.stdout + result.stderr)
+
+        real = self.case / "real\nmise"
+        marker = self.case / "real-called"
+        real.write_text(f'#!/bin/sh\nprintf called > {shlex.quote(str(marker))}\n')
+        real.chmod(0o755)
+        result = subprocess.run(
+            [str(ROOT / "linux/install.sh"), "--skip-packages", "--skip-links",
+             "--skip-mise-tools", "--yes"],
+            env={**self.env, "REAL_MISE": str(real), "PROBE_BYPASS": "yes",
+                 "BASH_FUNC_exec%%": "() { return 0; }"},
+            cwd=ROOT, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(marker.read_text(), "called")
+
     @unittest.skipUnless(os.environ.get("TEST_REAL_MISE"), "TEST_REAL_MISE not set")
     def test_full_and_direct_mise_probe_isolates_configs_and_supports_wrappers(self):
         real = self.case / "real/bin/mise"
