@@ -14,7 +14,8 @@ says otherwise.
 
 ## What belongs in it
 
-Durable facts about the user that another assistant would benefit from:
+Durable, nonsensitive facts about the user that another assistant would benefit
+from:
 
 - **Home lab:** hosts and their roles, services and stacks and how they are
   deployed, network and access patterns, conventions, decisions and their
@@ -31,8 +32,9 @@ Durable facts about the user that another assistant would benefit from:
 Never retain credentials, keys, tokens, passwords or URLs containing secrets;
 raw transcripts or long excerpts; transient task state (current branch, a
 one-off error); facts only true for this session; guesses; or sensitive
-information about other people. Do not retain health, financial, legal or
-similarly sensitive personal details unless the user explicitly asks.
+information about other people. Never retain the user's health, financial,
+legal or employment details or similarly sensitive personal information:
+retaining sends the content to an external LLM for processing.
 
 ## Recall
 
@@ -74,26 +76,58 @@ similarly sensitive personal details unless the user explicitly asks.
   so recall first only when unsure whether something is new.
 - At the end of your reply, briefly tell the user what you saved.
 
-## Keep this harness's memory and Hindsight in step
+## Pair your own memory writes with this harness's memory (best effort)
 
-Whenever this harness saves a memory about the user, also retain the same fact
-to Hindsight. Whenever you retain a fact to Hindsight that this harness's own
-memory is meant to hold, also save it there, following that memory's own rules:
+This is guidance for pairing memory writes you make yourself, not a
+synchronisation mechanism. Nothing monitors, imports or synchronises other
+changes to either store: background updates a harness or account makes to its
+own memory (such as Claude account memory), memories saved by other sessions,
+and edits made outside this conversation are not copied.
 
-- **Copilot CLI:** after storing a user-scope memory with `store_memory`,
-  retain it. Retain a repository-scope memory only when it describes the user's
-  own project or conventions (tag `project:<name>`). Copy Hindsight facts into
-  Copilot memory only when they are cross-repository coding workflow
-  preferences, as user-scope memories. Never copy personal Hindsight content
-  into repository-scope memory.
-- **Claude Code:** after writing a note about the user to auto memory
-  (`MEMORY.md` or a topic file in the project's memory directory) or to
-  `~/.claude/CLAUDE.md`, retain it. When you retain a preference or correction
-  that future Claude Code sessions should follow, also save it to auto memory.
-- **Pi:** after `memory_write` with `target: long_term` about the user, retain
-  it; when you retain such a fact, also write it to long-term memory. Daily logs
-  and scratchpad items are not mirrored.
-- If one of the two writes fails, keep the one that succeeded and say so.
+- When you explicitly save a memory about the user with this harness's native
+  memory tool, also retain the same fact to Hindsight. When you retain a fact
+  that this harness's memory is meant to hold (see below), also save it
+  natively.
+- Pair a fact only when it is permitted in both stores. Each store's content
+  rules apply in both directions, and the stricter rule wins. Secrets, raw
+  transcripts and sensitive information about other people never go in either
+  store.
+- Never write the user's health, financial, legal or employment details,
+  creative or artistic identity, personal life events, or similarly sensitive
+  personal information to native harness memory at any scope. Nonsensitive art
+  and studio workflows and projects may be retained to Hindsight only.
+- Pair only when the native store is enabled, available and writable through a
+  tool you can call now. If it is absent, disabled or read-only, or there is no
+  write tool, retain permitted facts to Hindsight only and say once that the
+  native copy was not made. If Hindsight is unavailable, keep the native write
+  and say so once.
+- If one of the two writes fails, keep the one that succeeded, say which one
+  failed, and never claim both were saved. Do not keep retrying.
+- Pair individual facts as you save them; never bulk-copy or import one store
+  into the other.
+
+Per harness, following that memory's own rules:
+
+- **Copilot CLI (`store_memory`):** in user scope, store only qualifying
+  cross-repository coding or workflow preferences. In repository scope, store
+  only conventions you have independently verified in that repository's code,
+  configuration or documentation. Never put a fact that comes from Hindsight or
+  other private personal memory into repository scope, even if it looks like a
+  convention: repository memory can be visible to collaborators. After a
+  `store_memory` call, retain the fact if Hindsight permits it (tag
+  `project:<name>` for the user's own repository).
+- **Claude Code (auto memory):** when auto memory is enabled, mirror only
+  concise workflow preferences, conventions and corrections that suit this
+  project's memory (`MEMORY.md` or a topic file in the project's memory
+  directory). `~/.claude/CLAUDE.md` holds instructions, not memory: do not add
+  personal facts to it, and preserve its existing content. After an auto memory
+  write, retain the fact if Hindsight permits it.
+- **Pi (`pi-memory`):** when permitted by both stores, mirror only concise,
+  actionable preferences, corrections and workflow notes that help future Pi
+  sessions, using `memory_write` with `target: long_term`. Long-term memory is
+  injected into every Pi session, so do not record every home lab, art or
+  project event there. After such a write, retain the fact if Hindsight permits
+  it. Daily logs and scratchpad items are not mirrored.
 
 ## Boundaries
 
