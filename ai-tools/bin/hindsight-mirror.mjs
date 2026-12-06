@@ -36,6 +36,20 @@ const SECRET_WORD = "(?:password|passphrase|passwd|pw|pwd|pin[ _-]?(?:code|numbe
 const LABEL_WORD = "(?:password|passphrase|passwd|pw|pwd|api[ _-]?key|access[ _-]?key|secret(?:[ _-]?key)?|client[ _-]?secret|token|credentials?|private[ _-]?key|(?<![a-z])pin(?:[ _-]?(?:code|number))?)";
 // Closing quotes or Markdown emphasis between the label and its colon.
 const LABEL_CLOSE = "\\b[\"'*_`]*\\s*";
+// JWT-shaped "eyJ….eyJ….sig", checked per dot-separated segment so long
+// runs stay linear (an equivalent single regex backtracks quadratically).
+function hasJwt(line) {
+  for (const run of line.match(/[A-Za-z0-9_.-]+/g) ?? []) {
+    const parts = run.split(".");
+    for (let i = 0; i + 2 < parts.length; i++) {
+      if (/(?:^|[^A-Za-z0-9_])eyJ[A-Za-z0-9_-]{5,}$/.test(parts[i]) &&
+        /^eyJ[A-Za-z0-9_-]{5,}$/.test(parts[i + 1]) &&
+        /^[A-Za-z0-9_-]{5}/.test(parts[i + 2])) return true;
+    }
+  }
+  return false;
+}
+
 const SECRET_LINE_PATTERNS = [
   new RegExp(`(?:password|passphrase|passwd|pw|pwd|api[ _-]?key|access[ _-]?key|secret(?:[ _-]?key)?|client[ _-]?secret|token|credentials?)${LABEL_CLOSE}[:=][*_\\s]*[^\\s*_]`, "i"),
   // "my token is X", "the password for wifi is X", "the API key was X".
@@ -43,7 +57,7 @@ const SECRET_LINE_PATTERNS = [
   // "access token X", "api key X" followed directly by a token-like value.
   /\b(?:access|refresh|auth|api|bearer|personal access)[ _-]?(?:token|key)\s+[A-Za-z0-9._~+/=-]*[0-9][A-Za-z0-9._~+/=-]{7,}/i,
   // "PIN: 1234", "sim_pin=\"1234\"", "PIN #1234", "pin 4821".
-  /(?<![a-z])pin(?:[ _-]?(?:code|number))?\b["'*_`]*\s*(?:[:=][*_\s]*["']?\s*\d|#?\s*\d{4,}\b)/i,
+  /(?<![a-z])pin(?:[ _-]?(?:code|number))?\b["'*_`]*\s*(?:[:=][*_\s]*(?:["']\s*)?\d|(?:#\s*)?\d{4,}\b)/i,
   /\bauthorization\s*:\s*\S/i,
   /\bbearer\s+[A-Za-z0-9._~+/=-]{12,}/i,
   /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}/,
@@ -54,15 +68,15 @@ const SECRET_LINE_PATTERNS = [
   /\bglpat-[A-Za-z0-9_-]{20,}/,
   /\bhf_[A-Za-z0-9]{30,}/,
   /\bAIza[0-9A-Za-z_-]{35}/,
-  /\beyJ[A-Za-z0-9_-]{5,}\.eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}/,
+  { test: hasJwt },
   /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/,
-  // Scheme length is bounded so long hyphenated lines stay linear.
-  /\b[a-z][a-z0-9+.-]{0,31}:\/\/[^\s/@:]+:[^\s/@]+@/i,
+  // Credentials in a URL; anchored on "://" so long hyphenated lines stay linear.
+  /[a-z0-9+.-]:\/\/[^\s/@:]+:[^\s/@]+@/i,
 ];
 
 // A secret label with its value on the following line(s), such as
 // "password:", "**Password:**" or a YAML block scalar "private_key: |2 # pem".
-const SECRET_LABEL_ONLY = new RegExp(`${LABEL_WORD}${LABEL_CLOSE}[:=][*_]*\\s*(?:[|>][-+0-9]*)?\\s*(?:#.*)?$`, "i");
+const SECRET_LABEL_ONLY = new RegExp(`${LABEL_WORD}${LABEL_CLOSE}[:=][*_]*\\s*(?:[|>][-+0-9]*\\s*)?(?:#.*)?$`, "i");
 
 // Indent width with tabs expanded to the next multiple of 8 columns.
 const indentOf = (line) => {
