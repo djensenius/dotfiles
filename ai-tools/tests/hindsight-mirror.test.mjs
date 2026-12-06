@@ -227,6 +227,9 @@ test("editedLines judges fragments in whole-file context", () => {
     "5150 again",
   ].join("\n");
   assert.equal(editedLines(file, ["AAAABBBBCCCC"]), "");
+  assert.equal(editedLines("fact\npassword: |\n  hunter9\nnext", ["hunter9"]), "");
+  // Base fragment redaction still applies when the full line would pass.
+  assert.equal(editedLines("dbpassword: hunter9", ["password: hunter9"]), "");
   assert.equal(editedLines("Private key:\n-----BEGIN OPENSSH PRIVATE KEY-----\nKEYBODY1\n-----END OPENSSH PRIVATE KEY-----", ["KEYBODY1"]), "");
   assert.equal(editedLines(file, ["hunter9"]), "");
   assert.equal(editedLines(file, ["fact one\n"]), "fact one");
@@ -329,6 +332,10 @@ test("credential-shaped lines are redacted and content is capped", async () => {
   assert.equal(redact("secret:\n  a:\n  b\n  c\nkeep"), "keep");
   // A less-indented next line means the label had no value.
   assert.equal(redact("  password:\nnext_section:\n  foo: 1"), "next_section:\n  foo: 1");
+  assert.equal(redact("password: |\n  hunter9\n  hunter10\nkeep"), "keep");
+  assert.equal(redact("token: >-\n  synthetic-token\nkeep"), "keep");
+  assert.equal(redact("  password:\n\thunter9\nkeep"), "keep");
+  assert.equal(redact("PGPASSWORD=hunter9\nkeep"), "keep");
   // Prose about credentials without a value is kept.
   for (const prose of [
     "The user keeps every password in 1Password.",

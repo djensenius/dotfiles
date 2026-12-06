@@ -31,7 +31,8 @@ const PRIVATE_KEY_END = /-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/;
 const NO_VALUE = "(?!(?:stored|kept|saved|managed|in|on|at|not|never|required|rotated|changed|set|the same)\\b)";
 const SECRET_WORD = "(?:password|passphrase|passwd|pw|pwd|pin[ _-]?(?:code|number)|pin|api[ _-]?key|access[ _-]?key|secret(?:[ _-]?key)?|client[ _-]?secret|(?:access|refresh|auth|api|personal access)?[ _-]?token|credentials?)";
 const SECRET_LINE_PATTERNS = [
-  /\b(?:[a-z0-9]+[_-])*(?:password|passphrase|passwd|pw|pwd|api[ _-]?key|access[ _-]?key|secret(?:[ _-]?key)?|client[ _-]?secret|token|credentials?)\b["']?\s*[:=]\s*\S/i,
+  // Also compound names such as PGPASSWORD=, db_password: and X-Api-Key:.
+  /\b[a-z0-9_-]*?(?:password|passphrase|passwd|pw|pwd|api[ _-]?key|access[ _-]?key|secret(?:[ _-]?key)?|client[ _-]?secret|token|credentials?)\b["']?\s*[:=]\s*\S/i,
   // "my token is X", "the password for wifi is X", "the API key was X".
   new RegExp(`\\b${SECRET_WORD}(?:\\s+(?:for|of|to)\\s+[^\\s:=]+(?:\\s+[^\\s:=]+){0,3}?)?\\s+(?:is|was|are|=)\\s+${NO_VALUE}\\S`, "i"),
   // "access token X", "api key X" followed directly by a token-like value.
@@ -55,9 +56,14 @@ const SECRET_LINE_PATTERNS = [
 
 // A secret label with its value on the following line(s), such as
 // "password:" or a YAML block scalar "private_key: |".
-const SECRET_LABEL_ONLY = new RegExp(`\\b(?:[a-z0-9]+[_-])*(?:${SECRET_WORD}|private[ _-]?key)\\b["']?\\s*[:=]\\s*(?:[|>][-+]?)?\\s*$`, "i");
+const SECRET_LABEL_ONLY = new RegExp(`\\b[a-z0-9_-]*?(?:${SECRET_WORD}|private[ _-]?key)\\b["']?\\s*[:=]\\s*(?:[|>][-+]?)?\\s*$`, "i");
 
-const indentOf = (line) => line.match(/^[ \t]*/)[0].length;
+// Indent width with tabs expanded to the next multiple of 8 columns.
+const indentOf = (line) => {
+  let width = 0;
+  for (const char of line.match(/^[ \t]*/)[0]) width = char === "\t" ? width + 8 - (width % 8) : width + 1;
+  return width;
+};
 
 const isObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
 
@@ -95,12 +101,14 @@ export function survivingLines(lines) {
     } else if (PRIVATE_KEY_BEGIN.test(line)) {
       drop = true;
       inPrivateKey = !PRIVATE_KEY_END.test(line);
-    } else if (SECRET_LINE_PATTERNS.some((pattern) => pattern.test(line))) {
-      drop = true;
-    } else if (SECRET_LABEL_ONLY.test(line)) {
-      drop = true;
-      // An enclosing value block already covers anything indented under it.
-      if (!inBlock) pending = { indent: indentOf(line), block: false };
+    } else {
+      if (SECRET_LINE_PATTERNS.some((pattern) => pattern.test(line))) drop = true;
+      // Checked separately: "password: |" also matches a line pattern above.
+      if (SECRET_LABEL_ONLY.test(line)) {
+        drop = true;
+        // An enclosing value block already covers anything indented under it.
+        if (!inBlock) pending = { indent: indentOf(line), block: false };
+      }
     }
     keep[i] = !drop;
   }
@@ -219,6 +227,9 @@ export function editedLines(fileText, fragments) {
     const replaceAll = isObject(fragment) && fragment.replaceAll === true;
     const needle = (isObject(fragment) ? fragment.text : fragment).replace(/\r\n?/g, "\n");
     if (!needle.trim()) continue;
+    // A fragment that is credential-shaped on its own is never sent, even if
+    // its full line would pass (for example one starting mid-word).
+    if (redact(needle) !== needle.trim()) continue;
     // Without replace_all the first occurrence is used; if identical text
     // appears earlier, that line is mirrored instead (it was still redacted).
     // A trailing newline ends the fragment's last line; it does not touch the next.
