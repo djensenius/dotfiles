@@ -418,7 +418,7 @@ link_config() {
 
     if [ "$rel" = mise ] && ! $DRY_RUN; then
         if $FORCE || { [ ! -e "$target" ] && [ ! -L "$target" ]; }; then
-            as_user bash "$DOTFILES_DIR/mise/check-config.sh" "$src/config.toml" "$3"
+            check_mise_config "$src/config.toml" "$3"
         fi
     fi
     if [ -e "$target" ] || [ -L "$target" ]; then
@@ -490,6 +490,14 @@ full_mise_command() (
     as_user "${clean_env[@]}" "$@"
 )
 
+check_mise_config() {
+    if $FULL_SETUP; then
+        full_mise_command bash "$DOTFILES_DIR/mise/check-config.sh" "$@"
+    else
+        as_user bash "$DOTFILES_DIR/mise/check-config.sh" "$@"
+    fi
+}
+
 probe_mise_version() (
     # Only REAL_MISE is passed through for wrappers that select a real binary.
     # Paths beneath /dev/null cannot contain config or leave state on disk.
@@ -552,7 +560,11 @@ prepare_mise() {
 
 preflight_full_mise() {
     local phase="$1" mise_bin="" target="$HOME/.config/mise"
-    $FULL_SETUP && $DO_MISE && ! $DRY_RUN || return 0
+    $FULL_SETUP && $DO_MISE || return 0
+    if $DRY_RUN; then
+        [ "$phase" != before ] || warn "mise compatibility and persisted ignore checks cannot run in this dry run; they will be checked before adoption."
+        return 0
+    fi
     # A separate, retained config with tools skipped is not being adopted or used.
     if ! $DO_MISE_TOOLS && ! $FORCE && { [ -e "$target" ] || [ -L "$target" ]; } &&
         ! mise_config_points_to_repo; then
@@ -568,7 +580,7 @@ preflight_full_mise() {
     if [ ! -f "$mise_bin" ] || [ ! -x "$mise_bin" ]; then
         die "Existing mise at $mise_bin is not usable; preserving it. Inspect or move it before retrying."
     fi
-    if ! as_user bash "$DOTFILES_DIR/mise/check-config.sh" "$DOTFILES_DIR/mise/config.toml" "$mise_bin"; then
+    if ! check_mise_config "$DOTFILES_DIR/mise/config.toml" "$mise_bin"; then
         probe_mise_version "$mise_bin" ||
             die "Existing mise at $mise_bin is not usable; preserving it. Inspect or move it before retrying."
         return 1

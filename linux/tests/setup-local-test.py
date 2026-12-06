@@ -283,6 +283,118 @@ class LocalSetupTest(unittest.TestCase):
                         MISE_OFFLINE="true")
         return local, path
 
+    def native_state_mise(self, ignore_after_preflight=False):
+        source = Path(os.environ["TEST_REAL_MISE"])
+        self.assertEqual(hashlib.sha256(source.read_bytes()).hexdigest(),
+                         "e73c31d180fce11e0852f354f112b1b0d7412f666d725fe3fbb39d1dfb147676")
+        real = self.case / "native-mise"
+        shutil.copyfile(source, real)
+        real.chmod(0o755)
+        log = self.case / "state-env"
+        marker = self.case / "first-preflight"
+        local = self.home / ".local/bin/mise"
+        local.parent.mkdir(parents=True)
+        local.write_text(
+            "#!/bin/sh\nset -eu\n"
+            f"real={shlex.quote(str(real))}\n"
+            'if [ "$1" != --version ]; then\n'
+            f'  printf "%s|%s|%s|%s\\n" "$1" "${{MISE_STATE_DIR-unset}}" '
+            f'"${{XDG_STATE_HOME-unset}}" "$PWD" >> {shlex.quote(str(log))}\n'
+            "fi\n"
+            'case "$1" in trust|install) exit 0 ;; esac\n'
+            + (f"""if [ "$1" = config ] && [ "$2" = get ] &&
+    [ "$4" = 'tools."npm:@mermaid-js/mermaid-cli"' ]; then
+    "$real" "$@"
+    if [ -e {shlex.quote(str(marker))} ]; then
+        "$real" trust --ignore {shlex.quote(str(ROOT / "mise/config.toml"))} >&2
+    else
+        : > {shlex.quote(str(marker))}
+    fi
+    exit
+fi
+""" if ignore_after_preflight else "")
+            + 'exec "$real" "$@"\n')
+        local.chmod(0o755)
+        self.env.update(MISE_STATE_DIR=str(self.case / "discarded-state"),
+                        XDG_STATE_HOME=str(self.case / "xdg-state"),
+                        MISE_OFFLINE="true")
+        return real, log
+
+    def native_state(self, real, state, *, ignore):
+        env = {
+            "HOME": str(self.home), "PATH": "/usr/bin:/bin",
+            "MISE_STATE_DIR": str(state), "MISE_OFFLINE": "true",
+            "XDG_CACHE_HOME": str(self.case / "native-cache"),
+            "XDG_DATA_HOME": str(self.case / "native-data"),
+        }
+        arguments = [str(real), "trust"]
+        if ignore:
+            arguments.append("--ignore")
+        arguments.append(str(ROOT / "mise/config.toml"))
+        result = subprocess.run(arguments,
+                                env=env, cwd=self.home, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        entries = state / ("ignored-configs" if ignore else "trusted-configs")
+        snapshot = {entry.name: os.readlink(entry) if entry.is_symlink() else entry.read_bytes()
+                    for entry in entries.iterdir()}
+        self.assertTrue(snapshot)
+        return snapshot
+
+    @unittest.skipUnless(os.environ.get("TEST_REAL_MISE"), "verified supported mise required")
+    def test_full_effective_state_ignore_refused_before_migration(self):
+        real, log = self.native_state_mise()
+        state = self.case / "xdg-state/mise"
+        before = self.native_state(real, state, ignore=True)
+        self.native_state(real, self.case / "discarded-state", ignore=False)
+        fish = self.home / ".config/fish"
+        fish.mkdir(parents=True)
+        (fish / "custom.fish").write_text("unchanged\n")
+        for args in (("--force",), ("--force", "--skip-mise-tools")):
+            output = self.run_full("--skip-shell", *args, success=False)
+            self.assertIn("has a persisted ignore", output)
+            self.assertEqual((fish / "custom.fish").read_text(), "unchanged\n")
+            self.assertFalse((fish.parent / "fish.backup").exists())
+            self.assertFalse((self.case / "packages").exists())
+            self.assertFalse(log.exists())
+            self.assertEqual({e.name: os.readlink(e) for e in (state / "ignored-configs").iterdir()},
+                             before)
+        self.run_full("--skip-packages", "--skip-shell", "--force", "--skip-mise")
+        self.assertFalse(log.exists())
+        self.assertFalse((self.home / ".config/mise").exists())
+
+    @unittest.skipUnless(os.environ.get("TEST_REAL_MISE"), "verified supported mise required")
+    def test_full_discarded_state_ignore_does_not_block_checks_or_install(self):
+        real, log = self.native_state_mise()
+        state = self.case / "discarded-state"
+        before = self.native_state(real, state, ignore=True)
+        self.native_state(real, self.case / "xdg-state/mise", ignore=False)
+        self.run_full("--skip-packages", "--skip-shell")
+        self.assertEqual((self.home / ".config/mise").resolve(), ROOT / "mise")
+        entries = log.read_text().splitlines()
+        self.assertEqual([line.split("|")[0] for line in entries],
+                         ["config"] * 9 + ["trust", "install"])
+        self.assertTrue(all(line.split("|")[1:] ==
+                            ["unset", str(self.case / "xdg-state"), str(self.home)]
+                            for line in entries))
+        self.assertEqual({e.name: os.readlink(e) for e in (state / "ignored-configs").iterdir()},
+                         before)
+        self.run_full("--skip-packages", "--skip-shell", "--skip-mise-tools")
+        self.assertEqual([line.split("|")[0] for line in log.read_text().splitlines()],
+                         ["config"] * 9 + ["trust", "install"] + ["config"] * 6)
+
+    @unittest.skipUnless(os.environ.get("TEST_REAL_MISE"), "verified supported mise required")
+    def test_full_link_rechecks_effective_ignore_after_preflight(self):
+        _, log = self.native_state_mise(ignore_after_preflight=True)
+        output = self.run_full("--skip-packages", "--skip-shell", success=False)
+        self.assertIn("has a persisted ignore", output)
+        self.assertFalse((self.home / ".config/mise").exists())
+        self.assertTrue(any((self.case / "xdg-state/mise/ignored-configs").iterdir()))
+        entries = log.read_text().splitlines()
+        self.assertEqual([line.split("|")[0] for line in entries], ["config"] * 6)
+        self.assertTrue(all(line.split("|")[1:] ==
+                            ["unset", str(self.case / "xdg-state"), str(self.home)]
+                            for line in entries))
+
     @unittest.skipUnless(os.environ.get("TEST_REAL_MISE") and os.environ.get("TEST_REAL_MISE_OLD"),
                          "verified old and supported mise required")
     def test_full_old_local_rejected_before_force_and_skip_tools(self):
@@ -325,7 +437,8 @@ class LocalSetupTest(unittest.TestCase):
                          "verified old and supported mise required")
     def test_full_old_mise_skip_and_dry_run(self):
         self.native_mise_pair("old", "supported")
-        self.run_full("--skip-packages", "--skip-shell", "--force", "--dry-run")
+        output = self.run_full("--skip-packages", "--skip-shell", "--force", "--dry-run")
+        self.assertIn("mise compatibility and persisted ignore checks cannot run", output)
         self.assertFalse((self.case / "native-calls").exists())
         self.assertFalse((self.home / ".config").exists())
         self.run_full("--skip-packages", "--skip-shell", "--force", "--skip-mise")

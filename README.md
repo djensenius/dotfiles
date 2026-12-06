@@ -890,6 +890,9 @@ profiles. Linux and macOS check native compatibility before adopting a
 managed config, preserving existing configs when that check fails. Full local
 Linux setup checks the selected mise before installing agents or changing
 dotfiles; an existing mise is checked before baseline packages when possible.
+These checks use the same sanitized mise state as full setup's trust and
+install commands: inherited `MISE_STATE_DIR` is ignored, while
+`XDG_STATE_HOME` is retained.
 Linux `--skip-mise` avoids adopting it; `--skip-mise-tools` can leave a separate
 existing config alone. macOS `--only mise` can still use a separate active user
 config on older mise; selecting links adopts the managed config and requires a
