@@ -351,6 +351,10 @@ test("credential-shaped lines are redacted and content is capped", async () => {
   assert.equal(redact("token: >-\n  synthetic-token\nkeep"), "keep");
   assert.equal(redact("  password:\n\thunter9\nkeep"), "keep");
   assert.equal(redact("PGPASSWORD=hunter9\nkeep"), "keep");
+  // The last marker on a line decides; an inline key's body is never kept.
+  assert.equal(redact("-----BEGIN OPENSSH PRIVATE KEY----- KEYBODY1 -----END OPENSSH PRIVATE KEY-----\nkeep"), "keep");
+  assert.equal(redact("x -----END RSA PRIVATE KEY----- -----BEGIN RSA PRIVATE KEY-----\nKEYBODY2\n-----END RSA PRIVATE KEY-----\nkeep"), "keep");
+  assert.equal(redact(`b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQ\nMII${"E".repeat(64)}\nPuTTY-User-Key-File-3: ssh-ed25519\nkeep`), "keep");
   assert.equal(redact("connectionstringforproductionpostgresql://user:pass@host\nkeep"), "keep");
   assert.equal(redact("password: |2\n  hunter9\nkeep"), "keep");
   assert.equal(redact("password: | # pem\n  hunter9\nkeep"), "keep");

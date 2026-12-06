@@ -24,8 +24,6 @@ export const PI_FAILURE_EXIT = 75;
 export const FAILURE_MESSAGE =
   "Automatic Hindsight mirroring of this memory failed; retain the same fact to Hindsight manually if appropriate.";
 
-const PRIVATE_KEY_BEGIN = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/;
-const PRIVATE_KEY_END = /-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/;
 // Any line matching one of these is dropped entirely, never partially kept.
 // Prose such as "the password is stored in 1Password" names no value.
 const NO_VALUE = "(?!(?:stored|kept|saved|managed|in|on|at|not|never|required|rotated|changed|set|the same)\\b)";
@@ -69,6 +67,11 @@ const SECRET_LINE_PATTERNS = [
   /\bhf_[A-Za-z0-9]{30,}/,
   /\bAIza[0-9A-Za-z_-]{35}/,
   { test: hasJwt },
+  // Key material without PEM markers: OpenSSH key bodies ("openssh-key-v1"),
+  // long DER base64 runs and PuTTY key files.
+  /b3BlbnNzaC1rZXktdjE/,
+  /\bMII[A-Za-z0-9+/]{60,}/,
+  /^PuTTY-User-Key-File-\d/,
   /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/,
   // Credentials in a URL; anchored on "://" so long hyphenated lines stay linear.
   /[a-z0-9+.-]:\/\/[^\s/@:]+:[^\s/@]+@/i,
@@ -77,6 +80,19 @@ const SECRET_LINE_PATTERNS = [
 // A secret label with its value on the following line(s), such as
 // "password:", "**Password:**" or a YAML block scalar "private_key: |2 # pem".
 const SECRET_LABEL_ONLY = new RegExp(`${LABEL_WORD}${LABEL_CLOSE}[:=][*_]*\\s*(?:[|>][-+0-9]*\\s*)?(?:#.*)?$`, "i");
+
+// "begin" or "end" for the last private-key marker on a line, else null.
+function lastKeyMarker(line) {
+  let last = null;
+  let at = -1;
+  for (const match of line.matchAll(/-----(BEGIN|END) [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/g)) {
+    if (match.index > at) {
+      at = match.index;
+      last = match[1] === "BEGIN" ? "begin" : "end";
+    }
+  }
+  return last;
+}
 
 // Indent width with tabs expanded to the next multiple of 8 columns.
 const indentOf = (line) => {
@@ -115,12 +131,12 @@ export function survivingLines(lines) {
       }
     }
     // Every line is still checked by every rule, even when already dropped.
-    if (inPrivateKey) {
+    const marker = lastKeyMarker(line);
+    if (inPrivateKey || marker) {
+      // The last marker on the line decides whether a key block continues,
+      // so "…END… …BEGIN…" on one line still hides the next key's body.
       drop = true;
-      if (PRIVATE_KEY_END.test(line)) inPrivateKey = false;
-    } else if (PRIVATE_KEY_BEGIN.test(line)) {
-      drop = true;
-      inPrivateKey = !PRIVATE_KEY_END.test(line);
+      if (marker) inPrivateKey = marker === "begin";
     } else {
       if (SECRET_LINE_PATTERNS.some((pattern) => pattern.test(line))) drop = true;
       // Checked separately: "password: |" also matches a line pattern above.

@@ -40,19 +40,44 @@ function shellQuote(value) {
   return `'${value.replaceAll("'", "'\\''")}'`;
 }
 
-function writeAtomic(path, text, mode) {
+// The current text of path, null when missing, undefined when it is not a
+// regular file or cannot be read.
+function currentText(path) {
+  try {
+    if (!lstatSync(path).isFile()) return undefined;
+    return readFileSync(path, "utf8");
+  } catch (error) {
+    return error?.code === "ENOENT" ? null : undefined;
+  }
+}
+
+// Writes a temp file in the same directory, then renames it over the target
+// only if the target still holds the text it was read with, so a concurrent
+// edit (for example by a running client) is not overwritten.
+function writeAtomic(path, text, mode, before, label) {
   const directory = dirname(path);
   mkdirSync(directory, { recursive: true });
   const temp = join(directory, `.${basename(path)}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`);
-  const file = openSync(temp, "wx", mode);
+  let changed = false;
   try {
-    writeFileSync(file, text, "utf8");
-    fchmodSync(file, mode);
-    fsyncSync(file);
+    const file = openSync(temp, "wx", mode);
+    try {
+      writeFileSync(file, text, "utf8");
+      fchmodSync(file, mode);
+      fsyncSync(file);
+    } finally {
+      closeSync(file);
+    }
+    changed = currentText(path) !== before;
+    if (!changed) renameSync(temp, path);
   } finally {
-    closeSync(file);
+    try {
+      unlinkSync(temp);
+    } catch {
+      // Already renamed into place.
+    }
   }
-  renameSync(temp, path);
+  if (changed) skip(`${label} changed during installation; left unchanged, re-run the installer`);
 }
 
 // Returns {text, mode} for a regular file, null when missing; skips otherwise.
@@ -68,12 +93,12 @@ function readRegular(path, label) {
   return { text: readFileSync(path, "utf8"), mode: stat.mode & 0o777 };
 }
 
-function finish(path, existing, nextText, defaultMode) {
+function finish(path, existing, nextText, defaultMode, label) {
   if (existing?.text === nextText) {
     console.log("is up to date");
     return;
   }
-  writeAtomic(path, nextText, existing?.mode ?? defaultMode);
+  writeAtomic(path, nextText, existing?.mode ?? defaultMode, existing?.text ?? null, label);
   console.log(existing ? "updated" : "created");
 }
 
@@ -96,7 +121,7 @@ function installCopilot(path, launcher, configDir) {
       }],
     },
   };
-  finish(path, existing, `${JSON.stringify(config, null, 2)}\n`, 0o644);
+  finish(path, existing, `${JSON.stringify(config, null, 2)}\n`, 0o644, label);
 }
 
 const isManagedClaudeHook = (hook) => isPlainObject(hook) &&
@@ -144,14 +169,14 @@ function installClaude(path, launcher, configDir) {
     groups[owned[0]] = entry;
     for (const index of owned.slice(1).reverse()) groups.splice(index, 1);
   }
-  finish(path, existing, `${JSON.stringify(settings, null, 2)}\n`, 0o600);
+  finish(path, existing, `${JSON.stringify(settings, null, 2)}\n`, 0o600, label);
 }
 
 // Records a non-default config directory for the Pi extension.
 function installPi(path, configDir) {
   const label = "Pi hindsight-mirror.json";
   const existing = readRegular(path, label);
-  finish(path, existing, `${JSON.stringify({ hindsightConfigDir: configDir }, null, 2)}\n`, 0o600);
+  finish(path, existing, `${JSON.stringify({ hindsightConfigDir: configDir }, null, 2)}\n`, 0o600, label);
 }
 
 // The default config directory needs no Pi file; remove a stale one.

@@ -1460,8 +1460,8 @@ and otherwise says mirroring was not configured or warns and skips the hook; the
 nothing without `pi.key`. Re-running the installer is idempotent: the Claude
 Code entry is added once and updated in place, every other setting and hook is
 kept, and a symlinked, non-regular, invalid or unexpectedly shaped
-`settings.json` (or symlinked Copilot hook file) is left unchanged with a
-warning. When the installer runs with a non-default `HINDSIGHT_CONFIG_DIR`,
+`settings.json` (or symlinked Copilot hook file), or one changed by another
+process during installation, is left unchanged with a warning. When the installer runs with a non-default `HINDSIGHT_CONFIG_DIR`,
 later sessions keep using that directory: the Copilot CLI and Claude Code hook
 commands set it for the launcher, and Pi's extension reads it from
 `${PI_CODING_AGENT_DIR:-~/.pi/agent}/hindsight-mirror.json` (mode 600, holding
@@ -1471,7 +1471,7 @@ and a stale one is removed.
 Each item is tagged `source:<harness>` and `mirror:native-memory`, and its
 `document_id` is derived from the content hash, so repeating the same save
 updates rather than duplicates it. Lines that look like credentials (private
-keys, password, PIN or token assignments, a value on the line or indented
+keys, including inline and headerless key material, password, PIN or token assignments, a value on the line or indented
 block after a bare label such as `password:`, prose such as "my token is …",
 well-known token formats and JWTs) are removed before sending; this errs on
 the side of dropping harmless lines such as `GPIO pin: 18`, or the line or

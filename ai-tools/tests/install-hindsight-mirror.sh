@@ -526,6 +526,37 @@ env HOME="$root/home" PI_CODING_AGENT_DIR="$root/pi" bash -c '
   fail "Pi hindsight-mirror extension must be linked"
 [ "$(cat "$root/pi/extensions/personal.ts")" = personal ] || fail "personal Pi extension must be preserved"
 
+# A settings.json edited between read and replace (for example by a running
+# client) is left with that edit, not overwritten (exit 3).
+root="$tmp/race"
+mkdir -p "$root/claude" "$root/hindsight"
+printf '%s\n' "$KEY" > "$root/hindsight/claude.key"
+printf '%s\n' "$URL" > "$root/hindsight/mcp-url"
+chmod 600 "$root/hindsight/claude.key" "$root/hindsight/mcp-url"
+printf '{"theme": "dark"}\n' > "$root/claude/settings.json"
+cat > "$root/race.mjs" <<'RACE'
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+const fsync = fs.fsyncSync;
+let raced = false;
+fs.fsyncSync = (fd) => {
+  fsync(fd);
+  if (!raced) {
+    raced = true;
+    fs.writeFileSync(process.env.RACE_TARGET, '{"theme": "light"}\n');
+  }
+};
+syncBuiltinESMExports();
+RACE
+status=0
+RACE_TARGET="$root/claude/settings.json" node --import "$root/race.mjs" "$AI_TOOLS/bin/install-hindsight-hooks.mjs" claude \
+  "$root/claude/settings.json" "$root/bin/hindsight-mirror" "$root/hindsight/claude.key" "$root/hindsight/mcp-url" \
+  > "$root/out" 2>&1 || status=$?
+[ "$status" = 3 ] || fail "concurrent settings change must skip with exit 3 (got $status)"
+assert_contains "changed during installation" "$root/out"
+[ "$(cat "$root/claude/settings.json")" = '{"theme": "light"}' ] || fail "concurrent settings edit must be kept"
+[ -z "$(find "$root/claude" -name '.*.tmp')" ] || fail "temporary file must be removed"
+
 node --test "$DIR/hindsight-mirror.test.mjs"
 node "$DIR/hindsight-mirror-extension.test.ts"
 
