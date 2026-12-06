@@ -1,0 +1,69 @@
+#!/bin/bash
+set -euo pipefail
+
+# Launches hindsight-mirror.mjs for a harness hook (copilot-hook, claude-hook)
+# or the Pi extension (pi). Never prints the key, URL or memory content.
+
+# Hooks must never fail the agent's tool call: in hook modes every exit,
+# including an unexpected error under set -e, ends with status 0.
+case "${1:-}" in
+  copilot-hook | claude-hook) trap 'exit 0' EXIT ;;
+esac
+
+# Resolve the source-owned launcher, including relative installation symlinks.
+source_path="${BASH_SOURCE[0]}"
+while [ -L "$source_path" ]; do
+  source_dir="$(cd -P "$(dirname "$source_path")" && pwd)"
+  source_path="$(readlink "$source_path")"
+  case "$source_path" in
+    /*) ;;
+    *) source_path="$source_dir/$source_path" ;;
+  esac
+done
+DIR="$(cd -P "$(dirname "$source_path")" && pwd)"
+REPO_ROOT="$(cd "$DIR/../.." && pwd)"
+
+# Without a runtime the mirror cannot run. Copilot's hook only fires for
+# store_memory and Pi only calls this for long-term writes, so tell them; the
+# Claude hook also sees unrelated writes, so it stays quiet.
+runtime_unavailable() {
+  case "${1:-}" in
+    copilot-hook)
+      printf '{"additionalContext":"Automatic Hindsight mirroring of this memory failed; retain the same fact to Hindsight manually if appropriate."}\n'
+      exit 0
+      ;;
+    pi) exit 75 ;;
+    *) exit 0 ;;
+  esac
+}
+
+# Like jev-route, use mise -C for this checkout's managed Node, never
+# caller-PATH Node. Standard bootstrap locations support unactivated shells.
+MISE_BIN="$(command -v mise || true)"
+if [ -z "$MISE_BIN" ]; then
+  for candidate in "${HOME:-}/.local/bin/mise" /opt/homebrew/bin/mise /usr/local/bin/mise; do
+    if [ -x "$candidate" ]; then
+      MISE_BIN="$candidate"
+      break
+    fi
+  done
+fi
+[ -n "$MISE_BIN" ] || runtime_unavailable "${1:-}"
+
+# Resolve only already-installed Node, offline; --tool prevents PATH fallback.
+if ! NODE_BIN="$(MISE_AUTO_INSTALL=false MISE_EXEC_AUTO_INSTALL=false MISE_OFFLINE=true \
+  "$MISE_BIN" -C "$REPO_ROOT" which --tool node node 2>/dev/null)" ||
+  [ ! -x "$NODE_BIN" ]; then
+  runtime_unavailable "${1:-}"
+fi
+case "$NODE_BIN" in
+  /*) ;;
+  *) runtime_unavailable "${1:-}" ;;
+esac
+
+# Pi needs the helper's exit status (75 = mirror failed), so exec directly;
+# hook modes run it as a child so the EXIT trap still forces status 0.
+if [ "${1:-}" = pi ]; then
+  exec "$NODE_BIN" "$DIR/hindsight-mirror.mjs" "$@"
+fi
+"$NODE_BIN" "$DIR/hindsight-mirror.mjs" "$@"

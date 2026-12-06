@@ -7,10 +7,10 @@
 import { chmodSync, closeSync, fchmodSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { randomBytes } from "node:crypto";
+import { privateFileProblem, validatedUrl } from "./hindsight-config.mjs";
 
 const SKIPPED = 3;
 const DESCRIPTION = "Shared personal long-term memory (Hindsight): recall and retain durable facts about the user across assistants.";
-const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
 
 function skip(message) {
   console.error(message);
@@ -23,39 +23,17 @@ function isPlainObject(value) {
   return prototype === Object.prototype || prototype === null;
 }
 
-function requirePrivateFile(path, label) {
-  let stat;
-  try {
-    stat = lstatSync(path);
-  } catch {
-    skip(`Hindsight ${label} file is missing or unreadable`);
-  }
-  if (!stat.isFile()) skip(`Hindsight ${label} file must be a regular file, not a symlink`);
-  if (typeof process.getuid === "function" && stat.uid !== process.getuid()) {
-    skip(`Hindsight ${label} file must be owned by the current user`);
-  }
-  if ((stat.mode & 0o077) !== 0) {
-    skip(`Hindsight ${label} file must not be accessible by group or others (chmod 600)`);
-  }
-  if (stat.size === 0) skip(`Hindsight ${label} file is empty`);
-}
+const PRIVATE_FILE_MESSAGES = {
+  missing: "file is missing or unreadable",
+  "not-regular": "file must be a regular file, not a symlink",
+  owner: "file must be owned by the current user",
+  mode: "file must not be accessible by group or others (chmod 600)",
+  empty: "file is empty",
+};
 
-function validatedUrl(text) {
-  const raw = text.split(/\r?\n/, 1)[0].trim();
-  let url;
-  try {
-    url = new URL(raw);
-  } catch {
-    return null;
-  }
-  const secure = url.protocol === "https:" ||
-    (url.protocol === "http:" && LOOPBACK_HOSTS.has(url.hostname));
-  if (!secure) return null;
-  if (url.username || url.password) return null;
-  if (url.search || url.hash || raw.includes("?") || raw.includes("#")) return null;
-  if (!/^\/mcp\/[A-Za-z0-9_.-]+\/$/.test(url.pathname)) return null;
-  if (url.pathname === "/mcp/./" || url.pathname === "/mcp/../") return null;
-  return url.href;
+function requirePrivateFile(path, label) {
+  const problem = privateFileProblem(path);
+  if (problem) skip(`Hindsight ${label} ${PRIVATE_FILE_MESSAGES[problem]}`);
 }
 
 function shellQuote(value) {
