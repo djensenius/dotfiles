@@ -1454,9 +1454,12 @@ configure_login_shell() {
         if $DRY_RUN; then
             log "[dry-run] Register $fish in /etc/shells"
         else
-            printf '%s\n' "$fish" | as_root tee -a /etc/shells >/dev/null ||
+            printf '\n%s\n' "$fish" | as_root tee -a /etc/shells >/dev/null ||
                 die "Could not register $fish in /etc/shells; register it manually or use --skip-shell."
         fi
+    fi
+    if ! $DRY_RUN && ! grep -Fxq -- "$fish" /etc/shells; then
+        die "Could not verify $fish in /etc/shells; register it manually or use --skip-shell."
     fi
     if [ "$current" = "$fish" ]; then
         skip "Login shell is already $fish"

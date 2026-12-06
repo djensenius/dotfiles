@@ -202,7 +202,13 @@ class LocalSetupTest(unittest.TestCase):
         self.mock("fish", "exit 0")
         uid = 65534 if os.geteuid() == 0 else os.geteuid()
         self.mock("getent", f'[ "$1" = passwd ] && [ "$2" = {uid} ]\necho "fixture:x:{uid}:{uid}:Fixture:{self.home}:{current}"')
-        self.mock("tee", f'cat >>"{self.case / "shells-log"}"')
+        (self.case / "shells").write_bytes(b"/bin/bash\n")
+        self.mock("grep", f'if [ "$#" = 4 ] && [ "$1" = -Fxq ] && [ "$2" = -- ] && [ "$4" = /etc/shells ]; then\n'
+                          f'    exec /usr/bin/grep -Fxq -- "$3" "{self.case / "shells"}"\nfi\n'
+                          'exec /usr/bin/grep "$@"')
+        self.mock("tee", f'[ "$#" = 2 ] && [ "$1" = -a ] && [ "$2" = /etc/shells ]\n'
+                         f'echo write >>"{self.case / "shells-log"}"\n'
+                         f'cat >>"{self.case / "shells"}"')
         self.mock("chsh", f'echo "$*" >>"{self.case / "chsh-log"}"\nexit {int(fail)}')
 
     def test_full_links_mise_and_reuses_claude(self):
@@ -1209,8 +1215,11 @@ set -gx COPILOT_MODEL anthropic/claude-opus-5-5
         self.run_full("--skip-packages", "--skip-mise", "--dry-run")
         self.assertFalse((self.case / "chsh-log").exists())
         self.assertFalse((self.case / "shells-log").exists())
+        self.assertEqual((self.case / "shells").read_bytes(), b"/bin/bash\n")
         self.run_full("--skip-packages", "--skip-mise", "--skip-shell")
         self.assertFalse((self.case / "chsh-log").exists())
+        self.assertFalse((self.case / "shells-log").exists())
+        self.assertEqual((self.case / "shells").read_bytes(), b"/bin/bash\n")
         self.run_full("--skip-packages", "--skip-mise")
         self.assertEqual((self.case / "chsh-log").read_text(),
                          f"-s {self.bin / 'fish'} fixture\n")
@@ -1224,22 +1233,26 @@ set -gx COPILOT_MODEL anthropic/claude-opus-5-5
 
     def test_registered_fish_current_shell_needs_no_sudo_or_chsh(self):
         self.mock_login_shell(current=str(self.bin / "fish"))
-        self.mock("grep", '[ "$*" = "-Fxq -- ' + str(self.bin / "fish") + ' /etc/shells" ] && exit 0\nexec /usr/bin/grep "$@"')
+        (self.case / "shells").write_text(f"/bin/bash\n{self.bin / 'fish'}\n")
         self.mock("sudo", f'echo "$*" >>"{self.case / "sudo-log"}"\nexit 1')
         self.assertIn("Login shell is already", self.run_full("--skip-packages", "--skip-mise"))
         self.assertFalse((self.case / "sudo-log").exists())
         self.assertFalse((self.case / "chsh-log").exists())
         self.assertFalse((self.case / "shells-log").exists())
+        self.assertEqual((self.case / "shells").read_bytes(),
+                         b"/bin/bash\n" + os.fsencode(self.bin / "fish") + b"\n")
 
     def test_registered_fish_changed_shell_uses_sudo_with_skipped_packages(self):
         self.mock_login_shell()
-        self.mock("grep", '[ "$*" = "-Fxq -- ' + str(self.bin / "fish") + ' /etc/shells" ] && exit 0\nexec /usr/bin/grep "$@"')
+        (self.case / "shells").write_text(f"/bin/bash\n{self.bin / 'fish'}\n")
         self.mock("sudo", f'echo "$*" >>"{self.case / "sudo-log"}"\n'
                           'if [ "$1" = -n ]; then exit 0; fi\nexec "$@"')
         self.run_full("--skip-packages", "--skip-mise")
         self.assertIn(f"chsh -s {self.bin / 'fish'} fixture\n", (self.case / "sudo-log").read_text())
         self.assertEqual((self.case / "chsh-log").read_text(), f"-s {self.bin / 'fish'} fixture\n")
         self.assertFalse((self.case / "shells-log").exists())
+        self.assertEqual((self.case / "shells").read_bytes(),
+                         b"/bin/bash\n" + os.fsencode(self.bin / "fish") + b"\n")
 
     def hide_python_from_path(self):
         for name in ("bash", "dirname", "uname", "tr", "grep", "env", "mkdir",
@@ -1331,6 +1344,41 @@ exec /usr/bin/python3 "$@"
         self.mock("tee", "exit 1")
         output = self.run_full("--skip-packages", "--skip-mise", success=False)
         self.assertIn("Could not register", output)
+        self.assertEqual((self.case / "shells").read_bytes(), b"/bin/bash\n")
+        self.assertFalse((self.case / "chsh-log").exists())
+
+    def test_full_shell_registration_preserves_existing_bytes(self):
+        self.mock_login_shell()
+        shells = self.case / "shells"
+        for original in (b"/bin/bash", b"/bin/bash\n", b"",
+                         os.fsencode(self.bin / "fish") + b"-other\n"):
+            with self.subTest(original=original):
+                shells.write_bytes(original)
+                self.run_full("--skip-packages", "--skip-mise")
+                self.assertEqual(shells.read_bytes(), original + b"\n" +
+                                 os.fsencode(self.bin / "fish") + b"\n")
+        self.assertEqual((self.case / "chsh-log").read_text(),
+                         f"-s {self.bin / 'fish'} fixture\n" * 4)
+
+    def test_full_shell_unpersisted_registration_does_not_change_shell(self):
+        self.mock_login_shell()
+        self.mock("tee", "cat >/dev/null")
+        output = self.run_full("--skip-packages", "--skip-mise", success=False)
+        self.assertIn("Could not verify", output)
+        self.assertEqual((self.case / "shells").read_bytes(), b"/bin/bash\n")
+        self.assertFalse((self.case / "chsh-log").exists())
+
+    def test_full_shell_rechecks_existing_registration(self):
+        self.mock_login_shell()
+        shells = self.case / "shells"
+        shells.write_text(f"/bin/bash\n{self.bin / 'fish'}\n")
+        self.mock("grep", f'if [ "$#" = 4 ] && [ "$1" = -Fxq ] && [ "$2" = -- ] && [ "$4" = /etc/shells ]; then\n'
+                          f'    /usr/bin/grep -Fxq -- "$3" "{shells}" || exit $?\n'
+                          f'    printf "/bin/bash\\n" >"{shells}"\n    exit 0\nfi\n'
+                          'exec /usr/bin/grep "$@"')
+        output = self.run_full("--skip-packages", "--skip-mise", success=False)
+        self.assertIn("Could not verify", output)
+        self.assertFalse((self.case / "shells-log").exists())
         self.assertFalse((self.case / "chsh-log").exists())
 
     def test_full_aperture_baseline_includes_dependencies(self):
