@@ -1,4 +1,4 @@
-// Mirrors successful pi-memory long-term `memory_write` saves into the shared
+// Mirrors successful pi-memory long-term `memory_write` appends into the shared
 // Hindsight memory, one way, through the repository's hindsight-mirror
 // launcher (`hindsight-mirror pi`, tool-call JSON on stdin). Daily logs and the
 // scratchpad are not mirrored.
@@ -56,10 +56,13 @@ export function resolveLauncher(): string | null {
 	return candidates.find(isExecutable) ?? null;
 }
 
-function isLongTermWrite(args: unknown): args is { target: "long_term"; content: string } {
+// Only appends (the default mode) add a fact; an overwrite replaces the whole
+// of MEMORY.md and is not mirrored as new content.
+function isLongTermAppend(args: unknown): args is { target: "long_term"; content: string } {
 	if (args === null || typeof args !== "object") return false;
-	const { target, content } = args as Record<string, unknown>;
-	return target === "long_term" && typeof content === "string" && content.trim() !== "";
+	const { target, content, mode } = args as Record<string, unknown>;
+	return target === "long_term" && (mode === undefined || mode === "append") &&
+		typeof content === "string" && content.trim() !== "";
 }
 
 export default function hindsightMirror(pi: ExtensionAPI, options: HindsightMirrorOptions = {}) {
@@ -102,7 +105,7 @@ export default function hindsightMirror(pi: ExtensionAPI, options: HindsightMirr
 
 	pi.on("tool_execution_start", (event) => {
 		try {
-			if (event.toolName !== "memory_write" || !isLongTermWrite(event.args)) return;
+			if (event.toolName !== "memory_write" || !isLongTermAppend(event.args)) return;
 			if (pending.size >= MAX_PENDING_CALLS) pending.clear();
 			pending.set(event.toolCallId, { target: "long_term", content: event.args.content });
 		} catch {

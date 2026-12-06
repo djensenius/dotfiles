@@ -139,28 +139,32 @@ test("copilot ignores other tools, failed calls and malformed input", async () =
 });
 
 test("claude writes inside auto memory are retained; other paths are ignored", async () => {
-  const memoryFile = join(memoryDir, "MEMORY.md");
+  const memoryFile = join(memoryDir, "user_preferences.md");
   writeFileSync(memoryFile, FACT);
   const payloads = [
     { tool_name: "Write", tool_input: { file_path: memoryFile, content: FACT } },
-    { tool_name: "Edit", cwd: memoryDir, tool_input: { file_path: "MEMORY.md", old_string: "a", new_string: FACT } },
+    // Relative file_path resolved against the payload cwd.
+    { tool_name: "Edit", cwd: memoryDir, tool_input: { file_path: "user_preferences.md", old_string: "a", new_string: FACT } },
+    { tool_name: "Write", cwd: claudeDir, tool_input: { file_path: "projects/-synthetic-project/memory/user_preferences.md", content: FACT } },
     { tool_name: "MultiEdit", tool_input: { file_path: memoryFile, edits: [{ old_string: "a", new_string: FACT }] } },
   ];
   for (const payload of payloads) {
     requests = [];
     const result = await runHelper("claude-hook", { session_id: "s", cwd: tmp, ...payload });
     assert.deepEqual([result.code, result.stdout, result.stderr], [0, "", ""]);
-    assert.equal(requests.length, 1, payload.tool_name);
+    assert.equal(requests.length, 1, `${payload.tool_name} ${payload.tool_input.file_path}`);
     const [item] = requests[0].body.items;
     assert.equal(requests[0].headers.authorization, `Bearer ${KEYS["claude-hook"]}`);
     assert.equal(item.content, FACT);
-    assert.equal(item.context, "claude-code auto memory");
+    assert.equal(item.context, "claude-code auto memory: user_preferences.md");
     assert.equal(item.document_id, `claude-code-mirror-${hash(FACT)}`);
     assert.deepEqual(item.tags, ["source:claude-code", "mirror:native-memory"]);
-    assert.equal(item.metadata.file, "MEMORY.md");
+    assert.equal(item.metadata.file, "user_preferences.md");
   }
 
   requests = [];
+  const index = join(memoryDir, "MEMORY.md");
+  writeFileSync(index, FACT);
   const outside = join(tmp, "notes.md");
   const notMarkdown = join(memoryDir, "notes.txt");
   const settings = join(claudeDir, "settings.md");
@@ -168,6 +172,10 @@ test("claude writes inside auto memory are retained; other paths are ignored", a
   for (const path of [outside, notMarkdown, settings]) writeFileSync(path, FACT);
   symlinkSync(outside, escape);
   for (const payload of [
+    { tool_name: "Write", tool_input: { file_path: index, content: FACT } },
+    { tool_name: "Edit", cwd: memoryDir, tool_input: { file_path: "MEMORY.md", new_string: FACT } },
+    { tool_name: "Write", cwd: tmp, tool_input: { file_path: "user_preferences.md", content: FACT } },
+    { tool_name: "Write", tool_input: { file_path: "user_preferences.md", content: FACT } },
     { tool_name: "Write", tool_input: { file_path: outside, content: FACT } },
     { tool_name: "Write", tool_input: { file_path: notMarkdown, content: FACT } },
     { tool_name: "Write", tool_input: { file_path: settings, content: FACT } },
@@ -195,6 +203,8 @@ test("pi mirrors long-term memory_write only", async () => {
   requests = [];
   for (const payload of [
     { toolName: "memory_write", args: { target: "daily", content: FACT } },
+    { toolName: "memory_write", args: { target: "long_term", content: FACT, mode: "overwrite" } },
+    { toolName: "memory_write", args: { target: "long_term", content: FACT, mode: "bogus" } },
     { toolName: "scratchpad", args: { target: "long_term", content: FACT } },
   ]) {
     result = await runHelper("pi", payload);
@@ -215,6 +225,15 @@ test("credential-shaped lines are redacted and content is capped", async () => {
     "xoxb-" + "1234567890-abcdef",
     "fhmcp_" + "d".repeat(20),
     "AKIA" + "ABCDEFGHIJKLMNOP",
+    "my token is synthetictokenvalue",
+    "The password for wifi is correct-horse-synthetic",
+    "the password for the home wifi network is hunter3",
+    "pw: synthetic-pw",
+    "Use access token synthetic0access0token",
+    "glpat-" + "e".repeat(20),
+    "hf_" + "f".repeat(34),
+    "AIza" + "g".repeat(35),
+    "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJzeW50aGV0aWMifQ.c3ludGhldGljLXNpZ25hdHVyZQ",
     "-----BEGIN OPENSSH PRIVATE KEY-----",
     "synthetic-private-key-body",
     "-----END OPENSSH PRIVATE KEY-----",
@@ -233,6 +252,13 @@ test("credential-shaped lines are redacted and content is capped", async () => {
   assert.equal(requests.length, 0);
 
   assert.equal(redact("password: x\nkeep"), "keep");
+  // Prose about credentials without a value is kept.
+  for (const prose of [
+    "The user keeps every password in 1Password.",
+    "The password is stored in 1Password.",
+    "The user rotates API tokens monthly.",
+    "The wifi password is not shared with guests.",
+  ]) assert.equal(redact(prose), prose);
   requests = [];
   await runHelper("pi", { toolName: "memory_write", args: { target: "long_term", content: "x".repeat(MAX_CONTENT_CHARS + 500) } });
   assert.equal(requests[0].body.items[0].content.length, MAX_CONTENT_CHARS);
@@ -245,7 +271,7 @@ test("HTTP failure tells the agent through additionalContext and exits 0 (pi exi
   assert.deepEqual(JSON.parse(copilot.stdout), { additionalContext: FAILURE_MESSAGE });
   assertNoLeak(copilot, "copilot-hook");
 
-  const memoryFile = join(memoryDir, "MEMORY.md");
+  const memoryFile = join(memoryDir, "user_preferences.md");
   writeFileSync(memoryFile, FACT);
   const claude = await runHelper("claude-hook", { tool_name: "Write", tool_input: { file_path: memoryFile, content: FACT } });
   assert.equal(claude.code, 0);

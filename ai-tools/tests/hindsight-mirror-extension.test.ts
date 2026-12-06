@@ -61,11 +61,12 @@ try {
 		harness.emit("tool_execution_end", { toolCallId: id, toolName, result: {}, isError });
 	};
 
-	// Ignored: daily target, other tools, failed writes, empty content.
+	// Ignored: daily target, other tools, failed writes, empty content, overwrites.
 	call("1", "memory_write", { target: "daily", content: "daily note" });
 	call("2", "read", { target: "long_term", content: "not memory" });
 	call("3", "memory_write", { target: "long_term", content: "failed write" }, true);
 	call("4", "memory_write", { target: "long_term", content: "   " });
+	call("4b", "memory_write", { target: "long_term", content: "Whole new MEMORY.md", mode: "overwrite" });
 	harness.emit("tool_execution_end", { toolCallId: "5", toolName: "memory_write", result: {}, isError: false });
 	await sleep(100);
 	assert(!existsSync(log), "irrelevant calls must not run the launcher");

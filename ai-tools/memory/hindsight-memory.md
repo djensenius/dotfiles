@@ -112,8 +112,8 @@ and edits made outside this conversation are not copied.
   into the other.
 
 Automatic native-to-Hindsight mirroring: where the installer's hooks are
-configured, Copilot CLI `store_memory`, Claude Code auto memory and Pi
-long-term `memory_write` saves are retained to Hindsight automatically (tagged
+configured, Copilot CLI `store_memory`, Claude Code auto memory topic-file and
+Pi long-term `memory_write` append saves are retained to Hindsight automatically (tagged
 `source:<harness>` and `mirror:native-memory`, with credential-shaped lines
 removed). After such a native save, do not retain the same fact to Hindsight
 again, unless you are told the automatic Hindsight mirroring of that memory
@@ -137,16 +137,16 @@ Per harness, following that memory's own rules:
   concise workflow preferences, conventions and corrections that suit this
   project's memory (`MEMORY.md` or a topic file in the project's memory
   directory). `~/.claude/CLAUDE.md` holds instructions, not memory: do not add
-  personal facts to it, and preserve its existing content. An auto memory write
-  is mirrored to Hindsight automatically when the hook is installed; otherwise,
+  personal facts to it, and preserve its existing content. A topic-file write
+  (not the `MEMORY.md` index) is mirrored to Hindsight automatically when the hook is installed; otherwise,
   retain the fact if Hindsight permits it.
 - **Pi (`pi-memory`):** when permitted by both stores, mirror only concise,
   actionable preferences, corrections and workflow notes that help future Pi
   sessions, using `memory_write` with `target: long_term`. Long-term memory is
   injected into every Pi session, so do not record every home lab, art or
-  project event there. Such a write is mirrored to Hindsight automatically when
-  the extension is configured; otherwise, retain the fact if Hindsight permits
-  it. Daily logs and scratchpad items are not mirrored.
+  project event there. Such an append is mirrored to Hindsight automatically
+  when the extension is configured (an `overwrite` is not); otherwise, retain
+  the fact if Hindsight permits it. Daily logs and scratchpad items are not mirrored.
 
 ## Boundaries
 

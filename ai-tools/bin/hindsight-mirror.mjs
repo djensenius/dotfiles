@@ -27,9 +27,15 @@ export const FAILURE_MESSAGE =
 const PRIVATE_KEY_BEGIN = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/;
 const PRIVATE_KEY_END = /-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/;
 // Any line matching one of these is dropped entirely, never partially kept.
+// Prose such as "the password is stored in 1Password" names no value.
+const NO_VALUE = "(?!(?:stored|kept|saved|managed|in|on|at|not|never|required|rotated|changed|set|the same)\\b)";
+const SECRET_WORD = "(?:password|passphrase|passwd|pw|pwd|pin|api[ _-]?key|access[ _-]?key|secret(?:[ _-]?key)?|client[ _-]?secret|(?:access|refresh|auth|api|personal access)?[ _-]?token|credentials?)";
 const SECRET_LINE_PATTERNS = [
-  /\b(?:[a-z0-9]+[_-])*(?:password|passphrase|passwd|api[ _-]?key|access[ _-]?key|secret(?:[ _-]?key)?|client[ _-]?secret|token|credentials?)\b["']?\s*[:=]\s*\S/i,
-  /\b(?:password|passphrase)\s+is\s+\S/i,
+  /\b(?:[a-z0-9]+[_-])*(?:password|passphrase|passwd|pw|pwd|api[ _-]?key|access[ _-]?key|secret(?:[ _-]?key)?|client[ _-]?secret|token|credentials?)\b["']?\s*[:=]\s*\S/i,
+  // "my token is X", "the password for wifi is X", "the API key was X".
+  new RegExp(`\\b${SECRET_WORD}(?:\\s+(?:for|of|to)\\s+[^\\s:=]+(?:\\s+[^\\s:=]+){0,3}?)?\\s+(?:is|was|are|=)\\s+${NO_VALUE}\\S`, "i"),
+  // "access token X", "api key X" followed directly by a token-like value.
+  /\b(?:access|refresh|auth|api|bearer|personal access)[ _-]?(?:token|key)\s+[A-Za-z0-9._~+/=-]*[0-9][A-Za-z0-9._~+/=-]{7,}/i,
   /\bauthorization\s*:\s*\S/i,
   /\bbearer\s+[A-Za-z0-9._~+/=-]{12,}/i,
   /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}/,
@@ -37,6 +43,10 @@ const SECRET_LINE_PATTERNS = [
   /\bsk-[A-Za-z0-9_-]{16,}/,
   /\bxox[a-z]-[A-Za-z0-9-]{10,}/,
   /\bfhmcp_[A-Za-z0-9_-]{8,}/,
+  /\bglpat-[A-Za-z0-9_-]{20,}/,
+  /\bhf_[A-Za-z0-9]{30,}/,
+  /\bAIza[0-9A-Za-z_-]{35}/,
+  /\beyJ[A-Za-z0-9_-]{5,}\.eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}/,
   /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/,
   /\b[a-z][a-z0-9+.-]*:\/\/[^\s/@:]+:[^\s/@]+@/i,
 ];
@@ -165,21 +175,27 @@ export function extractClaude(payload, env) {
   }
   if (typeof content !== "string" || !content.trim()) return null;
   if (!isClaudeMemoryFile(input.file_path, payload.cwd, env)) return null;
+  // MEMORY.md is the index of topic files, not a memory itself.
+  const file = basename(input.file_path);
+  if (file.toLowerCase() === "memory.md") return null;
   return {
     source: "claude-code",
     content,
-    context: "claude-code auto memory",
+    context: `claude-code auto memory: ${file}`,
     tags: ["source:claude-code", "mirror:native-memory"],
-    metadata: { source: "claude-code", file: basename(input.file_path) },
+    metadata: { source: "claude-code", file },
     timestamp: new Date().toISOString(),
   };
 }
 
-// Pi extension payload: {"toolName":"memory_write","args":{target,content}}.
+// Pi extension payload: {"toolName":"memory_write","args":{target,content,mode}}.
+// Only appends (the default mode) are new facts; an overwrite replaces the
+// whole of MEMORY.md, so it is not mirrored as new content.
 export function extractPi(payload) {
   if (payload.toolName !== "memory_write") return null;
   const args = parseArgs(payload.args);
   if (!args || args.target !== "long_term" || typeof args.content !== "string") return null;
+  if (args.mode !== undefined && args.mode !== "append") return null;
   return {
     source: "pi",
     content: args.content,

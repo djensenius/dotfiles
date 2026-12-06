@@ -1414,9 +1414,27 @@ and keeps the file at mode `600`. The key is not written to `mcp.json`: its
 `Authorization` header is a Pi `!command` that reads `pi.key` when Pi connects.
 The installer never prints the key or URL; if either file is missing it says
 Hindsight was not configured, and insecure or invalid files, or a symlinked or
-non-regular `mcp.json`, are skipped with a warning and left unchanged. Copilot CLI and Claude Code register their Hindsight MCP servers
-separately with `hindsight/install-clients.py` from the `docker-images`
-repository.
+non-regular `mcp.json`, are skipped with a warning and left unchanged.
+
+The installer also registers the `hindsight` MCP server for Copilot CLI and
+Claude Code when that client's owner-only key file (`copilot.key` or
+`claude.key`) and `mcp-url` exist in the same directory, so a new machine needs
+no separate command. It ensures
+`mcpServers.hindsight = {"type": "http", "url": <url>, "headers":
+{"Authorization": "Bearer <key>"}}` in `${COPILOT_HOME:-~/.copilot}/mcp-config.json`
+(created at mode `600` if missing) and in `~/.claude.json`
+(`$CLAUDE_CONFIG_DIR/.claude.json` when `CLAUDE_CONFIG_DIR` is set). These clients
+need the key in their config, so it is read from the key file inside the helper,
+never passed on a command line, and never printed. Every other key in those files
+is kept; an identical entry is left alone, while a different existing `hindsight`
+entry is never replaced (the installer warns instead). The file is replaced
+atomically only if it did not change meanwhile and is kept at mode `600`. A
+symlinked, non-regular or invalid file, a non-object `mcpServers`, or a missing
+`~/.claude.json` (start Claude Code once first) is skipped with a warning. After
+adding the entry, restart running Copilot CLI or Claude Code sessions; a running
+client may rewrite its config, and re-running the installer adds it again.
+`hindsight/install-clients.py` in the `docker-images` repository remains an
+alternative (for example, with `--replace` to change an existing entry).
 
 ##### Automatic native memory mirroring
 
@@ -1426,8 +1444,8 @@ saves natively reaches the shared memory even if it forgets to pair it:
 | Harness | What is mirrored | Hook |
 | --- | --- | --- |
 | Copilot CLI | `store_memory` facts (tagged with their scope) | `${COPILOT_HOME:-~/.copilot}/hooks/hindsight-mirror.json` (`postToolUse`, matcher `store_memory`) |
-| Claude Code | `Write`/`Edit`/`MultiEdit` text written to `.md` files in `${CLAUDE_CONFIG_DIR:-~/.claude}/projects/*/memory/` | a `PostToolUse` entry merged into `${CLAUDE_CONFIG_DIR:-~/.claude}/settings.json` |
-| Pi | successful `memory_write` calls with `target: long_term` | the repository-owned extension [`hindsight-mirror.ts`](ai-tools/extensions/hindsight-mirror.ts), linked into `${PI_CODING_AGENT_DIR:-~/.pi/agent}/extensions/` |
+| Claude Code | `Write`/`Edit`/`MultiEdit` text written to topic `.md` files in `${CLAUDE_CONFIG_DIR:-~/.claude}/projects/*/memory/` (not the `MEMORY.md` index) | a `PostToolUse` entry merged into `${CLAUDE_CONFIG_DIR:-~/.claude}/settings.json` |
+| Pi | successful `memory_write` appends with `target: long_term` (not `mode: overwrite`, which replaces the whole file) | the repository-owned extension [`hindsight-mirror.ts`](ai-tools/extensions/hindsight-mirror.ts), linked into `${PI_CODING_AGENT_DIR:-~/.pi/agent}/extensions/` |
 
 Each hook runs the [`hindsight-mirror` launcher](ai-tools/bin/hindsight-mirror)
 (linked into `${BIN_DIR:-$HOME/.local/bin}`), which runs the dependency-free
@@ -1437,8 +1455,8 @@ Hindsight's HTTP API with the harness's own owner-only key in
 `${HINDSIGHT_CONFIG_DIR:-~/.config/hindsight}` (`copilot.key`, `claude.key` or
 `pi.key`) and the shared `mcp-url` file, which must pass the same checks as
 Pi's MCP registration. The installer adds the Copilot CLI and Claude Code hooks
-only when that harness's key file and `mcp-url` exist, and otherwise says
-mirroring was not configured; the Pi extension is always linked but does
+only when that harness's key file and `mcp-url` exist and pass those checks,
+and otherwise says mirroring was not configured or warns and skips the hook; the Pi extension is always linked but does
 nothing without `pi.key`. Re-running the installer is idempotent: the Claude
 Code entry is added once and updated in place, every other setting and hook is
 kept, and a symlinked, non-regular, invalid or unexpectedly shaped
@@ -1448,7 +1466,8 @@ warning.
 Each item is tagged `source:<harness>` and `mirror:native-memory`, and its
 `document_id` is derived from the content hash, so repeating the same save
 updates rather than duplicates it. Lines that look like credentials (private
-keys, password or token assignments, well-known token formats) are removed
+keys, password or token assignments, prose such as "my token is …", well-known
+token formats and JWTs) are removed
 before sending, and content is capped at 8000 characters. Hooks never block
 the agent and never print the key, URL or memory content; if a relevant save
 cannot be mirrored, the agent is told to retain it to Hindsight manually.

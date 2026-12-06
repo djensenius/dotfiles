@@ -1,9 +1,11 @@
 #!/usr/bin/env node
 // Installs the managed hindsight-mirror hook for one harness:
 //
-//   install-hindsight-hooks.mjs copilot <hooks/hindsight-mirror.json> <launcher>
-//   install-hindsight-hooks.mjs claude  <settings.json> <launcher>
+//   install-hindsight-hooks.mjs copilot <hooks/hindsight-mirror.json> <launcher> <key-file> <url-file>
+//   install-hindsight-hooks.mjs claude  <settings.json> <launcher> <key-file> <url-file>
 //
+// The key and URL files are validated first (never printed); an unusable pair
+// skips the hook (exit 3), since the mirror would only be a silent no-op.
 // The Copilot hook file is owned by this installer and replaced as a whole.
 // Claude Code's settings.json is merged: every other key and hook is kept and
 // the managed PostToolUse entry is added once or updated in place. Symlinked,
@@ -12,6 +14,7 @@
 import { randomBytes } from "node:crypto";
 import { closeSync, fchmodSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
+import { hindsightFilesProblem } from "./hindsight-config.mjs";
 
 const SKIPPED = 3;
 const HOOK_TIMEOUT_SECONDS = 15;
@@ -134,11 +137,14 @@ function installClaude(path, launcher) {
   finish(path, existing, `${JSON.stringify(settings, null, 2)}\n`, 0o600);
 }
 
-const [harness, target, launcher] = process.argv.slice(2);
-if (!["copilot", "claude"].includes(harness) || !target?.startsWith("/") || !launcher?.startsWith("/")) {
-  console.error("usage: install-hindsight-hooks.mjs copilot|claude <absolute-target> <absolute-launcher>");
+const [harness, target, launcher, keyPath, urlPath] = process.argv.slice(2);
+if (!["copilot", "claude"].includes(harness) ||
+  ![target, launcher, keyPath, urlPath].every((path) => path?.startsWith("/"))) {
+  console.error("usage: install-hindsight-hooks.mjs copilot|claude <absolute-target> <absolute-launcher> <absolute-key-file> <absolute-url-file>");
   process.exit(64);
 }
+const problem = hindsightFilesProblem(keyPath, urlPath);
+if (problem) skip(problem);
 try {
   if (harness === "copilot") installCopilot(target, launcher);
   else installClaude(target, launcher);

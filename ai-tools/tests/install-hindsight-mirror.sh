@@ -87,10 +87,12 @@ run_functions() {
       # shellcheck disable=SC1090
       source "$installer"
       MISE_BIN="$MOCK_MISE"
+      [ -z "${UNSET_CLAUDE_CONFIG_DIR:-}" ] || unset CLAUDE_CONFIG_DIR
       for function_name in "$@"; do
         "$function_name"
       done
       printf "status: %s\n" "$HINDSIGHT_MIRROR_STATUS"
+      printf "mcp: Copilot %s; Claude %s\n" "$COPILOT_HINDSIGHT_STATUS" "$CLAUDE_HINDSIGHT_STATUS"
     ' bash "$INSTALLER" "$@" > "$root/out" 2>&1
 }
 
@@ -254,6 +256,158 @@ run_functions "$root" install_hindsight_mirror
 assert_contains "skipped Copilot CLI hindsight-mirror hook" "$root/out"
 [ -L "$root/copilot/hooks/hindsight-mirror.json" ] || fail "symlinked hook must stay a symlink"
 [ "$(cat "$root/personal-hook.json")" = "{}" ] || fail "symlink target must be unchanged"
+
+# A key file readable by others (or an invalid URL) skips the hook with a
+# fixed warning and writes nothing.
+root="$tmp/bad-key-mode"
+write_hindsight_files "$root" copilot claude
+chmod 644 "$root/hindsight/copilot.key"
+run_functions "$root" install_hindsight_mirror
+assert_contains "Hindsight key file must be a non-empty regular file owned by you with mode 600; skipped Copilot CLI hindsight-mirror hook" "$root/out"
+assert_contains "Copilot CLI skipped (see warning); Claude Code installed" "$root/out"
+[ ! -e "$root/copilot/hooks/hindsight-mirror.json" ] || fail "hook must not be written for a bad key file"
+assert_no_secrets "$root/out"
+root="$tmp/bad-url"
+write_hindsight_files "$root" claude
+printf '%s\n' 'http://memory.example.test/mcp/personal/' > "$root/hindsight/mcp-url"
+run_functions "$root" install_hindsight_mirror
+assert_contains "Hindsight URL is invalid" "$root/out"
+assert_contains "Claude Code skipped (see warning)" "$root/out"
+[ ! -e "$root/claude/settings.json" ] || fail "settings.json must not be written for an invalid URL"
+assert_not_contains "memory.example.test" "$root/out"
+
+# Hook modes always exit 0, even with HOME unset.
+printf '{}' | env -u HOME PATH="$tmp/bin:$PATH" "$LAUNCHER_SRC" claude-hook > "$tmp/nohome.out" 2>&1 ||
+  fail "launcher must exit 0 with HOME unset"
+
+# --- Hindsight MCP registration for Copilot CLI and Claude Code ---
+expected_server="{\"type\":\"http\",\"url\":\"$URL\",\"headers\":{\"Authorization\":\"Bearer $KEY\"}}"
+assert_server() {
+  local file="$1" message="$2"
+  assert_json "$file" "JSON.stringify(value.mcpServers.hindsight) === $(node -p 'JSON.stringify(process.argv[1])' "$expected_server")" "$message"
+  [ "$(file_mode "$file")" = 600 ] || fail "$file must be mode 600"
+}
+
+# Not configured: nothing created or changed.
+root="$tmp/mcp-unconfigured"
+mkdir -p "$root/claude"
+printf '{"numStartups": 3}\n' > "$root/claude/.claude.json"
+cp "$root/claude/.claude.json" "$root/claude.before"
+run_functions "$root" install_clients_hindsight_mcp
+assert_contains "Hindsight MCP was not configured for Copilot CLI" "$root/out"
+assert_contains "Hindsight MCP was not configured for Claude Code" "$root/out"
+assert_contains "mcp: Copilot not configured; Claude not configured" "$root/out"
+[ ! -e "$root/copilot/mcp-config.json" ] || fail "Copilot mcp-config.json must not be created"
+cmp -s "$root/claude/.claude.json" "$root/claude.before" || fail ".claude.json must be unchanged"
+
+# Added: Copilot file created, Claude entry added with every other key kept.
+root="$tmp/mcp-add"
+write_hindsight_files "$root" copilot claude
+mkdir -p "$root/claude"
+cat > "$root/claude/.claude.json" <<'JSON'
+{
+  "numStartups": 42,
+  "projects": { "/synthetic/project": { "allowedTools": ["Bash"], "mcpServers": {} } },
+  "mcpServers": { "personal": { "type": "stdio", "command": "personal-mcp", "env": { "TOKEN": "${PERSONAL}" } } },
+  "oauthAccount": { "emailAddress": "user@example.test" }
+}
+JSON
+chmod 644 "$root/claude/.claude.json"
+run_functions "$root" install_clients_hindsight_mcp
+assert_contains "registered Copilot CLI hindsight MCP server (added)" "$root/out"
+assert_contains "registered Claude Code hindsight MCP server (added)" "$root/out"
+assert_contains "Restart any running Copilot CLI or Claude Code sessions" "$root/out"
+assert_contains "mcp: Copilot configured (added); Claude configured (added)" "$root/out"
+assert_no_secrets "$root/out"
+assert_server "$root/copilot/mcp-config.json" "Copilot hindsight entry"
+assert_json "$root/copilot/mcp-config.json" "Object.keys(value).join() === 'mcpServers' && Object.keys(value.mcpServers).join() === 'hindsight'" \
+  "new Copilot mcp-config.json must hold only the hindsight server"
+assert_server "$root/claude/.claude.json" "Claude hindsight entry"
+assert_json "$root/claude/.claude.json" "value.numStartups === 42 &&
+  value.projects['/synthetic/project'].allowedTools[0] === 'Bash' &&
+  value.mcpServers.personal.env.TOKEN === '\${PERSONAL}' &&
+  value.oauthAccount.emailAddress === 'user@example.test' &&
+  Object.keys(value.mcpServers).join() === 'personal,hindsight'" \
+  "Claude .claude.json must keep every unrelated key"
+find "$root" -name '*.tmp' | grep -q . && fail "temporary files must be removed"
+
+# Identical: up to date, no write, no restart note.
+cp "$root/claude/.claude.json" "$root/claude.first"
+cp "$root/copilot/mcp-config.json" "$root/copilot.first"
+run_functions "$root" install_clients_hindsight_mcp
+assert_contains "registered Copilot CLI hindsight MCP server (is up to date)" "$root/out"
+assert_contains "registered Claude Code hindsight MCP server (is up to date)" "$root/out"
+assert_not_contains "Restart any running" "$root/out"
+cmp -s "$root/claude/.claude.json" "$root/claude.first" || fail "identical entry must not rewrite .claude.json"
+cmp -s "$root/copilot/mcp-config.json" "$root/copilot.first" || fail "identical entry must not rewrite mcp-config.json"
+
+# Different: left unchanged with a fixed warning.
+printf '%s\n' "other-key-do-not-leak" > "$root/hindsight/claude.key"
+chmod 600 "$root/hindsight/claude.key"
+run_functions "$root" install_clients_hindsight_mcp
+assert_contains "Claude Code .claude.json already has a different hindsight registration; left unchanged; skipped Claude Code hindsight MCP server" "$root/out"
+assert_contains "mcp: Copilot configured; Claude skipped (see warning)" "$root/out"
+cmp -s "$root/claude/.claude.json" "$root/claude.first" || fail "different entry must be left unchanged"
+assert_no_secrets "$root/out"
+assert_not_contains "other-key-do-not-leak" "$root/out"
+
+# The default Claude path is $HOME/.claude.json when CLAUDE_CONFIG_DIR is unset.
+root="$tmp/mcp-home"
+write_hindsight_files "$root" claude
+mkdir -p "$root/home"
+printf '{"keep": true}\n' > "$root/home/.claude.json"
+UNSET_CLAUDE_CONFIG_DIR=1 run_functions "$root" install_clients_hindsight_mcp
+assert_contains "registered Claude Code hindsight MCP server (added)" "$root/out"
+assert_server "$root/home/.claude.json" "default Claude path entry"
+assert_json "$root/home/.claude.json" "value.keep === true" "default Claude path must keep keys"
+
+# Missing .claude.json, symlinks, invalid JSON, a bad mcpServers and a missing
+# key are skipped and leave the files unchanged.
+for kind in missing symlink invalid servers-array missing-key; do
+  root="$tmp/mcp-$kind"
+  write_hindsight_files "$root" copilot claude
+  mkdir -p "$root/claude" "$root/copilot"
+  printf '{"keep": true}\n' > "$root/claude/.claude.json"
+  case "$kind" in
+    missing) rm "$root/claude/.claude.json" ;;
+    symlink)
+      mv "$root/claude/.claude.json" "$root/real.json"
+      ln -s "$root/real.json" "$root/claude/.claude.json"
+      printf '{}\n' > "$root/real-copilot.json"
+      ln -s "$root/real-copilot.json" "$root/copilot/mcp-config.json"
+      ;;
+    invalid) printf '{ "keep": \n' > "$root/claude/.claude.json" ;;
+    servers-array) printf '{ "mcpServers": [] }\n' > "$root/claude/.claude.json" ;;
+    missing-key) rm "$root/hindsight/claude.key" ;;
+  esac
+  if [ -e "$root/claude/.claude.json" ]; then
+    cp -P "$root/claude/.claude.json" "$root/before"
+  fi
+  run_functions "$root" install_clients_hindsight_mcp
+  assert_no_secrets "$root/out"
+  case "$kind" in
+    missing)
+      assert_contains "Claude Code is not initialised (no .claude.json)" "$root/out"
+      [ ! -e "$root/claude/.claude.json" ] || fail ".claude.json must not be created"
+      ;;
+    symlink)
+      assert_contains "Claude Code .claude.json is a symlink or not a regular file; left unchanged" "$root/out"
+      assert_contains "Copilot CLI mcp-config.json is a symlink or not a regular file; left unchanged" "$root/out"
+      [ -L "$root/claude/.claude.json" ] && [ -L "$root/copilot/mcp-config.json" ] || fail "symlinks must stay"
+      assert_not_contains "hindsight" "$root/real.json"
+      assert_not_contains "hindsight" "$root/real-copilot.json"
+      ;;
+    invalid) assert_contains "Claude Code .claude.json is not valid JSON; left unchanged" "$root/out" ;;
+    servers-array) assert_contains "Claude Code .claude.json mcpServers is not an object; left unchanged" "$root/out" ;;
+    missing-key)
+      assert_contains "Hindsight MCP was not configured for Claude Code" "$root/out"
+      assert_contains "mcp: Copilot configured (added); Claude not configured" "$root/out"
+      ;;
+  esac
+  if [ "$kind" != missing ] && [ "$kind" != symlink ]; then
+    cmp -s "$root/claude/.claude.json" "$root/before" || fail "$kind .claude.json must be unchanged"
+  fi
+done
 
 # The Pi extension is linked like the other repository extensions, which stay.
 root="$tmp/pi"
