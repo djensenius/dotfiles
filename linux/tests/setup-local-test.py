@@ -808,7 +808,7 @@ exit 99""")
         link.symlink_to(checkout / "fish")
         startup_bin = self.case / "startup-bin"
         startup_bin.mkdir()
-        for name in ("mkdir", "ln", "rm", "rmdir"):
+        for name in ("mkdir", "ln", "rm", "rmdir", "chmod"):
             (startup_bin / name).symlink_to(shutil.which(name))
         calls = self.case / "copilot-calls"
         copilot = startup_bin / "copilot"
@@ -822,9 +822,10 @@ exit 99""")
                "XDG_DATA_HOME": str(self.case / "custom-data"),
                "XDG_CACHE_HOME": str(self.home / ".cache")}
         target = self.case / "custom-data/dotfiles/fish/completions/copilot.fish"
-        def startup(command="complete -C 'copilot --fixture'"):
+        def startup(command="complete -C 'copilot --fixture'", mask=None):
             return subprocess.run([shutil.which("fish"), "-i", "-c", command],
-                                  env=env, cwd=self.home, text=True, capture_output=True)
+                                  env=env, cwd=self.home, text=True, capture_output=True,
+                                  preexec_fn=(lambda: os.umask(mask)) if mask is not None else None)
 
         before = {p.relative_to(checkout): p.read_bytes()
                   for p in checkout.rglob("*") if p.is_file()}
@@ -866,6 +867,35 @@ exit 99""")
         self.assertEqual(preferred.stderr, "")
         self.assertIn("--user-existing", preferred.stdout)
         user_completion.unlink()
+
+        # A restrictive caller umask must not make new components inaccessible
+        # or the published completion unreadable, and must remain unchanged.
+        restricted_parent = self.case / "restricted-parent"
+        restricted_parent.mkdir(mode=0o751)
+        restricted_parent.chmod(0o751)
+        restricted_data = restricted_parent / "new-data"
+        # Set the data path after Fish's own startup, which may create it itself.
+        restricted = startup(
+            f"set -gx XDG_DATA_HOME {shlex.quote(str(restricted_data))}; "
+            f"source {shlex.quote(str(checkout / 'fish/conf.d/53-github-copilot-cli.fish'))}; "
+            "umask; complete -C 'copilot --fixture'", mask=0o777)
+        self.assertEqual(restricted.stderr, "")
+        self.assertEqual(restricted.returncode, 0)
+        self.assertIn("0777", restricted.stdout)
+        self.assertIn("--fixture-generated", restricted.stdout)
+        self.assertEqual(restricted_parent.stat().st_mode & 0o777, 0o751)
+        for directory in (restricted_data, restricted_data / "dotfiles",
+                          restricted_data / "dotfiles/fish",
+                          restricted_data / "dotfiles/fish/completions"):
+            self.assertEqual(directory.stat().st_mode & 0o777, 0o700)
+        restricted_target = restricted_data / "dotfiles/fish/completions/copilot.fish"
+        self.assertEqual(restricted_target.stat().st_mode & 0o777, 0o600)
+        self.assertFalse((restricted_target.parent / ".copilot-generation").exists())
+        env["XDG_DATA_HOME"] = str(restricted_data)
+        restricted_again = startup("complete -C 'copilot --fixture'", mask=0o777)
+        self.assertEqual(restricted_again.stderr, "")
+        self.assertIn("--fixture-generated", restricted_again.stdout)
+        env["XDG_DATA_HOME"] = str(self.case / "custom-data")
 
         target.unlink()
         copilot.write_text("#!/bin/sh\necho partial\necho generation-error >&2\nexit 7\n")
@@ -933,6 +963,17 @@ exit 99""")
         ln.unlink()
         ln.symlink_to(shutil.which("ln"))
 
+        chmod = startup_bin / "chmod"
+        chmod.unlink()
+        chmod.write_text("#!/bin/sh\nexit 1\n")
+        chmod.chmod(0o755)
+        permissions_failed = startup("true", mask=0o777)
+        self.assertIn("Cannot set permissions on Copilot Fish completion", permissions_failed.stderr)
+        self.assertFalse(target.exists())
+        self.assertFalse(lock.exists())
+        chmod.unlink()
+        chmod.symlink_to(shutil.which("chmod"))
+
         # mkdir can fail because another shell won the creation race.
         race_data = self.case / "race-data"
         race_data.mkdir()
@@ -940,7 +981,7 @@ exit 99""")
         mkdir = startup_bin / "mkdir"
         mkdir.unlink()
         mkdir.write_text("#!/bin/sh\n"
-                         f'if [ "$2" = {shlex.quote(str(race_dir))} ]; then\n'
+                         f'if [ "$4" = {shlex.quote(str(race_dir))} ]; then\n'
                          '  /usr/bin/mkdir "$@"\n  exit 1\nfi\n'
                          'exec /usr/bin/mkdir "$@"\n')
         mkdir.chmod(0o755)
@@ -955,8 +996,8 @@ exit 99""")
         unsafe_data.mkdir()
         unsafe_dir = unsafe_data / "dotfiles"
         mkdir.write_text("#!/bin/sh\n"
-                         f'if [ "$2" = {shlex.quote(str(unsafe_dir))} ]; then\n'
-                         f'  /usr/bin/ln -s {shlex.quote(str(checkout))} "$2"\n'
+                         f'if [ "$4" = {shlex.quote(str(unsafe_dir))} ]; then\n'
+                         f'  /usr/bin/ln -s {shlex.quote(str(checkout))} "$4"\n'
                          '  exit 1\nfi\nexec /usr/bin/mkdir "$@"\n')
         env["XDG_DATA_HOME"] = str(unsafe_data)
         raced_unsafe = startup("true")

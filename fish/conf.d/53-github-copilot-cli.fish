@@ -92,7 +92,7 @@ begin
                 break
             end
             # Another shell may have created it after our existence check.
-            mkdir -- "$component" 2>/dev/null
+            /bin/sh -c 'umask 077; exec mkdir -m 700 -- "$1"' sh "$component" 2>/dev/null
         end
         if test -L "$component"; or not test -d "$component"
             set safe 0
@@ -123,10 +123,12 @@ begin
             # A private directory serializes concurrent shells and prevents
             # partial or failed output from becoming a completion.
             set -l lock "$completion_dir/.copilot-generation"
-            if mkdir -m 700 -- "$lock" 2>/dev/null
+            if /bin/sh -c 'umask 077; exec mkdir -m 700 -- "$1"' sh "$lock" 2>/dev/null
                 if copilot completion fish >"$lock/copilot.fish"
                     if test -s "$lock/copilot.fish"
-                        if not command ln -n -- "$lock/copilot.fish" "$target"
+                        if not command chmod 600 -- "$lock/copilot.fish"
+                            echo "Cannot set permissions on Copilot Fish completion: $lock/copilot.fish" >&2
+                        else if not command ln -n -- "$lock/copilot.fish" "$target"
                             echo "Cannot install Copilot Fish completion: $target" >&2
                         end
                     else
