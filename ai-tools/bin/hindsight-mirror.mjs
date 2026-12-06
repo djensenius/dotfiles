@@ -27,13 +27,21 @@ export const FAILURE_MESSAGE =
 // Any line matching one of these is dropped entirely, never partially kept.
 // Prose such as "the password is stored in 1Password" names no value.
 const NO_VALUE = "(?!(?:stored|kept|saved|managed|in|on|at|not|never|required|rotated|changed|set|the same)\\b)";
-const SECRET_WORD = "(?:password|passphrase|passwd|pw|pwd|pin[ _-]?(?:code|number)|pin|api[ _-]?key|access[ _-]?key|secret(?:[ _-]?key)?|client[ _-]?secret|(?:access|refresh|auth|api|personal access)?[ _-]?token|credentials?)";
+// Other secret labels: "pass" (not "bypass"), passcodes, Wi-Fi keys and PSKs,
+// door and alarm codes, recovery codes and keys, and wallet seed phrases.
+const CODE_WORD = "(?:alarm|door|garage|gate|lock|unlock|safe)[ _-]?code";
+const EXTRA_WORD = `(?<![a-z])pass(?:code|key)?|(?:wi-?fi|wpa[23]?|wireless|network)[ _-]?key|(?<![a-z])psk|(?:recovery|backup)[ _-]?(?:codes?|key)|seed[ _-]?phrase|mnemonic|${CODE_WORD}`;
+// Bounded context between a label and its colon ("password for wifi:",
+// "password (router):"), then optional spaces. Spaces before the context
+// belong to the context only, so long space runs stay linear.
+const QUALIFIER = "(?:\\s+(?:for|of|on|to)\\s[^:=\\s][^:=\\n]{0,39}?|\\s*\\([^)\\n]{0,40}\\))?\\s*";
+const SECRET_WORD = "(?:password|passphrase|passwd|passcode|pw|pwd|pin[ _-]?(?:code|number)|pin|(?:wi-?fi|wpa[23]?|wireless|network)[ _-]?key|psk|(?:recovery|backup)[ _-]?(?:codes?|key)|seed[ _-]?phrase|mnemonic|(?:alarm|door|garage|gate|lock|unlock|safe)[ _-]?code|api[ _-]?key|access[ _-]?key|secret(?:[ _-]?key)?|client[ _-]?secret|(?:access|refresh|auth|api|personal access)?[ _-]?token|credentials?)";
 // Label words match without a leading word boundary so compound names such as
 // PGPASSWORD=, db_password: and X-Api-Key: are caught; an unanchored start keeps
 // matching linear on long lines. "pin" alone must not follow a letter (Chopin).
-const LABEL_WORD = "(?:password|passphrase|passwd|pw|pwd|api[ _-]?key|access[ _-]?key|secret(?:[ _-]?key)?|client[ _-]?secret|token|credentials?|private[ _-]?key|(?<![a-z])pin(?:[ _-]?(?:code|number))?)";
+const LABEL_WORD = `(?:password|passphrase|passwd|pw|pwd|api[ _-]?key|access[ _-]?key|secret(?:[ _-]?key)?|client[ _-]?secret|token|credentials?|private[ _-]?key|(?<![a-z])pin(?:[ _-]?(?:code|number))?|${EXTRA_WORD})`;
 // Closing quotes or Markdown emphasis between the label and its colon.
-const LABEL_CLOSE = "\\b[\"'*_`]*\\s*";
+const LABEL_CLOSE = "\\b[\"'*_`]*";
 // JWT-shaped "eyJ….eyJ….sig", checked per dot-separated segment so long
 // runs stay linear (an equivalent single regex backtracks quadratically).
 function hasJwt(line) {
@@ -67,13 +75,13 @@ const BASE64_TAIL = /^\s*(?=[^\s]*[0-9+/])[A-Za-z0-9+/_-]+={0,2}\s*$/;
 const BASE64_PADDED = /^\s*[A-Za-z0-9+/_-]+={1,2}\s*$/;
 
 const SECRET_LINE_PATTERNS = [
-  new RegExp(`(?:password|passphrase|passwd|pw|pwd|api[ _-]?key|access[ _-]?key|private[ _-]?key|secret(?:[ _-]?key)?|client[ _-]?secret|token|credentials?)${LABEL_CLOSE}[:=][*_\\s]*[^\\s*_]`, "i"),
+  new RegExp(`(?:password|passphrase|passwd|pw|pwd|api[ _-]?key|access[ _-]?key|private[ _-]?key|secret(?:[ _-]?key)?|client[ _-]?secret|token|credentials?|${EXTRA_WORD})${LABEL_CLOSE}${QUALIFIER}[:=][*_\\s]*[^\\s*_]`, "i"),
   // "my token is X", "the password for wifi is X", "the API key was X".
   new RegExp(`\\b${SECRET_WORD}(?:\\s+(?:for|of|to)\\s+[^\\s:=]+(?:\\s+[^\\s:=]+){0,3}?)?\\s+(?:is|was|are|=)\\s+${NO_VALUE}\\S`, "i"),
   // "access token X", "api key X" followed directly by a token-like value.
   /\b(?:access|refresh|auth|api|bearer|personal access)[ _-]?(?:token|key)\s+[A-Za-z0-9._~+/=-]*[0-9][A-Za-z0-9._~+/=-]{7,}/i,
   // "PIN: 1234", "sim_pin=\"1234\"", "PIN #1234", "pin 4821".
-  /(?<![a-z])pin(?:[ _-]?(?:code|number))?\b["'*_`]*\s*(?:[:=][*_\s]*(?:["']\s*)?\d|(?:#\s*)?\d{4,}\b)/i,
+  new RegExp(`(?:(?<![a-z])pin(?:[ _-]?(?:code|number))?|(?<![a-z])passcode|${CODE_WORD})\\b["'*_\`]*\\s*(?:[:=][*_\\s]*(?:["']\\s*)?\\d|(?:#\\s*)?\\d{4,}\\b)`, "i"),
   /\bauthorization\s*:\s*\S/i,
   /\bbearer\s+[A-Za-z0-9._~+/=-]{12,}/i,
   /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}/,
@@ -92,7 +100,7 @@ const SECRET_LINE_PATTERNS = [
 
 // A secret label with its value on the following line(s), such as
 // "password:", "**Password:**" or a YAML block scalar "private_key: |2 # pem".
-const SECRET_LABEL_ONLY = new RegExp(`${LABEL_WORD}${LABEL_CLOSE}[:=][*_]*\\s*(?:[|>][-+0-9]*\\s*)?(?:#.*)?$`, "i");
+const SECRET_LABEL_ONLY = new RegExp(`${LABEL_WORD}${LABEL_CLOSE}${QUALIFIER}[:=][*_]*\\s*(?:[|>][-+0-9]*\\s*)?(?:#.*)?$`, "i");
 
 // Private-key block state after a line. PEM and PuTTY blocks are tracked
 // separately ({pem: Set of open labels, putty: boolean}); markers apply in

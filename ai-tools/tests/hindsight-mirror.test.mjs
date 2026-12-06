@@ -222,6 +222,7 @@ test("redaction stays linear on long single lines", () => {
   for (const line of [
     base64url, "a-".repeat(128 * 1024), "a_".repeat(128 * 1024), "eyJ-".repeat(64 * 1024),
     `password:${spaces}x`, `pin${spaces}x`, `pin:${spaces}x`,
+    `password for${spaces}x`, `password for x${spaces}y`, `door code${spaces}x`,
     Array.from({ length: 20000 }, (_, i) => `-----BEGIN K${i} PRIVATE KEY-----`).join("\n"),
   ]) {
     const started = Date.now();
@@ -316,6 +317,17 @@ test("credential-shaped lines are redacted and content is capped", async () => {
     "the pin code is 7531",
     "PIN #9182",
     "garage PIN 7364",
+    "password for wifi: hunter4",
+    "Password (router): hunter5",
+    "DB_PASS=hunter6",
+    "user/pass: admin/hunter7",
+    "passcode: 2580",
+    "WPA key: hunter8",
+    "psk=hunter9",
+    "door code is 1470",
+    "garage code 3690",
+    "recovery key: synthetic-recovery",
+    "seed phrase: synthetic words",
     "Use access token synthetic0access0token",
     "glpat-" + "e".repeat(20),
     "hf_" + "f".repeat(34),
@@ -388,6 +400,9 @@ test("credential-shaped lines are redacted and content is capped", async () => {
     "The password is stored in 1Password.",
     "The user rotates API tokens monthly.",
     "The wifi password is not shared with guests.",
+    "The user bypassed the cache.",
+    "compass: north",
+    "The passkey is stored on the iPhone.",
   ]) assert.equal(redact(prose), prose);
   requests = [];
   await runHelper("pi", { toolName: "memory_write", args: { target: "long_term", content: "x".repeat(MAX_CONTENT_CHARS + 500) } });
