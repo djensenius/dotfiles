@@ -328,17 +328,7 @@ install_hindsight_mirror_hook() {
     { [ ! -e "$url_file" ] && [ ! -L "$url_file" ]; }; then
     HINDSIGHT_MIRROR_HOOK_STATUS="not configured"
     log "Hindsight mirroring was not configured for $label; to enable it, create $key_file and $url_file (mode 600) and re-run"
-    # With a custom directory selected, an existing hook (and Pi's record) is
-    # repointed at it, so no harness falls back to the default directory's
-    # bank; mirroring stays off until the files exist.
-    [ -n "$persisted_dir" ] || return 0
-    if result="$(mise_exec node "$DIR/bin/install-hindsight-hooks.mjs" --unvalidated "$harness" \
-      "$target" "$launcher" "$key_file" "$url_file" "$persisted_dir" 2>&1)"; then
-      result="${result##*$'\n'}"
-      [ "$result" = "not present" ] || ok "$label hindsight-mirror hook set to HINDSIGHT_CONFIG_DIR ($result); mirroring stays off until its files exist"
-    else
-      warn "${result##*$'\n'}; left the $label hindsight-mirror hook"
-    fi
+    repoint_hindsight_mirror_hook "$@"
     return 0
   fi
   args=("$harness" "$target" "$launcher" "$key_file" "$url_file")
@@ -354,9 +344,31 @@ install_hindsight_mirror_hook() {
   if [ "$status" -eq 3 ]; then
     HINDSIGHT_MIRROR_HOOK_STATUS="skipped (see warning)"
     warn "$result; skipped $label hindsight-mirror hook"
+    repoint_hindsight_mirror_hook "$@"
     return 0
   fi
   die "failed to install $label hindsight-mirror hook: $result"
+}
+
+# With a custom directory selected whose files are missing or unusable, an
+# existing Copilot CLI or Claude Code hook (and Pi's record) is repointed at
+# it without validation, so no harness falls back to the default directory's
+# bank; mirroring stays off until usable files exist. Takes the same
+# arguments as install_hindsight_mirror_hook.
+repoint_hindsight_mirror_hook() {
+  local harness="$1" key_file="$2" target="$3" launcher="$4" label="$5"
+  local persisted_dir="${6:-}" url_file result
+
+  [ -n "$persisted_dir" ] || return 0
+  url_file="$(dirname "$key_file")/mcp-url"
+  if result="$(mise_exec node "$DIR/bin/install-hindsight-hooks.mjs" --unvalidated "$harness" \
+    "$target" "$launcher" "$key_file" "$url_file" "$persisted_dir" 2>&1)"; then
+    result="${result##*$'\n'}"
+    [ "$result" = "not present" ] ||
+      ok "$label hindsight-mirror set to HINDSIGHT_CONFIG_DIR ($result); mirroring stays off until its files are usable"
+  else
+    warn "${result##*$'\n'}; left the $label hindsight-mirror configuration"
+  fi
 }
 
 # One-way mirroring of native memory saves into Hindsight: links the launcher

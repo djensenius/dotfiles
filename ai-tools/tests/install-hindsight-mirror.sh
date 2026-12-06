@@ -498,7 +498,7 @@ assert_json "$root/pi/hindsight-mirror.json" "value.hindsightConfigDir.endsWith(
 cp "$root/pi/hindsight-mirror.json" "$root/pi.other"
 mv "$other/pi.key" "$root/pi.key.saved"
 CUSTOM_HINDSIGHT_DIR="$other" run_functions "$root" install_hindsight_mirror
-assert_contains "Pi hindsight-mirror hook set to HINDSIGHT_CONFIG_DIR (is up to date)" "$root/out"
+assert_contains "Pi hindsight-mirror set to HINDSIGHT_CONFIG_DIR (is up to date)" "$root/out"
 assert_contains "Pi not configured" "$root/out"
 cmp -s "$root/pi/hindsight-mirror.json" "$root/pi.other" || fail "unavailable custom Pi files must keep the Pi record"
 mv "$root/pi.key.saved" "$other/pi.key"
@@ -511,7 +511,7 @@ rm "$fresh/hindsight"
 mv "$fresh/home/.config/hindsight" "$fresh/custom"
 write_hindsight_files "$fresh" pi
 CUSTOM_HINDSIGHT_DIR="$fresh/custom" run_functions "$fresh" install_hindsight_mirror
-assert_contains "Pi hindsight-mirror hook set to HINDSIGHT_CONFIG_DIR (created)" "$fresh/out"
+assert_contains "Pi hindsight-mirror set to HINDSIGHT_CONFIG_DIR (created)" "$fresh/out"
 assert_json "$fresh/pi/hindsight-mirror.json" "value.hindsightConfigDir === $(node -p 'JSON.stringify(process.argv[1])' "$fresh/custom")" \
   "an unconfigured custom directory must still be recorded for Pi"
 [ "$(file_mode "$fresh/pi/hindsight-mirror.json")" = 600 ] || fail "Pi record must be mode 600"
@@ -529,14 +529,27 @@ assert_contains "status: Copilot CLI installed; Claude Code installed" "$switch/
 mkdir -p "$switch/custom"
 cp "$switch/hindsight/mcp-url" "$switch/custom/mcp-url"
 CUSTOM_HINDSIGHT_DIR="$switch/custom" run_functions "$switch" install_hindsight_mirror
-assert_contains "Copilot CLI hindsight-mirror hook set to HINDSIGHT_CONFIG_DIR (updated)" "$switch/out"
-assert_contains "Claude Code hindsight-mirror hook set to HINDSIGHT_CONFIG_DIR (updated)" "$switch/out"
+assert_contains "Copilot CLI hindsight-mirror set to HINDSIGHT_CONFIG_DIR (updated)" "$switch/out"
+assert_contains "Claude Code hindsight-mirror set to HINDSIGHT_CONFIG_DIR (updated)" "$switch/out"
 assert_contains "status: Copilot CLI not configured; Claude Code not configured" "$switch/out"
 [ "$(hook_config_dir copilot "$switch")" = "$switch/custom|copilot-hook" ] ||
   fail "an existing Copilot hook must be repointed at the custom dir"
 [ "$(hook_config_dir claude "$switch")" = "$switch/custom|claude-hook" ] ||
   fail "an existing Claude hook must be repointed at the custom dir"
 assert_no_secrets "$switch/out"
+
+# An unusable key in the selected custom directory (mode 644) also repoints.
+switch2="$tmp/custom-switch-unusable"
+write_hindsight_files "$switch2" copilot
+run_functions "$switch2" install_hindsight_mirror
+mkdir -p "$switch2/custom"
+cp -p "$switch2/hindsight/mcp-url" "$switch2/hindsight/copilot.key" "$switch2/custom/"
+chmod 644 "$switch2/custom/copilot.key"
+CUSTOM_HINDSIGHT_DIR="$switch2/custom" run_functions "$switch2" install_hindsight_mirror
+assert_contains "Copilot CLI hindsight-mirror set to HINDSIGHT_CONFIG_DIR (updated)" "$switch2/out"
+[ "$(hook_config_dir copilot "$switch2")" = "$switch2/custom|copilot-hook" ] ||
+  fail "an unusable custom key must still repoint the Copilot hook"
+assert_no_secrets "$switch2/out"
 
 empty="$tmp/custom-empty"
 write_claude_settings "$empty"
