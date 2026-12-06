@@ -72,3 +72,9 @@ if status is-interactive
     # Optional extra plugin
     command -q pay-respects; and pay-respects fish | source
 end
+
+# conf.d is sourced before this file; register shortcuts only once mise and
+# zoxide have made their commands and functions available.
+if functions -q __abbr_install
+    __abbr_install
+end

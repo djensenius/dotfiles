@@ -255,6 +255,8 @@ Skipping mise or its tools leaves them to you to install. Fish initializes each
 integration only when its command is available. Full setup prefers
 `~/.local/bin/mise`, matching Fish startup, over a different mise on PATH. An
 unusable local entry blocks setup and is preserved for manual inspection.
+Fish also enables command-replacing abbreviations only when their targets are
+available at startup; restart Fish after installing tools to enable them.
 
 For full setup, the mise installer, trust and install commands ignore inherited
 mise configuration overrides and use the linked global config. They retain the

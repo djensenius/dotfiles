@@ -757,7 +757,7 @@ exit 99""")
                 [fish, "-i", "-c",
                  "printf 'cargo:%s\\neditor:%s\\n' \"$cargo_fixture\" \"$EDITOR\"; "
                  "functions -q __copilot_git-assist; and echo copilot-function; "
-                 "abbr --query ls; and abbr --query weather; and echo abbreviations; "
+                 "not abbr --query ls; and abbr --query npmu; and echo abbreviations; "
                  "for tool in mise starship zoxide fzf atuin pay-respects copilot; "
                  "command -q $tool; and echo unexpected:$tool; end; true"],
                 env=env, cwd=self.home, text=True, capture_output=True)
@@ -793,6 +793,85 @@ exit 99""")
     @unittest.skipUnless(shutil.which("fish"), "Fish unavailable")
     def test_full_skip_mise_tools_fish_startup(self):
         self.check_full_skip_mise_fish_startup("--skip-mise-tools")
+
+    @unittest.skipUnless(shutil.which("fish"), "Fish unavailable")
+    def test_interactive_fish_abbreviations_follow_available_targets(self):
+        config = self.home / ".config/fish"
+        shutil.copytree(ROOT / "fish", config, symlinks=True)
+        startup_bin = self.case / "startup-bin"
+        mise_bin = self.case / "mise-bin"
+        startup_bin.mkdir()
+        mise_bin.mkdir()
+        # Reset paths after conf.d path setup, independently of host tools.
+        early = config / "conf.d/19-test-path.fish"
+        early.write_text("set -gx PATH $fixture_path\n")
+        env = {
+            "HOME": str(self.home), "USER": "fixture", "PATH": str(startup_bin),
+            "fixture_path": str(startup_bin), "TERM": "dumb",
+            "XDG_CONFIG_HOME": str(self.home / ".config"),
+            "XDG_DATA_HOME": str(self.home / ".local/share"),
+            "XDG_CACHE_HOME": str(self.home / ".cache"),
+            "XDG_STATE_HOME": str(self.home / ".local/state"),
+        }
+        names = ("vim", "vi", "cat", "cd", "du", "grep", "ls", "more",
+                 "ping", "top", "tree", "lls", "preview", "weather")
+        query = "; ".join(f"abbr --show {name}" for name in names) + "; true"
+
+        def startup():
+            result = subprocess.run([shutil.which("fish"), "-i", "-c", query],
+                                    env=env, cwd=self.home, text=True, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stderr, "")
+            return result.stdout.splitlines()
+
+        self.assertEqual(startup(), [])
+        for name in ("nvim", "bat", "dust", "rg", "eza", "most", "gping", "btm", "curl"):
+            executable = mise_bin / name
+            executable.write_text("#!/bin/sh\nexit 0\n")
+            executable.chmod(0o755)
+        fzf = mise_bin / "fzf"
+        fzf.write_text("#!/bin/sh\nexit 0\n")
+        fzf.chmod(0o755)
+        mise = startup_bin / "mise"
+        mise.write_text(f"#!/bin/sh\nprintf '%s\\n' 'fish_add_path --path {mise_bin}'\n")
+        mise.chmod(0o755)
+        zoxide = mise_bin / "zoxide"
+        zoxide.write_text("#!/bin/sh\nprintf '%s\\n' 'function z; end'\n")
+        zoxide.chmod(0o755)
+
+        installed = startup()
+        for name, expansion in (("vim", "nvim"), ("vi", "nvim"), ("cat", "bat"),
+                                ("cd", "z"), ("du", "dust"), ("grep", "rgf"),
+                                ("ls", "eza"), ("more", "most"), ("ping", "gping"),
+                                ("top", "btm")):
+            self.assertIn(f"abbr -a -- {name} {expansion}", installed)
+        self.assertTrue(any("lls" in line for line in installed))
+        self.assertTrue(any("tree" in line for line in installed))
+        self.assertTrue(any("preview" in line for line in installed))
+        self.assertTrue(any("weather" in line for line in installed))
+
+        (mise_bin / "rg").unlink()
+        zoxide.write_text("#!/bin/sh\nexit 0\n")
+        early.write_text("set -gx PATH $fixture_path\nabbr --add ls 'user-ls'\n")
+        partial = startup()
+        self.assertIn("abbr -a -- ls user-ls", partial)
+        self.assertFalse(any(line.startswith("abbr -a -- grep ") for line in partial))
+        self.assertFalse(any(line.startswith("abbr -a -- cd ") for line in partial))
+        self.assertIn("abbr -a -- cat bat", partial)
+
+        (mise_bin / "fzf").unlink()
+        (mise_bin / "rg").write_text("#!/bin/sh\nexit 0\n")
+        (mise_bin / "rg").chmod(0o755)
+        (mise_bin / "eza").unlink()
+        zoxide.unlink()
+        early.write_text("set -gx PATH $fixture_path\nfunction z; end\n"
+                         "abbr --add ls 'user-ls'\n")
+        function_target = startup()
+        self.assertIn("abbr -a -- cd z", function_target)
+        self.assertIn("abbr -a -- ls user-ls", function_target)
+        self.assertFalse(any(line.startswith("abbr -a -- tree ") for line in function_target))
+        self.assertFalse(any(line.startswith("abbr -a -- grep ") for line in function_target))
+        self.assertFalse(any(line.startswith("abbr -a -- preview ") for line in function_target))
 
     @unittest.skipUnless(shutil.which("fish"), "Fish unavailable")
     def test_copilot_fresh_data_home_restrictive_umask_nonroot(self):
