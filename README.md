@@ -1472,11 +1472,14 @@ and a stale one is removed; a selected custom directory without `pi.key` or
 Each item is tagged `source:<harness>` and `mirror:native-memory`, and its
 `document_id` is derived from the content hash, so repeating the same save
 updates rather than duplicates it. Lines that look like credentials (private
-keys, including inline and headerless key material, password, PIN or token assignments, a value on the line or indented
-block after a bare label such as `password:`, prose such as "my token is …",
-well-known token formats and JWTs) are removed before sending; this errs on
-the side of dropping harmless lines such as `GPIO pin: 18`, or the line or
-nested list after a heading like `Credentials:`. For Claude Code
+keys, including inline and headerless key material; password, pass or
+passcode, PIN, token, Wi-Fi key or PSK, door or alarm code, recovery code or
+key and seed phrase assignments, including forms like `password for wifi:`; a
+value on the line or indented block after a bare label such as `password:`;
+prose such as "my token is …"; well-known token formats and JWTs) are removed
+before sending. This errs on the side of dropping harmless lines such as
+`GPIO pin: 18` or `Tests pass: 12/12`, or the line or nested list after a
+heading like `Credentials:`. For Claude Code
 edits, redaction runs over the whole edited file and only surviving lines that
 an edit touched are sent (without `replace_all`, the first matching line in the
 file, which for a short replacement may be an earlier line), and content is capped at 8000 characters. Hooks never block
