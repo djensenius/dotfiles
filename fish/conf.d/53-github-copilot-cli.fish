@@ -107,7 +107,11 @@ begin
         set component "$component/"
     end
     set -l target "$completion_dir/copilot.fish"
-    if test -L "$target"; or begin; test -e "$target"; and begin; not test -f "$target"; or not test -O "$target"; end; end
+    if test -L "$target"; or begin
+            test -e "$target"; and begin
+                not test -f "$target"; or not test -O "$target"
+            end
+        end
         set safe 0
     end
     if test $safe -eq 1; and test -O "$completion_dir"
