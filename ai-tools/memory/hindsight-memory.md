@@ -98,8 +98,8 @@ and edits made outside this conversation are not copied.
   own content rules still apply. If a fact is allowed in Hindsight but not in
   native memory, retain it in Hindsight only rather than omitting it. Never
   force a native write or claim both stores were updated.
-- Secrets, raw transcripts and sensitive information about other people never
-  go in either store.
+- Health information, secrets, raw transcripts and sensitive information
+  about other people never go in either store.
 - Pair only when the native store is enabled, available and writable through a
   tool you can call now. If it is absent, disabled or read-only, or there is no
   write tool, retain permitted facts to Hindsight only and say once that the
