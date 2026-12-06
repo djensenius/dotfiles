@@ -1466,8 +1466,9 @@ later sessions keep using that directory: the Copilot CLI and Claude Code hook
 commands set it for the launcher, and Pi's extension reads it from
 `${PI_CODING_AGENT_DIR:-~/.pi/agent}/hindsight-mirror.json` (mode 600, holding
 only the directory path). With the default directory no such file is written,
-and a stale one is removed; a selected custom directory without `pi.key` or
-`mcp-url` keeps the existing record with a warning.
+and a stale one is removed. A selected custom directory is recorded even
+before its `pi.key` and `mcp-url` exist, so Pi never falls back to the default
+directory's bank; Pi mirroring stays off until they do.
 
 Each item is tagged `source:<harness>` and `mirror:native-memory`, and its
 `document_id` is derived from the content hash, so repeating the same save

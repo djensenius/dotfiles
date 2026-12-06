@@ -326,6 +326,7 @@ test("credential-shaped lines are redacted and content is capped", async () => {
     "psk=hunter9",
     "door code is 1470",
     "garage code 3690",
+    "PIN: `8520`",
     "recovery key: synthetic-recovery",
     "seed phrase: synthetic words",
     "Use access token synthetic0access0token",

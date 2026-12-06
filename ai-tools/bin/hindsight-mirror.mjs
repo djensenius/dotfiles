@@ -81,7 +81,7 @@ const SECRET_LINE_PATTERNS = [
   // "access token X", "api key X" followed directly by a token-like value.
   /\b(?:access|refresh|auth|api|bearer|personal access)[ _-]?(?:token|key)\s+[A-Za-z0-9._~+/=-]*[0-9][A-Za-z0-9._~+/=-]{7,}/i,
   // "PIN: 1234", "sim_pin=\"1234\"", "PIN #1234", "pin 4821".
-  new RegExp(`(?:(?<![a-z])pin(?:[ _-]?(?:code|number))?|(?<![a-z])passcode|${CODE_WORD})\\b["'*_\`]*\\s*(?:[:=][*_\\s]*(?:["']\\s*)?\\d|(?:#\\s*)?\\d{4,}\\b)`, "i"),
+  new RegExp(`(?:(?<![a-z])pin(?:[ _-]?(?:code|number))?|(?<![a-z])passcode|${CODE_WORD})\\b["'*_\`]*\\s*(?:[:=][*_\\s]*(?:["'\`]\\s*)?\\d|(?:#\\s*)?\\d{4,}\\b)`, "i"),
   /\bauthorization\s*:\s*\S/i,
   /\bbearer\s+[A-Za-z0-9._~+/=-]{12,}/i,
   /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}/,

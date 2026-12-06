@@ -493,15 +493,29 @@ assert_json "$root/claude/settings.json" "value.hooks.PostToolUse.length === 2 &
 assert_json "$root/pi/hindsight-mirror.json" "value.hindsightConfigDir.endsWith('/other hindsight')" \
   "Pi record must hold the new dir"
 
-# A selected custom directory without its Pi files keeps the Pi record, so
-# Pi does not fall back to the default directory.
+# A selected custom directory without its Pi files is still recorded for Pi,
+# so Pi never falls back to the default directory (a different bank).
 cp "$root/pi/hindsight-mirror.json" "$root/pi.other"
 mv "$other/pi.key" "$root/pi.key.saved"
 CUSTOM_HINDSIGHT_DIR="$other" run_functions "$root" install_hindsight_mirror
-assert_contains "left the Pi hindsight-mirror config directory record" "$root/out"
+assert_contains "Pi hindsight-mirror config directory record is up to date; Pi Hindsight files are missing there" "$root/out"
 assert_contains "Pi not configured" "$root/out"
 cmp -s "$root/pi/hindsight-mirror.json" "$root/pi.other" || fail "unavailable custom Pi files must keep the Pi record"
 mv "$root/pi.key.saved" "$other/pi.key"
+
+# First install into a custom directory with no Pi files writes the record.
+fresh="$tmp/custom-no-pi"
+write_hindsight_files "$fresh" copilot claude
+write_claude_settings "$fresh"
+rm "$fresh/hindsight"
+mv "$fresh/home/.config/hindsight" "$fresh/custom"
+write_hindsight_files "$fresh" pi
+CUSTOM_HINDSIGHT_DIR="$fresh/custom" run_functions "$fresh" install_hindsight_mirror
+assert_contains "Pi hindsight-mirror config directory record created; Pi Hindsight files are missing there" "$fresh/out"
+assert_json "$fresh/pi/hindsight-mirror.json" "value.hindsightConfigDir === $(node -p 'JSON.stringify(process.argv[1])' "$fresh/custom")" \
+  "an unconfigured custom directory must still be recorded for Pi"
+[ "$(file_mode "$fresh/pi/hindsight-mirror.json")" = 600 ] || fail "Pi record must be mode 600"
+assert_no_secrets "$fresh/out"
 
 # Back to the default directory: plain commands and no Pi record.
 mkdir -p "$root/home/.config"

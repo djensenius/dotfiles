@@ -4,6 +4,7 @@
 //   install-hindsight-hooks.mjs copilot <hooks/hindsight-mirror.json> <launcher> <key-file> <url-file> [config-dir]
 //   install-hindsight-hooks.mjs claude  <settings.json> <launcher> <key-file> <url-file> [config-dir]
 //   install-hindsight-hooks.mjs pi      <hindsight-mirror.json> <launcher> <key-file> <url-file> [config-dir]
+//   install-hindsight-hooks.mjs pi-record <hindsight-mirror.json> <launcher> <key-file> <url-file> <config-dir>
 //
 // The key and URL files are validated first (never printed); an unusable pair
 // skips the hook (exit 3), since the mirror would only be a silent no-op.
@@ -11,6 +12,9 @@
 // commands then set it for the launcher, and for Pi it is recorded in the
 // agent's hindsight-mirror.json, which the extension reads. Without one, Pi's
 // hindsight-mirror.json is removed if present (no validation is needed).
+// pi-record writes Pi's record for a selected custom directory without
+// validating its files, so Pi never falls back to the default directory (a
+// different bank) while that directory lacks pi.key or mcp-url.
 // The Copilot hook file is owned by this installer and replaced as a whole.
 // Claude Code's settings.json is merged: every other key and hook is kept and
 // the managed PostToolUse entry is added once or updated in place. Symlinked,
@@ -190,15 +194,21 @@ function removePi(path) {
   console.log("removed");
 }
 
-const LABELS = { copilot: "Copilot hook file", claude: "Claude Code settings.json", pi: "Pi hindsight-mirror.json" };
+const LABELS = {
+  copilot: "Copilot hook file",
+  claude: "Claude Code settings.json",
+  pi: "Pi hindsight-mirror.json",
+  "pi-record": "Pi hindsight-mirror.json",
+};
 const [harness, target, launcher, keyPath, urlPath, configDir] = process.argv.slice(2);
 if (!Object.hasOwn(LABELS, harness) ||
   ![target, launcher, keyPath, urlPath].every((path) => path?.startsWith("/")) ||
-  (configDir !== undefined && !configDir.startsWith("/"))) {
-  console.error("usage: install-hindsight-hooks.mjs copilot|claude|pi <absolute-target> <absolute-launcher> <absolute-key-file> <absolute-url-file> [absolute-config-dir]");
+  (configDir !== undefined && !configDir.startsWith("/")) ||
+  (harness === "pi-record" && !configDir)) {
+  console.error("usage: install-hindsight-hooks.mjs copilot|claude|pi|pi-record <absolute-target> <absolute-launcher> <absolute-key-file> <absolute-url-file> [absolute-config-dir]");
   process.exit(64);
 }
-if (harness !== "pi" || configDir) {
+if (harness !== "pi-record" && (harness !== "pi" || configDir)) {
   const problem = hindsightFilesProblem(keyPath, urlPath);
   if (problem) skip(problem);
 }
