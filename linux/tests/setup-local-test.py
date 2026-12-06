@@ -179,7 +179,7 @@ class LocalSetupTest(unittest.TestCase):
         self.assertEqual(result.returncode == 0, success, result.stdout + result.stderr)
         return result.stdout + result.stderr
 
-    def run_full(self, *args, success=True):
+    def run_full(self, *args, success=True, umask=-1):
         preexec = None
         if os.geteuid() == 0:
             self.fixture.chmod(0o755)
@@ -194,7 +194,7 @@ class LocalSetupTest(unittest.TestCase):
             preexec = drop_privileges
         result = subprocess.run([str(ROOT / "setup-local"), *args, "--yes"],
                                 env=self.env, cwd=ROOT, text=True, capture_output=True,
-                                preexec_fn=preexec)
+                                preexec_fn=preexec, umask=umask)
         self.assertEqual(result.returncode == 0, success, result.stdout + result.stderr)
         return result.stdout + result.stderr
 
@@ -726,6 +726,69 @@ exit 99""")
             "--version", f"trust {ROOT}/mise/config.toml", f"install -C {self.home}",
             "--version", f"trust {ROOT}/mise/config.toml", f"install -C {self.home}",
         ])
+
+    def test_full_mise_bootstrap_private_umask(self):
+        (self.bin / "mise").unlink()
+        local = self.home / ".local/bin/mise"
+        downloaded = self.case / "downloaded-mise"
+        downloaded.write_text(
+            '#!/bin/sh\n'
+            'if [ "${1:-}" = --version ]; then exit 0; fi\n'
+            'printf "after bootstrap umask: %s\\n" "$(umask)" >&2\n'
+            'exit 1\n')
+        downloaded.chmod(0o755)
+        installer = ('printf "installer umask: %s\\n" "$(umask)" >&2\n'
+                     f'cp {shlex.quote(str(downloaded))} {shlex.quote(str(local))}')
+        self.mock("curl", f'printf "%s\\n" {shlex.quote(installer)}')
+
+        output = self.run_full("--skip-packages", "--skip-shell", "--dry-run", umask=0o777)
+        self.assertNotIn("installer umask:", output)
+        self.assertFalse((self.home / ".local").exists())
+        output = self.run_full("--skip-packages", "--skip-shell", success=False, umask=0o777)
+        self.assertIn("installer umask: 0077", output)
+        self.assertIn("after bootstrap umask: 0777", output)
+        self.assertEqual((self.home / ".local").stat().st_mode & 0o777, 0o700)
+        self.assertEqual(local.parent.stat().st_mode & 0o777, 0o700)
+        self.assertTrue(os.access(local, os.X_OK))
+
+    def test_full_mise_bootstrap_normal_umask_and_existing_dirs(self):
+        (self.bin / "mise").unlink()
+        local = self.home / ".local/bin/mise"
+        downloaded = self.case / "downloaded-mise"
+        downloaded.write_text("#!/bin/sh\n" + MISE_CONFIG_MOCK +
+                              'if [ "$1" = --version ]; then echo "mise 2026"; fi\n')
+        downloaded.chmod(0o755)
+        installer = f"cp {shlex.quote(str(downloaded))} {shlex.quote(str(local))}"
+        self.mock("curl", f'printf "%s\\n" {shlex.quote(installer)}')
+        self.run_full("--skip-packages", "--skip-shell", umask=0o022)
+        self.assertEqual((self.home / ".local").stat().st_mode & 0o777, 0o700)
+        self.assertEqual(local.parent.stat().st_mode & 0o777, 0o700)
+
+        local.unlink()
+        (self.home / ".local").chmod(0o755)
+        local.parent.chmod(0o751)
+        self.run_full("--skip-packages", "--skip-shell", umask=0o022)
+        self.assertEqual((self.home / ".local").stat().st_mode & 0o777, 0o755)
+        self.assertEqual(local.parent.stat().st_mode & 0o777, 0o751)
+
+    def test_full_mise_bootstrap_failure_stops_setup(self):
+        (self.bin / "mise").unlink()
+        self.mock("curl", "exit 42")
+        output = self.run_full("--skip-packages", "--skip-shell", success=False, umask=0o777)
+        self.assertIn("mise installer failed", output)
+        self.assertFalse((self.home / ".config/fish").exists())
+        self.assertFalse((self.home / ".local/bin/mise").exists())
+
+    def test_full_mise_bootstrap_directory_failure_stops_setup(self):
+        (self.bin / "mise").unlink()
+        self.mock("mkdir", f'if [ "$*" = "-p {self.home}/.local/bin" ]; then exit 42; fi\n'
+                           'exec /usr/bin/mkdir "$@"')
+        downloaded = self.case / "downloaded"
+        self.mock("curl", f'echo ran > {shlex.quote(str(downloaded))}')
+        output = self.run_full("--skip-packages", "--skip-shell", success=False)
+        self.assertIn("mise installer failed", output)
+        self.assertFalse(downloaded.exists())
+        self.assertFalse((self.home / ".local/bin").exists())
 
     def test_full_mise_commands_use_shared_config_and_preserve_network(self):
         profile = self.home / ".config/fish/conf.d/dotfiles-sandbox-mise.fish"

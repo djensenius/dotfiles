@@ -529,8 +529,11 @@ prepare_mise() {
     if [ -z "$mise_bin" ]; then
         have curl || $DRY_RUN || die "curl is required to install mise; install packages first or provide mise on PATH"
         if $FULL_SETUP; then
-            as_user mkdir -p "$HOME/.local/bin"
-            full_mise_command bash -o pipefail -c 'curl -fsSL https://mise.run | sh' ||
+            (
+                umask 077
+                as_user mkdir -p "$HOME/.local/bin" &&
+                    full_mise_command bash -o pipefail -c 'curl -fsSL https://mise.run | sh'
+            ) ||
                 die "mise installer failed; check the network and retry"
         else
             as_user bash -o pipefail -c 'curl -fsSL https://mise.run | sh'
