@@ -362,6 +362,8 @@ test("credential-shaped lines are redacted and content is capped", async () => {
   assert.equal(redact("Private-MAC: y -----BEGIN RSA PRIVATE KEY-----\nKEYBODY4\n-----END RSA PRIVATE KEY-----\nkeep"), "keep");
   assert.equal(redact("-----BEGIN RSA PRIVATE KEY-----\nPrivate-MAC: x\nKEYBODY5\n-----END EC PRIVATE KEY-----\nKEYBODY6\n-----END RSA PRIVATE KEY-----\nkeep"), "keep");
   assert.equal(redact("  PuTTY-User-Key-File-3: ssh-ed25519\n  PUTTYBODY2\n  Private-MAC: abc\nkeep"), "keep");
+  assert.equal(redact("-----BEGIN RSA PRIVATE KEY-----\n-----end rsa private key-----\nKEYBODY7\n-----END RSA PRIVATE KEY-----\nkeep"), "keep");
+  assert.equal(redact("PuTTY-User-Key-File-3: x-----BEGIN RSA PRIVATE KEY-----\nPrivate-MAC: y\nKEYBODY8\n-----END RSA PRIVATE KEY-----\nkeep"), "keep");
   assert.equal(redact("connectionstringforproductionpostgresql://user:pass@host\nkeep"), "keep");
   assert.equal(redact("password: |2\n  hunter9\nkeep"), "keep");
   assert.equal(redact("password: | # pem\n  hunter9\nkeep"), "keep");

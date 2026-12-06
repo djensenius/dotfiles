@@ -81,27 +81,26 @@ const SECRET_LINE_PATTERNS = [
 // "password:", "**Password:**" or a YAML block scalar "private_key: |2 # pem".
 const SECRET_LABEL_ONLY = new RegExp(`${LABEL_WORD}${LABEL_CLOSE}[:=][*_]*\\s*(?:[|>][-+0-9]*\\s*)?(?:#.*)?$`, "i");
 
-// Private-key block state after a line, given the open block (null, a PEM
-// label such as "RSA PRIVATE KEY", or "putty"), plus whether the line held a
-// marker. Markers apply in order; a block closes only on its own end marker
-// (the same PEM label, or Private-MAC: for a PuTTY file).
+// Private-key block state after a line. PEM and PuTTY blocks are tracked
+// separately ({pem: open label or null, putty: boolean}); markers apply in
+// order, and a PEM block closes only on an END with the same, case-sensitive
+// label, a PuTTY block only on its Private-MAC line.
 function keyBlockAfter(line, open) {
-  let state = open;
+  let { pem, putty } = open;
   let marked = false;
   if (/^\s*PuTTY-User-Key-File-\d/.test(line)) {
     marked = true;
-    state ??= "putty";
+    putty = true;
   } else if (/^\s*Private-MAC:/.test(line)) {
     marked = true;
-    if (state === "putty") state = null;
+    putty = false;
   }
   for (const match of line.matchAll(/-----(BEGIN|END) ([A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?)-----/gi)) {
     marked = true;
-    const label = match[2].toUpperCase();
-    if (match[1].toUpperCase() === "BEGIN") state ??= label;
-    else if (state === label) state = null;
+    if (match[1].toUpperCase() === "BEGIN") pem ??= match[2];
+    else if (pem === match[2]) pem = null;
   }
-  return { state, marked };
+  return { pem, putty, marked };
 }
 
 // Indent width with tabs expanded to the next multiple of 8 columns.
@@ -118,7 +117,7 @@ const isObject = (value) => value !== null && typeof value === "object" && !Arra
 // label are dropped; lines are dropped whole, never partially kept.
 export function survivingLines(lines) {
   const keep = lines.map(() => true);
-  let keyBlock = null;
+  let keyBlock = { pem: null, putty: false };
   // After a bare label, the value is the next non-blank line at the same or a
   // deeper indent, plus any further lines indented deeper than the label.
   let pending = null;
@@ -141,12 +140,12 @@ export function survivingLines(lines) {
       }
     }
     // Every line is still checked by every rule, even when already dropped.
-    const { state, marked } = keyBlockAfter(line, keyBlock);
-    if (keyBlock || marked) {
+    const { pem, putty, marked } = keyBlockAfter(line, keyBlock);
+    if (keyBlock.pem !== null || keyBlock.putty || marked) {
       // Markers apply in order, so "…END… …BEGIN…" on one line still hides
       // the next key's body.
       drop = true;
-      keyBlock = state;
+      keyBlock = { pem, putty };
     } else {
       if (SECRET_LINE_PATTERNS.some((pattern) => pattern.test(line))) drop = true;
       // Checked separately: "password: |" also matches a line pattern above.
