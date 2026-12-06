@@ -354,7 +354,10 @@ test("credential-shaped lines are redacted and content is capped", async () => {
   // The last marker on a line decides; an inline key's body is never kept.
   assert.equal(redact("-----BEGIN OPENSSH PRIVATE KEY----- KEYBODY1 -----END OPENSSH PRIVATE KEY-----\nkeep"), "keep");
   assert.equal(redact("x -----END RSA PRIVATE KEY----- -----BEGIN RSA PRIVATE KEY-----\nKEYBODY2\n-----END RSA PRIVATE KEY-----\nkeep"), "keep");
-  assert.equal(redact(`b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQ\nMII${"E".repeat(64)}\nPuTTY-User-Key-File-3: ssh-ed25519\nkeep`), "keep");
+  assert.equal(redact(`b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQ\nMII${"E".repeat(64)}\nAGE-SECRET-KEY-1${"Q".repeat(58)}\nkeep`), "keep");
+  assert.equal(redact("PuTTY-User-Key-File-3: ssh-ed25519\nPrivate-Lines: 1\nPUTTYBODY1\nPrivate-MAC: abc\nkeep"), "keep");
+  assert.equal(redact("[Interface]\nPrivateKey = yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=\nprivate_key: c2VjcmV0\nkeep"), "[Interface]\nkeep");
+  assert.equal(redact("-----begin openssh private key-----\nKEYBODY3\n-----end openssh private key-----\nkeep"), "keep");
   assert.equal(redact("connectionstringforproductionpostgresql://user:pass@host\nkeep"), "keep");
   assert.equal(redact("password: |2\n  hunter9\nkeep"), "keep");
   assert.equal(redact("password: | # pem\n  hunter9\nkeep"), "keep");

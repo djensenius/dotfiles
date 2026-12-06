@@ -49,7 +49,7 @@ function hasJwt(line) {
 }
 
 const SECRET_LINE_PATTERNS = [
-  new RegExp(`(?:password|passphrase|passwd|pw|pwd|api[ _-]?key|access[ _-]?key|secret(?:[ _-]?key)?|client[ _-]?secret|token|credentials?)${LABEL_CLOSE}[:=][*_\\s]*[^\\s*_]`, "i"),
+  new RegExp(`(?:password|passphrase|passwd|pw|pwd|api[ _-]?key|access[ _-]?key|private[ _-]?key|secret(?:[ _-]?key)?|client[ _-]?secret|token|credentials?)${LABEL_CLOSE}[:=][*_\\s]*[^\\s*_]`, "i"),
   // "my token is X", "the password for wifi is X", "the API key was X".
   new RegExp(`\\b${SECRET_WORD}(?:\\s+(?:for|of|to)\\s+[^\\s:=]+(?:\\s+[^\\s:=]+){0,3}?)?\\s+(?:is|was|are|=)\\s+${NO_VALUE}\\S`, "i"),
   // "access token X", "api key X" followed directly by a token-like value.
@@ -68,10 +68,10 @@ const SECRET_LINE_PATTERNS = [
   /\bAIza[0-9A-Za-z_-]{35}/,
   { test: hasJwt },
   // Key material without PEM markers: OpenSSH key bodies ("openssh-key-v1"),
-  // long DER base64 runs and PuTTY key files.
+  // long DER base64 runs and age secret keys. PuTTY files are handled as blocks.
   /b3BlbnNzaC1rZXktdjE/,
   /\bMII[A-Za-z0-9+/]{60,}/,
-  /^PuTTY-User-Key-File-\d/,
+  /\bAGE-SECRET-KEY-1[0-9A-Z]{50,}/i,
   /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/,
   // Credentials in a URL; anchored on "://" so long hyphenated lines stay linear.
   /[a-z0-9+.-]:\/\/[^\s/@:]+:[^\s/@]+@/i,
@@ -85,12 +85,15 @@ const SECRET_LABEL_ONLY = new RegExp(`${LABEL_WORD}${LABEL_CLOSE}[:=][*_]*\\s*(?
 function lastKeyMarker(line) {
   let last = null;
   let at = -1;
-  for (const match of line.matchAll(/-----(BEGIN|END) [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/g)) {
+  for (const match of line.matchAll(/-----(BEGIN|END) [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/gi)) {
     if (match.index > at) {
       at = match.index;
-      last = match[1] === "BEGIN" ? "begin" : "end";
+      last = match[1].toUpperCase() === "BEGIN" ? "begin" : "end";
     }
   }
+  // A PuTTY key file runs from its header to the Private-MAC line.
+  if (/^PuTTY-User-Key-File-\d/.test(line)) return "begin";
+  if (/^Private-MAC:/.test(line)) return "end";
   return last;
 }
 
