@@ -48,6 +48,17 @@ function hasJwt(line) {
   return false;
 }
 
+// Key material without PEM markers: OpenSSH key bodies ("openssh-key-v1"),
+// long DER base64 runs and age secret keys. A match starts a run that also
+// drops the wrapped base64 continuation lines after it. PuTTY files and PEM
+// blocks are handled by keyBlockAfter.
+const HEADERLESS_KEY_PATTERNS = [
+  /b3BlbnNzaC1rZXktdjE/,
+  /\bMII[A-Za-z0-9+/]{60,}/,
+  /\bAGE-SECRET-KEY-1[0-9A-Z]{50,}/i,
+];
+const BASE64_LINE = /^\s*[A-Za-z0-9+/_-]{16,}={0,2}\s*$/;
+
 const SECRET_LINE_PATTERNS = [
   new RegExp(`(?:password|passphrase|passwd|pw|pwd|api[ _-]?key|access[ _-]?key|private[ _-]?key|secret(?:[ _-]?key)?|client[ _-]?secret|token|credentials?)${LABEL_CLOSE}[:=][*_\\s]*[^\\s*_]`, "i"),
   // "my token is X", "the password for wifi is X", "the API key was X".
@@ -67,11 +78,6 @@ const SECRET_LINE_PATTERNS = [
   /\bhf_[A-Za-z0-9]{30,}/,
   /\bAIza[0-9A-Za-z_-]{35}/,
   { test: hasJwt },
-  // Key material without PEM markers: OpenSSH key bodies ("openssh-key-v1"),
-  // long DER base64 runs and age secret keys. PuTTY files are handled as blocks.
-  /b3BlbnNzaC1rZXktdjE/,
-  /\bMII[A-Za-z0-9+/]{60,}/,
-  /\bAGE-SECRET-KEY-1[0-9A-Z]{50,}/i,
   /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/,
   // Credentials in a URL; anchored on "://" so long hyphenated lines stay linear.
   /[a-z0-9+.-]:\/\/[^\s/@:]+:[^\s/@]+@/i,
@@ -120,6 +126,7 @@ const isObject = (value) => value !== null && typeof value === "object" && !Arra
 export function survivingLines(lines) {
   const keep = lines.map(() => true);
   let keyBlock = { pem: new Set(), putty: false };
+  let headerlessKey = false;
   // After a bare label, the value is the next non-blank line at the same or a
   // deeper indent, plus any further lines indented deeper than the label.
   let pending = null;
@@ -149,7 +156,14 @@ export function survivingLines(lines) {
       // the next key's body.
       drop = true;
       keyBlock = { pem, putty };
+      headerlessKey = false;
     } else {
+      if (headerlessKey && BASE64_LINE.test(line)) {
+        drop = true;
+      } else {
+        headerlessKey = HEADERLESS_KEY_PATTERNS.some((pattern) => pattern.test(line));
+        if (headerlessKey) drop = true;
+      }
       if (SECRET_LINE_PATTERNS.some((pattern) => pattern.test(line))) drop = true;
       // Checked separately: "password: |" also matches a line pattern above.
       if (SECRET_LABEL_ONLY.test(line)) {

@@ -357,6 +357,10 @@ test("credential-shaped lines are redacted and content is capped", async () => {
   assert.equal(redact("x -----END RSA PRIVATE KEY----- -----BEGIN RSA PRIVATE KEY-----\nKEYBODY2\n-----END RSA PRIVATE KEY-----\nkeep"), "keep");
   assert.equal(redact(`b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQ\nMII${"E".repeat(64)}\nAGE-SECRET-KEY-1${"Q".repeat(58)}\nkeep`), "keep");
   assert.equal(redact("PuTTY-User-Key-File-3: ssh-ed25519\nPrivate-Lines: 1\nPUTTYBODY1\nPrivate-MAC: abc\nkeep"), "keep");
+  // Wrapped continuation lines of a headerless key are dropped with it.
+  const wrapped = "QyNTUxOQAAACBzeW50aGV0aWMta2V5LWJvZHktZm9yLXRlc3Rz";
+  assert.equal(redact(`b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQ\n${wrapped}\n  ${wrapped}==\nkeep\n${wrapped}`), `keep\n${wrapped}`);
+  assert.equal(redact(`MII${"E".repeat(64)}\n${wrapped}\nkeep`), "keep");
   assert.equal(redact("[Interface]\nPrivateKey = yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=\nprivate_key: c2VjcmV0\nkeep"), "[Interface]\nkeep");
   assert.equal(redact("-----begin openssh private key-----\nKEYBODY3\n-----end openssh private key-----\nkeep"), "keep");
   // A key block closes only on its own end marker.
