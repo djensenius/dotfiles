@@ -81,20 +81,27 @@ const SECRET_LINE_PATTERNS = [
 // "password:", "**Password:**" or a YAML block scalar "private_key: |2 # pem".
 const SECRET_LABEL_ONLY = new RegExp(`${LABEL_WORD}${LABEL_CLOSE}[:=][*_]*\\s*(?:[|>][-+0-9]*\\s*)?(?:#.*)?$`, "i");
 
-// "begin" or "end" for the last private-key marker on a line, else null.
-function lastKeyMarker(line) {
-  let last = null;
-  let at = -1;
-  for (const match of line.matchAll(/-----(BEGIN|END) [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/gi)) {
-    if (match.index > at) {
-      at = match.index;
-      last = match[1].toUpperCase() === "BEGIN" ? "begin" : "end";
-    }
+// Private-key block state after a line, given the open block (null, a PEM
+// label such as "RSA PRIVATE KEY", or "putty"), plus whether the line held a
+// marker. Markers apply in order; a block closes only on its own end marker
+// (the same PEM label, or Private-MAC: for a PuTTY file).
+function keyBlockAfter(line, open) {
+  let state = open;
+  let marked = false;
+  if (/^\s*PuTTY-User-Key-File-\d/.test(line)) {
+    marked = true;
+    state ??= "putty";
+  } else if (/^\s*Private-MAC:/.test(line)) {
+    marked = true;
+    if (state === "putty") state = null;
   }
-  // A PuTTY key file runs from its header to the Private-MAC line.
-  if (/^PuTTY-User-Key-File-\d/.test(line)) return "begin";
-  if (/^Private-MAC:/.test(line)) return "end";
-  return last;
+  for (const match of line.matchAll(/-----(BEGIN|END) ([A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?)-----/gi)) {
+    marked = true;
+    const label = match[2].toUpperCase();
+    if (match[1].toUpperCase() === "BEGIN") state ??= label;
+    else if (state === label) state = null;
+  }
+  return { state, marked };
 }
 
 // Indent width with tabs expanded to the next multiple of 8 columns.
@@ -111,7 +118,7 @@ const isObject = (value) => value !== null && typeof value === "object" && !Arra
 // label are dropped; lines are dropped whole, never partially kept.
 export function survivingLines(lines) {
   const keep = lines.map(() => true);
-  let inPrivateKey = false;
+  let keyBlock = null;
   // After a bare label, the value is the next non-blank line at the same or a
   // deeper indent, plus any further lines indented deeper than the label.
   let pending = null;
@@ -134,12 +141,12 @@ export function survivingLines(lines) {
       }
     }
     // Every line is still checked by every rule, even when already dropped.
-    const marker = lastKeyMarker(line);
-    if (inPrivateKey || marker) {
-      // The last marker on the line decides whether a key block continues,
-      // so "…END… …BEGIN…" on one line still hides the next key's body.
+    const { state, marked } = keyBlockAfter(line, keyBlock);
+    if (keyBlock || marked) {
+      // Markers apply in order, so "…END… …BEGIN…" on one line still hides
+      // the next key's body.
       drop = true;
-      if (marker) inPrivateKey = marker === "begin";
+      keyBlock = state;
     } else {
       if (SECRET_LINE_PATTERNS.some((pattern) => pattern.test(line))) drop = true;
       // Checked separately: "password: |" also matches a line pattern above.
