@@ -2795,6 +2795,50 @@ class GitConfigBehaviorTest(unittest.TestCase):
         self.run_git("commit", "-q", env=env)
         self.assertEqual(log.read_text().splitlines()[-1], "editor")
 
+    def test_environment_editors_and_git_priority(self):
+        log = self.case / "selected"
+        for name in ("visual", "editor", "git-editor", "local-editor", "nvim"):
+            self.script(name, f'echo {name} >> "{log}"\nprintf "message\\n" >> "$1"')
+        env = self.env | {"VISUAL": "visual", "EDITOR": "editor"}
+        self.run_git("commit", "-q", env=env)
+        self.run_git("commit", "-q", "--allow-empty", env=env | {"VISUAL": ""})
+        self.run_git("commit", "-q", "--allow-empty", env=env | {"TERM": "dumb"})
+        self.run_git("commit", "-q", "--allow-empty", env={k: v for k, v in env.items() if k != "TERM"})
+        self.run_git("commit", "-q", "--allow-empty", env=env | {"GIT_EDITOR": "git-editor"})
+        (self.home / ".gitconfig.local").write_text("[core]\n\teditor = local-editor\n")
+        self.run_git("commit", "-q", "--allow-empty", env=env)
+        self.run_git("-c", "core.editor=editor", "commit", "-q", "--allow-empty", env=env)
+        self.run_git("commit", "-q", "--allow-empty", env=env | {"GIT_EDITOR": "git-editor"})
+        self.assertEqual(log.read_text().splitlines(),
+                         ["visual", "editor", "editor", "editor", "git-editor", "local-editor",
+                          "editor", "git-editor"])
+
+        (self.home / ".gitconfig.local").unlink()
+        for overrides in ({"VISUAL": "missing-editor"}, {"VISUAL": "", "EDITOR": ""}):
+            result = self.run_git("commit", "-q", "--allow-empty", check=False, env=env | overrides)
+            self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(log.read_text().splitlines()[-1], "git-editor")
+
+    def test_environment_editor_arguments_and_git_path_are_quoted(self):
+        log = self.case / "arguments"
+        marker = self.case / "injected"
+        editor = self.script("editor with spaces", (
+            f'printf "%s\\n" "$@" > {shlex.quote(str(log))}\n'
+            'for arg do last=$arg; done\n'
+            'printf "quoted commit\\n" >> "$last"'
+        ))
+        git_dir = self.repo / ".git space;$(touch injected)"
+        (self.repo / ".git").rename(git_dir)
+        argument = f"literal $(touch {marker})"
+        command = f"{shlex.quote(str(editor))} {shlex.quote(argument)}"
+        for variable in ("VISUAL", "EDITOR"):
+            env = self.env | {variable: command}
+            self.run_git(f"--git-dir={git_dir}", f"--work-tree={self.repo}", "commit", "-q",
+                         "--allow-empty", env=env)
+            self.assertEqual(log.read_text().splitlines(), [argument, str(git_dir / "COMMIT_EDITMSG")])
+        self.assertFalse(marker.exists())
+        self.assertFalse((self.repo / "injected").exists())
+
 
 if __name__ == "__main__":
     unittest.main()
