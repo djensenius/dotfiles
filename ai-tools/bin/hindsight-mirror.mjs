@@ -56,8 +56,15 @@ const HEADERLESS_KEY_PATTERNS = [
   /b3BlbnNzaC1rZXktdjE/,
   /\bMII[A-Za-z0-9+/]{60,}/,
   /\bAGE-SECRET-KEY-1[0-9A-Z]{50,}/i,
+  // Single-line DER: Ed25519 PKCS#8 and SEC1 EC private keys.
+  /\bMC4CAQAwBQYDK2Vw/,
+  /\bMHcCAQEE/,
 ];
 const BASE64_LINE = /^\s*[A-Za-z0-9+/_-]{16,}={0,2}\s*$/;
+// A key's short last line: padded, or followed by a blank line or the end
+// and containing a digit, "+" or "/" (so a plain word is not taken for one).
+const BASE64_TAIL = /^\s*(?=[^\s]*[0-9+/])[A-Za-z0-9+/_-]+={0,2}\s*$/;
+const BASE64_PADDED = /^\s*[A-Za-z0-9+/_-]+={1,2}\s*$/;
 
 const SECRET_LINE_PATTERNS = [
   new RegExp(`(?:password|passphrase|passwd|pw|pwd|api[ _-]?key|access[ _-]?key|private[ _-]?key|secret(?:[ _-]?key)?|client[ _-]?secret|token|credentials?)${LABEL_CLOSE}[:=][*_\\s]*[^\\s*_]`, "i"),
@@ -158,8 +165,14 @@ export function survivingLines(lines) {
       keyBlock = { pem, putty };
       headerlessKey = false;
     } else {
-      if (headerlessKey && BASE64_LINE.test(line)) {
+      const next = lines[i + 1];
+      if (headerlessKey && !line.trim()) {
+        // A blank line inside a pasted key does not end its run.
+      } else if (headerlessKey && (BASE64_LINE.test(line) || BASE64_PADDED.test(line) ||
+        (BASE64_TAIL.test(line) && lines[i - 1].trim() && (next === undefined || !next.trim())))) {
         drop = true;
+        // Padding ends the key.
+        if (/=\s*$/.test(line)) headerlessKey = false;
       } else {
         headerlessKey = HEADERLESS_KEY_PATTERNS.some((pattern) => pattern.test(line));
         if (headerlessKey) drop = true;
