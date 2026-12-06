@@ -364,6 +364,7 @@ test("credential-shaped lines are redacted and content is capped", async () => {
   assert.equal(redact(`MII${"E".repeat(64)}\n\n${wrapped}\nAAAAEC1zeW5==\nkeep`), "keep");
   assert.equal(redact(`MII${"E".repeat(64)}\n${wrapped}\nAAAAEC1z\n\nkeep`), "keep");
   assert.equal(redact("MC4CAQAwBQYDK2VwBCIEIsynthetic\nMHcCAQEEIsynthetic\nkeep"), "keep");
+  assert.equal(redact(`MII${"E".repeat(64)}\n${wrapped}==\n${wrapped}\nkeep`), "keep");
   assert.equal(redact("[Interface]\nPrivateKey = yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=\nprivate_key: c2VjcmV0\nkeep"), "[Interface]\nkeep");
   assert.equal(redact("-----begin openssh private key-----\nKEYBODY3\n-----end openssh private key-----\nkeep"), "keep");
   // A key block closes only on its own end marker.

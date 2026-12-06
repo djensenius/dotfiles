@@ -171,8 +171,6 @@ export function survivingLines(lines) {
       } else if (headerlessKey && (BASE64_LINE.test(line) || BASE64_PADDED.test(line) ||
         (BASE64_TAIL.test(line) && lines[i - 1].trim() && (next === undefined || !next.trim())))) {
         drop = true;
-        // Padding ends the key.
-        if (/=\s*$/.test(line)) headerlessKey = false;
       } else {
         headerlessKey = HEADERLESS_KEY_PATTERNS.some((pattern) => pattern.test(line));
         if (headerlessKey) drop = true;
