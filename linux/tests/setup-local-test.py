@@ -2,6 +2,7 @@
 import os
 import json
 import re
+import signal
 import shlex
 import configparser
 import hashlib
@@ -13,6 +14,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -839,6 +841,17 @@ exit 99""")
         self.assertIn("--fixture-generated", again.stdout)
         self.assertEqual(calls.read_text().splitlines(), ["completion fish"])
 
+        # A completion remains discoverable when copilot is added to PATH later.
+        late_bin = self.case / "late-bin"
+        late_bin.mkdir()
+        copilot.rename(late_bin / "copilot")
+        late = startup(f"set -gx PATH {shlex.quote(str(late_bin))} $PATH; "
+                       "complete -C 'copilot --fixture'")
+        self.assertEqual(late.stderr, "")
+        self.assertIn("--fixture-generated", late.stdout)
+        self.assertEqual(calls.read_text().splitlines(), ["completion fish"])
+        (late_bin / "copilot").rename(copilot)
+
         target.write_text("complete -c copilot -l retained\n")
         retained = startup("complete -C 'copilot --retained'")
         self.assertEqual(retained.stderr, "")
@@ -865,6 +878,93 @@ exit 99""")
         empty = startup("true")
         self.assertIn("empty Fish completion", empty.stderr)
         self.assertFalse(target.exists())
+
+        # An interrupted generation must not silently prevent future retries.
+        lock = target.parent / ".copilot-generation"
+        lock.mkdir()
+        stale = startup("true")
+        self.assertIn("in progress or interrupted", stale.stderr)
+        self.assertIn(str(lock), stale.stderr)
+        self.assertTrue(lock.is_dir())
+        lock.rmdir()
+
+        # A second shell must not remove or disturb an active generator.
+        fifo = self.case / "generator-release"
+        os.mkfifo(fifo)
+        started = self.case / "generator-started"
+        copilot.write_text("#!/bin/sh\n"
+                           f': > {shlex.quote(str(started))}\n'
+                           f'read signal < {shlex.quote(str(fifo))}\n'
+                           "printf 'complete -c copilot -l concurrent\\n'\n")
+        active = subprocess.Popen([shutil.which("fish"), "-i", "-c", "true"],
+                                  env=env, cwd=self.home, text=True,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  start_new_session=True)
+        try:
+            deadline = time.monotonic() + 10
+            while not started.exists() and active.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(started.exists(), "generator did not start")
+            concurrent = startup("true")
+            self.assertIn("in progress or interrupted", concurrent.stderr)
+            self.assertTrue(lock.is_dir())
+            with fifo.open("w") as release:
+                release.write("continue\n")
+            _, stderr = active.communicate(timeout=10)
+            self.assertEqual(active.returncode, 0, stderr)
+            self.assertEqual(stderr, "")
+            self.assertIn("-l concurrent", target.read_text())
+            self.assertFalse(lock.exists())
+        finally:
+            if active.poll() is None:
+                os.killpg(active.pid, signal.SIGKILL)
+                active.communicate()
+        target.unlink()
+
+        ln = startup_bin / "ln"
+        ln.unlink()
+        ln.write_text("#!/bin/sh\nexit 1\n")
+        ln.chmod(0o755)
+        copilot.write_text("#!/bin/sh\nprintf 'complete -c copilot -l fixture\\n'\n")
+        install_failed = startup("true")
+        self.assertIn("Cannot install Copilot Fish completion", install_failed.stderr)
+        self.assertFalse(target.exists())
+        self.assertFalse(lock.exists())
+        ln.unlink()
+        ln.symlink_to(shutil.which("ln"))
+
+        # mkdir can fail because another shell won the creation race.
+        race_data = self.case / "race-data"
+        race_data.mkdir()
+        race_dir = race_data / "dotfiles"
+        mkdir = startup_bin / "mkdir"
+        mkdir.unlink()
+        mkdir.write_text("#!/bin/sh\n"
+                         f'if [ "$2" = {shlex.quote(str(race_dir))} ]; then\n'
+                         '  /usr/bin/mkdir "$@"\n  exit 1\nfi\n'
+                         'exec /usr/bin/mkdir "$@"\n')
+        mkdir.chmod(0o755)
+        copilot.write_text("#!/bin/sh\nprintf 'complete -c copilot -l raced\\n'\n")
+        env["XDG_DATA_HOME"] = str(race_data)
+        raced = startup("complete -C 'copilot --raced'")
+        self.assertEqual(raced.stderr, "")
+        self.assertIn("--raced", raced.stdout)
+
+        # A raced-in symlink is still unsafe, even when mkdir reports failure.
+        unsafe_data = self.case / "race-unsafe"
+        unsafe_data.mkdir()
+        unsafe_dir = unsafe_data / "dotfiles"
+        mkdir.write_text("#!/bin/sh\n"
+                         f'if [ "$2" = {shlex.quote(str(unsafe_dir))} ]; then\n'
+                         f'  /usr/bin/ln -s {shlex.quote(str(checkout))} "$2"\n'
+                         '  exit 1\nfi\nexec /usr/bin/mkdir "$@"\n')
+        env["XDG_DATA_HOME"] = str(unsafe_data)
+        raced_unsafe = startup("true")
+        self.assertIn("Unsafe Copilot Fish completion directory", raced_unsafe.stderr)
+        self.assertFalse((checkout / "fish/completions/copilot.fish").exists())
+        mkdir.unlink()
+        mkdir.symlink_to(shutil.which("mkdir"))
+        env["XDG_DATA_HOME"] = str(self.case / "custom-data")
 
         target.symlink_to(self.case / "protected")
         unsafe = startup("true")

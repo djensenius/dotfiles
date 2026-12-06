@@ -62,7 +62,11 @@ end
 alias 'gh!'='__copilot_gh-assist'
 
 # Keep generated completions separate from the potentially linked Fish config.
-if command -q copilot
+begin
+    set -l has_copilot 0
+    if command -q copilot
+        set has_copilot 1
+    end
     set -l data_home "$HOME/.local/share"
     if set -q XDG_DATA_HOME; and string match -q '/*' -- "$XDG_DATA_HOME"
         set data_home "$XDG_DATA_HOME"
@@ -83,10 +87,16 @@ if command -q copilot
             break
         end
         if not test -d "$component"
-            if not mkdir -- "$component"
+            if test $has_copilot -eq 0
                 set safe 0
                 break
             end
+            # Another shell may have created it after our existence check.
+            mkdir -- "$component" 2>/dev/null
+        end
+        if test -L "$component"; or not test -d "$component"
+            set safe 0
+            break
         end
         if test "$component" = "$data_home"; or test (string sub -l (string length "$data_home/") -- "$component") = "$data_home/"
             if not test -O "$component"
@@ -105,14 +115,16 @@ if command -q copilot
         if not contains -- "$completion_dir" $fish_complete_path
             set -g fish_complete_path $fish_complete_path[1] "$completion_dir" $fish_complete_path[2..-1]
         end
-        if not test -e "$target"; and not test -L "$target"
+        if test $has_copilot -eq 1; and not test -e "$target"; and not test -L "$target"
             # A private directory serializes concurrent shells and prevents
             # partial or failed output from becoming a completion.
             set -l lock "$completion_dir/.copilot-generation"
             if mkdir -m 700 -- "$lock" 2>/dev/null
                 if copilot completion fish >"$lock/copilot.fish"
                     if test -s "$lock/copilot.fish"
-                        command ln -n -- "$lock/copilot.fish" "$target"
+                        if not command ln -n -- "$lock/copilot.fish" "$target"
+                            echo "Cannot install Copilot Fish completion: $target" >&2
+                        end
                     else
                         echo "Copilot produced an empty Fish completion" >&2
                     end
@@ -123,9 +135,11 @@ if command -q copilot
                 command rmdir -- "$lock"
             else if test -L "$lock"; or not test -d "$lock"
                 echo "Cannot create Copilot Fish completion staging directory: $lock" >&2
+            else
+                echo "Copilot Fish completion generation is in progress or interrupted; if no generator is running, remove $lock and restart Fish" >&2
             end
         end
-    else
+    else if test $has_copilot -eq 1
         echo "Unsafe Copilot Fish completion directory: $completion_dir" >&2
     end
 end
