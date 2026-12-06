@@ -328,6 +328,17 @@ install_hindsight_mirror_hook() {
     { [ ! -e "$url_file" ] && [ ! -L "$url_file" ]; }; then
     HINDSIGHT_MIRROR_HOOK_STATUS="not configured"
     log "Hindsight mirroring was not configured for $label; to enable it, create $key_file and $url_file (mode 600) and re-run"
+    # With a custom directory selected, an existing hook (and Pi's record) is
+    # repointed at it, so no harness falls back to the default directory's
+    # bank; mirroring stays off until the files exist.
+    [ -n "$persisted_dir" ] || return 0
+    if result="$(mise_exec node "$DIR/bin/install-hindsight-hooks.mjs" --unvalidated "$harness" \
+      "$target" "$launcher" "$key_file" "$url_file" "$persisted_dir" 2>&1)"; then
+      result="${result##*$'\n'}"
+      [ "$result" = "not present" ] || ok "$label hindsight-mirror hook set to HINDSIGHT_CONFIG_DIR ($result); mirroring stays off until its files exist"
+    else
+      warn "${result##*$'\n'}; left the $label hindsight-mirror hook"
+    fi
     return 0
   fi
   args=("$harness" "$target" "$launcher" "$key_file" "$url_file")
@@ -392,20 +403,12 @@ install_hindsight_mirror() {
   fi
   if [ "${pi_record#/}" = "$pi_record" ]; then
     : # A relative PI_CODING_AGENT_DIR cannot hold the record.
-  elif [ -n "$persisted_dir" ] && [ "$pi_status" = configured ]; then
+  elif [ -n "$persisted_dir" ]; then
+    # Without pi.key or mcp-url the record is still written (unvalidated), so
+    # Pi never falls back to the default directory.
     install_hindsight_mirror_hook pi "$config_dir/pi.key" "$pi_record" \
       "$launcher" "Pi" "$persisted_dir"
     [ "$HINDSIGHT_MIRROR_HOOK_STATUS" = installed ] || pi_status="$HINDSIGHT_MIRROR_HOOK_STATUS"
-  elif [ -n "$persisted_dir" ]; then
-    # Record the selected custom directory even without its Pi files, so Pi
-    # never falls back to the default directory (a different bank); Pi
-    # mirroring stays off until pi.key and mcp-url exist there.
-    if result="$(mise_exec node "$DIR/bin/install-hindsight-hooks.mjs" pi-record \
-      "$pi_record" "$launcher" "$config_dir/pi.key" "$config_dir/mcp-url" "$persisted_dir" 2>&1)"; then
-      ok "Pi hindsight-mirror config directory record ${result##*$'\n'}; Pi Hindsight files are missing there, so Pi mirroring stays off"
-    else
-      warn "${result##*$'\n'}; left the Pi hindsight-mirror config directory record"
-    fi
   elif [ -e "$pi_record" ] || [ -L "$pi_record" ]; then
     # Back on the default directory: removing the stale record needs no key.
     if result="$(mise_exec node "$DIR/bin/install-hindsight-hooks.mjs" pi \

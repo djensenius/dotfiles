@@ -498,7 +498,7 @@ assert_json "$root/pi/hindsight-mirror.json" "value.hindsightConfigDir.endsWith(
 cp "$root/pi/hindsight-mirror.json" "$root/pi.other"
 mv "$other/pi.key" "$root/pi.key.saved"
 CUSTOM_HINDSIGHT_DIR="$other" run_functions "$root" install_hindsight_mirror
-assert_contains "Pi hindsight-mirror config directory record is up to date; Pi Hindsight files are missing there" "$root/out"
+assert_contains "Pi hindsight-mirror hook set to HINDSIGHT_CONFIG_DIR (is up to date)" "$root/out"
 assert_contains "Pi not configured" "$root/out"
 cmp -s "$root/pi/hindsight-mirror.json" "$root/pi.other" || fail "unavailable custom Pi files must keep the Pi record"
 mv "$root/pi.key.saved" "$other/pi.key"
@@ -511,11 +511,43 @@ rm "$fresh/hindsight"
 mv "$fresh/home/.config/hindsight" "$fresh/custom"
 write_hindsight_files "$fresh" pi
 CUSTOM_HINDSIGHT_DIR="$fresh/custom" run_functions "$fresh" install_hindsight_mirror
-assert_contains "Pi hindsight-mirror config directory record created; Pi Hindsight files are missing there" "$fresh/out"
+assert_contains "Pi hindsight-mirror hook set to HINDSIGHT_CONFIG_DIR (created)" "$fresh/out"
 assert_json "$fresh/pi/hindsight-mirror.json" "value.hindsightConfigDir === $(node -p 'JSON.stringify(process.argv[1])' "$fresh/custom")" \
   "an unconfigured custom directory must still be recorded for Pi"
 [ "$(file_mode "$fresh/pi/hindsight-mirror.json")" = 600 ] || fail "Pi record must be mode 600"
 assert_no_secrets "$fresh/out"
+
+# Copilot CLI and Claude Code hooks from a default-directory install are
+# repointed at a newly selected custom directory that lacks their keys, so
+# they do not keep mirroring into the default directory's bank. No hook is
+# added where none existed.
+switch="$tmp/custom-switch"
+write_hindsight_files "$switch" copilot claude
+write_claude_settings "$switch"
+run_functions "$switch" install_hindsight_mirror
+assert_contains "status: Copilot CLI installed; Claude Code installed" "$switch/out"
+mkdir -p "$switch/custom"
+cp "$switch/hindsight/mcp-url" "$switch/custom/mcp-url"
+CUSTOM_HINDSIGHT_DIR="$switch/custom" run_functions "$switch" install_hindsight_mirror
+assert_contains "Copilot CLI hindsight-mirror hook set to HINDSIGHT_CONFIG_DIR (updated)" "$switch/out"
+assert_contains "Claude Code hindsight-mirror hook set to HINDSIGHT_CONFIG_DIR (updated)" "$switch/out"
+assert_contains "status: Copilot CLI not configured; Claude Code not configured" "$switch/out"
+[ "$(hook_config_dir copilot "$switch")" = "$switch/custom|copilot-hook" ] ||
+  fail "an existing Copilot hook must be repointed at the custom dir"
+[ "$(hook_config_dir claude "$switch")" = "$switch/custom|claude-hook" ] ||
+  fail "an existing Claude hook must be repointed at the custom dir"
+assert_no_secrets "$switch/out"
+
+empty="$tmp/custom-empty"
+write_claude_settings "$empty"
+cp "$empty/claude/settings.json" "$empty/settings.before"
+mkdir -p "$empty/custom"
+printf '%s\n' "$URL" > "$empty/custom/mcp-url"
+chmod 600 "$empty/custom/mcp-url"
+CUSTOM_HINDSIGHT_DIR="$empty/custom" run_functions "$empty" install_hindsight_mirror
+[ ! -e "$empty/copilot/hooks/hindsight-mirror.json" ] || fail "a custom dir without keys must not add a Copilot hook"
+cmp -s "$empty/claude/settings.json" "$empty/settings.before" || fail "a custom dir without keys must not add a Claude hook"
+assert_not_contains "hook set to HINDSIGHT_CONFIG_DIR (not present)" "$empty/out"
 
 # Back to the default directory: plain commands and no Pi record.
 mkdir -p "$root/home/.config"
