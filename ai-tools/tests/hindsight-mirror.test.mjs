@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, before, beforeEach, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { FAILURE_MESSAGE, MAX_CONTENT_CHARS, redact } from "../bin/hindsight-mirror.mjs";
+import { editedLines, FAILURE_MESSAGE, MAX_CONTENT_CHARS, redact } from "../bin/hindsight-mirror.mjs";
 
 const HELPER = join(dirname(fileURLToPath(import.meta.url)), "..", "bin", "hindsight-mirror.mjs");
 const KEYS = { "copilot-hook": "copilot-key-0123-do-not-leak", "claude-hook": "claude-key-4567-do-not-leak", pi: "pi-key-89ab-do-not-leak" };
@@ -214,6 +214,40 @@ test("claude edit fragments are widened to full lines before redaction", async (
   assert.equal(requests[0].body.items[0].content, FACT);
 });
 
+test("editedLines judges fragments in whole-file context", () => {
+  const file = [
+    "fact one",
+    "-----BEGIN OPENSSH PRIVATE KEY-----",
+    "AAAABBBBCCCC",
+    "-----END OPENSSH PRIVATE KEY-----",
+    "password:",
+    "  hunter9",
+    "fact two\r",
+    "x 5150",
+    "5150 again",
+  ].join("\n");
+  assert.equal(editedLines(file, ["AAAABBBBCCCC"]), "");
+  assert.equal(editedLines(file, ["hunter9"]), "");
+  assert.equal(editedLines(file, ["fact one\n"]), "fact one");
+  assert.equal(editedLines(file, ["two\r\nx 51"]), "fact two\nx 5150");
+  assert.equal(editedLines(file, ["5150"]), "x 5150");
+  assert.equal(editedLines(file, [{ text: "5150", replaceAll: true }]), "x 5150\n5150 again");
+  assert.equal(editedLines(file, ["fact", "fact one"]), "fact one");
+  assert.equal(editedLines(file, ["again"]), "5150 again");
+  assert.equal(editedLines(file, ["missing", "", "fact two"]), "fact two");
+});
+
+test("claude edits of a link to the MEMORY.md index are ignored", async () => {
+  writeFileSync(join(memoryDir, "MEMORY.md"), FACT);
+  const link = join(memoryDir, "index-link.md");
+  symlinkSync(join(memoryDir, "MEMORY.md"), link);
+  const result = await runHelper("claude-hook", {
+    session_id: "s", cwd: tmp, tool_name: "Edit", tool_input: { file_path: link, old_string: "a", new_string: FACT },
+  });
+  assert.deepEqual([result.code, result.stdout, result.stderr], [0, "", ""]);
+  assert.equal(requests.length, 0);
+});
+
 test("pi mirrors long-term memory_write only", async () => {
   let result = await runHelper("pi", { toolName: "memory_write", args: { target: "long_term", content: FACT, mode: "append" } });
   assert.deepEqual([result.code, result.stdout, result.stderr], [0, "", ""]);
@@ -255,6 +289,13 @@ test("credential-shaped lines are redacted and content is capped", async () => {
     "pw: synthetic-pw",
     "PIN: 4821",
     "door pin = 9731",
+    'pin: "2468"',
+    '"pin": "1357"',
+    "sim_pin: 8642",
+    "WPS_PIN=12345670",
+    "the pin code is 7531",
+    "PIN #9182",
+    "garage PIN 7364",
     "Use access token synthetic0access0token",
     "glpat-" + "e".repeat(20),
     "hf_" + "f".repeat(34),
@@ -278,6 +319,10 @@ test("credential-shaped lines are redacted and content is capped", async () => {
   assert.equal(requests.length, 0);
 
   assert.equal(redact("password: x\nkeep"), "keep");
+  // A bare label hides the value on the next line or the indented block after it.
+  assert.equal(redact("a\npassword:\n  hunter9\nb"), "a\nb");
+  assert.equal(redact("password:\nhunter9\nkeep"), "keep");
+  assert.equal(redact("private_key: |\n  AAAA\n  BBBB\nnext: 1"), "next: 1");
   // Prose about credentials without a value is kept.
   for (const prose of [
     "The user keeps every password in 1Password.",

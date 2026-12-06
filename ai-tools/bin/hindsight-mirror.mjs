@@ -11,7 +11,7 @@
 // strings. Hooks always exit 0; on a failed mirror they tell the agent through
 // the harness's additionalContext. Pi mode exits 75 on a failed mirror.
 import { createHash } from "node:crypto";
-import { readFileSync, realpathSync } from "node:fs";
+import { closeSync, constants, fstatSync, openSync, readFileSync, realpathSync } from "node:fs";
 import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { privateFileProblem, validatedUrl } from "./hindsight-config.mjs";
@@ -29,14 +29,15 @@ const PRIVATE_KEY_END = /-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/;
 // Any line matching one of these is dropped entirely, never partially kept.
 // Prose such as "the password is stored in 1Password" names no value.
 const NO_VALUE = "(?!(?:stored|kept|saved|managed|in|on|at|not|never|required|rotated|changed|set|the same)\\b)";
-const SECRET_WORD = "(?:password|passphrase|passwd|pw|pwd|pin|api[ _-]?key|access[ _-]?key|secret(?:[ _-]?key)?|client[ _-]?secret|(?:access|refresh|auth|api|personal access)?[ _-]?token|credentials?)";
+const SECRET_WORD = "(?:password|passphrase|passwd|pw|pwd|pin[ _-]?(?:code|number)|pin|api[ _-]?key|access[ _-]?key|secret(?:[ _-]?key)?|client[ _-]?secret|(?:access|refresh|auth|api|personal access)?[ _-]?token|credentials?)";
 const SECRET_LINE_PATTERNS = [
   /\b(?:[a-z0-9]+[_-])*(?:password|passphrase|passwd|pw|pwd|api[ _-]?key|access[ _-]?key|secret(?:[ _-]?key)?|client[ _-]?secret|token|credentials?)\b["']?\s*[:=]\s*\S/i,
   // "my token is X", "the password for wifi is X", "the API key was X".
   new RegExp(`\\b${SECRET_WORD}(?:\\s+(?:for|of|to)\\s+[^\\s:=]+(?:\\s+[^\\s:=]+){0,3}?)?\\s+(?:is|was|are|=)\\s+${NO_VALUE}\\S`, "i"),
   // "access token X", "api key X" followed directly by a token-like value.
   /\b(?:access|refresh|auth|api|bearer|personal access)[ _-]?(?:token|key)\s+[A-Za-z0-9._~+/=-]*[0-9][A-Za-z0-9._~+/=-]{7,}/i,
-  /\bpin(?:[ _-]?(?:code|number))?\b["']?\s*[:=]\s*\d/i,
+  // "PIN: 1234", "sim_pin=\"1234\"", "PIN #1234", "pin 4821".
+  /\b(?:[a-z0-9]+[_-])*pin(?:[ _-]?(?:code|number))?\b["']?\s*(?:[:=]\s*["']?\s*\d|#?\s*\d{4,}\b)/i,
   /\bauthorization\s*:\s*\S/i,
   /\bbearer\s+[A-Za-z0-9._~+/=-]{12,}/i,
   /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}/,
@@ -52,26 +53,59 @@ const SECRET_LINE_PATTERNS = [
   /\b[a-z][a-z0-9+.-]*:\/\/[^\s/@:]+:[^\s/@]+@/i,
 ];
 
+// A secret label with its value on the following line(s), such as
+// "password:" or a YAML block scalar "private_key: |".
+const SECRET_LABEL_ONLY = new RegExp(`\\b(?:[a-z0-9]+[_-])*(?:${SECRET_WORD}|private[ _-]?key)\\b["']?\\s*[:=]\\s*(?:[|>][-+]?)?\\s*$`, "i");
+
+const indentOf = (line) => line.match(/^[ \t]*/)[0].length;
+
 const isObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
 
-// Drops private key blocks and credential-shaped lines.
-export function redact(text) {
-  if (typeof text !== "string") return "";
-  const kept = [];
+// For each line, whether it survives redaction. Private key blocks,
+// credential-shaped lines, and values placed on the line(s) after a bare secret
+// label are dropped; lines are dropped whole, never partially kept.
+export function survivingLines(lines) {
+  const keep = lines.map(() => true);
   let inPrivateKey = false;
-  for (const line of text.replace(/\r\n?/g, "\n").split("\n")) {
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
     if (inPrivateKey) {
+      keep[i] = false;
       if (PRIVATE_KEY_END.test(line)) inPrivateKey = false;
       continue;
     }
     if (PRIVATE_KEY_BEGIN.test(line)) {
+      keep[i] = false;
       inPrivateKey = !PRIVATE_KEY_END.test(line);
       continue;
     }
-    if (SECRET_LINE_PATTERNS.some((pattern) => pattern.test(line))) continue;
-    kept.push(line);
+    if (SECRET_LINE_PATTERNS.some((pattern) => pattern.test(line))) {
+      keep[i] = false;
+      continue;
+    }
+    if (SECRET_LABEL_ONLY.test(line)) {
+      keep[i] = false;
+      const indent = indentOf(line);
+      let j = i + 1;
+      while (j < lines.length && !lines[j].trim()) j++;
+      if (j < lines.length) {
+        // The value is the next line, or every more-indented line after it.
+        keep[j] = false;
+        if (indentOf(lines[j]) > indent) {
+          while (j + 1 < lines.length && (!lines[j + 1].trim() || indentOf(lines[j + 1]) > indent)) keep[++j] = false;
+        }
+        i = j;
+      }
+    }
   }
-  return kept.join("\n").trim();
+  return keep;
+}
+
+export function redact(text) {
+  if (typeof text !== "string") return "";
+  const lines = text.replace(/\r\n?/g, "\n").split("\n");
+  const keep = survivingLines(lines);
+  return lines.filter((_, i) => keep[i]).join("\n").trim();
 }
 
 function cap(text, limit) {
@@ -154,22 +188,61 @@ export function claudeMemoryFile(filePath, cwd, env) {
 }
 
 // An edit fragment may hold only a value whose label (for example
-// "password:") is outside the fragment, so each fragment is widened to the
-// full lines it occupies in the edited file before redaction. A fragment that
-// cannot be located is dropped rather than sent without its context.
+// "password:" on the same or previous line) or private-key markers are outside
+// the fragment. Redaction therefore runs over the whole edited file, and only
+// the surviving lines each fragment occupies are returned. Fragments that
+// cannot be located are dropped rather than sent without their context.
+// Each fragment is a string or {text, replaceAll}.
 export function editedLines(fileText, fragments) {
   const text = fileText.replace(/\r\n?/g, "\n");
-  const out = [];
+  const lines = text.split("\n");
+  const keep = survivingLines(lines);
+  const starts = [0];
+  for (let i = 0; i < text.length; i++) if (text[i] === "\n") starts.push(i + 1);
+  const lineAt = (pos) => {
+    let lo = 0;
+    let hi = starts.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (starts[mid] <= pos) lo = mid; else hi = mid - 1;
+    }
+    return lo;
+  };
+  const touched = new Set();
   for (const fragment of fragments) {
-    const needle = fragment.replace(/\r\n?/g, "\n");
-    const at = text.indexOf(needle);
-    if (at < 0) continue;
-    const start = text.lastIndexOf("\n", at - 1) + 1;
-    const newline = text.indexOf("\n", at + needle.length);
-    const end = newline < 0 ? text.length : newline;
-    out.push(text.slice(start, end));
+    const replaceAll = isObject(fragment) && fragment.replaceAll === true;
+    const needle = (isObject(fragment) ? fragment.text : fragment).replace(/\r\n?/g, "\n");
+    if (!needle.trim()) continue;
+    // A trailing newline ends the fragment's last line; it does not touch the next.
+    const span = needle.replace(/\n+$/, "").length || 1;
+    for (let at = text.indexOf(needle); at >= 0; at = replaceAll ? text.indexOf(needle, at + needle.length) : -1) {
+      for (let line = lineAt(at); line <= lineAt(at + span - 1); line++) touched.add(line);
+    }
   }
-  return out.join("\n\n");
+  const groups = [];
+  let previous = -2;
+  for (const line of [...touched].sort((a, b) => a - b)) {
+    if (!keep[line]) continue;
+    if (line !== previous + 1) groups.push([]);
+    groups[groups.length - 1].push(lines[line]);
+    previous = line;
+  }
+  return groups.map((group) => group.join("\n")).join("\n\n").trim();
+}
+
+const MAX_MEMORY_FILE_BYTES = 1024 * 1024;
+
+// Reads a regular file without following a symlink swapped in after realpath
+// and without blocking on a FIFO.
+function readMemoryFile(path) {
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.size > MAX_MEMORY_FILE_BYTES) return null;
+    return readFileSync(fd, "utf8");
+  } finally {
+    closeSync(fd);
+  }
 }
 
 // Claude Code PostToolUse payload (snake_case) for Write, Edit and MultiEdit.
@@ -183,11 +256,11 @@ export function extractClaude(payload, env) {
       content = input.content;
       break;
     case "Edit":
-      fragments = [input.new_string];
+      fragments = [{ text: input.new_string, replaceAll: input.replace_all === true }];
       break;
     case "MultiEdit":
       fragments = Array.isArray(input.edits)
-        ? input.edits.map((edit) => (isObject(edit) ? edit.new_string : undefined))
+        ? input.edits.filter(isObject).map((edit) => ({ text: edit.new_string, replaceAll: edit.replace_all === true }))
         : [];
       break;
     default:
@@ -197,12 +270,14 @@ export function extractClaude(payload, env) {
   if (!real) return null;
   // MEMORY.md is the index of topic files, not a memory itself.
   const file = basename(input.file_path);
-  if (file.toLowerCase() === "memory.md") return null;
+  if (file.toLowerCase() === "memory.md" || basename(real).toLowerCase() === "memory.md") return null;
   if (fragments) {
-    fragments = fragments.filter((text) => typeof text === "string" && text.trim());
+    fragments = fragments.filter(({ text }) => typeof text === "string" && text.trim());
     if (!fragments.length) return null;
     try {
-      content = editedLines(readFileSync(real, "utf8"), fragments);
+      const fileText = readMemoryFile(real);
+      if (fileText === null) return null;
+      content = editedLines(fileText, fragments);
     } catch {
       return null;
     }
