@@ -82,11 +82,13 @@ const SECRET_LINE_PATTERNS = [
 const SECRET_LABEL_ONLY = new RegExp(`${LABEL_WORD}${LABEL_CLOSE}[:=][*_]*\\s*(?:[|>][-+0-9]*\\s*)?(?:#.*)?$`, "i");
 
 // Private-key block state after a line. PEM and PuTTY blocks are tracked
-// separately ({pem: open label or null, putty: boolean}); markers apply in
+// separately ({pem: Set of open labels, putty: boolean}); markers apply in
 // order, and a PEM block closes only on an END with the same, case-sensitive
-// label, a PuTTY block only on its Private-MAC line.
+// label, a PuTTY block only on its Private-MAC line. open.pem is updated in
+// place so many open labels stay linear.
 function keyBlockAfter(line, open) {
-  let { pem, putty } = open;
+  const { pem } = open;
+  let { putty } = open;
   let marked = false;
   if (/^\s*PuTTY-User-Key-File-\d/.test(line)) {
     marked = true;
@@ -97,8 +99,8 @@ function keyBlockAfter(line, open) {
   }
   for (const match of line.matchAll(/-----(BEGIN|END) ([A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?)-----/gi)) {
     marked = true;
-    if (match[1].toUpperCase() === "BEGIN") pem ??= match[2];
-    else if (pem === match[2]) pem = null;
+    if (match[1].toUpperCase() === "BEGIN") pem.add(match[2]);
+    else pem.delete(match[2]);
   }
   return { pem, putty, marked };
 }
@@ -117,7 +119,7 @@ const isObject = (value) => value !== null && typeof value === "object" && !Arra
 // label are dropped; lines are dropped whole, never partially kept.
 export function survivingLines(lines) {
   const keep = lines.map(() => true);
-  let keyBlock = { pem: null, putty: false };
+  let keyBlock = { pem: new Set(), putty: false };
   // After a bare label, the value is the next non-blank line at the same or a
   // deeper indent, plus any further lines indented deeper than the label.
   let pending = null;
@@ -140,8 +142,9 @@ export function survivingLines(lines) {
       }
     }
     // Every line is still checked by every rule, even when already dropped.
+    const inKey = keyBlock.pem.size > 0 || keyBlock.putty;
     const { pem, putty, marked } = keyBlockAfter(line, keyBlock);
-    if (keyBlock.pem !== null || keyBlock.putty || marked) {
+    if (inKey || marked) {
       // Markers apply in order, so "…END… …BEGIN…" on one line still hides
       // the next key's body.
       drop = true;

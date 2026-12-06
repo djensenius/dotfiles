@@ -222,10 +222,11 @@ test("redaction stays linear on long single lines", () => {
   for (const line of [
     base64url, "a-".repeat(128 * 1024), "a_".repeat(128 * 1024), "eyJ-".repeat(64 * 1024),
     `password:${spaces}x`, `pin${spaces}x`, `pin:${spaces}x`,
+    Array.from({ length: 20000 }, (_, i) => `-----BEGIN K${i} PRIVATE KEY-----`).join("\n"),
   ]) {
     const started = Date.now();
     redact(line);
-    assert.ok(Date.now() - started < 1000, "256 KiB line took over 1 s");
+    assert.ok(Date.now() - started < 1000, "long input took over 1 s");
   }
 });
 
@@ -364,6 +365,7 @@ test("credential-shaped lines are redacted and content is capped", async () => {
   assert.equal(redact("  PuTTY-User-Key-File-3: ssh-ed25519\n  PUTTYBODY2\n  Private-MAC: abc\nkeep"), "keep");
   assert.equal(redact("-----BEGIN RSA PRIVATE KEY-----\n-----end rsa private key-----\nKEYBODY7\n-----END RSA PRIVATE KEY-----\nkeep"), "keep");
   assert.equal(redact("PuTTY-User-Key-File-3: x-----BEGIN RSA PRIVATE KEY-----\nPrivate-MAC: y\nKEYBODY8\n-----END RSA PRIVATE KEY-----\nkeep"), "keep");
+  assert.equal(redact("-----begin rsa private key----------BEGIN RSA PRIVATE KEY----------end rsa private key-----\nKEYBODY9\n-----END RSA PRIVATE KEY-----\nkeep"), "keep");
   assert.equal(redact("connectionstringforproductionpostgresql://user:pass@host\nkeep"), "keep");
   assert.equal(redact("password: |2\n  hunter9\nkeep"), "keep");
   assert.equal(redact("password: | # pem\n  hunter9\nkeep"), "keep");
