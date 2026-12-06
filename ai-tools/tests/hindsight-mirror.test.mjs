@@ -214,6 +214,17 @@ test("claude edit fragments are widened to full lines before redaction", async (
   assert.equal(requests[0].body.items[0].content, FACT);
 });
 
+test("redaction stays linear on long single lines", () => {
+  const alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_";
+  let base64url = "";
+  for (let i = 0; i < 256 * 1024; i++) base64url += alphabet[(i * 7919) % 64];
+  for (const line of [base64url, "a-".repeat(128 * 1024), "a_".repeat(128 * 1024)]) {
+    const started = Date.now();
+    redact(line);
+    assert.ok(Date.now() - started < 1000, "256 KiB line took over 1 s");
+  }
+});
+
 test("editedLines judges fragments in whole-file context", () => {
   const file = [
     "fact one",
@@ -336,6 +347,13 @@ test("credential-shaped lines are redacted and content is capped", async () => {
   assert.equal(redact("token: >-\n  synthetic-token\nkeep"), "keep");
   assert.equal(redact("  password:\n\thunter9\nkeep"), "keep");
   assert.equal(redact("PGPASSWORD=hunter9\nkeep"), "keep");
+  assert.equal(redact("password: |2\n  hunter9\nkeep"), "keep");
+  assert.equal(redact("password: | # pem\n  hunter9\nkeep"), "keep");
+  assert.equal(redact("**Password:**\nhunter9\nkeep"), "keep");
+  assert.equal(redact("**Password**: hunter9\nkeep"), "keep");
+  assert.equal(redact("password:\n\nhunter9\nkeep"), "keep");
+  // Words that merely end in "pin" are not labels.
+  assert.equal(redact("Chopin:\n  - Nocturnes"), "Chopin:\n  - Nocturnes");
   // Prose about credentials without a value is kept.
   for (const prose of [
     "The user keeps every password in 1Password.",

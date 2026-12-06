@@ -1477,7 +1477,8 @@ well-known token formats and JWTs) are removed before sending; this errs on
 the side of dropping harmless lines such as `GPIO pin: 18`, or the line or
 nested list after a heading like `Credentials:`. For Claude Code
 edits, redaction runs over the whole edited file and only surviving lines that
-an edit touched are sent, and content is capped at 8000 characters. Hooks never block
+an edit touched are sent (without `replace_all`, the first matching line in the
+file, which for a short replacement may be an earlier line), and content is capped at 8000 characters. Hooks never block
 the agent and never print the key, URL or memory content; if a relevant save
 cannot be mirrored (an HTTP or network failure, or for Pi a launcher that
 fails, cannot start or is killed by its 15-second timeout), the agent is told

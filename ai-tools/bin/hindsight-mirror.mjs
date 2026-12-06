@@ -30,15 +30,20 @@ const PRIVATE_KEY_END = /-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/;
 // Prose such as "the password is stored in 1Password" names no value.
 const NO_VALUE = "(?!(?:stored|kept|saved|managed|in|on|at|not|never|required|rotated|changed|set|the same)\\b)";
 const SECRET_WORD = "(?:password|passphrase|passwd|pw|pwd|pin[ _-]?(?:code|number)|pin|api[ _-]?key|access[ _-]?key|secret(?:[ _-]?key)?|client[ _-]?secret|(?:access|refresh|auth|api|personal access)?[ _-]?token|credentials?)";
+// Label words match without a leading word boundary so compound names such as
+// PGPASSWORD=, db_password: and X-Api-Key: are caught; an unanchored start keeps
+// matching linear on long lines. "pin" alone must not follow a letter (Chopin).
+const LABEL_WORD = "(?:password|passphrase|passwd|pw|pwd|api[ _-]?key|access[ _-]?key|secret(?:[ _-]?key)?|client[ _-]?secret|token|credentials?|private[ _-]?key|(?<![a-z])pin(?:[ _-]?(?:code|number))?)";
+// Closing quotes or Markdown emphasis between the label and its colon.
+const LABEL_CLOSE = "\\b[\"'*_`]*\\s*";
 const SECRET_LINE_PATTERNS = [
-  // Also compound names such as PGPASSWORD=, db_password: and X-Api-Key:.
-  /\b[a-z0-9_-]*?(?:password|passphrase|passwd|pw|pwd|api[ _-]?key|access[ _-]?key|secret(?:[ _-]?key)?|client[ _-]?secret|token|credentials?)\b["']?\s*[:=]\s*\S/i,
+  new RegExp(`(?:password|passphrase|passwd|pw|pwd|api[ _-]?key|access[ _-]?key|secret(?:[ _-]?key)?|client[ _-]?secret|token|credentials?)${LABEL_CLOSE}[:=][*_\\s]*[^\\s*_]`, "i"),
   // "my token is X", "the password for wifi is X", "the API key was X".
   new RegExp(`\\b${SECRET_WORD}(?:\\s+(?:for|of|to)\\s+[^\\s:=]+(?:\\s+[^\\s:=]+){0,3}?)?\\s+(?:is|was|are|=)\\s+${NO_VALUE}\\S`, "i"),
   // "access token X", "api key X" followed directly by a token-like value.
   /\b(?:access|refresh|auth|api|bearer|personal access)[ _-]?(?:token|key)\s+[A-Za-z0-9._~+/=-]*[0-9][A-Za-z0-9._~+/=-]{7,}/i,
   // "PIN: 1234", "sim_pin=\"1234\"", "PIN #1234", "pin 4821".
-  /\b(?:[a-z0-9]+[_-])*pin(?:[ _-]?(?:code|number))?\b["']?\s*(?:[:=]\s*["']?\s*\d|#?\s*\d{4,}\b)/i,
+  /(?<![a-z])pin(?:[ _-]?(?:code|number))?\b["'*_`]*\s*(?:[:=][*_\s]*["']?\s*\d|#?\s*\d{4,}\b)/i,
   /\bauthorization\s*:\s*\S/i,
   /\bbearer\s+[A-Za-z0-9._~+/=-]{12,}/i,
   /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}/,
@@ -51,12 +56,13 @@ const SECRET_LINE_PATTERNS = [
   /\bAIza[0-9A-Za-z_-]{35}/,
   /\beyJ[A-Za-z0-9_-]{5,}\.eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}/,
   /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/,
-  /\b[a-z][a-z0-9+.-]*:\/\/[^\s/@:]+:[^\s/@]+@/i,
+  // Scheme length is bounded so long hyphenated lines stay linear.
+  /\b[a-z][a-z0-9+.-]{0,31}:\/\/[^\s/@:]+:[^\s/@]+@/i,
 ];
 
 // A secret label with its value on the following line(s), such as
-// "password:" or a YAML block scalar "private_key: |".
-const SECRET_LABEL_ONLY = new RegExp(`\\b[a-z0-9_-]*?(?:${SECRET_WORD}|private[ _-]?key)\\b["']?\\s*[:=]\\s*(?:[|>][-+]?)?\\s*$`, "i");
+// "password:", "**Password:**" or a YAML block scalar "private_key: |2 # pem".
+const SECRET_LABEL_ONLY = new RegExp(`${LABEL_WORD}${LABEL_CLOSE}[:=][*_]*\\s*(?:[|>][-+0-9]*)?\\s*(?:#.*)?$`, "i");
 
 // Indent width with tabs expanded to the next multiple of 8 columns.
 const indentOf = (line) => {
