@@ -14,34 +14,39 @@ says otherwise.
 
 ## What belongs in it
 
-Durable, nonsensitive facts about the user that another assistant would benefit
-from:
+Durable facts about the user that another assistant would benefit from. These
+topics are examples, not a closed list; add new categories when useful:
 
 - **Home lab:** hosts and their roles, services and stacks and how they are
-  deployed, network and access patterns, conventions, decisions and their
-  reasons, recurring problems and their fixes, planned changes.
+  deployed, network and access patterns, non-secret addresses and tailnet
+  names, file paths and SSH key-management plans, conventions, decisions and
+  their reasons, recurring problems and their fixes, planned changes.
 - **Art and studio:** mediums, techniques, tools and equipment, studio setup,
   ongoing and finished works or series, exhibitions, commissions and deadlines,
-  creative preferences and goals.
+  creative identity, influences, preferences and goals.
 - **Programming:** preferred languages, frameworks and tools; the user's
   projects and repositories and what each is for; coding, review and delivery
   conventions; architectural decisions; development environments.
+- **Personal life and interests:** background and citizenship, employment and
+  work history, life events, travel, hobbies, music, sports and pets.
+- **Purchases and possessions:** owned devices, vehicles and equipment;
+  purchase interests, useful prices and property searches.
 - **General:** communication preferences, routines, goals, and corrections the
   user gives about how assistants should work.
 
-Never retain credentials, keys, tokens, passwords or URLs containing secrets;
-raw transcripts or long excerpts; transient task state (current branch, a
-one-off error); facts only true for this session; guesses; or sensitive
-information about other people. Never retain the user's health, financial,
-legal or employment details or similarly sensitive personal information:
-retaining sends the content to an external LLM for processing.
+Never retain credentials, private keys, tokens, passwords, payment card or
+financial account numbers, or URLs containing secrets; raw transcripts or
+long excerpts; transient task state (current branch, a one-off error); facts
+only true for this session; guesses; health information; or sensitive
+information about other people. Retaining sends the content to an external LLM
+for processing.
 
 ## Recall
 
 - Recall at the start of a substantive task that touches the user's home lab,
-  art or studio work, projects or preferences; before recommending tools,
-  approaches or designs; and whenever the user refers to something from before.
-  Skip it for trivial, self-contained requests.
+  art or studio work, projects, personal context or preferences; before
+  recommending tools, approaches or designs; and whenever the user refers to
+  something from before. Skip it for trivial, self-contained requests.
 - Use a focused natural-language query, such as "home lab reverse proxy and DNS
   setup". Add `tags` (for example `["domain:homelab"]`) only when the task is
   clearly limited to one domain; otherwise omit them so related facts from other
@@ -62,12 +67,13 @@ retaining sends the content to an external LLM for processing.
   enough context to stand alone. Give events a `timestamp`. Put several related
   facts in one `retain` call rather than many small ones; each call is processed
   by an LLM and costs money.
-- Set `context` to `homelab`, `art-studio`, `programming` or `general`, and
-  `tags` to:
-  - one or more of `domain:homelab`, `domain:art-studio`, `domain:programming`,
-    `domain:general`;
-  - one of `kind:preference`, `kind:decision`, `kind:project`, `kind:setup`,
-    `kind:goal`, `kind:event`, `kind:correction`;
+- Set a concise `context`, such as `homelab`, `art-studio`, `programming`,
+  `travel` or `pets`, and `tags` to:
+  - one or more relevant `domain:<short-name>` tags, such as `domain:homelab`
+    or `domain:travel`; reuse an appropriate existing category or create one
+    for a new subject;
+  - a relevant `kind:<short-name>`, such as `kind:preference`, `kind:decision`,
+    `kind:project`, `kind:setup`, `kind:goal`, `kind:event` or `kind:correction`;
   - `source:<harness>`: `copilot-cli`, `claude-code`, `pi` or `claude-app`;
   - optionally `project:<short-name>` for a specific repository, stack, artwork
     or series.
@@ -88,14 +94,12 @@ and edits made outside this conversation are not copied.
   memory tool, also retain the same fact to Hindsight. When you retain a fact
   that this harness's memory is meant to hold (see below), also save it
   natively.
-- Pair a fact only when it is permitted in both stores. Each store's content
-  rules apply in both directions, and the stricter rule wins. Secrets, raw
-  transcripts and sensitive information about other people never go in either
-  store.
-- Never write the user's health, financial, legal or employment details,
-  creative or artistic identity, personal life events, or similarly sensitive
-  personal information to native harness memory at any scope. Nonsensitive art
-  and studio workflows and projects may be retained to Hindsight only.
+- Pair a fact only when it is permitted in both stores; each native store's
+  own content rules still apply. If a fact is allowed in Hindsight but not in
+  native memory, retain it in Hindsight only rather than omitting it. Never
+  force a native write or claim both stores were updated.
+- Health information, secrets, raw transcripts and sensitive information
+  about other people never go in either store.
 - Pair only when the native store is enabled, available and writable through a
   tool you can call now. If it is absent, disabled or read-only, or there is no
   write tool, retain permitted facts to Hindsight only and say once that the
@@ -109,13 +113,13 @@ and edits made outside this conversation are not copied.
 Per harness, following that memory's own rules:
 
 - **Copilot CLI (`store_memory`):** in user scope, store only qualifying
-  cross-repository coding or workflow preferences. In repository scope, store
-  only conventions you have independently verified in that repository's code,
-  configuration or documentation. Never put a fact that comes from Hindsight or
-  other private personal memory into repository scope, even if it looks like a
-  convention: repository memory can be visible to collaborators. After a
-  `store_memory` call, retain the fact if Hindsight permits it (tag
-  `project:<name>` for the user's own repository).
+  nonsensitive cross-repository coding or workflow preferences, not personal
+  facts. In repository scope, store only conventions you have independently
+  verified in that repository's code, configuration or documentation. Never
+  put a fact that comes from Hindsight or other private personal memory into
+  repository scope, even if it looks like a convention: repository memory can
+  be visible to collaborators. After a `store_memory` call, retain the fact if
+  Hindsight permits it (tag `project:<name>` for the user's own repository).
 - **Claude Code (auto memory):** when auto memory is enabled, mirror only
   concise workflow preferences, conventions and corrections that suit this
   project's memory (`MEMORY.md` or a topic file in the project's memory

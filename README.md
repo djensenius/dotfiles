@@ -1371,11 +1371,14 @@ never bypassed. No Copilot models or budgets are pinned.
 the single source of guidance for using the shared Hindsight memory (what to
 recall and retain, tags, privacy). It also asks agents to pair the memory
 writes they make themselves with the harness's own memory, best effort and only
-for facts both stores permit. This is guidance, not synchronisation: nothing
-monitors or imports background native memory updates (such as Claude account
-memory), and when a native store or write tool is unavailable the agent saves
-to Hindsight only and says so. The installer symlinks it as additive user-level
-instructions:
+for facts both stores permit. Hindsight can also retain owner-approved personal
+context, purchases, possessions, pets and new topics that a native memory
+cannot hold. It sends retained content to an external LLM; credentials and
+sensitive information about other people remain excluded. This is guidance,
+not synchronisation: nothing monitors or imports background native memory
+updates (such as Claude account memory), and when a native store or write tool
+is unavailable the agent saves to Hindsight only and says so. The installer
+symlinks it as additive user-level instructions:
 
 | Harness | Destination |
 | --- | --- |
@@ -1396,7 +1399,7 @@ For Claude web and desktop, paste
 [`ai-tools/claude/claude-app-instructions.md`](ai-tools/claude/claude-app-instructions.md)
 into Settings → Your Claude → Instructions yourself. That is an account setting,
 so the installer does not install it. The FluxHaus memory connector those
-instructions use is being implemented separately
+instructions use is provided separately
 ([FluxHaus-Server#411](https://github.com/djensenius/FluxHaus-Server/issues/411));
 installing these dotfiles does not make it available.
 
