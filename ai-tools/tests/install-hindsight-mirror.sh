@@ -493,6 +493,16 @@ assert_json "$root/claude/settings.json" "value.hooks.PostToolUse.length === 2 &
 assert_json "$root/pi/hindsight-mirror.json" "value.hindsightConfigDir.endsWith('/other hindsight')" \
   "Pi record must hold the new dir"
 
+# A selected custom directory without its Pi files keeps the Pi record, so
+# Pi does not fall back to the default directory.
+cp "$root/pi/hindsight-mirror.json" "$root/pi.other"
+mv "$other/pi.key" "$root/pi.key.saved"
+CUSTOM_HINDSIGHT_DIR="$other" run_functions "$root" install_hindsight_mirror
+assert_contains "left the Pi hindsight-mirror config directory record" "$root/out"
+assert_contains "Pi not configured" "$root/out"
+cmp -s "$root/pi/hindsight-mirror.json" "$root/pi.other" || fail "unavailable custom Pi files must keep the Pi record"
+mv "$root/pi.key.saved" "$other/pi.key"
+
 # Back to the default directory: plain commands and no Pi record.
 mkdir -p "$root/home/.config"
 cp -Rp "$other" "$root/home/.config/hindsight"

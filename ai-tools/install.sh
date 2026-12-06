@@ -396,8 +396,14 @@ install_hindsight_mirror() {
     install_hindsight_mirror_hook pi "$config_dir/pi.key" "$pi_record" \
       "$launcher" "Pi" "$persisted_dir"
     [ "$HINDSIGHT_MIRROR_HOOK_STATUS" = installed ] || pi_status="$HINDSIGHT_MIRROR_HOOK_STATUS"
+  elif [ -n "$persisted_dir" ]; then
+    # A custom directory without usable Pi files keeps any existing record,
+    # so Pi does not fall back to the default directory (a different bank).
+    if [ -e "$pi_record" ] || [ -L "$pi_record" ]; then
+      warn "Pi Hindsight files are missing from HINDSIGHT_CONFIG_DIR; left the Pi hindsight-mirror config directory record"
+    fi
   elif [ -e "$pi_record" ] || [ -L "$pi_record" ]; then
-    # Removing the stale record needs no key, so call the helper directly.
+    # Back on the default directory: removing the stale record needs no key.
     if result="$(mise_exec node "$DIR/bin/install-hindsight-hooks.mjs" pi \
       "$pi_record" "$launcher" "$config_dir/pi.key" "$config_dir/mcp-url" 2>&1)"; then
       ok "Pi hindsight-mirror config directory record ${result##*$'\n'}"
