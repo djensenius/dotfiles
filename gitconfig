@@ -1,13 +1,13 @@
 [core]
-  pager = delta
+  pager = "if command -v delta >/dev/null 2>&1; then exec delta; else exec cat; fi"
   excludesfile = ~/.gitignore_local
-	editor = nvim
+	editor = "sh -c 'if [ \"${TERM+x}\" = x ] && [ \"$TERM\" != dumb ] && [ -n \"$VISUAL\" ]; then exec sh -c \"$VISUAL \\\"\\$@\\\"\" git-editor \"$@\"; elif [ \"${EDITOR+x}\" = x ]; then if [ -z \"$EDITOR\" ]; then echo \"Git editor unavailable: EDITOR is empty\" >&2; exit 1; fi; exec sh -c \"$EDITOR \\\"\\$@\\\"\" git-editor \"$@\"; elif command -v nvim >/dev/null 2>&1; then exec nvim \"$@\"; elif command -v vi >/dev/null 2>&1; then exec vi \"$@\"; elif command -v nano >/dev/null 2>&1; then exec nano \"$@\"; else echo \"Git editor unavailable: install nvim, vi or nano, or set core.editor\" >&2; exit 1; fi' git-editor"
 
 [include]
   path = ~/.config/delta/delta-themes.gitconfig
 
 [interactive]
-  diffFilter = delta --color-only
+  diffFilter = "if command -v delta >/dev/null 2>&1; then exec delta --color-only; else exec cat; fi"
 
 [delta]
   features = side-by-side line-numbers decorations Catppuccin-mocha
