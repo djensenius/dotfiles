@@ -67,36 +67,42 @@ const isObject = (value) => value !== null && typeof value === "object" && !Arra
 export function survivingLines(lines) {
   const keep = lines.map(() => true);
   let inPrivateKey = false;
+  // After a bare label, the value is the next non-blank line at the same or a
+  // deeper indent, plus any further lines indented deeper than the label.
+  let pending = null;
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
-    if (inPrivateKey) {
-      keep[i] = false;
-      if (PRIVATE_KEY_END.test(line)) inPrivateKey = false;
-      continue;
-    }
-    if (PRIVATE_KEY_BEGIN.test(line)) {
-      keep[i] = false;
-      inPrivateKey = !PRIVATE_KEY_END.test(line);
-      continue;
-    }
-    if (SECRET_LINE_PATTERNS.some((pattern) => pattern.test(line))) {
-      keep[i] = false;
-      continue;
-    }
-    if (SECRET_LABEL_ONLY.test(line)) {
-      keep[i] = false;
-      const indent = indentOf(line);
-      let j = i + 1;
-      while (j < lines.length && !lines[j].trim()) j++;
-      if (j < lines.length) {
-        // The value is the next line, or every more-indented line after it.
-        keep[j] = false;
-        if (indentOf(lines[j]) > indent) {
-          while (j + 1 < lines.length && (!lines[j + 1].trim() || indentOf(lines[j + 1]) > indent)) keep[++j] = false;
+    let drop = false;
+    let inBlock = false;
+    if (pending) {
+      if (!line.trim()) {
+        drop = pending.block;
+      } else {
+        const indent = indentOf(line);
+        if (pending.block ? indent > pending.indent : indent >= pending.indent) {
+          drop = true;
+          inBlock = pending.block || indent > pending.indent;
+          pending = inBlock ? { indent: pending.indent, block: true } : null;
+        } else {
+          pending = null;
         }
-        i = j;
       }
     }
+    // Every line is still checked by every rule, even when already dropped.
+    if (inPrivateKey) {
+      drop = true;
+      if (PRIVATE_KEY_END.test(line)) inPrivateKey = false;
+    } else if (PRIVATE_KEY_BEGIN.test(line)) {
+      drop = true;
+      inPrivateKey = !PRIVATE_KEY_END.test(line);
+    } else if (SECRET_LINE_PATTERNS.some((pattern) => pattern.test(line))) {
+      drop = true;
+    } else if (SECRET_LABEL_ONLY.test(line)) {
+      drop = true;
+      // An enclosing value block already covers anything indented under it.
+      if (!inBlock) pending = { indent: indentOf(line), block: false };
+    }
+    keep[i] = !drop;
   }
   return keep;
 }
@@ -213,6 +219,8 @@ export function editedLines(fileText, fragments) {
     const replaceAll = isObject(fragment) && fragment.replaceAll === true;
     const needle = (isObject(fragment) ? fragment.text : fragment).replace(/\r\n?/g, "\n");
     if (!needle.trim()) continue;
+    // Without replace_all the first occurrence is used; if identical text
+    // appears earlier, that line is mirrored instead (it was still redacted).
     // A trailing newline ends the fragment's last line; it does not touch the next.
     const span = needle.replace(/\n+$/, "").length || 1;
     for (let at = text.indexOf(needle); at >= 0; at = replaceAll ? text.indexOf(needle, at + needle.length) : -1) {
