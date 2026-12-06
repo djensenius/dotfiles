@@ -250,7 +250,7 @@ class LocalSetupTest(unittest.TestCase):
             "--version", f"trust {ROOT}/mise/config.toml", f"install -C {self.home}",
             "--version", f"trust {ROOT}/mise/config.toml", f"install -C {self.home}",
         ])
-        self.assertEqual(len((self.case / "mise-config-calls").read_text().splitlines()), 3)
+        self.assertEqual(len((self.case / "mise-config-calls").read_text().splitlines()), 15)
 
     def native_mise_pair(self, local_version, path_version):
         binaries = {}
@@ -290,18 +290,78 @@ class LocalSetupTest(unittest.TestCase):
         config = self.home / ".config/mise/config.toml"
         config.parent.mkdir(parents=True)
         config.write_text('[tools]\nnode = "22.0.0"\n')
-        for args in (("--force",), ("--force", "--skip-mise-tools")):
-            output = self.run_full("--skip-packages", "--skip-shell", *args, success=False)
+        (self.bin / "copilot").unlink()
+        self.mock("curl", f'echo installer >> {shlex.quote(str(self.case / "agent-installer"))}\nexit 1')
+        fish = self.home / ".config/fish"
+        gitconfig = self.home / ".gitconfig"
+        gitconfig.write_text("original git config\n")
+        for args in ((), ("--force",), ("--force", "--skip-mise-tools")):
+            output = self.run_full("--skip-shell", *args, success=False)
             self.assertIn("mise version 2026.11.15 is required", output)
             self.assertEqual(config.read_text(), '[tools]\nnode = "22.0.0"\n')
             self.assertFalse(config.parent.is_symlink())
             self.assertFalse((config.parent.parent / "mise.backup").exists())
+            self.assertFalse(fish.exists())
+            self.assertFalse((self.case / "packages").exists())
+            self.assertFalse((self.case / "agent-installer").exists())
+            self.assertEqual(gitconfig.read_text(), "original git config\n")
+            self.assertFalse((self.home / ".gitconfig.backup").exists())
+            self.assertFalse((self.home / ".local/share/dotfiles-sandbox").exists())
+        profile = fish / "conf.d/dotfiles-sandbox-mise.fish"
+        profile.parent.mkdir(parents=True)
+        profile.write_text(OLD_MISE_PROFILE)
+        self.run_full("--skip-shell", "--force", success=False)
+        self.assertEqual(profile.read_text(), OLD_MISE_PROFILE)
+        self.assertFalse((fish.parent / "fish.backup").exists())
         calls = (self.case / "native-calls").read_text().splitlines()
         self.assertTrue(all(line.startswith(f"{local} config ") for line in calls))
         self.assertFalse(any(line.startswith(str(path)) for line in calls))
+        self.mock("copilot", 'echo 999.0.0')
         self.run_full("--skip-packages", "--skip-shell", "--skip-mise-tools")
         self.assertEqual(config.read_text(), '[tools]\nnode = "22.0.0"\n')
         self.assertEqual((self.case / "native-calls").read_text().splitlines(), calls)
+
+    @unittest.skipUnless(os.environ.get("TEST_REAL_MISE") and os.environ.get("TEST_REAL_MISE_OLD"),
+                         "verified old and supported mise required")
+    def test_full_old_mise_skip_and_dry_run(self):
+        self.native_mise_pair("old", "supported")
+        self.run_full("--skip-packages", "--skip-shell", "--force", "--dry-run")
+        self.assertFalse((self.case / "native-calls").exists())
+        self.assertFalse((self.home / ".config").exists())
+        self.run_full("--skip-packages", "--skip-shell", "--force", "--skip-mise")
+        self.assertFalse((self.case / "native-calls").exists())
+        self.assertEqual((self.home / ".config/fish").resolve(), ROOT / "fish")
+        self.assertFalse((self.home / ".config/mise").exists())
+
+    @unittest.skipUnless(os.environ.get("TEST_REAL_MISE") and os.environ.get("TEST_REAL_MISE_OLD"),
+                         "verified old and supported mise required")
+    def test_full_old_mise_with_active_repo_and_skipped_tools(self):
+        self.native_mise_pair("old", "supported")
+        config = self.home / ".config/mise"
+        config.parent.mkdir()
+        config.symlink_to(ROOT / "mise", target_is_directory=True)
+        output = self.run_full("--skip-shell", "--skip-mise-tools", success=False)
+        self.assertIn("mise version 2026.11.15 is required", output)
+        self.assertTrue(config.is_symlink())
+        self.assertFalse((self.home / ".config/fish").exists())
+        self.assertFalse((self.case / "packages").exists())
+
+    @unittest.skipUnless(os.environ.get("TEST_REAL_MISE") and os.environ.get("TEST_REAL_MISE_OLD"),
+                         "verified old and supported mise required")
+    def test_full_bootstrapped_old_mise_fails_before_user_config(self):
+        local, path = self.native_mise_pair("old", "supported")
+        local.unlink()
+        path.unlink()
+        (self.bin / "copilot").unlink()
+        old = self.case / "native-old/mise"
+        self.mock("curl", f'echo download >> {shlex.quote(str(self.case / "downloads"))}\n'
+                          f'printf "%s\\n" {shlex.quote("cp " + shlex.quote(str(old)) + " " + shlex.quote(str(local)))}')
+        output = self.run_full("--skip-packages", "--skip-shell", "--force", success=False)
+        self.assertIn("mise version 2026.11.15 is required", output)
+        self.assertEqual((self.case / "downloads").read_text(), "download\n")
+        self.assertFalse((self.home / ".config").exists())
+        self.assertFalse((self.home / ".gitconfig").exists())
+        self.assertFalse((self.home / ".local/share/dotfiles-sandbox").exists())
 
     def assert_supported_local_adoption(self, path_version):
         local, path = self.native_mise_pair("supported", path_version)

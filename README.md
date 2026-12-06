@@ -886,8 +886,10 @@ any tool until upgraded**, including direct commands and automatic missing-tool
 installation. This deliberate config-wide requirement is preferred to silently
 ignoring Mermaid's Node binding or removing Mermaid's default availability.
 It does not upgrade your binary or modify separate user configs or Pi/sandbox
-profiles. Linux and macOS check native compatibility only before adopting a
-managed config, preserving existing configs when that check fails.
+profiles. Linux and macOS check native compatibility before adopting a
+managed config, preserving existing configs when that check fails. Full local
+Linux setup checks the selected mise before installing agents or changing
+dotfiles; an existing mise is checked before baseline packages when possible.
 Linux `--skip-mise` avoids adopting it; `--skip-mise-tools` can leave a separate
 existing config alone. macOS `--only mise` can still use a separate active user
 config on older mise; selecting links adopts the managed config and requires a

@@ -510,11 +510,9 @@ probe_mise_version() (
         'cd -- "$HOME" && exec "$1" --version' probe "$1" >/dev/null 2>&1
 )
 
-install_mise() {
-    $DO_MISE || { skip "Skipping mise (--skip-mise)"; return; }
-    local mise_bin="" local_mise="$HOME/.local/bin/mise"
-    step "Installing mise"
-
+select_existing_mise() {
+    local local_mise="$HOME/.local/bin/mise"
+    mise_bin=""
     if $FULL_SETUP && { [ -e "$local_mise" ] || [ -L "$local_mise" ]; }; then
         mise_bin="$local_mise"
     elif have mise; then
@@ -522,9 +520,16 @@ install_mise() {
             die "Selected mise command is not a usable path; inspect PATH and retry."
     elif [ -e "$local_mise" ] || [ -L "$local_mise" ]; then
         mise_bin="$local_mise"
-    else
+    fi
+}
+
+prepare_mise() {
+    local local_mise="$HOME/.local/bin/mise"
+    select_existing_mise
+    if [ -z "$mise_bin" ]; then
         have curl || $DRY_RUN || die "curl is required to install mise; install packages first or provide mise on PATH"
         if $FULL_SETUP; then
+            as_user mkdir -p "$HOME/.local/bin"
             full_mise_command bash -o pipefail -c 'curl -fsSL https://mise.run | sh' ||
                 die "mise installer failed; check the network and retry"
         else
@@ -540,6 +545,38 @@ install_mise() {
             die "mise install failed; check ~/.local/bin/mise and retry"
         fi
     fi
+}
+
+preflight_full_mise() {
+    local phase="$1" mise_bin="" target="$HOME/.config/mise"
+    $FULL_SETUP && $DO_MISE && ! $DRY_RUN || return 0
+    # A separate, retained config with tools skipped is not being adopted or used.
+    if ! $DO_MISE_TOOLS && ! $FORCE && { [ -e "$target" ] || [ -L "$target" ]; } &&
+        ! mise_config_points_to_repo; then
+        return 0
+    fi
+    if [ "$phase" = before ]; then
+        have python3 || return 0
+        select_existing_mise
+        [ -n "$mise_bin" ] || return 0
+    else
+        prepare_mise
+    fi
+    if [ ! -f "$mise_bin" ] || [ ! -x "$mise_bin" ]; then
+        die "Existing mise at $mise_bin is not usable; preserving it. Inspect or move it before retrying."
+    fi
+    if ! as_user bash "$DOTFILES_DIR/mise/check-config.sh" "$DOTFILES_DIR/mise/config.toml" "$mise_bin"; then
+        probe_mise_version "$mise_bin" ||
+            die "Existing mise at $mise_bin is not usable; preserving it. Inspect or move it before retrying."
+        return 1
+    fi
+}
+
+install_mise() {
+    $DO_MISE || { skip "Skipping mise (--skip-mise)"; return; }
+    local mise_bin="" local_mise="$HOME/.local/bin/mise"
+    step "Installing mise"
+    prepare_mise
 
     if [ -n "$mise_bin" ]; then
         if [ ! -f "$mise_bin" ] || [ ! -x "$mise_bin" ]; then
@@ -1466,6 +1503,7 @@ main() {
     fi
     printf '%s🐧 install-linux — Linux dotfiles setup%s\n' "$C_BOLD" "$C_RESET"
     preflight
+    preflight_full_mise before
     if $AI_SANDBOX; then
         if $FULL_SETUP; then
             have python3 || bootstrap_full_python
@@ -1516,6 +1554,7 @@ main() {
         fi
     fi
     install_packages
+    preflight_full_mise after
     if $AI_SANDBOX; then
         if have python3; then
             select_sandbox_python
