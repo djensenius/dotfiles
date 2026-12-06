@@ -190,6 +190,30 @@ test("claude writes inside auto memory are retained; other paths are ignored", a
   assert.equal(requests.length, 0);
 });
 
+test("claude edit fragments are widened to full lines before redaction", async () => {
+  const memoryFile = join(memoryDir, "wifi.md");
+  writeFileSync(memoryFile, `${FACT}\npassword: hunter9-synthetic\nPIN: 5150\n`);
+  for (const payload of [
+    { tool_name: "Edit", tool_input: { file_path: memoryFile, old_string: "old", new_string: "hunter9-synthetic" } },
+    { tool_name: "MultiEdit", tool_input: { file_path: memoryFile, edits: [{ old_string: "a", new_string: "5150" }, { old_string: "b", new_string: "hunter9" }] } },
+    // A fragment missing from the file is not sent without its context.
+    { tool_name: "Edit", tool_input: { file_path: memoryFile, old_string: "old", new_string: "not-in-file-synthetic" } },
+  ]) {
+    const result = await runHelper("claude-hook", { session_id: "s", cwd: tmp, ...payload });
+    assert.deepEqual([result.code, result.stdout, result.stderr], [0, "", ""]);
+  }
+  assert.equal(requests.length, 0);
+
+  const result = await runHelper("claude-hook", {
+    session_id: "s", cwd: tmp,
+    tool_name: "MultiEdit",
+    tool_input: { file_path: memoryFile, edits: [{ old_string: "a", new_string: "synthetic-fact-marker-42" }, { old_string: "b", new_string: "hunter9" }] },
+  });
+  assert.deepEqual([result.code, result.stdout, result.stderr], [0, "", ""]);
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].body.items[0].content, FACT);
+});
+
 test("pi mirrors long-term memory_write only", async () => {
   let result = await runHelper("pi", { toolName: "memory_write", args: { target: "long_term", content: FACT, mode: "append" } });
   assert.deepEqual([result.code, result.stdout, result.stderr], [0, "", ""]);
@@ -229,6 +253,8 @@ test("credential-shaped lines are redacted and content is capped", async () => {
     "The password for wifi is correct-horse-synthetic",
     "the password for the home wifi network is hunter3",
     "pw: synthetic-pw",
+    "PIN: 4821",
+    "door pin = 9731",
     "Use access token synthetic0access0token",
     "glpat-" + "e".repeat(20),
     "hf_" + "f".repeat(34),

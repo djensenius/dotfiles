@@ -36,6 +36,7 @@ const SECRET_LINE_PATTERNS = [
   new RegExp(`\\b${SECRET_WORD}(?:\\s+(?:for|of|to)\\s+[^\\s:=]+(?:\\s+[^\\s:=]+){0,3}?)?\\s+(?:is|was|are|=)\\s+${NO_VALUE}\\S`, "i"),
   // "access token X", "api key X" followed directly by a token-like value.
   /\b(?:access|refresh|auth|api|bearer|personal access)[ _-]?(?:token|key)\s+[A-Za-z0-9._~+/=-]*[0-9][A-Za-z0-9._~+/=-]{7,}/i,
+  /\bpin(?:[ _-]?(?:code|number))?\b["']?\s*[:=]\s*\d/i,
   /\bauthorization\s*:\s*\S/i,
   /\bbearer\s+[A-Za-z0-9._~+/=-]{12,}/i,
   /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}/,
@@ -127,28 +128,48 @@ function claudeConfigDir(env) {
   return dir && isAbsolute(dir) ? dir : null;
 }
 
-// True when filePath (after resolving symlinks) is a .md file inside
-// <claude config dir>/projects/<project>/memory/.
-export function isClaudeMemoryFile(filePath, cwd, env) {
+// Real path of filePath when (after resolving symlinks) it is a .md file inside
+// <claude config dir>/projects/<project>/memory/, otherwise null.
+export function claudeMemoryFile(filePath, cwd, env) {
   const configDir = claudeConfigDir(env);
-  if (!configDir || typeof filePath !== "string" || !filePath) return false;
+  if (!configDir || typeof filePath !== "string" || !filePath) return null;
   const base = typeof cwd === "string" && isAbsolute(cwd) ? cwd : null;
-  if (!isAbsolute(filePath) && !base) return false;
+  if (!isAbsolute(filePath) && !base) return null;
   let real;
   let projects;
   try {
     real = realpathSync(resolve(base ?? "/", filePath));
     projects = realpathSync(join(configDir, "projects"));
   } catch {
-    return false;
+    return null;
   }
   const rel = relative(projects, real);
-  if (!rel || isAbsolute(rel)) return false;
+  if (!rel || isAbsolute(rel)) return null;
   const parts = rel.split(sep);
-  return parts.length >= 3 &&
+  const ok = parts.length >= 3 &&
     !parts.includes("..") &&
     parts[1] === "memory" &&
     parts[parts.length - 1].toLowerCase().endsWith(".md");
+  return ok ? real : null;
+}
+
+// An edit fragment may hold only a value whose label (for example
+// "password:") is outside the fragment, so each fragment is widened to the
+// full lines it occupies in the edited file before redaction. A fragment that
+// cannot be located is dropped rather than sent without its context.
+export function editedLines(fileText, fragments) {
+  const text = fileText.replace(/\r\n?/g, "\n");
+  const out = [];
+  for (const fragment of fragments) {
+    const needle = fragment.replace(/\r\n?/g, "\n");
+    const at = text.indexOf(needle);
+    if (at < 0) continue;
+    const start = text.lastIndexOf("\n", at - 1) + 1;
+    const newline = text.indexOf("\n", at + needle.length);
+    const end = newline < 0 ? text.length : newline;
+    out.push(text.slice(start, end));
+  }
+  return out.join("\n\n");
 }
 
 // Claude Code PostToolUse payload (snake_case) for Write, Edit and MultiEdit.
@@ -156,28 +177,37 @@ export function extractClaude(payload, env) {
   const input = payload.tool_input;
   if (!isObject(input)) return null;
   let content;
+  let fragments;
   switch (payload.tool_name) {
     case "Write":
       content = input.content;
       break;
     case "Edit":
-      content = input.new_string;
+      fragments = [input.new_string];
       break;
     case "MultiEdit":
-      content = Array.isArray(input.edits)
+      fragments = Array.isArray(input.edits)
         ? input.edits.map((edit) => (isObject(edit) ? edit.new_string : undefined))
-          .filter((text) => typeof text === "string" && text.trim())
-          .join("\n\n")
-        : undefined;
+        : [];
       break;
     default:
       return null;
   }
-  if (typeof content !== "string" || !content.trim()) return null;
-  if (!isClaudeMemoryFile(input.file_path, payload.cwd, env)) return null;
+  const real = claudeMemoryFile(input.file_path, payload.cwd, env);
+  if (!real) return null;
   // MEMORY.md is the index of topic files, not a memory itself.
   const file = basename(input.file_path);
   if (file.toLowerCase() === "memory.md") return null;
+  if (fragments) {
+    fragments = fragments.filter((text) => typeof text === "string" && text.trim());
+    if (!fragments.length) return null;
+    try {
+      content = editedLines(readFileSync(real, "utf8"), fragments);
+    } catch {
+      return null;
+    }
+  }
+  if (typeof content !== "string" || !content.trim()) return null;
   return {
     source: "claude-code",
     content,

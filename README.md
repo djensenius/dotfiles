@@ -1444,7 +1444,7 @@ saves natively reaches the shared memory even if it forgets to pair it:
 | Harness | What is mirrored | Hook |
 | --- | --- | --- |
 | Copilot CLI | `store_memory` facts (tagged with their scope) | `${COPILOT_HOME:-~/.copilot}/hooks/hindsight-mirror.json` (`postToolUse`, matcher `store_memory`) |
-| Claude Code | `Write`/`Edit`/`MultiEdit` text written to topic `.md` files in `${CLAUDE_CONFIG_DIR:-~/.claude}/projects/*/memory/` (not the `MEMORY.md` index) | a `PostToolUse` entry merged into `${CLAUDE_CONFIG_DIR:-~/.claude}/settings.json` |
+| Claude Code | `Write` text, or the full lines of the edited file containing each `Edit`/`MultiEdit` replacement, in topic `.md` files in `${CLAUDE_CONFIG_DIR:-~/.claude}/projects/*/memory/` (not the `MEMORY.md` index) | a `PostToolUse` entry merged into `${CLAUDE_CONFIG_DIR:-~/.claude}/settings.json` |
 | Pi | successful `memory_write` appends with `target: long_term` (not `mode: overwrite`, which replaces the whole file) | the repository-owned extension [`hindsight-mirror.ts`](ai-tools/extensions/hindsight-mirror.ts), linked into `${PI_CODING_AGENT_DIR:-~/.pi/agent}/extensions/` |
 
 Each hook runs the [`hindsight-mirror` launcher](ai-tools/bin/hindsight-mirror)
@@ -1471,8 +1471,8 @@ and a stale one is removed.
 Each item is tagged `source:<harness>` and `mirror:native-memory`, and its
 `document_id` is derived from the content hash, so repeating the same save
 updates rather than duplicates it. Lines that look like credentials (private
-keys, password or token assignments, prose such as "my token is …", well-known
-token formats and JWTs) are removed
+keys, password, PIN or token assignments, prose such as "my token is …",
+well-known token formats and JWTs) are removed
 before sending, and content is capped at 8000 characters. Hooks never block
 the agent and never print the key, URL or memory content; if a relevant save
 cannot be mirrored (an HTTP or network failure, or for Pi a launcher that
