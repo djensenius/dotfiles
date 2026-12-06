@@ -85,7 +85,8 @@ for processing.
 ## Pair your own memory writes with this harness's memory (best effort)
 
 This is guidance for pairing memory writes you make yourself, not a
-synchronisation mechanism. Nothing monitors, imports or synchronises other
+synchronisation mechanism. Apart from the automatic mirroring of native saves
+described below, nothing monitors, imports or synchronises other
 changes to either store: background updates a harness or account makes to its
 own memory (such as Claude account memory), memories saved by other sessions,
 and edits made outside this conversation are not copied.
@@ -110,6 +111,17 @@ and edits made outside this conversation are not copied.
 - Pair individual facts as you save them; never bulk-copy or import one store
   into the other.
 
+Automatic native-to-Hindsight mirroring: where the installer's hooks are
+configured, Copilot CLI `store_memory`, Claude Code auto memory and Pi
+long-term `memory_write` saves are retained to Hindsight automatically (tagged
+`source:<harness>` and `mirror:native-memory`, with credential-shaped lines
+removed). After such a native save, do not retain the same fact to Hindsight
+again, unless you are told the automatic Hindsight mirroring of that memory
+failed; then retain it manually if Hindsight permits it. Everything else in
+this section still applies: the native save must suit both stores, and the
+Hindsight-to-native direction stays a manual, best-effort pairing. Claude web
+and desktop have no hooks, so pairing there stays instruction-based.
+
 Per harness, following that memory's own rules:
 
 - **Copilot CLI (`store_memory`):** in user scope, store only qualifying
@@ -118,19 +130,22 @@ Per harness, following that memory's own rules:
   verified in that repository's code, configuration or documentation. Never
   put a fact that comes from Hindsight or other private personal memory into
   repository scope, even if it looks like a convention: repository memory can
-  be visible to collaborators. After a `store_memory` call, retain the fact if
+  be visible to collaborators. A `store_memory` call is mirrored to Hindsight
+  automatically when the hook is installed; otherwise, retain the fact if
   Hindsight permits it (tag `project:<name>` for the user's own repository).
 - **Claude Code (auto memory):** when auto memory is enabled, mirror only
   concise workflow preferences, conventions and corrections that suit this
   project's memory (`MEMORY.md` or a topic file in the project's memory
   directory). `~/.claude/CLAUDE.md` holds instructions, not memory: do not add
-  personal facts to it, and preserve its existing content. After an auto memory
-  write, retain the fact if Hindsight permits it.
+  personal facts to it, and preserve its existing content. An auto memory write
+  is mirrored to Hindsight automatically when the hook is installed; otherwise,
+  retain the fact if Hindsight permits it.
 - **Pi (`pi-memory`):** when permitted by both stores, mirror only concise,
   actionable preferences, corrections and workflow notes that help future Pi
   sessions, using `memory_write` with `target: long_term`. Long-term memory is
   injected into every Pi session, so do not record every home lab, art or
-  project event there. After such a write, retain the fact if Hindsight permits
+  project event there. Such a write is mirrored to Hindsight automatically when
+  the extension is configured; otherwise, retain the fact if Hindsight permits
   it. Daily logs and scratchpad items are not mirrored.
 
 ## Boundaries

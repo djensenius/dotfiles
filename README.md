@@ -1389,7 +1389,8 @@ symlinks it as additive user-level instructions:
 As with the other managed links, an existing different file at the Copilot or
 Claude Code destination is moved aside to `.backup` (then numbered backups)
 before linking; it is never deleted. Claude Code's `CLAUDE.md`, `~/.claude.json`
-and settings are not touched. Pi
+and settings are not touched by these links (the optional mirroring hook below
+merges one entry into `settings.json`). Pi
 loads only one of `AGENTS.override.md`, `AGENTS.md` or `CLAUDE.md` from its agent
 directory, so the Pi link is made only when none of them exists (or `AGENTS.md`
 already links here); otherwise the personal file is left unchanged and the
@@ -1416,6 +1417,50 @@ Hindsight was not configured, and insecure or invalid files, or a symlinked or
 non-regular `mcp.json`, are skipped with a warning and left unchanged. Copilot CLI and Claude Code register their Hindsight MCP servers
 separately with `hindsight/install-clients.py` from the `docker-images`
 repository.
+
+##### Automatic native memory mirroring
+
+Native memory saves are mirrored one way into Hindsight, so a fact an agent
+saves natively reaches the shared memory even if it forgets to pair it:
+
+| Harness | What is mirrored | Hook |
+| --- | --- | --- |
+| Copilot CLI | `store_memory` facts (tagged with their scope) | `${COPILOT_HOME:-~/.copilot}/hooks/hindsight-mirror.json` (`postToolUse`, matcher `store_memory`) |
+| Claude Code | `Write`/`Edit`/`MultiEdit` text written to `.md` files in `${CLAUDE_CONFIG_DIR:-~/.claude}/projects/*/memory/` | a `PostToolUse` entry merged into `${CLAUDE_CONFIG_DIR:-~/.claude}/settings.json` |
+| Pi | successful `memory_write` calls with `target: long_term` | the repository-owned extension [`hindsight-mirror.ts`](ai-tools/extensions/hindsight-mirror.ts), linked into `${PI_CODING_AGENT_DIR:-~/.pi/agent}/extensions/` |
+
+Each hook runs the [`hindsight-mirror` launcher](ai-tools/bin/hindsight-mirror)
+(linked into `${BIN_DIR:-$HOME/.local/bin}`), which runs the dependency-free
+[Node helper](ai-tools/bin/hindsight-mirror.mjs) with this checkout's
+mise-managed Node, like `jev-route`. The helper retains the saved text through
+Hindsight's HTTP API with the harness's own owner-only key in
+`${HINDSIGHT_CONFIG_DIR:-~/.config/hindsight}` (`copilot.key`, `claude.key` or
+`pi.key`) and the shared `mcp-url` file, which must pass the same checks as
+Pi's MCP registration. The installer adds the Copilot CLI and Claude Code hooks
+only when that harness's key file and `mcp-url` exist, and otherwise says
+mirroring was not configured; the Pi extension is always linked but does
+nothing without `pi.key`. Re-running the installer is idempotent: the Claude
+Code entry is added once and updated in place, every other setting and hook is
+kept, and a symlinked, non-regular, invalid or unexpectedly shaped
+`settings.json` (or symlinked Copilot hook file) is left unchanged with a
+warning.
+
+Each item is tagged `source:<harness>` and `mirror:native-memory`, and its
+`document_id` is derived from the content hash, so repeating the same save
+updates rather than duplicates it. Lines that look like credentials (private
+keys, password or token assignments, well-known token formats) are removed
+before sending, and content is capped at 8000 characters. Hooks never block
+the agent and never print the key, URL or memory content; if a relevant save
+cannot be mirrored, the agent is told to retain it to Hindsight manually.
+
+Limits: there is no backfill of memories saved before installation; Pi daily
+logs and scratchpad items are not mirrored; an edited native memory is
+retained as new text without replacing the earlier Hindsight item, and native
+deletions are not synced; mirroring from Hindsight back to
+native memory stays manual guidance. Claude web and desktop have no hooks.
+The helper, installer and Pi extension are tested by
+`bash ai-tools/tests/install-hindsight-mirror.sh` (temporary directories and a
+local stub server only).
 
 #### Optional Jev delegation advice
 

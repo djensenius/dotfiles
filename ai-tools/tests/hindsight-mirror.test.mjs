@@ -1,0 +1,294 @@
+// Tests ai-tools/bin/hindsight-mirror.mjs end to end against a stub Hindsight
+// server on 127.0.0.1, using only temporary directories (never the real HOME).
+// Run: node --test ai-tools/tests/hindsight-mirror.test.mjs
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { after, before, beforeEach, test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { FAILURE_MESSAGE, MAX_CONTENT_CHARS, redact } from "../bin/hindsight-mirror.mjs";
+
+const HELPER = join(dirname(fileURLToPath(import.meta.url)), "..", "bin", "hindsight-mirror.mjs");
+const KEYS = { "copilot-hook": "copilot-key-0123-do-not-leak", "claude-hook": "claude-key-4567-do-not-leak", pi: "pi-key-89ab-do-not-leak" };
+const KEY_FILES = { "copilot-hook": "copilot.key", "claude-hook": "claude.key", pi: "pi.key" };
+const BANK = "personal";
+const FACT = "The user prefers synthetic-fact-marker-42 for widget builds.";
+
+const tmp = mkdtempSync(join(tmpdir(), "hindsight-mirror-test-"));
+const home = join(tmp, "home");
+const configDir = join(tmp, "hindsight");
+const claudeDir = join(tmp, "claude");
+const memoryDir = join(claudeDir, "projects", "-synthetic-project", "memory");
+let server;
+let port;
+let requests = [];
+let responseStatus = 200;
+
+function privateFile(path, text) {
+  writeFileSync(path, text);
+  chmodSync(path, 0o600);
+}
+
+function writeConfig(url = `http://127.0.0.1:${port}/mcp/${BANK}/`) {
+  rmSync(configDir, { recursive: true, force: true });
+  mkdirSync(configDir, { recursive: true });
+  for (const [mode, file] of Object.entries(KEY_FILES)) privateFile(join(configDir, file), `${KEYS[mode]}\n`);
+  privateFile(join(configDir, "mcp-url"), `${url}\n`);
+}
+
+function runHelper(mode, payload, env = {}) {
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, [HELPER, mode], {
+      env: { PATH: process.env.PATH, HOME: home, HINDSIGHT_CONFIG_DIR: configDir, CLAUDE_CONFIG_DIR: claudeDir, ...env },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (chunk) => { stdout += chunk; });
+    child.stderr.on("data", (chunk) => { stderr += chunk; });
+    child.on("close", (code) => resolve({ code, stdout, stderr }));
+    child.stdin.end(typeof payload === "string" ? payload : JSON.stringify(payload));
+  });
+}
+
+function assertNoLeak(result, mode, ...secrets) {
+  for (const text of [result.stdout, result.stderr]) {
+    for (const secret of [KEYS[mode], FACT, `127.0.0.1:${port}`, ...secrets]) {
+      assert.ok(!text.includes(secret), "output must not contain the key, URL or memory content");
+    }
+  }
+}
+
+const hash = (text) => createHash("sha256").update(text, "utf8").digest("hex").slice(0, 32);
+const copilotPayload = (args, extra = {}) => ({
+  sessionId: "s-1", timestamp: 1767225600000, cwd: tmp, toolName: "store_memory", toolArgs: args, ...extra,
+});
+
+before(async () => {
+  server = createServer((request, response) => {
+    let body = "";
+    request.on("data", (chunk) => { body += chunk; });
+    request.on("end", () => {
+      requests.push({ method: request.method, url: request.url, headers: request.headers, body: JSON.parse(body) });
+      response.writeHead(responseStatus, { "Content-Type": "application/json" });
+      response.end("{}");
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  port = server.address().port;
+  mkdirSync(home, { recursive: true });
+  mkdirSync(memoryDir, { recursive: true });
+});
+
+after(() => {
+  server.close();
+  rmSync(tmp, { recursive: true, force: true });
+});
+
+beforeEach(() => {
+  requests = [];
+  responseStatus = 200;
+  writeConfig();
+});
+
+test("copilot store_memory is retained with auth, tags and deterministic document id", async () => {
+  for (const args of [
+    { subject: "widget builds", fact: FACT, citations: "User input", reason: "durable", scope: "user" },
+    JSON.stringify({ subject: "widget builds", fact: FACT, citations: "x", reason: "y", scope: "repository" }),
+  ]) {
+    requests = [];
+    const result = await runHelper("copilot-hook", copilotPayload(args));
+    assert.deepEqual([result.code, result.stdout, result.stderr], [0, "", ""]);
+    assert.equal(requests.length, 1);
+    const [request] = requests;
+    assert.equal(request.method, "POST");
+    assert.equal(request.url, `/v1/default/banks/${BANK}/memories`);
+    assert.equal(request.headers.authorization, `Bearer ${KEYS["copilot-hook"]}`);
+    assert.match(request.headers["content-type"], /^application\/json/);
+    assert.equal(request.body.async, true);
+    assert.equal(request.body.items.length, 1);
+    const [item] = request.body.items;
+    const scope = typeof args === "string" ? "repository" : "user";
+    assert.equal(item.content, FACT);
+    assert.equal(item.context, "copilot-cli native memory");
+    assert.equal(item.document_id, `copilot-cli-mirror-${hash(FACT)}`);
+    assert.deepEqual(item.tags, ["source:copilot-cli", "mirror:native-memory", `scope:${scope}`]);
+    assert.equal(item.metadata.subject, "widget builds");
+    for (const value of Object.values(item.metadata)) assert.equal(typeof value, "string");
+    assert.equal(item.timestamp, "2026-01-01T00:00:00.000Z");
+  }
+});
+
+test("copilot ignores other tools, failed calls and malformed input", async () => {
+  for (const payload of [
+    copilotPayload({ fact: FACT }, { toolName: "bash" }),
+    copilotPayload({ fact: FACT }, { toolResult: { resultType: "failure" } }),
+    copilotPayload("{not json"),
+    copilotPayload({ subject: "no fact" }),
+    "not json at all",
+    "[]",
+  ]) {
+    const result = await runHelper("copilot-hook", payload);
+    assert.deepEqual([result.code, result.stdout, result.stderr], [0, "", ""]);
+  }
+  assert.equal(requests.length, 0);
+});
+
+test("claude writes inside auto memory are retained; other paths are ignored", async () => {
+  const memoryFile = join(memoryDir, "MEMORY.md");
+  writeFileSync(memoryFile, FACT);
+  const payloads = [
+    { tool_name: "Write", tool_input: { file_path: memoryFile, content: FACT } },
+    { tool_name: "Edit", cwd: memoryDir, tool_input: { file_path: "MEMORY.md", old_string: "a", new_string: FACT } },
+    { tool_name: "MultiEdit", tool_input: { file_path: memoryFile, edits: [{ old_string: "a", new_string: FACT }] } },
+  ];
+  for (const payload of payloads) {
+    requests = [];
+    const result = await runHelper("claude-hook", { session_id: "s", cwd: tmp, ...payload });
+    assert.deepEqual([result.code, result.stdout, result.stderr], [0, "", ""]);
+    assert.equal(requests.length, 1, payload.tool_name);
+    const [item] = requests[0].body.items;
+    assert.equal(requests[0].headers.authorization, `Bearer ${KEYS["claude-hook"]}`);
+    assert.equal(item.content, FACT);
+    assert.equal(item.context, "claude-code auto memory");
+    assert.equal(item.document_id, `claude-code-mirror-${hash(FACT)}`);
+    assert.deepEqual(item.tags, ["source:claude-code", "mirror:native-memory"]);
+    assert.equal(item.metadata.file, "MEMORY.md");
+  }
+
+  requests = [];
+  const outside = join(tmp, "notes.md");
+  const notMarkdown = join(memoryDir, "notes.txt");
+  const settings = join(claudeDir, "settings.md");
+  const escape = join(memoryDir, "escape.md");
+  for (const path of [outside, notMarkdown, settings]) writeFileSync(path, FACT);
+  symlinkSync(outside, escape);
+  for (const payload of [
+    { tool_name: "Write", tool_input: { file_path: outside, content: FACT } },
+    { tool_name: "Write", tool_input: { file_path: notMarkdown, content: FACT } },
+    { tool_name: "Write", tool_input: { file_path: settings, content: FACT } },
+    { tool_name: "Write", tool_input: { file_path: escape, content: FACT } },
+    { tool_name: "Write", tool_input: { file_path: join(memoryDir, "missing.md"), content: FACT } },
+    { tool_name: "Read", tool_input: { file_path: memoryFile } },
+    { tool_name: "Bash", tool_input: { command: `echo ${FACT} >> ${memoryFile}` } },
+  ]) {
+    const result = await runHelper("claude-hook", { session_id: "s", cwd: tmp, ...payload });
+    assert.deepEqual([result.code, result.stdout, result.stderr], [0, "", ""]);
+  }
+  assert.equal(requests.length, 0);
+});
+
+test("pi mirrors long-term memory_write only", async () => {
+  let result = await runHelper("pi", { toolName: "memory_write", args: { target: "long_term", content: FACT, mode: "append" } });
+  assert.deepEqual([result.code, result.stdout, result.stderr], [0, "", ""]);
+  assert.equal(requests.length, 1);
+  const [item] = requests[0].body.items;
+  assert.equal(requests[0].headers.authorization, `Bearer ${KEYS.pi}`);
+  assert.equal(item.context, "pi long-term memory");
+  assert.equal(item.document_id, `pi-mirror-${hash(FACT)}`);
+  assert.deepEqual(item.tags, ["source:pi", "mirror:native-memory"]);
+
+  requests = [];
+  for (const payload of [
+    { toolName: "memory_write", args: { target: "daily", content: FACT } },
+    { toolName: "scratchpad", args: { target: "long_term", content: FACT } },
+  ]) {
+    result = await runHelper("pi", payload);
+    assert.deepEqual([result.code, result.stdout, result.stderr], [0, "", ""]);
+  }
+  assert.equal(requests.length, 0);
+});
+
+test("credential-shaped lines are redacted and content is capped", async () => {
+  const secrets = [
+    "password = hunter2-synthetic",
+    "API_KEY: synthetic-api-key-value",
+    "my passphrase is correct-horse-synthetic",
+    "token=abc123synthetic",
+    "ghp_" + "a".repeat(36),
+    "github_pat_" + "b".repeat(30),
+    "sk-" + "c".repeat(24),
+    "xoxb-" + "1234567890-abcdef",
+    "fhmcp_" + "d".repeat(20),
+    "AKIA" + "ABCDEFGHIJKLMNOP",
+    "-----BEGIN OPENSSH PRIVATE KEY-----",
+    "synthetic-private-key-body",
+    "-----END OPENSSH PRIVATE KEY-----",
+  ];
+  const content = [FACT, ...secrets, "Second safe line."].join("\n");
+  const result = await runHelper("copilot-hook", copilotPayload({ fact: content, scope: "user" }));
+  assert.deepEqual([result.code, result.stdout, result.stderr], [0, "", ""]);
+  const [item] = requests[0].body.items;
+  assert.equal(item.content, `${FACT}\nSecond safe line.`);
+  assert.equal(item.document_id, `copilot-cli-mirror-${hash(item.content)}`);
+  for (const secret of secrets) assert.ok(!JSON.stringify(requests[0].body).includes(secret));
+
+  requests = [];
+  const onlySecrets = await runHelper("copilot-hook", copilotPayload({ fact: secrets.join("\n") }));
+  assert.deepEqual([onlySecrets.code, onlySecrets.stdout], [0, ""]);
+  assert.equal(requests.length, 0);
+
+  assert.equal(redact("password: x\nkeep"), "keep");
+  requests = [];
+  await runHelper("pi", { toolName: "memory_write", args: { target: "long_term", content: "x".repeat(MAX_CONTENT_CHARS + 500) } });
+  assert.equal(requests[0].body.items[0].content.length, MAX_CONTENT_CHARS);
+});
+
+test("HTTP failure tells the agent through additionalContext and exits 0 (pi exits 75)", async () => {
+  responseStatus = 500;
+  const copilot = await runHelper("copilot-hook", copilotPayload({ fact: FACT }));
+  assert.equal(copilot.code, 0);
+  assert.deepEqual(JSON.parse(copilot.stdout), { additionalContext: FAILURE_MESSAGE });
+  assertNoLeak(copilot, "copilot-hook");
+
+  const memoryFile = join(memoryDir, "MEMORY.md");
+  writeFileSync(memoryFile, FACT);
+  const claude = await runHelper("claude-hook", { tool_name: "Write", tool_input: { file_path: memoryFile, content: FACT } });
+  assert.equal(claude.code, 0);
+  assert.deepEqual(JSON.parse(claude.stdout), {
+    hookSpecificOutput: { hookEventName: "PostToolUse", additionalContext: FAILURE_MESSAGE },
+  });
+  assertNoLeak(claude, "claude-hook");
+
+  const pi = await runHelper("pi", { toolName: "memory_write", args: { target: "long_term", content: FACT } });
+  assert.deepEqual([pi.code, pi.stdout, pi.stderr], [75, "", ""]);
+});
+
+test("unreachable server is a reported failure, not a crash", async () => {
+  writeConfig("http://127.0.0.1:1/mcp/personal/");
+  const result = await runHelper("copilot-hook", copilotPayload({ fact: FACT }));
+  assert.equal(result.code, 0);
+  assert.deepEqual(JSON.parse(result.stdout), { additionalContext: FAILURE_MESSAGE });
+  assertNoLeak(result, "copilot-hook");
+});
+
+test("missing or invalid configuration is a silent no-op", async () => {
+  const cases = [
+    () => rmSync(join(configDir, "copilot.key")),
+    () => rmSync(join(configDir, "mcp-url")),
+    () => chmodSync(join(configDir, "copilot.key"), 0o644),
+    () => privateFile(join(configDir, "mcp-url"), `http://memory.example.test/mcp/${BANK}/\n`),
+    () => privateFile(join(configDir, "mcp-url"), `https://user:pw@memory.example.test/mcp/${BANK}/\n`),
+    () => {
+      rmSync(join(configDir, "copilot.key"));
+      privateFile(join(tmp, "real.key"), "k\n");
+      symlinkSync(join(tmp, "real.key"), join(configDir, "copilot.key"));
+    },
+  ];
+  for (const breakConfig of cases) {
+    writeConfig();
+    rmSync(join(tmp, "real.key"), { force: true });
+    breakConfig();
+    const result = await runHelper("copilot-hook", copilotPayload({ fact: FACT }));
+    assert.deepEqual([result.code, result.stdout, result.stderr], [0, "", ""]);
+  }
+  const unset = await runHelper("copilot-hook", copilotPayload({ fact: FACT }), { HINDSIGHT_CONFIG_DIR: "" });
+  assert.deepEqual([unset.code, unset.stdout, unset.stderr], [0, "", ""]);
+  const unknownMode = await runHelper("bogus", copilotPayload({ fact: FACT }));
+  assert.deepEqual([unknownMode.code, unknownMode.stdout, unknownMode.stderr], [0, "", ""]);
+  assert.equal(requests.length, 0);
+});

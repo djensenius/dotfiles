@@ -1,0 +1,277 @@
+#!/usr/bin/env bash
+# Tests install_hindsight_mirror in ai-tools/install.sh (Copilot CLI hook file,
+# Claude Code settings.json merge, launcher link) and the Pi extension link,
+# plus the hindsight-mirror helper and Pi extension unit tests, using only
+# temporary directories (never the real HOME or a real Hindsight server).
+set -euo pipefail
+
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+AI_TOOLS="$(cd "$DIR/.." && pwd)"
+INSTALLER="$AI_TOOLS/install.sh"
+LAUNCHER_SRC="$AI_TOOLS/bin/hindsight-mirror"
+KEY="test-mirror-key-0123456789-do-not-leak"
+URL="https://memory.example.test/mcp/personal/"
+
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/install-hindsight-mirror.XXXXXX")"
+cleanup() {
+  rm -rf -- "$tmp"
+}
+trap cleanup EXIT
+
+fail() {
+  printf 'hindsight mirror installer test failed: %s\n' "$*" >&2
+  exit 1
+}
+
+assert_contains() {
+  local needle="$1" file="$2"
+  grep -Fq -- "$needle" "$file" || fail "expected '$needle' in $file"
+}
+
+assert_not_contains() {
+  local needle="$1" file="$2"
+  if grep -Fq -- "$needle" "$file"; then
+    fail "did not expect '$needle' in $file"
+  fi
+}
+
+assert_json() {
+  local file="$1" expression="$2" message="$3"
+  # shellcheck disable=SC2016
+  node -e '
+    const fs = require("fs");
+    const value = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+    if (!Function("value", `return (${process.argv[2]});`)(value)) process.exit(1);
+  ' "$file" "$expression" || fail "$message"
+}
+
+file_mode() {
+  node -e 'console.log((require("fs").statSync(process.argv[1]).mode & 0o777).toString(8))' "$1"
+}
+
+# A minimal mise stand-in: `mise -C <root> exec -- cmd ...` runs cmd directly
+# and `mise -C <root> which --tool node node` prints the test's node.
+mkdir -p "$tmp/bin"
+cat > "$tmp/bin/mise" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+[ "$1" = "-C" ] || exit 64
+if [ "$3" = which ] && [ "$4" = --tool ] && [ "$5" = node ] && [ "$6" = node ]; then
+  command -v node
+  exit 0
+fi
+[ "$3" = "exec" ] && [ "$4" = "--" ] || exit 64
+shift 4
+exec "$@"
+EOF
+chmod 755 "$tmp/bin/mise"
+
+# Runs the named installer functions for one scenario root; output goes to
+# $root/out (stdout and stderr combined).
+run_functions() {
+  local root="$1"
+  shift
+  mkdir -p "$root/home"
+  # shellcheck disable=SC2016
+  env \
+    HOME="$root/home" \
+    BIN_DIR="$root/bin" \
+    COPILOT_HOME="$root/copilot" \
+    CLAUDE_CONFIG_DIR="$root/claude" \
+    PI_CODING_AGENT_DIR="$root/pi" \
+    HINDSIGHT_CONFIG_DIR="$root/hindsight" \
+    MOCK_MISE="$tmp/bin/mise" \
+    bash -c '
+      installer="$1"
+      shift
+      # shellcheck disable=SC1090
+      source "$installer"
+      MISE_BIN="$MOCK_MISE"
+      for function_name in "$@"; do
+        "$function_name"
+      done
+      printf "status: %s\n" "$HINDSIGHT_MIRROR_STATUS"
+    ' bash "$INSTALLER" "$@" > "$root/out" 2>&1
+}
+
+write_hindsight_files() {
+  local root="$1" name
+  shift
+  mkdir -p "$root/hindsight"
+  printf '%s\n' "$URL" > "$root/hindsight/mcp-url"
+  chmod 600 "$root/hindsight/mcp-url"
+  for name in "$@"; do
+    printf '%s\n' "$KEY" > "$root/hindsight/$name.key"
+    chmod 600 "$root/hindsight/$name.key"
+  done
+}
+
+assert_no_secrets() {
+  local file="$1"
+  assert_not_contains "$KEY" "$file"
+  assert_not_contains "$URL" "$file"
+  assert_not_contains "memory.example.test" "$file"
+}
+
+write_claude_settings() {
+  local root="$1"
+  mkdir -p "$root/claude"
+  cat > "$root/claude/settings.json" <<'EOF'
+{
+  "model": "opus",
+  "env": { "KEEP": "1" },
+  "hooks": {
+    "PreToolUse": [
+      { "matcher": "Bash", "hooks": [{ "type": "command", "command": "personal-pre" }] }
+    ],
+    "PostToolUse": [
+      { "matcher": "Write", "hooks": [{ "type": "command", "command": "personal-format" }] }
+    ],
+    "Stop": [
+      { "hooks": [{ "type": "command", "command": "personal-stop" }] }
+    ]
+  }
+}
+EOF
+  chmod 640 "$root/claude/settings.json"
+}
+
+# Without Hindsight files: launcher linked, no hooks written, nothing created.
+root="$tmp/unconfigured"
+run_functions "$root" install_hindsight_mirror
+[ -L "$root/bin/hindsight-mirror" ] && [ "$root/bin/hindsight-mirror" -ef "$LAUNCHER_SRC" ] ||
+  fail "launcher must be linked into BIN_DIR"
+assert_contains "Hindsight mirroring was not configured for Copilot CLI" "$root/out"
+assert_contains "Hindsight mirroring was not configured for Claude Code" "$root/out"
+assert_contains "status: Copilot CLI not configured; Claude Code not configured; Pi not configured" "$root/out"
+[ ! -e "$root/copilot/hooks/hindsight-mirror.json" ] || fail "Copilot hook must not be created"
+[ ! -e "$root/claude/settings.json" ] || fail "Claude settings.json must not be created"
+
+# A key without mcp-url is still not configured.
+root="$tmp/key-only"
+mkdir -p "$root/hindsight"
+printf '%s\n' "$KEY" > "$root/hindsight/copilot.key"
+chmod 600 "$root/hindsight/copilot.key"
+run_functions "$root" install_hindsight_mirror
+assert_contains "status: Copilot CLI not configured" "$root/out"
+[ ! -e "$root/copilot/hooks/hindsight-mirror.json" ] || fail "Copilot hook needs mcp-url"
+
+# The linked launcher runs the helper through mise's node and stays quiet for
+# irrelevant tool calls (it follows the BIN_DIR symlink to this checkout).
+[ -x "$root/bin/hindsight-mirror" ] || fail "launcher must be executable"
+printf '{"toolName":"bash","toolArgs":{}}' |
+  env PATH="$tmp/bin:$PATH" HOME="$root/home" HINDSIGHT_CONFIG_DIR="$root/hindsight" \
+    "$root/bin/hindsight-mirror" copilot-hook > "$root/launcher.out" 2>&1 ||
+  fail "launcher must exit 0"
+[ ! -s "$root/launcher.out" ] || fail "launcher must be silent for irrelevant tool calls"
+
+# Configured: Copilot hook file created, Claude settings merged, then idempotent.
+root="$tmp/configured"
+write_hindsight_files "$root" copilot claude pi
+write_claude_settings "$root"
+run_functions "$root" install_hindsight_mirror
+assert_contains "status: Copilot CLI installed; Claude Code installed; Pi configured" "$root/out"
+assert_no_secrets "$root/out"
+hook="$root/copilot/hooks/hindsight-mirror.json"
+expected_command="'$root/bin/hindsight-mirror' copilot-hook"
+assert_json "$hook" "value.version === 1 && Object.keys(value.hooks).join() === 'postToolUse' &&
+  value.hooks.postToolUse.length === 1 &&
+  value.hooks.postToolUse[0].type === 'command' &&
+  value.hooks.postToolUse[0].matcher === 'store_memory' &&
+  value.hooks.postToolUse[0].timeoutSec === 15 &&
+  value.hooks.postToolUse[0].bash === $(node -p 'JSON.stringify(process.argv[1])' "$expected_command")" \
+  "unexpected Copilot hook file"
+settings="$root/claude/settings.json"
+claude_command="'$root/bin/hindsight-mirror' claude-hook"
+assert_json "$settings" "value.model === 'opus' && value.env.KEEP === '1' &&
+  value.hooks.PreToolUse[0].hooks[0].command === 'personal-pre' &&
+  value.hooks.Stop[0].hooks[0].command === 'personal-stop' &&
+  value.hooks.PostToolUse.length === 2 &&
+  value.hooks.PostToolUse[0].hooks[0].command === 'personal-format' &&
+  value.hooks.PostToolUse[1].matcher === 'Write|Edit|MultiEdit' &&
+  value.hooks.PostToolUse[1].hooks.length === 1 &&
+  value.hooks.PostToolUse[1].hooks[0].type === 'command' &&
+  value.hooks.PostToolUse[1].hooks[0].timeout === 15 &&
+  value.hooks.PostToolUse[1].hooks[0].command === $(node -p 'JSON.stringify(process.argv[1])' "$claude_command")" \
+  "Claude settings must keep every key and hook and add one managed entry"
+[ "$(file_mode "$settings")" = 640 ] || fail "Claude settings.json mode must be preserved"
+cp "$settings" "$root/settings.first"
+cp "$hook" "$root/hook.first"
+run_functions "$root" install_hindsight_mirror
+assert_contains "hindsight-mirror is linked" "$root/out"
+assert_contains "installed Copilot CLI hindsight-mirror hook (is up to date)" "$root/out"
+assert_contains "installed Claude Code hindsight-mirror hook (is up to date)" "$root/out"
+cmp -s "$settings" "$root/settings.first" || fail "rerun must not change Claude settings.json"
+cmp -s "$hook" "$root/hook.first" || fail "rerun must not change the Copilot hook file"
+find "$root" -name '*.backup*' -o -name '*.tmp' | grep -q . && fail "unexpected backup or temp files"
+
+# A changed launcher path updates the managed Claude entry in place.
+node -e '
+  const fs = require("fs");
+  const value = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+  value.hooks.PostToolUse[1].hooks[0].command = "/old/path/hindsight-mirror claude-hook";
+  value.hooks.PostToolUse[1].matcher = "Write";
+  fs.writeFileSync(process.argv[1], JSON.stringify(value));
+' "$settings"
+run_functions "$root" install_hindsight_mirror
+assert_contains "installed Claude Code hindsight-mirror hook (updated)" "$root/out"
+cmp -s "$settings" "$root/settings.first" || fail "managed Claude entry must be updated in place"
+
+# Unsafe Claude settings are left unchanged with a warning.
+for kind in symlink invalid hooks-array; do
+  root="$tmp/claude-$kind"
+  write_hindsight_files "$root" claude
+  mkdir -p "$root/claude"
+  case "$kind" in
+    symlink)
+      write_claude_settings "$root"
+      mv "$root/claude/settings.json" "$root/real-settings.json"
+      ln -s "$root/real-settings.json" "$root/claude/settings.json"
+      ;;
+    invalid) printf '{ "model": "opus", \n' > "$root/claude/settings.json" ;;
+    hooks-array) printf '{ "hooks": [] }\n' > "$root/claude/settings.json" ;;
+  esac
+  cp -P "$root/claude/settings.json" "$root/before"
+  run_functions "$root" install_hindsight_mirror
+  assert_contains "skipped Claude Code hindsight-mirror hook" "$root/out"
+  assert_contains "Claude Code skipped (see warning)" "$root/out"
+  assert_no_secrets "$root/out"
+  if [ "$kind" = symlink ]; then
+    [ -L "$root/claude/settings.json" ] || fail "symlinked settings.json must stay a symlink"
+    assert_not_contains "hindsight-mirror" "$root/real-settings.json"
+  else
+    cmp -s "$root/claude/settings.json" "$root/before" || fail "$kind settings.json must be unchanged"
+  fi
+done
+
+# A symlinked Copilot hook file is left unchanged.
+root="$tmp/copilot-symlink"
+write_hindsight_files "$root" copilot
+mkdir -p "$root/copilot/hooks"
+printf '{}\n' > "$root/personal-hook.json"
+ln -s "$root/personal-hook.json" "$root/copilot/hooks/hindsight-mirror.json"
+run_functions "$root" install_hindsight_mirror
+assert_contains "skipped Copilot CLI hindsight-mirror hook" "$root/out"
+[ -L "$root/copilot/hooks/hindsight-mirror.json" ] || fail "symlinked hook must stay a symlink"
+[ "$(cat "$root/personal-hook.json")" = "{}" ] || fail "symlink target must be unchanged"
+
+# The Pi extension is linked like the other repository extensions, which stay.
+root="$tmp/pi"
+mkdir -p "$root/pi/extensions"
+printf 'personal\n' > "$root/pi/extensions/personal.ts"
+# shellcheck disable=SC2016
+env HOME="$root/home" PI_CODING_AGENT_DIR="$root/pi" bash -c '
+  # shellcheck disable=SC1090
+  source "$1"
+  for extension in "$DIR"/extensions/*.ts; do
+    link_file "$extension" "$PI_AGENT_DIR/extensions/$(basename "$extension")"
+  done
+' bash "$INSTALLER" > "$root/out" 2>&1
+[ "$root/pi/extensions/hindsight-mirror.ts" -ef "$AI_TOOLS/extensions/hindsight-mirror.ts" ] ||
+  fail "Pi hindsight-mirror extension must be linked"
+[ "$(cat "$root/pi/extensions/personal.ts")" = personal ] || fail "personal Pi extension must be preserved"
+
+node --test "$DIR/hindsight-mirror.test.mjs"
+node "$DIR/hindsight-mirror-extension.test.ts"
+
+printf 'hindsight mirror installer tests passed\n'

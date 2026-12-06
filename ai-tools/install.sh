@@ -8,8 +8,9 @@
 #   PI_CODING_AGENT_DIR=path    Override Pi's agent directory.
 #   COPILOT_HOME=path           Override Copilot's personal directory (~/.copilot).
 #   CLAUDE_CONFIG_DIR=path      Override Claude Code's user directory (~/.claude).
-#   HINDSIGHT_CONFIG_DIR=path   Directory holding Pi's Hindsight pi.key and
-#                               mcp-url files (~/.config/hindsight).
+#   HINDSIGHT_CONFIG_DIR=path   Directory holding the Hindsight mcp-url and
+#                               pi.key, copilot.key and claude.key files
+#                               (~/.config/hindsight).
 #   BIN_DIR=path                Override the wrapper installation directory.
 set -euo pipefail
 
@@ -32,6 +33,8 @@ MEMORY_GUIDANCE_FILE="$DIR/memory/hindsight-memory.md"
 PI_MEMORY_GUIDANCE_STATUS="not installed"
 PI_HINDSIGHT_STATUS="not configured"
 PI_MCP_CONFIG_SKIPPED=false
+HINDSIGHT_MIRROR_STATUS="not installed"
+HINDSIGHT_MIRROR_HOOK_STATUS=""
 # nicobailon/pi-subagents, deliberately unpinned: Pi and Herdr float at latest
 # through mise, so the extension tracks latest too and is updated on every run.
 SUBAGENTS_PACKAGE="pi-subagents"
@@ -227,7 +230,7 @@ install_copilot_defaults() {
 }
 
 # Claude Code loads every user-level rules/*.md file; CLAUDE.md, ~/.claude.json
-# and settings are left alone.
+# and settings are left alone (install_hindsight_mirror merges one hook).
 install_claude_memory_guidance() {
   local home="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
 
@@ -302,6 +305,74 @@ install_pi_hindsight_mcp() {
     return 0
   fi
   die "failed to configure Pi hindsight MCP server: $result"
+}
+
+# Installs one harness's hindsight-mirror hook with the node helper and sets
+# HINDSIGHT_MIRROR_HOOK_STATUS; the helper's messages never contain keys, URLs
+# or file contents. Exit status 3 means the target was refused and unchanged.
+install_hindsight_mirror_hook() {
+  local harness="$1" key_file="$2" target="$3" launcher="$4" label="$5"
+  local url_file result status
+
+  url_file="$(dirname "$key_file")/mcp-url"
+  if { [ ! -e "$key_file" ] && [ ! -L "$key_file" ]; } ||
+    { [ ! -e "$url_file" ] && [ ! -L "$url_file" ]; }; then
+    HINDSIGHT_MIRROR_HOOK_STATUS="not configured"
+    log "Hindsight mirroring was not configured for $label; to enable it, create $key_file and $url_file (mode 600) and re-run"
+    return 0
+  fi
+  if result="$(mise_exec node "$DIR/bin/install-hindsight-hooks.mjs" \
+    "$harness" "$target" "$launcher" 2>&1)"; then
+    HINDSIGHT_MIRROR_HOOK_STATUS="installed"
+    ok "installed $label hindsight-mirror hook (${result##*$'\n'})"
+    return 0
+  else
+    status=$?
+  fi
+  result="${result##*$'\n'}"
+  if [ "$status" -eq 3 ]; then
+    HINDSIGHT_MIRROR_HOOK_STATUS="skipped (see warning)"
+    warn "$result; skipped $label hindsight-mirror hook"
+    return 0
+  fi
+  die "failed to install $label hindsight-mirror hook: $result"
+}
+
+# One-way mirroring of native memory saves into Hindsight: links the launcher
+# and installs the Copilot CLI and Claude Code hooks when their owner-only key
+# and mcp-url files exist. Pi's extension (extensions/hindsight-mirror.ts) is
+# linked with the other repository extensions and is inactive without pi.key.
+install_hindsight_mirror() {
+  local config_dir="${HINDSIGHT_CONFIG_DIR:-$HOME/.config/hindsight}"
+  local copilot_home="${COPILOT_HOME:-$HOME/.copilot}"
+  local claude_home="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+  local launcher="$BIN_DIR/hindsight-mirror"
+  local copilot_status claude_status pi_status
+
+  mkdir -p "$BIN_DIR"
+  link_file "$DIR/bin/hindsight-mirror" "$launcher"
+  case "$config_dir:$launcher:$copilot_home:$claude_home" in
+    /*:/*:/*:/*) ;;
+    *)
+      HINDSIGHT_MIRROR_STATUS="skipped (HINDSIGHT_CONFIG_DIR, BIN_DIR, COPILOT_HOME and CLAUDE_CONFIG_DIR must be absolute)"
+      warn "Hindsight mirroring needs absolute HINDSIGHT_CONFIG_DIR, BIN_DIR, COPILOT_HOME and CLAUDE_CONFIG_DIR paths; skipped its hooks"
+      return 0
+      ;;
+  esac
+
+  install_hindsight_mirror_hook copilot "$config_dir/copilot.key" \
+    "$copilot_home/hooks/hindsight-mirror.json" "$launcher" "Copilot CLI"
+  copilot_status="$HINDSIGHT_MIRROR_HOOK_STATUS"
+  install_hindsight_mirror_hook claude "$config_dir/claude.key" \
+    "$claude_home/settings.json" "$launcher" "Claude Code"
+  claude_status="$HINDSIGHT_MIRROR_HOOK_STATUS"
+  if { [ -e "$config_dir/pi.key" ] || [ -L "$config_dir/pi.key" ]; } &&
+    { [ -e "$config_dir/mcp-url" ] || [ -L "$config_dir/mcp-url" ]; }; then
+    pi_status="configured"
+  else
+    pi_status="not configured"
+  fi
+  HINDSIGHT_MIRROR_STATUS="Copilot CLI $copilot_status; Claude Code $claude_status; Pi $pi_status"
 }
 
 # Every writer below replaces mcp.json with a regular file, so a symlinked
@@ -702,6 +773,8 @@ main() {
   install_copilot_defaults
   log "Installing shared memory guidance for Claude Code"
   install_claude_memory_guidance
+  log "Installing automatic native memory mirroring to Hindsight"
+  install_hindsight_mirror
 
   log "Installing repository-owned Pi extensions"
   mkdir -p "$PI_AGENT_DIR/extensions"
@@ -786,6 +859,8 @@ Pi hindsight MCP server: $PI_HINDSIGHT_STATUS
   (enable with owner-only ${HINDSIGHT_CONFIG_DIR:-$HOME/.config/hindsight}/pi.key and mcp-url files).
 Copilot CLI and Claude Code register Hindsight MCP separately (docker-images
 hindsight/install-clients.py).
+Native memory mirroring to Hindsight: $HINDSIGHT_MIRROR_STATUS
+  (enable with owner-only copilot.key, claude.key or pi.key plus mcp-url files).
 
 Enable the coordinator workflow in a repository (land this setup through a PR,
 because Copilot reads instructions from the base branch):
