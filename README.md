@@ -262,6 +262,10 @@ remains active. Direct `install-linux` retains its existing environment behavior
 The full setup writes generated Fish profiles under
 `~/.local/share/dotfiles-sandbox/fish`, outside the linked checkout. It requires
 `XDG_CONFIG_HOME` to be unset or `~/.config`.
+Fish also stores generated Copilot completions under
+`${XDG_DATA_HOME:-~/.local/share}/dotfiles/fish/completions`, after normal user
+completions in its search path. On older Fish versions without contextual
+abbreviations, use `sudo -e` explicitly for elevated editing.
 `--aperture` additionally selects the private provider in Fish, merges an
 unauthenticated HTTP MCP server into `${COPILOT_HOME:-~/.copilot}/mcp-config.json`,
 and merges the Aperture provider and MCP server into

@@ -21,7 +21,8 @@ function __sudoedit_editor
     end
     return 1
 end
-if not abbr --query sudoedit-editor
+set -l fish_bin (status fish-path)
+if not abbr --query sudoedit-editor; and $fish_bin --no-config -c 'abbr --add probe --command sudo probe' 2>/dev/null
     abbr --add sudoedit-editor --command sudo --regex '^(vi|vim|nvim)$' --function __sudoedit_editor
 end
 __abbr_add clear-tmux-window 'tmux set-window-option -t1 automatic-rename on'

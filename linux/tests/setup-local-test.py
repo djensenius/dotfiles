@@ -754,30 +754,30 @@ exit 99""")
                 [fish, "-i", "-c",
                  "printf 'cargo:%s\\neditor:%s\\n' \"$cargo_fixture\" \"$EDITOR\"; "
                  "functions -q __copilot_git-assist; and echo copilot-function; "
+                 "abbr --query ls; and abbr --query weather; and echo abbreviations; "
                  "for tool in mise starship zoxide fzf atuin pay-respects copilot; "
                  "command -q $tool; and echo unexpected:$tool; end; true"],
                 env=env, cwd=self.home, text=True, capture_output=True)
 
         missing = startup()
         self.assertEqual(missing.returncode, 0, missing.stderr)
-        # Fish 3.7 lacks the existing --command abbreviation option; verify
-        # that this known diagnostic is the only one, rather than masking it.
-        if missing.stderr:
-            lines = missing.stderr.splitlines()
-            self.assertEqual(len(lines), 11, missing.stderr)
-            self.assertEqual(lines[0], "abbr: --command: unknown option")
-            self.assertRegex(lines[2], r"20-abbr\.fish \(line \d+\):")
-            self.assertIn("abbr --add sudoedit-editor --command", lines[3])
-            self.assertEqual(lines[5], "from sourcing file ~/.config/fish/conf.d/20-abbr.fish")
-            self.assertEqual(lines[-1], "(Type 'help abbr' for related documentation)")
-        self.assertEqual(missing.stdout, "cargo:\neditor:nvim\ncopilot-function\n")
+        self.assertEqual(missing.stderr, "")
+        self.assertEqual(missing.stdout, "cargo:\neditor:nvim\ncopilot-function\nabbreviations\n")
+        supported = subprocess.run(
+            [fish, "--no-config", "-c", "abbr --add probe --command sudo probe"],
+            env=env, cwd=self.home, text=True, capture_output=True).returncode == 0
+        contextual = subprocess.run(
+            [fish, "-i", "-c", "abbr --query sudoedit-editor"],
+            env=env, cwd=self.home, text=True, capture_output=True)
+        self.assertEqual(contextual.stderr, "")
+        self.assertEqual(contextual.returncode == 0, supported)
 
         cargo_env.parent.mkdir(exist_ok=True)
         cargo_env.write_text("set -g cargo_fixture loaded\n")
         present = startup()
         self.assertEqual(present.returncode, 0, present.stderr)
         self.assertEqual(present.stderr, missing.stderr)
-        self.assertEqual(present.stdout, "cargo:loaded\neditor:nvim\ncopilot-function\n")
+        self.assertEqual(present.stdout, "cargo:loaded\neditor:nvim\ncopilot-function\nabbreviations\n")
 
         cargo_env.write_text("echo cargo-env-failure >&2\nfalse\n")
         failed = startup()
@@ -790,6 +790,111 @@ exit 99""")
     @unittest.skipUnless(shutil.which("fish"), "Fish unavailable")
     def test_full_skip_mise_tools_fish_startup(self):
         self.check_full_skip_mise_fish_startup("--skip-mise-tools")
+
+    @unittest.skipUnless(shutil.which("fish"), "Fish unavailable")
+    def test_linked_fish_copilot_completions(self):
+        self.run_full("--skip-packages", "--skip-shell", "--skip-mise")
+        if os.geteuid() == 0:
+            os.chown(self.home / ".local/share", os.getuid(), os.getgid())
+        # A clean checkout copy avoids depending on ignored local completions.
+        checkout = self.case / "checkout"
+        checkout.mkdir()
+        shutil.copytree(ROOT / "fish", checkout / "fish", symlinks=True,
+                        ignore=shutil.ignore_patterns("copilot.fish"))
+        link = self.home / ".config/fish"
+        link.unlink()
+        link.symlink_to(checkout / "fish")
+        startup_bin = self.case / "startup-bin"
+        startup_bin.mkdir()
+        for name in ("mkdir", "ln", "rm", "rmdir"):
+            (startup_bin / name).symlink_to(shutil.which(name))
+        calls = self.case / "copilot-calls"
+        copilot = startup_bin / "copilot"
+        copilot.write_text("#!/bin/sh\n"
+                           f'echo "$*" >> {shlex.quote(str(calls))}\n'
+                           'printf "complete -c copilot -l fixture-generated\\n"\n')
+        copilot.chmod(0o755)
+        env = {"HOME": str(self.home), "USER": "fixture",
+               "PATH": str(startup_bin), "TERM": "dumb",
+               "XDG_CONFIG_HOME": str(self.home / ".config"),
+               "XDG_DATA_HOME": str(self.case / "custom-data"),
+               "XDG_CACHE_HOME": str(self.home / ".cache")}
+        target = self.case / "custom-data/dotfiles/fish/completions/copilot.fish"
+        def startup(command="complete -C 'copilot --fixture'"):
+            return subprocess.run([shutil.which("fish"), "-i", "-c", command],
+                                  env=env, cwd=self.home, text=True, capture_output=True)
+
+        before = {p.relative_to(checkout): p.read_bytes()
+                  for p in checkout.rglob("*") if p.is_file()}
+        first = startup()
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertEqual(first.stderr, "")
+        self.assertIn("--fixture-generated", first.stdout)
+        self.assertEqual(calls.read_text().splitlines(), ["completion fish"])
+        self.assertTrue(target.is_file())
+        self.assertEqual(before, {p.relative_to(checkout): p.read_bytes()
+                                  for p in checkout.rglob("*") if p.is_file()})
+        again = startup()
+        self.assertEqual(again.stderr, "")
+        self.assertIn("--fixture-generated", again.stdout)
+        self.assertEqual(calls.read_text().splitlines(), ["completion fish"])
+
+        target.write_text("complete -c copilot -l retained\n")
+        retained = startup("complete -C 'copilot --retained'")
+        self.assertEqual(retained.stderr, "")
+        self.assertIn("--retained", retained.stdout)
+        self.assertEqual(target.read_text(), "complete -c copilot -l retained\n")
+        self.assertEqual(calls.read_text().splitlines(), ["completion fish"])
+
+        # A user's normal completions remain authoritative.
+        user_completion = checkout / "fish/completions/copilot.fish"
+        user_completion.write_text("complete -c copilot -l user-existing\n")
+        preferred = startup("complete -C 'copilot --user'")
+        self.assertEqual(preferred.stderr, "")
+        self.assertIn("--user-existing", preferred.stdout)
+        user_completion.unlink()
+
+        target.unlink()
+        copilot.write_text("#!/bin/sh\necho partial\necho generation-error >&2\nexit 7\n")
+        failed = startup("true")
+        self.assertIn("generation-error", failed.stderr)
+        self.assertIn("completion generation failed", failed.stderr)
+        self.assertFalse(target.exists())
+        self.assertFalse((target.parent / ".copilot-generation").exists())
+        copilot.write_text("#!/bin/sh\nexit 0\n")
+        empty = startup("true")
+        self.assertIn("empty Fish completion", empty.stderr)
+        self.assertFalse(target.exists())
+
+        target.symlink_to(self.case / "protected")
+        unsafe = startup("true")
+        self.assertIn("Unsafe Copilot Fish completion directory", unsafe.stderr)
+        self.assertTrue(target.is_symlink())
+        self.assertFalse((self.case / "protected").exists())
+        target.unlink()
+
+        env["XDG_DATA_HOME"] = str(checkout)
+        unsafe = startup("true")
+        self.assertIn("Unsafe Copilot Fish completion directory", unsafe.stderr)
+        self.assertFalse((checkout / "dotfiles").exists())
+        env["XDG_DATA_HOME"] = str(self.case / "data-link")
+        (self.case / "data-link").symlink_to(checkout, target_is_directory=True)
+        unsafe = startup("true")
+        self.assertIn("Unsafe Copilot Fish completion directory", unsafe.stderr)
+        self.assertFalse((checkout / "dotfiles").exists())
+
+        copilot.unlink()
+        absent = startup("true")
+        self.assertEqual(absent.stderr, "")
+        self.assertFalse((checkout / "dotfiles").exists())
+
+        copilot.write_text("#!/bin/sh\nprintf 'complete -c copilot -l default-data\\n'\n")
+        copilot.chmod(0o755)
+        env.pop("XDG_DATA_HOME")
+        default = startup("complete -C 'copilot --default'")
+        self.assertEqual(default.stderr, "")
+        self.assertIn("--default-data", default.stdout)
+        self.assertTrue((self.home / ".local/share/dotfiles/fish/completions/copilot.fish").is_file())
 
     @unittest.skipUnless(shutil.which("fish"), "Fish unavailable")
     def test_full_selected_mise_matches_interactive_fish(self):
