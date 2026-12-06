@@ -287,7 +287,8 @@ class LocalSetupTest(unittest.TestCase):
         source = Path(os.environ["TEST_REAL_MISE"])
         self.assertEqual(hashlib.sha256(source.read_bytes()).hexdigest(),
                          "e73c31d180fce11e0852f354f112b1b0d7412f666d725fe3fbb39d1dfb147676")
-        real = self.case / "native-mise"
+        real = self.case / "native-state" / "mise"
+        real.parent.mkdir()
         shutil.copyfile(source, real)
         real.chmod(0o755)
         log = self.case / "state-env"
@@ -306,7 +307,9 @@ class LocalSetupTest(unittest.TestCase):
     [ "$4" = 'tools."npm:@mermaid-js/mermaid-cli"' ]; then
     "$real" "$@"
     if [ -e {shlex.quote(str(marker))} ]; then
-        "$real" trust --ignore {shlex.quote(str(ROOT / "mise/config.toml"))} >&2
+        env -i HOME="$HOME" PATH=/usr/bin:/bin MISE_OFFLINE=true \\
+            MISE_STATE_DIR="$XDG_STATE_HOME/mise" \\
+            "$real" trust --ignore {shlex.quote(str(ROOT / "mise/config.toml"))} >&2
     else
         : > {shlex.quote(str(marker))}
     fi
