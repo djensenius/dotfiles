@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import os
+import pwd
 import json
 import re
 import signal
@@ -792,6 +793,83 @@ exit 99""")
     @unittest.skipUnless(shutil.which("fish"), "Fish unavailable")
     def test_full_skip_mise_tools_fish_startup(self):
         self.check_full_skip_mise_fish_startup("--skip-mise-tools")
+
+    @unittest.skipUnless(shutil.which("fish"), "Fish unavailable")
+    def test_copilot_fresh_data_home_restrictive_umask_nonroot(self):
+        config = self.case / "fish-config/fish/conf.d"
+        config.mkdir(parents=True)
+        shutil.copy(ROOT / "fish/conf.d/53-github-copilot-cli.fish", config)
+        copilot = self.bin / "copilot"
+        calls = self.case / "completion-calls"
+        calls.touch(mode=0o600)
+        copilot.write_text("#!/bin/sh\n"
+                           f'echo "$*" >> {shlex.quote(str(calls))}\n'
+                           "printf 'complete -c copilot -l fixture-generated\\n'\n")
+        copilot.chmod(0o755)
+        accessible = self.case / "accessible-data"
+        inaccessible = self.case / "inaccessible-data"
+        accessible.mkdir(mode=0o700)
+        inaccessible.mkdir(mode=0o700)
+        marker = inaccessible / "keep"
+        marker.write_text("untouched")
+        inaccessible.chmod(0)
+        cache = self.case / "cache"
+        cache.mkdir(mode=0o700)
+
+        nobody = pwd.getpwnam("nobody") if os.geteuid() == 0 else None
+        if nobody:
+            self.fixture.chmod(0o755)
+            for directory, dirs, files in os.walk(self.case, followlinks=False):
+                os.chown(directory, nobody.pw_uid, nobody.pw_gid)
+                for name in dirs + files:
+                    os.chown(Path(directory) / name, nobody.pw_uid, nobody.pw_gid,
+                             follow_symlinks=False)
+
+        def drop_privileges():
+            os.umask(0o777)
+            if nobody:
+                os.setgroups([])
+                os.setgid(nobody.pw_gid)
+                os.setuid(nobody.pw_uid)
+
+        def startup(data):
+            env = {"HOME": str(self.home), "USER": "fixture",
+                   "PATH": f"{self.bin}:/usr/bin:/bin", "TERM": "dumb",
+                   "XDG_CONFIG_HOME": str(self.case / "fish-config"),
+                   "XDG_DATA_HOME": str(data), "XDG_CACHE_HOME": str(cache)}
+            return subprocess.run(
+                [shutil.which("fish"), "-i", "-c",
+                 "umask; complete -C 'copilot --fixture'"],
+                env=env, cwd=self.home, text=True, capture_output=True,
+                preexec_fn=drop_privileges)
+
+        fresh = self.case / "fresh-data"
+        try:
+            for data in (fresh, inaccessible):
+                with self.subTest(data=data.name):
+                    result = startup(data)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn("0777", result.stdout)
+                    self.assertNotIn("--fixture-generated", result.stdout)
+                    self.assertIn("Unsafe Copilot Fish completion directory", result.stderr)
+                    self.assertEqual(data.stat().st_mode & 0o777, 0)
+                    self.assertEqual(calls.read_text(), "")
+            inaccessible.chmod(0o700)
+            self.assertEqual(marker.read_text(), "untouched")
+            inaccessible.chmod(0)
+            result = startup(accessible)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("0777", result.stdout)
+            self.assertIn("--fixture-generated", result.stdout)
+            self.assertEqual(calls.read_text().splitlines(), ["completion fish"])
+            self.assertEqual(accessible.stat().st_mode & 0o777, 0o700)
+            target = accessible / "dotfiles/fish/completions/copilot.fish"
+            self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+        finally:
+            # Only fixture directories are repaired so the test can clean up.
+            for data in (fresh, inaccessible):
+                if data.exists():
+                    data.chmod(0o700)
 
     @unittest.skipUnless(shutil.which("fish"), "Fish unavailable")
     def test_linked_fish_copilot_completions(self):

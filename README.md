@@ -266,7 +266,13 @@ Fish also stores generated Copilot completions under
 `${XDG_DATA_HOME:-~/.local/share}/dotfiles/fish/completions`, after normal user
 completions in its search path. If generation is interrupted, Fish reports the
 staging directory; once no generator is running, remove that directory and
-restart Fish to retry. On older Fish versions without contextual
+restart Fish to retry. With an extremely restrictive inherited umask such as
+`0777`, Fish itself can create a new data directory without access permissions
+before these settings run. Completion generation then fails safely: the setup
+cannot distinguish that directory from an inaccessible pre-existing directory
+and does not change its permissions. Before starting Fish, ensure the data
+directory and its parents already exist and are accessible to the user.
+On older Fish versions without contextual
 abbreviations, use `sudo -e` explicitly for elevated editing.
 `--aperture` additionally selects the private provider in Fish, merges an
 unauthenticated HTTP MCP server into `${COPILOT_HOME:-~/.copilot}/mcp-config.json`,
