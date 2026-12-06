@@ -418,7 +418,7 @@ link_config() {
 
     if [ "$rel" = mise ] && ! $DRY_RUN; then
         if $FORCE || { [ ! -e "$target" ] && [ ! -L "$target" ]; }; then
-            as_user bash "$DOTFILES_DIR/mise/check-config.sh" "$src/config.toml"
+            as_user bash "$DOTFILES_DIR/mise/check-config.sh" "$src/config.toml" "$3"
         fi
     fi
     if [ -e "$target" ] || [ -L "$target" ]; then
@@ -553,7 +553,7 @@ install_mise() {
         mise_bin="$local_mise"
     fi
 
-    link_config mise "$HOME/.config/mise"
+    link_config mise "$HOME/.config/mise" "$mise_bin"
     if ! $DRY_RUN && ! mise_config_points_to_repo; then
         if $DO_MISE_TOOLS; then
             die "\$HOME/.config/mise/config.toml is not this repo's mise/config.toml. Re-run with --force to replace \$HOME/.config/mise, or use --skip-mise-tools to leave your existing mise config active."

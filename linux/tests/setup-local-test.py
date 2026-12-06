@@ -17,6 +17,20 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 
+MISE_CONFIG_MOCK = """if [ "${1:-}" = config ]; then
+    printf '%s %s\\n' "$0" "$*" >> "$FIXTURE_CONFIG_LOG"
+    case "${2:-}:${4:-}" in
+        ls:) [ "${3:-}" = --json ] || exit 1
+            python3 -c 'import json, os; print(json.dumps([{"path": os.environ["MISE_GLOBAL_CONFIG_FILE"], "tools": ["npm:@mermaid-js/mermaid-cli"]}]))' ;;
+        get:'tools."npm:@mermaid-js/mermaid-cli".version') printf '11.15.0\\n' ;;
+        get:'tools."npm:@mermaid-js/mermaid-cli"')
+            printf 'version = "11.15.0"\\nnode = "24"\\nallow_builds = ["puppeteer"]\\n' ;;
+        *) exit 1 ;;
+    esac
+    exit 0
+fi
+"""
+
 OLD_MISE_PROFILE = """# Isolated mise Go/Rust paths for the Linux AI sandbox.
 set -l sandbox "$HOME/.local/share/dotfiles-sandbox"
 set -l mise_bin "$sandbox/mise"
@@ -107,6 +121,7 @@ class LocalSetupTest(unittest.TestCase):
             self.env.pop(key, None)
         self.env.update(HOME=str(self.home), PATH=f"{self.bin}:/usr/bin:/bin",
                         INSTALL_LINUX_OS_RELEASE=str(self.release),
+                        FIXTURE_CONFIG_LOG=str(self.case / "mise-config-calls"),
                         MISE_ENV="hostile", MISE_GO_VERSION="old",
                         MISE_AUTO_INSTALL="true", MISE_SYSTEM_CONFIG_FILE="/hostile",
                         XDG_DATA_HOME=str(self.case / "hostile-data"),
@@ -121,7 +136,7 @@ class LocalSetupTest(unittest.TestCase):
         self.mock("claude", 'echo "2.1.335 (Claude Code)"')
         self.mock("kilo", 'echo "7.8.40"')
         self.fake_hermes()
-        self.mock("mise", f'if [ "$1" = --version ]; then echo "mise 2026"; exit; fi\n'
+        self.mock("mise", MISE_CONFIG_MOCK + f'if [ "$1" = --version ]; then echo "mise 2026"; exit; fi\n'
                           f'env | sort >>"{self.log}"\nprintf "%s\\n" "$*" >>"{self.log}"')
         self.mock("rustup", 'echo "stable (default)"')
         (self.bin / "cargo").symlink_to("rustup")
@@ -212,7 +227,7 @@ class LocalSetupTest(unittest.TestCase):
         target = self.case / "native-mise"
         calls = self.case / "local-mise-calls"
         version_env = self.case / "version-env"
-        target.write_text("#!/bin/sh\n"
+        target.write_text("#!/bin/sh\n" + MISE_CONFIG_MOCK +
                           f'printf "%s\\n" "$*" >> {shlex.quote(str(calls))}\n'
                           f'if [ "$1" = --version ]; then env | sort > {shlex.quote(str(version_env))}; echo "mise 2026"; fi\n')
         target.chmod(0o755)
@@ -235,6 +250,83 @@ class LocalSetupTest(unittest.TestCase):
             "--version", f"trust {ROOT}/mise/config.toml", f"install -C {self.home}",
             "--version", f"trust {ROOT}/mise/config.toml", f"install -C {self.home}",
         ])
+        self.assertEqual(len((self.case / "mise-config-calls").read_text().splitlines()), 3)
+
+    def native_mise_pair(self, local_version, path_version):
+        binaries = {}
+        for version, variable, digest in (
+            ("old", "TEST_REAL_MISE_OLD", "71eb4f1b66b8bd69eb44cedcf0b22205859ea1ae2b2f557e48b35656079a94a9"),
+            ("supported", "TEST_REAL_MISE", "e73c31d180fce11e0852f354f112b1b0d7412f666d725fe3fbb39d1dfb147676"),
+        ):
+            source = Path(os.environ[variable])
+            self.assertEqual(hashlib.sha256(source.read_bytes()).hexdigest(), digest)
+            binary = self.case / f"native-{version}" / "mise"
+            binary.parent.mkdir()
+            shutil.copyfile(source, binary)
+            binary.chmod(0o755)
+            binaries[version] = binary
+        local = self.home / ".local/bin/mise"
+        local.parent.mkdir(parents=True)
+        path = self.bin / "mise"
+        for wrapper, version in ((local, local_version), (path, path_version)):
+            if version is None:
+                wrapper.unlink(missing_ok=True)
+                continue
+            wrapper.write_text(
+                "#!/bin/sh\n"
+                'case "$1" in --version) ;; *) printf "%s %s\\n" "$0" "$*" >> '
+                + shlex.quote(str(self.case / "native-calls")) + ' ;; esac\n'
+                'case "$1" in trust|install) exit 0 ;; esac\n'
+                f'exec {shlex.quote(str(binaries[version]))} "$@"\n')
+            wrapper.chmod(0o755)
+        self.env.update(MISE_NO_CONFIG="true", MISE_IGNORED_CONFIG_PATHS=str(ROOT),
+                        MISE_OFFLINE="true")
+        return local, path
+
+    @unittest.skipUnless(os.environ.get("TEST_REAL_MISE") and os.environ.get("TEST_REAL_MISE_OLD"),
+                         "verified old and supported mise required")
+    def test_full_old_local_rejected_before_force_and_skip_tools(self):
+        local, path = self.native_mise_pair("old", "supported")
+        config = self.home / ".config/mise/config.toml"
+        config.parent.mkdir(parents=True)
+        config.write_text('[tools]\nnode = "22.0.0"\n')
+        for args in (("--force",), ("--force", "--skip-mise-tools")):
+            output = self.run_full("--skip-packages", "--skip-shell", *args, success=False)
+            self.assertIn("mise version 2026.11.15 is required", output)
+            self.assertEqual(config.read_text(), '[tools]\nnode = "22.0.0"\n')
+            self.assertFalse(config.parent.is_symlink())
+            self.assertFalse((config.parent.parent / "mise.backup").exists())
+        calls = (self.case / "native-calls").read_text().splitlines()
+        self.assertTrue(all(line.startswith(f"{local} config ") for line in calls))
+        self.assertFalse(any(line.startswith(str(path)) for line in calls))
+        self.run_full("--skip-packages", "--skip-shell", "--skip-mise-tools")
+        self.assertEqual(config.read_text(), '[tools]\nnode = "22.0.0"\n')
+        self.assertEqual((self.case / "native-calls").read_text().splitlines(), calls)
+
+    def assert_supported_local_adoption(self, path_version):
+        local, path = self.native_mise_pair("supported", path_version)
+        config = self.home / ".config/mise/config.toml"
+        config.parent.mkdir(parents=True)
+        config.write_text('[tools]\nnode = "22.0.0"\n')
+        self.run_full("--skip-packages", "--skip-shell", "--force")
+        self.assertEqual(config.resolve(), ROOT / "mise/config.toml")
+        self.assertEqual((self.home / ".config/mise.backup/config.toml").read_text(),
+                         '[tools]\nnode = "22.0.0"\n')
+        calls = (self.case / "native-calls").read_text().splitlines()
+        self.assertTrue(any(line == f"{local} config ls --json" for line in calls))
+        self.assertIn(f"{local} trust {ROOT}/mise/config.toml", calls)
+        self.assertIn(f"{local} install -C {self.home}", calls)
+        self.assertFalse(any(line.startswith(str(path)) for line in calls))
+
+    @unittest.skipUnless(os.environ.get("TEST_REAL_MISE") and os.environ.get("TEST_REAL_MISE_OLD"),
+                         "verified old and supported mise required")
+    def test_full_supported_local_beats_old_path(self):
+        self.assert_supported_local_adoption("old")
+
+    @unittest.skipUnless(os.environ.get("TEST_REAL_MISE") and os.environ.get("TEST_REAL_MISE_OLD"),
+                         "verified old and supported mise required")
+    def test_full_supported_local_off_path(self):
+        self.assert_supported_local_adoption(None)
 
     def test_mise_path_lookup_is_portable_and_preserves_relative_symlink_wrapper(self):
         wrapper = self.case / "mise-wrapper"
@@ -342,6 +434,9 @@ class LocalSetupTest(unittest.TestCase):
         marker = self.case / "real-called"
         real.write_text(f'#!/bin/sh\nprintf called > {shlex.quote(str(marker))}\n')
         real.chmod(0o755)
+        config = self.home / ".config/mise/config.toml"
+        config.parent.mkdir(parents=True)
+        config.write_text('[tools]\nnode = "22.0.0"\n')
         result = subprocess.run(
             [str(ROOT / "linux/install.sh"), "--skip-packages", "--skip-links",
              "--skip-mise-tools", "--yes"],
@@ -350,6 +445,7 @@ class LocalSetupTest(unittest.TestCase):
             cwd=ROOT, text=True, capture_output=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(marker.read_text(), "called")
+        self.assertEqual(config.read_text(), '[tools]\nnode = "22.0.0"\n')
 
     def test_mise_lookup_rejects_function_even_with_cwd_executable(self):
         executable = self.case / "mise"
@@ -387,6 +483,7 @@ class LocalSetupTest(unittest.TestCase):
     env | sort >> {shlex.quote(str(probe_env))}
     exec "$REAL_MISE" "$@"
 fi
+if [ "$1" = config ]; then exec "$REAL_MISE" "$@"; fi
 exit 99""")
         self.run_full("--skip-packages", "--skip-shell", "--skip-mise-tools", "--dry-run")
         self.assertFalse(probe_env.exists())
@@ -517,7 +614,7 @@ exit 99""")
         local = self.home / ".local/bin/mise"
         local.parent.mkdir(parents=True)
         calls = self.case / "selected-mise-calls"
-        script = ("#!/bin/sh\n"
+        script = ("#!/bin/sh\n" + MISE_CONFIG_MOCK +
                   f'printf "%s %s\\n" "$0" "$*" >> {shlex.quote(str(calls))}\n'
                   'if [ "$1" = --version ]; then echo "mise 2026"; fi\n')
         # Exercise both PATH selection and local selection against a competing PATH.
@@ -552,7 +649,7 @@ exit 99""")
         (self.bin / "mise").unlink()
         local = self.home / ".local/bin/mise"
         downloaded = self.case / "downloaded-mise"
-        downloaded.write_text("#!/bin/sh\n"
+        downloaded.write_text("#!/bin/sh\n" + MISE_CONFIG_MOCK +
                               f'printf "%s\\n" "$*" >> {shlex.quote(str(self.log))}\n')
         downloaded.chmod(0o755)
         downloads = self.case / "downloads"
@@ -592,7 +689,7 @@ exit 99""")
             XDG_CACHE_HOME=str(self.case / "hostile-cache"),
             XDG_STATE_HOME=str(self.case / "hostile-state"),
         )
-        self.mock("mise", f"""if [ "$1" = --version ]; then exit 0; fi
+        self.mock("mise", MISE_CONFIG_MOCK + f"""if [ "$1" = --version ]; then exit 0; fi
 test "$PWD" = "$HOME"
 test "$MISE_CONFIG_DIR" = "$HOME/.config/mise"
 test "$MISE_GLOBAL_CONFIG_FILE" = "$HOME/.config/mise/config.toml"
@@ -681,7 +778,7 @@ printf '%s\\n' "$*" >> {shlex.quote(str(self.log))}""")
     def test_full_mise_reports_trust_and_install_failures(self):
         for failing in ("trust", "install"):
             with self.subTest(failing=failing):
-                self.mock("mise", f"""if [ "$1" = {failing} ]; then exit 23; fi
+                self.mock("mise", MISE_CONFIG_MOCK + f"""if [ "$1" = {failing} ]; then exit 23; fi
 printf '%s\\n' "$*" >> {shlex.quote(str(self.log))}""")
                 output = self.run_full("--skip-packages", "--skip-shell", success=False)
                 expected = "mise could not trust the repo config" if failing == "trust" else \
@@ -691,7 +788,7 @@ printf '%s\\n' "$*" >> {shlex.quote(str(self.log))}""")
     def test_full_mise_leaves_unset_xdg_directories_unset(self):
         for name in ("XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"):
             self.env.pop(name, None)
-        self.mock("mise", f"""if [ "$1" = --version ]; then exit 0; fi
+        self.mock("mise", MISE_CONFIG_MOCK + f"""if [ "$1" = --version ]; then exit 0; fi
 test "${{XDG_DATA_HOME-unset}}" = unset
 test "${{XDG_CACHE_HOME-unset}}" = unset
 test "${{XDG_STATE_HOME-unset}}" = unset
@@ -716,9 +813,10 @@ test "$MISE_OFFLINE" = true
 test "$GITHUB_TOKEN" = fixture-token
 test "$HTTPS_PROXY" = http://proxy.example:8080
 test "$SSL_CERT_FILE" = /custom/ca.pem
-printf '#!/bin/sh\\nexit 0\\n' > {shlex.quote(str(local))}
+cp {shlex.quote(str(self.bin / "mise-fixture"))} {shlex.quote(str(local))}
 chmod +x {shlex.quote(str(local))}
 INSTALLER""")
+        self.mock("mise-fixture", MISE_CONFIG_MOCK + "exit 0")
         self.run_full("--skip-packages", "--skip-shell", "--skip-mise-tools")
         self.assertTrue(local.is_file())
         local.unlink()
@@ -727,7 +825,7 @@ INSTALLER""")
         self.assertIn("mise installer failed; check the network and retry", output)
 
     def test_direct_linux_mise_environment_is_unchanged(self):
-        self.mock("mise", f"""if [ "$1" = --version ]; then exit 0; fi
+        self.mock("mise", MISE_CONFIG_MOCK + f"""if [ "$1" = --version ]; then exit 0; fi
 test "$MISE_ENV" = hostile
 test "$MISE_GO_VERSION" = old
 test "$MISE_AUTO_INSTALL" = true
