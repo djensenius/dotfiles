@@ -1461,7 +1461,12 @@ nothing without `pi.key`. Re-running the installer is idempotent: the Claude
 Code entry is added once and updated in place, every other setting and hook is
 kept, and a symlinked, non-regular, invalid or unexpectedly shaped
 `settings.json` (or symlinked Copilot hook file) is left unchanged with a
-warning.
+warning. When the installer runs with a non-default `HINDSIGHT_CONFIG_DIR`,
+later sessions keep using that directory: the Copilot CLI and Claude Code hook
+commands set it for the launcher, and Pi's extension reads it from
+`${PI_CODING_AGENT_DIR:-~/.pi/agent}/hindsight-mirror.json` (mode 600, holding
+only the directory path). With the default directory no such file is written,
+and a stale one is removed.
 
 Each item is tagged `source:<harness>` and `mirror:native-memory`, and its
 `document_id` is derived from the content hash, so repeating the same save
@@ -1470,7 +1475,9 @@ keys, password or token assignments, prose such as "my token is …", well-known
 token formats and JWTs) are removed
 before sending, and content is capped at 8000 characters. Hooks never block
 the agent and never print the key, URL or memory content; if a relevant save
-cannot be mirrored, the agent is told to retain it to Hindsight manually.
+cannot be mirrored (an HTTP or network failure, or for Pi a launcher that
+fails, cannot start or is killed by its 15-second timeout), the agent is told
+to retain it to Hindsight manually.
 
 Limits: there is no backfill of memories saved before installation; Pi daily
 logs and scratchpad items are not mirrored; an edited native memory is

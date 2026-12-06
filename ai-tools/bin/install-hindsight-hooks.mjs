@@ -1,18 +1,23 @@
 #!/usr/bin/env node
 // Installs the managed hindsight-mirror hook for one harness:
 //
-//   install-hindsight-hooks.mjs copilot <hooks/hindsight-mirror.json> <launcher> <key-file> <url-file>
-//   install-hindsight-hooks.mjs claude  <settings.json> <launcher> <key-file> <url-file>
+//   install-hindsight-hooks.mjs copilot <hooks/hindsight-mirror.json> <launcher> <key-file> <url-file> [config-dir]
+//   install-hindsight-hooks.mjs claude  <settings.json> <launcher> <key-file> <url-file> [config-dir]
+//   install-hindsight-hooks.mjs pi      <hindsight-mirror.json> <launcher> <key-file> <url-file> [config-dir]
 //
 // The key and URL files are validated first (never printed); an unusable pair
 // skips the hook (exit 3), since the mirror would only be a silent no-op.
+// A config-dir is given only for a non-default HINDSIGHT_CONFIG_DIR: the hook
+// commands then set it for the launcher, and for Pi it is recorded in the
+// agent's hindsight-mirror.json, which the extension reads. Without one, Pi's
+// hindsight-mirror.json is removed if present (no validation is needed).
 // The Copilot hook file is owned by this installer and replaced as a whole.
 // Claude Code's settings.json is merged: every other key and hook is kept and
 // the managed PostToolUse entry is added once or updated in place. Symlinked,
 // non-regular or unexpectedly shaped files are left unchanged (exit 3).
 // Messages are fixed strings and never include file contents.
 import { randomBytes } from "node:crypto";
-import { closeSync, fchmodSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { closeSync, fchmodSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { hindsightFilesProblem } from "./hindsight-config.mjs";
 
@@ -72,7 +77,12 @@ function finish(path, existing, nextText, defaultMode) {
   console.log(existing ? "updated" : "created");
 }
 
-function installCopilot(path, launcher) {
+function hookCommand(launcher, mode, configDir) {
+  const command = `${shellQuote(launcher)} ${mode}`;
+  return configDir ? `HINDSIGHT_CONFIG_DIR=${shellQuote(configDir)} ${command}` : command;
+}
+
+function installCopilot(path, launcher, configDir) {
   const label = "Copilot hindsight-mirror hook file";
   const existing = readRegular(path, label);
   const config = {
@@ -80,7 +90,7 @@ function installCopilot(path, launcher) {
     hooks: {
       postToolUse: [{
         type: "command",
-        bash: `${shellQuote(launcher)} copilot-hook`,
+        bash: hookCommand(launcher, "copilot-hook", configDir),
         matcher: "store_memory",
         timeoutSec: HOOK_TIMEOUT_SECONDS,
       }],
@@ -94,7 +104,7 @@ const isManagedClaudeHook = (hook) => isPlainObject(hook) &&
   hook.command.includes("hindsight-mirror") &&
   /(^|\s)claude-hook(\s|$)/.test(hook.command);
 
-function installClaude(path, launcher) {
+function installClaude(path, launcher, configDir) {
   const label = "Claude Code settings.json";
   const existing = readRegular(path, label);
   let settings = {};
@@ -114,7 +124,7 @@ function installClaude(path, launcher) {
 
   const entry = {
     matcher: CLAUDE_MATCHER,
-    hooks: [{ type: "command", command: `${shellQuote(launcher)} claude-hook`, timeout: HOOK_TIMEOUT_SECONDS }],
+    hooks: [{ type: "command", command: hookCommand(launcher, "claude-hook", configDir), timeout: HOOK_TIMEOUT_SECONDS }],
   };
   // A managed group holds exactly the one managed hook. A managed hook mixed
   // into another group was edited by hand, so it is not rewritten.
@@ -137,18 +147,42 @@ function installClaude(path, launcher) {
   finish(path, existing, `${JSON.stringify(settings, null, 2)}\n`, 0o600);
 }
 
-const [harness, target, launcher, keyPath, urlPath] = process.argv.slice(2);
-if (!["copilot", "claude"].includes(harness) ||
-  ![target, launcher, keyPath, urlPath].every((path) => path?.startsWith("/"))) {
-  console.error("usage: install-hindsight-hooks.mjs copilot|claude <absolute-target> <absolute-launcher> <absolute-key-file> <absolute-url-file>");
+// Records a non-default config directory for the Pi extension.
+function installPi(path, configDir) {
+  const label = "Pi hindsight-mirror.json";
+  const existing = readRegular(path, label);
+  finish(path, existing, `${JSON.stringify({ hindsightConfigDir: configDir }, null, 2)}\n`, 0o600);
+}
+
+// The default config directory needs no Pi file; remove a stale one.
+function removePi(path) {
+  const existing = readRegular(path, "Pi hindsight-mirror.json");
+  if (!existing) {
+    console.log("is up to date");
+    return;
+  }
+  unlinkSync(path);
+  console.log("removed");
+}
+
+const LABELS = { copilot: "Copilot hook file", claude: "Claude Code settings.json", pi: "Pi hindsight-mirror.json" };
+const [harness, target, launcher, keyPath, urlPath, configDir] = process.argv.slice(2);
+if (!Object.hasOwn(LABELS, harness) ||
+  ![target, launcher, keyPath, urlPath].every((path) => path?.startsWith("/")) ||
+  (configDir !== undefined && !configDir.startsWith("/"))) {
+  console.error("usage: install-hindsight-hooks.mjs copilot|claude|pi <absolute-target> <absolute-launcher> <absolute-key-file> <absolute-url-file> [absolute-config-dir]");
   process.exit(64);
 }
-const problem = hindsightFilesProblem(keyPath, urlPath);
-if (problem) skip(problem);
+if (harness !== "pi" || configDir) {
+  const problem = hindsightFilesProblem(keyPath, urlPath);
+  if (problem) skip(problem);
+}
 try {
-  if (harness === "copilot") installCopilot(target, launcher);
-  else installClaude(target, launcher);
+  if (harness === "copilot") installCopilot(target, launcher, configDir);
+  else if (harness === "claude") installClaude(target, launcher, configDir);
+  else if (configDir) installPi(target, configDir);
+  else removePi(target);
 } catch {
-  console.error(`failed to write the ${harness === "copilot" ? "Copilot hook file" : "Claude Code settings.json"}`);
+  console.error(`failed to write the ${LABELS[harness]}`);
   process.exit(1);
 }

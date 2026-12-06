@@ -320,7 +320,8 @@ install_pi_hindsight_mcp() {
 # or file contents. Exit status 3 means the target was refused and unchanged.
 install_hindsight_mirror_hook() {
   local harness="$1" key_file="$2" target="$3" launcher="$4" label="$5"
-  local url_file result status
+  local persisted_dir="${6:-}" url_file result status
+  local -a args
 
   url_file="$(dirname "$key_file")/mcp-url"
   if { [ ! -e "$key_file" ] && [ ! -L "$key_file" ]; } ||
@@ -329,8 +330,9 @@ install_hindsight_mirror_hook() {
     log "Hindsight mirroring was not configured for $label; to enable it, create $key_file and $url_file (mode 600) and re-run"
     return 0
   fi
-  if result="$(mise_exec node "$DIR/bin/install-hindsight-hooks.mjs" \
-    "$harness" "$target" "$launcher" "$key_file" "$url_file" 2>&1)"; then
+  args=("$harness" "$target" "$launcher" "$key_file" "$url_file")
+  [ -z "$persisted_dir" ] || args+=("$persisted_dir")
+  if result="$(mise_exec node "$DIR/bin/install-hindsight-hooks.mjs" "${args[@]}" 2>&1)"; then
     HINDSIGHT_MIRROR_HOOK_STATUS="installed"
     ok "installed $label hindsight-mirror hook (${result##*$'\n'})"
     return 0
@@ -350,12 +352,16 @@ install_hindsight_mirror_hook() {
 # and installs the Copilot CLI and Claude Code hooks when their owner-only key
 # and mcp-url files exist. Pi's extension (extensions/hindsight-mirror.ts) is
 # linked with the other repository extensions and is inactive without pi.key.
+# A non-default HINDSIGHT_CONFIG_DIR is persisted so later sessions use it: in
+# the Copilot and Claude hook commands and in Pi's hindsight-mirror.json. The
+# default directory needs neither (a stale Pi record is removed).
 install_hindsight_mirror() {
   local config_dir="${HINDSIGHT_CONFIG_DIR:-$HOME/.config/hindsight}"
   local copilot_home="${COPILOT_HOME:-$HOME/.copilot}"
   local claude_home="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
   local launcher="$BIN_DIR/hindsight-mirror"
-  local copilot_status claude_status pi_status
+  local pi_record="$PI_AGENT_DIR/hindsight-mirror.json"
+  local copilot_status claude_status pi_status persisted_dir="" result
 
   mkdir -p "$BIN_DIR"
   link_file "$DIR/bin/hindsight-mirror" "$launcher"
@@ -368,17 +374,36 @@ install_hindsight_mirror() {
       ;;
   esac
 
+  if [ "${config_dir%/}" != "$HOME/.config/hindsight" ]; then
+    persisted_dir="$config_dir"
+  fi
+
   install_hindsight_mirror_hook copilot "$config_dir/copilot.key" \
-    "$copilot_home/hooks/hindsight-mirror.json" "$launcher" "Copilot CLI"
+    "$copilot_home/hooks/hindsight-mirror.json" "$launcher" "Copilot CLI" "$persisted_dir"
   copilot_status="$HINDSIGHT_MIRROR_HOOK_STATUS"
   install_hindsight_mirror_hook claude "$config_dir/claude.key" \
-    "$claude_home/settings.json" "$launcher" "Claude Code"
+    "$claude_home/settings.json" "$launcher" "Claude Code" "$persisted_dir"
   claude_status="$HINDSIGHT_MIRROR_HOOK_STATUS"
   if { [ -e "$config_dir/pi.key" ] || [ -L "$config_dir/pi.key" ]; } &&
     { [ -e "$config_dir/mcp-url" ] || [ -L "$config_dir/mcp-url" ]; }; then
     pi_status="configured"
   else
     pi_status="not configured"
+  fi
+  if [ "${pi_record#/}" = "$pi_record" ]; then
+    : # A relative PI_CODING_AGENT_DIR cannot hold the record.
+  elif [ -n "$persisted_dir" ] && [ "$pi_status" = configured ]; then
+    install_hindsight_mirror_hook pi "$config_dir/pi.key" "$pi_record" \
+      "$launcher" "Pi" "$persisted_dir"
+    [ "$HINDSIGHT_MIRROR_HOOK_STATUS" = installed ] || pi_status="$HINDSIGHT_MIRROR_HOOK_STATUS"
+  elif [ -e "$pi_record" ] || [ -L "$pi_record" ]; then
+    # Removing the stale record needs no key, so call the helper directly.
+    if result="$(mise_exec node "$DIR/bin/install-hindsight-hooks.mjs" pi \
+      "$pi_record" "$launcher" "$config_dir/pi.key" "$config_dir/mcp-url" 2>&1)"; then
+      ok "Pi hindsight-mirror config directory record ${result##*$'\n'}"
+    else
+      warn "${result##*$'\n'}; left the Pi hindsight-mirror config directory record"
+    fi
   fi
   HINDSIGHT_MIRROR_STATUS="Copilot CLI $copilot_status; Claude Code $claude_status; Pi $pi_status"
 }

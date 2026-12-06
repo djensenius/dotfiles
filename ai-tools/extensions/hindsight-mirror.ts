@@ -5,13 +5,18 @@
 //
 // It must never block or crash Pi: the launcher runs in the background with a
 // timeout, every error is swallowed and nothing (least of all the memory
-// content) is logged. When the launcher reports a failed mirror (exit 75), the
-// agent is told on its next turn to retain the fact manually.
+// content) is logged. When the launcher fails (a non-zero exit such as 75 for
+// a failed mirror, or a signal such as the timeout's SIGKILL), the agent is
+// told on its next turn to retain the fact manually.
+//
+// When the installer ran with a non-default HINDSIGHT_CONFIG_DIR it records
+// that directory in <Pi agent dir>/hindsight-mirror.json, and the launcher is
+// started with it; otherwise the launcher's default applies.
 
 import { spawn } from "node:child_process";
-import { accessSync, constants, realpathSync } from "node:fs";
+import { accessSync, constants, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
@@ -25,6 +30,7 @@ type SpawnLike = typeof spawn;
 
 export interface HindsightMirrorOptions {
 	launcher?: string | null;
+	settingsPath?: string;
 	spawn?: SpawnLike;
 	timeoutMs?: number;
 }
@@ -54,6 +60,21 @@ export function resolveLauncher(): string | null {
 		// No home directory; nothing else to try.
 	}
 	return candidates.find(isExecutable) ?? null;
+}
+
+export function defaultSettingsPath(): string {
+	const agentDir = process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
+	return join(agentDir, "hindsight-mirror.json");
+}
+
+// The persisted Hindsight config directory, or null for the default.
+export function persistedConfigDir(path: string): string | null {
+	try {
+		const value = JSON.parse(readFileSync(path, "utf8"))?.hindsightConfigDir;
+		return typeof value === "string" && isAbsolute(value) ? value : null;
+	} catch {
+		return null;
+	}
 }
 
 // Only appends (the default mode) add a fact; an overwrite replaces the whole
@@ -87,14 +108,29 @@ export default function hindsightMirror(pi: ExtensionAPI, options: HindsightMirr
 		if (launcher === undefined) launcher = resolveLauncher();
 		if (!launcher) return;
 		try {
+			let configDir: string | null = null;
+			try {
+				configDir = persistedConfigDir(options.settingsPath ?? defaultSettingsPath());
+			} catch {
+				// No home directory; use the launcher's default.
+			}
 			const child = spawnImpl(launcher, ["pi"], {
+				env: configDir ? { ...process.env, HINDSIGHT_CONFIG_DIR: configDir } : process.env,
 				stdio: ["pipe", "ignore", "ignore"],
 				timeout: timeoutMs,
 				killSignal: "SIGKILL",
 			});
-			child.on("error", () => {});
-			child.on("close", (code) => {
-				if (code === MIRROR_FAILED_EXIT) reportFailure();
+			// Any failure counts: a non-zero exit (75 is a failed mirror) or a
+			// signal, such as the SIGKILL sent when the timeout expires.
+			let failed = false;
+			const fail = () => {
+				if (failed) return;
+				failed = true;
+				reportFailure();
+			};
+			child.on("error", fail);
+			child.on("close", (code, signal) => {
+				if (code !== 0 || signal !== null) fail();
 			});
 			child.stdin?.on("error", () => {});
 			child.stdin?.end(JSON.stringify({ toolName: "memory_write", args }));

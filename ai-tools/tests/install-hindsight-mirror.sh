@@ -67,7 +67,8 @@ EOF
 chmod 755 "$tmp/bin/mise"
 
 # Runs the named installer functions for one scenario root; output goes to
-# $root/out (stdout and stderr combined).
+# $root/out (stdout and stderr combined). HINDSIGHT_CONFIG_DIR is unset (the
+# default $HOME/.config/hindsight) unless CUSTOM_HINDSIGHT_DIR is set.
 run_functions() {
   local root="$1"
   shift
@@ -79,11 +80,12 @@ run_functions() {
     COPILOT_HOME="$root/copilot" \
     CLAUDE_CONFIG_DIR="$root/claude" \
     PI_CODING_AGENT_DIR="$root/pi" \
-    HINDSIGHT_CONFIG_DIR="$root/hindsight" \
+    HINDSIGHT_CONFIG_DIR="${CUSTOM_HINDSIGHT_DIR:-}" \
     MOCK_MISE="$tmp/bin/mise" \
     bash -c '
       installer="$1"
       shift
+      [ -n "$HINDSIGHT_CONFIG_DIR" ] || unset HINDSIGHT_CONFIG_DIR
       # shellcheck disable=SC1090
       source "$installer"
       MISE_BIN="$MOCK_MISE"
@@ -96,10 +98,12 @@ run_functions() {
     ' bash "$INSTALLER" "$@" > "$root/out" 2>&1
 }
 
+# Writes the files in the default config directory, reachable as $root/hindsight.
 write_hindsight_files() {
   local root="$1" name
   shift
-  mkdir -p "$root/hindsight"
+  mkdir -p "$root/home/.config/hindsight"
+  [ -L "$root/hindsight" ] || ln -s "$root/home/.config/hindsight" "$root/hindsight"
   printf '%s\n' "$URL" > "$root/hindsight/mcp-url"
   chmod 600 "$root/hindsight/mcp-url"
   for name in "$@"; do
@@ -205,7 +209,7 @@ assert_contains "installed Copilot CLI hindsight-mirror hook (is up to date)" "$
 assert_contains "installed Claude Code hindsight-mirror hook (is up to date)" "$root/out"
 cmp -s "$settings" "$root/settings.first" || fail "rerun must not change Claude settings.json"
 cmp -s "$hook" "$root/hook.first" || fail "rerun must not change the Copilot hook file"
-find "$root" -name '*.backup*' -o -name '*.tmp' | grep -q . && fail "unexpected backup or temp files"
+grep -q . < <(find "$root" -name '*.backup*' -o -name '*.tmp') && fail "unexpected backup or temp files"
 
 # A changed launcher path updates the managed Claude entry in place.
 node -e '
@@ -329,7 +333,7 @@ assert_json "$root/claude/.claude.json" "value.numStartups === 42 &&
   value.oauthAccount.emailAddress === 'user@example.test' &&
   Object.keys(value.mcpServers).join() === 'personal,hindsight'" \
   "Claude .claude.json must keep every unrelated key"
-find "$root" -name '*.tmp' | grep -q . && fail "temporary files must be removed"
+grep -q . < <(find "$root" -name '*.tmp') && fail "temporary files must be removed"
 
 # Identical: up to date, no write, no restart note.
 cp "$root/claude/.claude.json" "$root/claude.first"
@@ -408,6 +412,103 @@ for kind in missing symlink invalid servers-array missing-key; do
     cmp -s "$root/claude/.claude.json" "$root/before" || fail "$kind .claude.json must be unchanged"
   fi
 done
+
+# A one-shot non-default HINDSIGHT_CONFIG_DIR is persisted for later sessions:
+# in the Copilot and Claude hook commands (shell-quoted) and Pi's record.
+hook_command() {
+  local harness="$1" root="$2"
+  if [ "$harness" = copilot ]; then
+    node -p 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).hooks.postToolUse[0].bash' \
+      "$root/copilot/hooks/hindsight-mirror.json"
+  else
+    node -p 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).hooks.PostToolUse[1].hooks[0].command' \
+      "$root/claude/settings.json"
+  fi
+}
+
+# Runs a hook command with a fake launcher that prints the config dir it sees.
+hook_config_dir() {
+  local harness="$1" root="$2" real
+  real="$(readlink "$root/bin/hindsight-mirror")"
+  rm "$root/bin/hindsight-mirror"
+  # shellcheck disable=SC2016
+  printf '#!/bin/sh\nprintf "%%s|%%s" "${HINDSIGHT_CONFIG_DIR:-default}" "$1"\n' > "$root/bin/hindsight-mirror"
+  chmod 755 "$root/bin/hindsight-mirror"
+  env -u HINDSIGHT_CONFIG_DIR bash -c "$(hook_command "$harness" "$root")"
+  rm "$root/bin/hindsight-mirror"
+  ln -s "$real" "$root/bin/hindsight-mirror"
+}
+
+root="$tmp/custom-dir"
+custom="$root/it's hindsight"
+other="$root/other hindsight"
+write_hindsight_files "$root" copilot claude pi
+write_claude_settings "$root"
+rm "$root/hindsight"
+mv "$root/home/.config/hindsight" "$custom"
+CUSTOM_HINDSIGHT_DIR="$custom" run_functions "$root" install_hindsight_mirror
+assert_contains "installed Copilot CLI hindsight-mirror hook (created)" "$root/out"
+assert_contains "installed Claude Code hindsight-mirror hook (updated)" "$root/out"
+assert_contains "installed Pi hindsight-mirror hook (created)" "$root/out"
+assert_contains "status: Copilot CLI installed; Claude Code installed; Pi configured" "$root/out"
+assert_no_secrets "$root/out"
+quoted_custom="$(printf '%s' "$custom" | sed "s/'/'\\\\''/g")"
+[ "$(hook_command copilot "$root")" = "HINDSIGHT_CONFIG_DIR='$quoted_custom' '$root/bin/hindsight-mirror' copilot-hook" ] ||
+  fail "Copilot hook command must persist the custom config dir"
+[ "$(hook_command claude "$root")" = "HINDSIGHT_CONFIG_DIR='$quoted_custom' '$root/bin/hindsight-mirror' claude-hook" ] ||
+  fail "Claude hook command must persist the custom config dir"
+[ "$(hook_config_dir copilot "$root")" = "$custom|copilot-hook" ] ||
+  fail "Copilot hook command must pass the custom config dir to the launcher"
+[ "$(hook_config_dir claude "$root")" = "$custom|claude-hook" ] ||
+  fail "Claude hook command must pass the custom config dir to the launcher"
+assert_json "$root/pi/hindsight-mirror.json" "value.hindsightConfigDir === $(node -p 'JSON.stringify(process.argv[1])' "$custom") &&
+  Object.keys(value).length === 1" "Pi record must hold the custom config dir"
+[ "$(file_mode "$root/pi/hindsight-mirror.json")" = 600 ] || fail "Pi record must be mode 600"
+assert_not_contains "$KEY" "$root/pi/hindsight-mirror.json"
+
+# Same directory again: nothing changes.
+cp "$root/copilot/hooks/hindsight-mirror.json" "$root/copilot.first"
+cp "$root/claude/settings.json" "$root/settings.first"
+cp "$root/pi/hindsight-mirror.json" "$root/pi.first"
+CUSTOM_HINDSIGHT_DIR="$custom" run_functions "$root" install_hindsight_mirror
+assert_contains "installed Copilot CLI hindsight-mirror hook (is up to date)" "$root/out"
+assert_contains "installed Claude Code hindsight-mirror hook (is up to date)" "$root/out"
+assert_contains "installed Pi hindsight-mirror hook (is up to date)" "$root/out"
+cmp -s "$root/copilot/hooks/hindsight-mirror.json" "$root/copilot.first" || fail "rerun must not change the Copilot hook"
+cmp -s "$root/claude/settings.json" "$root/settings.first" || fail "rerun must not change Claude settings"
+cmp -s "$root/pi/hindsight-mirror.json" "$root/pi.first" || fail "rerun must not change the Pi record"
+
+# A different directory updates the managed entries in place.
+cp -Rp "$custom" "$other"
+CUSTOM_HINDSIGHT_DIR="$other" run_functions "$root" install_hindsight_mirror
+assert_contains "installed Copilot CLI hindsight-mirror hook (updated)" "$root/out"
+assert_contains "installed Claude Code hindsight-mirror hook (updated)" "$root/out"
+assert_contains "installed Pi hindsight-mirror hook (updated)" "$root/out"
+assert_json "$root/claude/settings.json" "value.hooks.PostToolUse.length === 2 &&
+  value.hooks.PostToolUse[0].hooks[0].command === 'personal-format' &&
+  value.hooks.PostToolUse.filter((group) => JSON.stringify(group).includes('claude-hook')).length === 1" \
+  "a changed config dir must update the one managed Claude entry in place"
+[ "$(hook_config_dir copilot "$root")" = "$other|copilot-hook" ] || fail "Copilot hook must use the new dir"
+[ "$(hook_config_dir claude "$root")" = "$other|claude-hook" ] || fail "Claude hook must use the new dir"
+assert_json "$root/pi/hindsight-mirror.json" "value.hindsightConfigDir.endsWith('/other hindsight')" \
+  "Pi record must hold the new dir"
+
+# Back to the default directory: plain commands and no Pi record.
+mkdir -p "$root/home/.config"
+cp -Rp "$other" "$root/home/.config/hindsight"
+run_functions "$root" install_hindsight_mirror
+assert_contains "installed Copilot CLI hindsight-mirror hook (updated)" "$root/out"
+assert_contains "installed Claude Code hindsight-mirror hook (updated)" "$root/out"
+assert_contains "Pi hindsight-mirror config directory record removed" "$root/out"
+[ "$(hook_command copilot "$root")" = "'$root/bin/hindsight-mirror' copilot-hook" ] ||
+  fail "default Copilot hook command must not set HINDSIGHT_CONFIG_DIR"
+[ "$(hook_command claude "$root")" = "'$root/bin/hindsight-mirror' claude-hook" ] ||
+  fail "default Claude hook command must not set HINDSIGHT_CONFIG_DIR"
+[ ! -e "$root/pi/hindsight-mirror.json" ] || fail "default config dir must remove the Pi record"
+run_functions "$root" install_hindsight_mirror
+assert_not_contains "config directory record" "$root/out"
+[ ! -e "$root/pi/hindsight-mirror.json" ] || fail "default config dir must not create a Pi record"
+assert_no_secrets "$root/out"
 
 # The Pi extension is linked like the other repository extensions, which stay.
 root="$tmp/pi"
