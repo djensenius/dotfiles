@@ -776,6 +776,13 @@ machine-local Git settings there, for example:
 
 The repo `gitconfig` keeps the shared identity (`user.name` and `user.email`)
 so machines that already link `~/.gitconfig` continue to commit after a pull.
+Git uses delta for its pager and interactive patch display when available, and
+otherwise passes output through unchanged. Its editor prefers Neovim, then
+`vi`, then `nano`; if none is available, Git reports an error instead of
+silently committing. These choices are made when Git runs, including with
+Linux package or mise installation skipped. Override them in
+`~/.gitconfig.local` or repository config; `GIT_EDITOR` and `GIT_PAGER` also
+override the editor and pager respectively.
 
 ### After `git pull` on another device
 

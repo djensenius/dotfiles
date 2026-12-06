@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 import os
+import errno
+import pty
 import pwd
 import json
 import re
@@ -2665,6 +2667,133 @@ exec {shlex.quote(real_mise)} "$@"
                     self.assertNotIn("Sandbox Go is unavailable", fish.stderr)
                     self.assertNotIn("Sandbox Rust proxies are unavailable", fish.stderr)
                     self.assertEqual(miserc.read_text(), contents)
+
+
+class GitConfigBehaviorTest(unittest.TestCase):
+    def setUp(self):
+        tempdir = tempfile.TemporaryDirectory(dir=ROOT, prefix=".git-config-test-")
+        self.addCleanup(tempdir.cleanup)
+        self.case = Path(tempdir.name)
+        self.home = self.case / "home"
+        self.bin = self.case / "bin"
+        self.repo = self.case / "repo with spaces"
+        for path in (self.home, self.bin, self.repo):
+            path.mkdir()
+        (self.home / ".gitconfig").symlink_to(ROOT / "gitconfig")
+        for name in ("sh", "cat"):
+            (self.bin / name).symlink_to(shutil.which(name))
+        self.git = shutil.which("git")
+        (self.bin / "git").symlink_to(self.git)
+        self.env = {
+            "HOME": str(self.home), "PATH": str(self.bin), "TERM": "xterm",
+            "GIT_CONFIG_NOSYSTEM": "1", "LC_ALL": "C",
+            "GIT_TERMINAL_PROMPT": "0",
+        }
+        self.run_git("init", "-q")
+        (self.repo / "file").write_text("first\n")
+        self.run_git("add", "file")
+
+    def run_git(self, *args, input=None, check=True, env=None):
+        return subprocess.run(
+            [self.git, *args], cwd=self.repo, env=env or self.env, input=input,
+            text=True, capture_output=True, check=check,
+        )
+
+    def script(self, name, body):
+        path = self.bin / name
+        path.write_text("#!/bin/sh\n" + body + "\n")
+        path.chmod(0o755)
+        return path
+
+    def run_git_with_terminal(self, *args, input=None, check=True):
+        master, slave = pty.openpty()
+        try:
+            process = subprocess.Popen(
+                [self.git, *args], cwd=self.repo, env=self.env,
+                stdin=subprocess.PIPE, stdout=slave, stderr=subprocess.PIPE,
+            )
+            os.close(slave)
+            slave = None
+            process.stdin.write((input or "").encode())
+            process.stdin.close()
+            process.stdin = None
+            chunks = []
+            while True:
+                try:
+                    chunk = os.read(master, 4096)
+                except OSError as error:
+                    if error.errno == errno.EIO:
+                        break
+                    raise
+                if not chunk:
+                    break
+                chunks.append(chunk)
+            _, stderr = process.communicate()
+            if check:
+                self.assertEqual(process.returncode, 0, stderr.decode())
+            return process.returncode, b"".join(chunks).decode(), stderr.decode()
+        finally:
+            os.close(master)
+            if slave is not None:
+                os.close(slave)
+
+    def test_lazy_fallback_and_available_tools(self):
+        editor_log = self.case / "editors"
+        delta_log = self.case / "delta"
+        self.script("vi", f'echo vi >> "{editor_log}"\nprintf "first commit\\n" >> "$1"')
+        self.run_git("commit", "-q")
+        self.assertEqual(editor_log.read_text().splitlines(), ["vi"])
+        self.assertIn("first commit", self.run_git_with_terminal("-p", "log", "-1")[1])
+        (self.repo / "file").write_text("second\n")
+        self.run_git_with_terminal("add", "-p", input="y\n")
+        self.assertIn("+second", self.run_git("diff", "--cached", "--no-color").stdout)
+
+        self.script("nvim", f'echo nvim >> "{editor_log}"\nprintf "second commit\\n" >> "$1"')
+        self.script("delta", f'echo "$*" >> "{delta_log}"\nexec cat')
+        self.run_git("commit", "-q")
+        self.assertEqual(editor_log.read_text().splitlines(), ["vi", "nvim"])
+        self.assertIn("second commit", self.run_git_with_terminal("-p", "log", "-1")[1])
+        (self.repo / "file").write_text("third\n")
+        self.run_git_with_terminal("add", "-p", input="y\n")
+        self.assertIn("+third", self.run_git("diff", "--cached", "--no-color").stdout)
+        self.assertEqual(delta_log.read_text().splitlines(), ["", "--color-only"])
+        (self.bin / "nvim").unlink()
+        (self.bin / "vi").unlink()
+        self.script("nano", f'echo nano >> "{editor_log}"\nprintf "third commit\\n" >> "$1"')
+        self.run_git("commit", "-q")
+        self.assertEqual(editor_log.read_text().splitlines(), ["vi", "nvim", "nano"])
+
+        self.script("delta", 'echo "broken delta" >&2\nexit 1')
+        (self.repo / "file").write_text("fourth\n")
+        status, _, stderr = self.run_git_with_terminal("add", "-p", input="y\n", check=False)
+        self.assertNotEqual(status, 0)
+        self.assertIn("broken delta", stderr)
+        self.assertEqual(self.run_git("diff", "--cached", "--no-color").stdout, "")
+
+    def test_missing_editor_fails_and_overrides_win(self):
+        result = self.run_git("commit", "-q", check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Git editor unavailable", result.stderr)
+
+        log = self.case / "overrides"
+        self.script("custom-editor", f'echo editor >> "{log}"\nprintf "custom commit\\n" >> "$1"')
+        self.script("custom-pager", f'echo pager >> "{log}"\nexec cat')
+        self.script("custom-filter", f'echo filter >> "{log}"\nexec cat')
+        (self.home / ".gitconfig.local").write_text(
+            "[core]\n\teditor = custom-editor\n\tpager = custom-pager\n"
+            "[interactive]\n\tdiffFilter = custom-filter\n"
+        )
+        self.run_git("commit", "-q")
+        self.run_git_with_terminal("-p", "log", "-1")
+        (self.repo / "file").write_text("changed\n")
+        self.run_git_with_terminal("add", "-p", input="y\n")
+        self.assertEqual(log.read_text().splitlines(), ["editor", "pager", "filter"])
+        self.assertIn("+changed", self.run_git("diff", "--cached", "--no-color").stdout)
+
+        env = self.env | {"GIT_EDITOR": "custom-editor"}
+        (self.home / ".gitconfig.local").unlink()
+        self.run_git("commit", "-q", env=env)
+        self.assertEqual(log.read_text().splitlines()[-1], "editor")
 
 
 if __name__ == "__main__":
