@@ -120,6 +120,7 @@ Usage: ./setup-local [--aperture] [--skip-packages] [--skip-mise]
 Links shared dotfiles, installs their packages and mise tools, and installs AI CLIs.
 --aperture explicitly enables the private providers and MCP servers.
 Fish becomes your login shell by default; --skip-shell leaves it unchanged.
+The shared Fish configuration requires Fish 3.5 or newer, even with --skip-shell.
 Keep an existing SSH session open until a new login works. The current shell is not replaced.
 --force backs up conflicting config paths; --skip-mise-tools skips mise tool installation.
 --skip-packages requires existing Git and libatomic.so.1 for a new Hermes install.
@@ -1356,6 +1357,24 @@ install_sandbox_mise() {
     log "Rust uses rustup proxies and respects project toolchains."
 }
 
+check_full_fish_version() {
+    local fish version major minor
+    fish="$(command -v fish || true)"
+    if [ -z "$fish" ] && $DRY_RUN && $DO_PACKAGES; then
+        warn "Fish version cannot be checked in this dry run; full setup requires Fish 3.5 or newer after package installation."
+        return
+    fi
+    if [ -z "$fish" ] || ! version="$("$fish" --version 2>/dev/null)" ||
+        [[ ! "$version" =~ ^fish,\ version\ ([0-9]{1,3})\.([0-9]{1,3})([.~-][a-zA-Z0-9.+~_-]+)?$ ]]; then
+        die "Cannot determine Fish version; install Fish 3.5 or newer and rerun setup-local."
+    fi
+    major=$((10#${BASH_REMATCH[1]}))
+    minor=$((10#${BASH_REMATCH[2]}))
+    if (( major < 3 || (major == 3 && minor < 5) )); then
+        die "Full setup requires Fish 3.5 or newer; found $version. Install a newer Fish and rerun setup-local before linking the shared configuration."
+    fi
+}
+
 check_full_fish() {
     local fish="$HOME/.config/fish" profile="$HOME/.config/fish/conf.d/dotfiles-sandbox-mise.fish"
     MIGRATE_FISH=false
@@ -1572,6 +1591,9 @@ main() {
         fi
     fi
     install_packages
+    if $FULL_SETUP; then
+        check_full_fish_version
+    fi
     preflight_full_mise after
     if $AI_SANDBOX; then
         if have python3; then
@@ -1616,6 +1638,7 @@ main() {
             fi
             link_configs
             install_mise
+            check_full_fish_version
             configure_login_shell
         fi
         if $SANDBOX_MISE; then

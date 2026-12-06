@@ -202,7 +202,7 @@ class LocalSetupTest(unittest.TestCase):
         return result.stdout + result.stderr
 
     def mock_login_shell(self, current="/bin/bash", fail=False):
-        self.mock("fish", "exit 0")
+        self.mock("fish", 'echo "fish, version 3.7.0"')
         uid = 65534 if os.geteuid() == 0 else os.geteuid()
         self.mock("getent", f'[ "$1" = passwd ] && [ "$2" = {uid} ]\necho "fixture:x:{uid}:{uid}:Fixture:{self.home}:{current}"')
         (self.case / "shells").write_bytes(b"/bin/bash\n")
@@ -1549,6 +1549,33 @@ set -gx COPILOT_MODEL anthropic/claude-opus-5-5
                          f"-s {self.bin / 'fish'} fixture\n")
         self.mock_login_shell(fail=True)
         self.assertIn("Could not set", self.run_full("--skip-packages", "--skip-mise", success=False))
+
+    def test_full_rejects_old_or_unknown_fish_before_changes(self):
+        self.mock_login_shell()
+        fish_dir = self.home / ".config/fish"
+        fish_dir.mkdir(parents=True)
+        custom = fish_dir / "custom.fish"
+        custom.write_text("unchanged\n")
+        for version, options in (("3.3.1", ()), ("3.4.1", ("--skip-shell",)),
+                                 ("2.7.1", ("--dry-run",)), ("unknown", ())):
+            with self.subTest(version=version, options=options):
+                self.mock("fish", f'echo "fish, version {version}"')
+                output = self.run_full("--skip-packages", "--skip-mise", "--force",
+                                       *options, success=False)
+                self.assertIn("Fish 3.5 or newer", output)
+                self.assertEqual(custom.read_text(), "unchanged\n")
+                self.assertFalse((fish_dir.parent / "fish.backup").exists())
+                self.assertFalse((self.home / ".local/share/dotfiles-sandbox/fish").exists())
+                self.assertFalse((self.case / "shells-log").exists())
+                self.assertFalse((self.case / "chsh-log").exists())
+
+    def test_full_accepts_supported_fish_versions(self):
+        self.mock_login_shell()
+        for version in ("3.5.0", "3.7.0", "4.0.1"):
+            with self.subTest(version=version):
+                self.mock("fish", f'echo "fish, version {version}"')
+                self.run_full("--skip-packages", "--skip-mise", "--skip-shell")
+                self.assertEqual((self.home / ".config/fish").resolve(), ROOT / "fish")
 
     def test_full_current_passwd_shell_needs_no_chsh(self):
         self.mock_login_shell(current=str(self.bin / "fish"))
