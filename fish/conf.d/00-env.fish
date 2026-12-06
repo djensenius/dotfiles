@@ -1,7 +1,6 @@
 # Session-scoped environment (avoid -U/universal)
 
-# Editor and tools
-set -gx EDITOR nvim
+# Tools
 set -gx MISE_FISH_AUTO_ACTIVATE 0
 set -gx COPILOT_INLINE_IMAGES_HERDR 1
 

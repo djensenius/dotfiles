@@ -767,7 +767,7 @@ exit 99""")
         missing = startup()
         self.assertEqual(missing.returncode, 0, missing.stderr)
         self.assertEqual(missing.stderr, "")
-        self.assertEqual(missing.stdout, "cargo:\neditor:nvim\ncopilot-function\nabbreviations\n")
+        self.assertEqual(missing.stdout, "cargo:\neditor:\ncopilot-function\nabbreviations\n")
         supported = subprocess.run(
             [fish, "--no-config", "-c", "abbr --add probe --command sudo probe"],
             env=env, cwd=self.home, text=True, capture_output=True).returncode == 0
@@ -782,7 +782,7 @@ exit 99""")
         present = startup()
         self.assertEqual(present.returncode, 0, present.stderr)
         self.assertEqual(present.stderr, missing.stderr)
-        self.assertEqual(present.stdout, "cargo:loaded\neditor:nvim\ncopilot-function\nabbreviations\n")
+        self.assertEqual(present.stdout, "cargo:loaded\neditor:\ncopilot-function\nabbreviations\n")
 
         cargo_env.write_text("echo cargo-env-failure >&2\nfalse\n")
         failed = startup()
@@ -2736,6 +2736,99 @@ class GitConfigBehaviorTest(unittest.TestCase):
             os.close(master)
             if slave is not None:
                 os.close(slave)
+
+    @unittest.skipUnless(shutil.which("fish"), "Fish unavailable")
+    def test_interactive_fish_editor_and_git_fallback(self):
+        config = self.home / ".config/fish"
+        config.parent.mkdir()
+        shutil.copytree(ROOT / "fish", config, symlinks=True)
+        local_bin = self.home / ".local/bin"
+        local_bin.mkdir(parents=True)
+        mise_bin = self.case / "mise-bin"
+        mise_bin.mkdir()
+        (config / "conf.d/19-test-path.fish").write_text(
+            "set -l safe_path\n"
+            "for p in $PATH\n"
+            "    if contains -- $p $fixture_path $HOME/.local/bin\n"
+            "        set -a safe_path $p\n"
+            "    end\n"
+            "end\n"
+            "set -gx PATH $safe_path\n"
+        )
+        env = self.env | {
+            "USER": "fixture",
+            "fixture_path": str(self.bin),
+            "XDG_CONFIG_HOME": str(self.home / ".config"),
+            "XDG_DATA_HOME": str(self.home / ".local/share"),
+            "XDG_CACHE_HOME": str(self.home / ".cache"),
+            "XDG_STATE_HOME": str(self.home / ".local/state"),
+        }
+        log = self.case / "fish-editors"
+        for name in ("vi", "custom-editor", "custom-visual"):
+            self.script(name, f'echo {name} >> "{log}"\nprintf "message\\n" >> "$1"')
+
+        def startup(overrides=None):
+            return subprocess.run(
+                [shutil.which("fish"), "-i", "-c",
+                 "if set -q EDITOR; printf 'EDITOR=<%s>\\n' \"$EDITOR\"; "
+                 "else; echo EDITOR=unset; end; "
+                 "command git commit -q --allow-empty"],
+                cwd=self.repo, env=env | (overrides or {}), text=True, capture_output=True,
+            )
+
+        result = startup()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "EDITOR=unset\n")
+        self.assertEqual(log.read_text().splitlines(), ["vi"])
+        (self.bin / "vi").unlink()
+        result = startup()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Git editor unavailable", result.stderr)
+        result = startup({"EDITOR": "custom-editor"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "EDITOR=<custom-editor>\n")
+        self.assertEqual(log.read_text().splitlines()[-1], "custom-editor")
+        result = startup({"EDITOR": "missing-editor"})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "EDITOR=<missing-editor>\n")
+
+        local_nvim = local_bin / "nvim"
+        local_nvim.write_text(f'#!/bin/sh\necho local-nvim >> "{log}"\nprintf "message\\n" >> "$1"\n')
+        local_nvim.chmod(0o755)
+        result = startup()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "EDITOR=<nvim>\n")
+        self.assertEqual(log.read_text().splitlines()[-1], "local-nvim")
+
+        for overrides, expected_stdout, expected_editor in (
+            ({"EDITOR": "custom-editor"}, "EDITOR=<custom-editor>\n", "custom-editor"),
+            ({"VISUAL": "custom-visual"}, "EDITOR=unset\n", "custom-visual"),
+            ({"EDITOR": "custom-editor", "VISUAL": "custom-visual"},
+             "EDITOR=<custom-editor>\n", "custom-visual"),
+            ({"VISUAL": "custom-visual", "TERM": "dumb"}, "EDITOR=unset\n", "local-nvim"),
+            ({"VISUAL": ""}, "EDITOR=unset\n", "local-nvim"),
+            ({"GIT_EDITOR": "custom-editor"}, "EDITOR=<nvim>\n", "custom-editor"),
+        ):
+            with self.subTest(overrides=overrides):
+                result = startup(overrides)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, expected_stdout)
+                self.assertEqual(log.read_text().splitlines()[-1], expected_editor)
+
+        result = startup({"EDITOR": ""})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "EDITOR=<>\n")
+        self.assertIn("EDITOR is empty", result.stderr)
+
+        local_nvim.unlink()
+        mise_nvim = mise_bin / "nvim"
+        mise_nvim.write_text(f'#!/bin/sh\necho mise-nvim >> "{log}"\nprintf "message\\n" >> "$1"\n')
+        mise_nvim.chmod(0o755)
+        self.script("mise", f"printf '%s\\n' 'fish_add_path --path {mise_bin}'")
+        result = startup()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "EDITOR=<nvim>\n")
+        self.assertEqual(log.read_text().splitlines()[-1], "mise-nvim")
 
     def test_lazy_fallback_and_available_tools(self):
         editor_log = self.case / "editors"

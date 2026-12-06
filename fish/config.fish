@@ -47,12 +47,17 @@ if command -q nvim
     set -gx SUDO_EDITOR (command -s nvim)
 end
 
-if status is-interactive
-    # Codespace path reconstruction (fixes PATH issues in GitHub Codespaces)
-    if test -d /workspaces; and functions -q __fish_reconstruct_path
-        __fish_reconstruct_path
-    end
+# Codespace path reconstruction (fixes PATH issues in GitHub Codespaces)
+if status is-interactive; and test -d /workspaces; and functions -q __fish_reconstruct_path
+    __fish_reconstruct_path
+end
 
+# Wait for PATH setup and mise activation before choosing an editor.
+if not set -q EDITOR; and not set -q VISUAL; and command -q nvim
+    set -gx EDITOR nvim
+end
+
+if status is-interactive
     # Prompt and tools that hook into the interactive shell
     command -q starship; and starship init fish | source
     command -q zoxide; and zoxide init fish | source
