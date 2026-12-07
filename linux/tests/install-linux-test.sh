@@ -582,6 +582,9 @@ run_flag_validation() {
     expect_flag_failure 1 '--aperture requires --agents or --ai-sandbox' --aperture
     expect_flag_failure 1 '--aperture requires --agents or --ai-sandbox' --aperture --ai-tools
     expect_flag_failure 1 'Unknown option: --full-setup' --full-setup
+    CODESPACES=true expect_flag_failure 1 '--agents is for non-Codespaces Linux only' --agents
+    assert_not_contains '--ai-sandbox is for' "$output"
+    CODESPACES=true expect_flag_failure 1 '--ai-sandbox is for non-Codespaces Linux only' --ai-sandbox
     expect_flag_failure 1 'Unknown option: --full-setup' --ai-sandbox --full-setup
     expect_flag_failure 2 'Unsupported option with --remote: --ai-sandbox' --remote --ai-sandbox
 

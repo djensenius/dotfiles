@@ -1713,6 +1713,9 @@ main() {
     if $AI_SANDBOX; then
         $DO_AI_TOOLS && die "--ai-sandbox cannot be combined with --ai-tools; run the full stack separately"
         if [ -n "${CODESPACES:-}" ] || [ -d /workspaces/github ]; then
+            if $FULL_SETUP; then
+                die "--agents is for non-Codespaces Linux only; use ./install.sh in Codespaces"
+            fi
             die "--ai-sandbox is for non-Codespaces Linux only"
         fi
         $FULL_SETUP || DO_LINKS=false
