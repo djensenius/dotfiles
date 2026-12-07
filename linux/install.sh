@@ -20,6 +20,8 @@ FORCE=false
 AI_SANDBOX=false
 SANDBOX_MISE=false
 FULL_SETUP=false
+AGENTS=false
+SHOW_HELP=false
 DO_SHELL=true
 MIGRATE_FISH=false
 APERTURE=false
@@ -118,12 +120,12 @@ select_sandbox_python() {
 }
 
 show_help() {
-    if $FULL_SETUP; then
+    if $AGENTS; then
         cat <<'EOF'
-setup-local — full Linux dotfiles and AI setup
+install-linux --agents — full Linux dotfiles and AI agent setup
 
-Usage: ./setup-local [--aperture] [--skip-packages] [--skip-mise]
-                     [--skip-mise-tools] [--skip-shell] [--force] [--dry-run] [--yes]
+Usage: ./install-linux --agents [--aperture] [--skip-packages] [--skip-mise]
+                                [--skip-mise-tools] [--skip-shell] [--force] [--dry-run] [--yes]
 
 Links shared dotfiles, installs their packages and mise tools, and installs AI CLIs.
 --aperture explicitly enables the private providers and MCP servers.
@@ -134,6 +136,7 @@ release as /usr/local/bin/fish; Arch uses pacman Fish.
 Keep an existing SSH session open until a new login works. The current shell is not replaced.
 --force backs up conflicting config paths; --skip-mise-tools skips mise tool installation.
 --skip-packages requires existing Git and libatomic.so.1 for a new Hermes install.
+Use ./install-linux --remote [options] to run this on another host over SSH.
 --help shows this help.
 EOF
         return
@@ -164,17 +167,27 @@ Runs, in order:
   4. optional AI/coding-agent tooling stack (with --ai-tools)
 
 Options:
+  --agents           Full setup: shared dotfiles, packages, mise tools, Fish login
+                     shell and AI agent CLIs (see ./install-linux --agents --help)
+  --remote           Prompt for an SSH user and host and run --agents there
+                     (see ./install-linux --remote --help); works from macOS
   --skip-packages    Do not install baseline OS packages
   --skip-links       Do not create common ~/.config symlinks (mise link uses --skip-mise)
   --skip-mise        Do not install mise or run mise install
   --skip-mise-tools  Install/link mise, but do not run mise install
+  --skip-shell       With --agents, leave the login shell unchanged
   --ai-tools         Install ./ai-tools/install.sh after Linux setup (needs Git >= 2.45)
-  --ai-sandbox       Minimal non-Codespaces sandbox: fish, Python, curl and AI CLIs
-  --aperture         Opt in to Aperture providers and MCP (requires --ai-sandbox)
+  --aperture         Opt in to Aperture providers and MCP (requires --agents or --ai-sandbox)
   --force            Replace existing config paths instead of leaving them alone
   --dry-run          Print what would run without changing anything
   --yes, -y          Do not prompt for confirmation
   --help, -h         Show this help
+
+Advanced:
+  --ai-sandbox       Minimal non-Codespaces sandbox: fish, Python, curl and AI CLIs,
+                     without shared dotfile links
+  --ai-sandbox --sandbox-mise
+                     Minimal sandbox plus an isolated Go/Rust mise profile
 
 Unsupported distro families and Raspberry Pi OS fail before package-manager changes.
 EOF
@@ -1468,12 +1481,12 @@ check_full_fish_version() {
     fi
     if [ -z "$fish" ] || ! version="$("$fish" --version 2>/dev/null)" ||
         [[ ! "$version" =~ ^fish,\ version\ ([0-9]{1,3})\.([0-9]{1,3})([.~-][a-zA-Z0-9.+~_-]+)?$ ]]; then
-        die "Cannot determine Fish version; install Fish 3.5 or newer and rerun setup-local."
+        die "Cannot determine Fish version; install Fish 3.5 or newer and rerun ./install-linux --agents."
     fi
     major=$((10#${BASH_REMATCH[1]}))
     minor=$((10#${BASH_REMATCH[2]}))
     if (( major < 3 || (major == 3 && minor < 5) )); then
-        die "Full setup requires Fish 3.5 or newer; found $version. Install a newer Fish and rerun setup-local before linking the shared configuration."
+        die "Full setup requires Fish 3.5 or newer; found $version. Install a newer Fish and rerun ./install-linux --agents before linking the shared configuration."
     fi
 }
 
@@ -1597,8 +1610,24 @@ configure_login_shell() {
 }
 
 main() {
+    # --remote runs on the operator's machine, so dispatch before any local
+    # Linux, root, sudo or distro checks (and before the banner).
+    local arg remote=false
+    local -a remote_args=()
+    for arg in "$@"; do
+        if [ "$arg" = --remote ]; then
+            remote=true
+        else
+            remote_args+=("$arg")
+        fi
+    done
+    if $remote; then
+        exec bash "$LINUX_DIR/remote.sh" ${remote_args[@]+"${remote_args[@]}"}
+    fi
+
     while [ $# -gt 0 ]; do
         case "$1" in
+            --agents)          AGENTS=true ;;
             --skip-packages)   DO_PACKAGES=false ;;
             --skip-links)      DO_LINKS=false ;;
             --skip-mise)       DO_MISE=false ;;
@@ -1606,29 +1635,35 @@ main() {
             --ai-tools)        DO_AI_TOOLS=true ;;
             --ai-sandbox)      AI_SANDBOX=true ;;
             --sandbox-mise)    SANDBOX_MISE=true ;;
-            --full-setup)      FULL_SETUP=true ;;
             --skip-shell)      DO_SHELL=false ;;
             --aperture)        APERTURE=true ;;
             --force)           FORCE=true ;;
             --dry-run)         DRY_RUN=true ;;
             --yes|-y)          ASSUME_YES=true ;;
-            --help|-h)         show_help; exit 0 ;;
+            --help|-h)         SHOW_HELP=true ;;
             *) printf 'Unknown option: %s\nUse --help for usage.\n' "$1" >&2; exit 1 ;;
         esac
         shift
     done
 
+    # Help is chosen after parsing so option order does not matter.
+    if $SHOW_HELP; then
+        show_help
+        exit 0
+    fi
+    if $AGENTS; then
+        $AI_SANDBOX && die "--agents already includes the AI sandbox; omit --ai-sandbox."
+        $SANDBOX_MISE && die "--agents cannot be combined with --sandbox-mise; use ./install-linux --ai-sandbox --sandbox-mise for the minimal flow."
+        $DO_AI_TOOLS && die "--agents cannot be combined with --ai-tools; run ./install-linux --ai-tools separately."
+        $DO_LINKS || die "--agents requires shared links; omit --skip-links."
+        AI_SANDBOX=true
+        FULL_SETUP=true
+    fi
     if $APERTURE && ! $AI_SANDBOX; then
-        die "--aperture requires --ai-sandbox"
+        die "--aperture requires --agents or --ai-sandbox"
     fi
     if $SANDBOX_MISE && ! $AI_SANDBOX; then
         die "--sandbox-mise requires --ai-sandbox"
-    fi
-    if $FULL_SETUP && { ! $AI_SANDBOX || $SANDBOX_MISE; }; then
-        die "--full-setup requires --ai-sandbox and cannot be combined with --sandbox-mise"
-    fi
-    if $FULL_SETUP && ! $DO_LINKS; then
-        die "--full-setup requires shared links; omit --skip-links."
     fi
     if $SANDBOX_MISE && [[ "$HOME" == *:* ]]; then
         die "Sandbox mise does not support a HOME containing ':'"

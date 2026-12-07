@@ -203,7 +203,7 @@ class LocalSetupTest(unittest.TestCase):
                 os.setgid(65534)
                 os.setuid(65534)
             preexec = drop_privileges
-        result = subprocess.run([str(ROOT / "setup-local"), *args, "--yes"],
+        result = subprocess.run([str(ROOT / "install-linux"), "--agents", *args, "--yes"],
                                 env=self.env, cwd=ROOT, text=True, capture_output=True,
                                 preexec_fn=preexec, umask=umask)
         self.assertEqual(result.returncode == 0, success, result.stdout + result.stderr)

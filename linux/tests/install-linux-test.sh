@@ -477,6 +477,54 @@ run_fish_foreign_existing_binary_is_preserved() {
     [ ! -s "$log" ] || fail '--skip-packages ran package-manager or download commands'
 }
 
+# Uses case_dir variables from the calling run_flag_validation.
+expect_flag_failure() {
+    local expected_status="$1" message="$2"
+    shift 2
+    set +e
+    HOME="$home" PATH="$bin:/usr/bin:/bin:/usr/sbin:/sbin" "$INSTALLER" "$@" >"$output" 2>&1
+    status=$?
+    set -e
+    [ "$status" -eq "$expected_status" ] || fail "expected status $expected_status for $*, got $status"
+    assert_contains "$message" "$output"
+    assert_not_contains 'Linux dotfiles setup' "$output"
+}
+
+run_flag_validation() {
+    local case_dir="$tmp/flags" bin="$tmp/flags/bin" log="$tmp/flags/commands.log"
+    local home="$tmp/flags/home" output status
+    mkdir -p "$case_dir" "$home"
+    : >"$log"
+    write_common_mocks "$bin" "$log"
+    output="$case_dir/output.txt"
+
+    expect_flag_failure 1 '--agents already includes the AI sandbox; omit --ai-sandbox.' --agents --ai-sandbox
+    expect_flag_failure 1 '--agents cannot be combined with --sandbox-mise' --agents --sandbox-mise
+    expect_flag_failure 1 '--agents cannot be combined with --sandbox-mise' --sandbox-mise --agents
+    expect_flag_failure 1 '--agents cannot be combined with --ai-tools' --agents --ai-tools
+    expect_flag_failure 1 '--agents requires shared links; omit --skip-links.' --skip-links --agents
+    expect_flag_failure 1 '--aperture requires --agents or --ai-sandbox' --aperture
+    expect_flag_failure 1 '--aperture requires --agents or --ai-sandbox' --aperture --ai-tools
+    expect_flag_failure 1 'Unknown option: --full-setup' --full-setup
+    expect_flag_failure 1 'Unknown option: --full-setup' --ai-sandbox --full-setup
+    expect_flag_failure 2 'Unsupported option with --remote: --ai-sandbox' --remote --ai-sandbox
+
+    local before="$case_dir/help-before.txt" after="$case_dir/help-after.txt"
+    HOME="$home" PATH="$bin:/usr/bin:/bin:/usr/sbin:/sbin" "$INSTALLER" --help --agents >"$before" 2>&1
+    HOME="$home" PATH="$bin:/usr/bin:/bin:/usr/sbin:/sbin" "$INSTALLER" --agents --help >"$after" 2>&1
+    cmp -s "$before" "$after" || fail '--help --agents differs from --agents --help'
+    assert_contains 'install-linux --agents — full Linux dotfiles and AI agent setup' "$before"
+    HOME="$home" PATH="$bin:/usr/bin:/bin:/usr/sbin:/sbin" "$INSTALLER" --help >"$output" 2>&1
+    assert_contains '--agents ' "$output"
+    assert_contains '--remote ' "$output"
+    assert_contains 'Advanced:' "$output"
+    assert_contains '--ai-sandbox --sandbox-mise' "$output"
+    assert_not_contains 'full-setup' "$output"
+    HOME="$home" PATH="$bin:/usr/bin:/bin:/usr/sbin:/sbin" "$INSTALLER" --help --remote >"$output" 2>&1
+    assert_contains 'Usage: ./install-linux --remote' "$output"
+    [ ! -s "$log" ] || fail 'flag validation ran commands'
+}
+
 run_debian_family_uses_apt
 run_debian_id_like_uses_apt
 run_arch_family_uses_pacman
@@ -494,5 +542,6 @@ run_fish_unsupported_arch_stops_before_changes
 run_fish_dry_run_makes_no_changes
 run_fish_existing_pinned_release_is_skipped
 run_fish_foreign_existing_binary_is_preserved
+run_flag_validation
 
 printf 'install-linux tests passed\n'

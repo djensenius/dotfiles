@@ -1,21 +1,39 @@
 #!/usr/bin/env bash
+# Remote full setup for ./install-linux --remote; linux/install.sh dispatches
+# here before any local Linux checks, so it also runs from macOS (Bash 3.2).
 set -euo pipefail
 
 usage() {
-    printf 'Usage: %s [--aperture] [--skip-packages] [--skip-mise] [--skip-mise-tools] [--skip-shell] [--force] [--dry-run] [--yes]\n' "${0##*/}"
-    printf 'Options are passed to setup-local; --dry-run does not prevent the remote clone.\n'
+    cat <<'EOF'
+install-linux --remote — run ./install-linux --agents on a remote Linux host over SSH
+
+Usage: ./install-linux --remote [--aperture] [--skip-packages] [--skip-mise]
+                                [--skip-mise-tools] [--skip-shell] [--force] [--dry-run] [--yes]
+
+Prompts for an SSH username (empty means ubuntu) and hostname, clones the
+dotfiles to ~/dotfiles on the remote host (an existing checkout is reused
+unchanged) and runs ./install-linux --agents there with the options above.
+--agents is implied. --dry-run still connects and clones; only the remote
+installation is previewed.
+EOF
 }
 
 options=()
+help=false
 while (($#)); do
     case "$1" in
         --aperture|--skip-packages|--skip-mise|--skip-mise-tools|--skip-shell|--force|--dry-run|--yes)
             options+=("$1") ;;
-        --help|-h) usage; exit 0 ;;
-        *) usage >&2; printf 'Unknown option: %s\n' "$1" >&2; exit 2 ;;
+        --agents) ;; # implied by --remote
+        --help|-h) help=true ;;
+        *) usage >&2; printf 'Unsupported option with --remote: %s\n' "$1" >&2; exit 2 ;;
     esac
     shift
 done
+if $help; then
+    usage
+    exit 0
+fi
 
 printf 'SSH username [ubuntu]: '
 IFS= read -r username || { printf '\nFailed to read username\n' >&2; exit 1; }
@@ -79,19 +97,23 @@ else
         exit 1
     fi
 fi
-if [ ! -f "$checkout/setup-local" ]; then
-    echo "setup-local is missing from $checkout; inspect the checkout before retrying." >&2
+# Detect --agents support from the parser without running the installer.
+if [ ! -f "$checkout/install-linux" ] || [ ! -f "$checkout/linux/install.sh" ] ||
+    ! grep -Eq -- "^[[:space:]]*--agents[)]" "$checkout/linux/install.sh"; then
+    echo "The checkout at $checkout predates ./install-linux --agents." >&2
+    echo "Update ~/dotfiles on the remote host deliberately (for example with git pull) and retry." >&2
     exit 1
 fi
-if ! bash "$checkout/setup-local" "$@"; then
-    echo "Remote setup-local failed." >&2
+if ! bash "$checkout/install-linux" --agents "$@"; then
+    echo "Remote install-linux --agents failed." >&2
     exit 1
 fi
 REMOTE
 )
 
 remote_command="exec bash -c '$remote_script' bash"
-for option in "${options[@]}"; do
+# Bash 3.2 treats an empty array as unset under set -u.
+for option in ${options[@]+"${options[@]}"}; do
     remote_command+=" $option"
 done
 if ssh -t -l "$username" -- "$host" "$remote_command"; then

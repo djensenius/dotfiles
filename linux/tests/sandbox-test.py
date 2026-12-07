@@ -5755,7 +5755,7 @@ moonshotai/kimi-k3 moonshotai/kimi-k3.1-pro
         self.install("--ai-sandbox", "--skip-packages")
         self.assertEqual(target.read_bytes(), script)
 
-    def test_pi_install_and_setup_local_rerun(self):
+    def test_pi_install_and_agents_rerun(self):
         (self.bin / "pi").unlink()
         self.mock("copilot", "echo 1")
         fixture = self.case / "pi.tar.gz"
@@ -5784,7 +5784,7 @@ else:
         config = self.home / ".pi/agent/settings.json"
         config.parent.mkdir(parents=True)
         config.write_text('{"keep":true}\n')
-        args = [str(ROOT / "setup-local"), "--skip-packages", "--skip-mise", "--skip-shell", "--yes"]
+        args = [str(ROOT / "install-linux"), "--agents", "--skip-packages", "--skip-mise", "--skip-shell", "--yes"]
         for _ in range(2):
             result = subprocess.run(args, env=self.env, text=True, capture_output=True,
                                     preexec_fn=lambda: os.umask(0o777))
@@ -5861,12 +5861,12 @@ else:
         self.assertEqual(list(self.home.iterdir()), [])
         self.assertFalse(self.log.exists())
 
-    def test_setup_local_installs_fixture_opencode(self):
+    def test_agents_installs_fixture_opencode(self):
         (self.bin / "opencode").unlink()
         self.mock("copilot", "echo 1")
         script = self.mock_opencode_download()
         (self.home / ".bashrc").write_text("keep\n")
-        args = [str(ROOT / "setup-local"), "--skip-packages", "--skip-mise", "--skip-shell", "--yes"]
+        args = [str(ROOT / "install-linux"), "--agents", "--skip-packages", "--skip-mise", "--skip-shell", "--yes"]
         for _ in range(2):
             result = subprocess.run(args, env=self.env, text=True, capture_output=True)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -5903,7 +5903,7 @@ else:
             if os.geteuid() == 0:
                 raise RuntimeError("test must run as a non-root user")
 
-        args = [str(ROOT / "setup-local"), "--skip-packages", "--skip-mise", "--skip-shell", "--yes"]
+        args = [str(ROOT / "install-linux"), "--agents", "--skip-packages", "--skip-mise", "--skip-shell", "--yes"]
         for _ in range(2):
             result = subprocess.run(args, env=self.env, text=True, capture_output=True,
                                     preexec_fn=nonroot_with_umask)
