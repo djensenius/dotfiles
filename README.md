@@ -102,7 +102,9 @@ the tools are active globally. Unsupported distro families and Raspberry Pi OS
 fail before package-manager changes with a clear message (use `./install-pi` on
 Raspberry Pi OS). Add `--ai-tools` when this Linux machine should also get the
 AI/coding-agent tooling stack from [`ai-tools/`](ai-tools/); that optional stack
-requires system Git 2.45.0 or newer.
+requires system Git 2.45.0 or newer. For the full workstation setup with AI
+agent CLIs, use `./install-linux --agents`, or `./install-linux --remote` from
+another machine (see [Full Linux setup and AI agents](#full-linux-setup-and-ai-agents)).
 
 Fish comes from pacman on Arch-family systems. On Debian/Ubuntu-family systems
 it is **not** installed from apt: setup downloads the official
@@ -138,33 +140,36 @@ This copies the definition from the current client, rather than installing
 Ghostty's GUI on the remote host. See the [Ghostty terminfo documentation](https://ghostty.org/docs/help/terminfo)
 for details and alternatives.
 
-#### Full local Linux setup and AI agents
+#### Full Linux setup and AI agents
 
-These entry points combine the normal shared dotfiles and AI agent setup, separate
-from the `--ai-tools` stack. On the target, run as a non-root user on a
-non-Codespaces Debian/Ubuntu- or Arch-family Linux system (not Raspberry Pi OS).
-Git is needed to obtain the repository; Bash, network access and interactive
-sudo for package installation are also needed.
+`./install-linux --agents` combines the normal shared dotfiles and AI agent
+setup, separate from the `--ai-tools` stack. On the target, run as a non-root
+user on a non-Codespaces Debian/Ubuntu- or Arch-family Linux system (not
+Raspberry Pi OS). Git is needed to obtain the repository; Bash, network access
+and interactive sudo for package installation are also needed.
 
 On the machine to configure:
 
 ```bash
 git clone https://github.com/djensenius/dotfiles.git ~/dotfiles
 cd ~/dotfiles
-./setup-local
+./install-linux --agents
 # Or explicitly opt in to the private Tailscale/Aperture gateway:
-./setup-local --aperture
+./install-linux --agents --aperture
 ```
 
-Alternatively, run from a checkout on the operator's machine:
+Alternatively, run from a checkout on the operator's machine (Linux or macOS):
 
 ```bash
-./setup-remote
+./install-linux --remote
 # Or enable Aperture on the remote target:
-./setup-remote --aperture
+./install-linux --remote --aperture
 ```
 
-`setup-remote` prompts for an SSH username (empty means `ubuntu`) and hostname.
+`--remote` prompts for an SSH username (empty means `ubuntu`) and hostname and
+runs `./install-linux --agents` on that host; `--agents` is implied, so passing
+it as well is accepted but redundant. It skips all local Linux, distro, root and
+sudo checks, so the operator's machine only needs Bash, SSH and this checkout.
 It uses normal SSH host-key checking and your usual SSH identity, agent and
 configuration; verify the host key and arrange login access before proceeding.
 It requests a terminal for interactive remote sudo, uses the remote non-root
@@ -174,11 +179,15 @@ repository over HTTPS to `~/dotfiles`; an existing checkout is reused **as-is**,
 without pulling, resetting or deleting changes, only if it is the checkout root
 with the expected HTTPS origin and is not a symlink. An unrelated directory,
 unexpected origin, missing Git, clone failure or setup failure stops the run.
-Update a reused checkout deliberately if it needs newer setup scripts.
-Remote setup forwards `--aperture`, `--skip-packages`, `--skip-mise`,
-`--skip-mise-tools`, `--skip-shell`, `--force`, `--dry-run` and `--yes` to `setup-local`; `--help`
-shows remote usage. Remote `--dry-run` still connects over SSH and clones the
-repository if needed; only the `setup-local` installation is previewed.
+If a reused checkout predates `./install-linux --agents` (an older checkout
+whose installer has no `--agents` option), remote setup stops before
+installing anything and asks you to update `~/dotfiles` on the remote host
+deliberately (for example with `git pull`) and retry.
+Remote setup forwards only `--aperture`, `--skip-packages`, `--skip-mise`,
+`--skip-mise-tools`, `--skip-shell`, `--force`, `--dry-run` and `--yes`; other
+options are rejected before connecting, and `--help` shows remote usage.
+Remote `--dry-run` still connects over SSH and clones the repository if needed;
+only the remote `install-linux --agents` installation is previewed.
 
 The local setup installs the normal Linux baseline packages and links shared
 dotfiles under `~/.config` and the home directory. It links the repository's
@@ -239,10 +248,12 @@ When no usable Codex is already installed, an existing standalone directory,
 including an incomplete prior installation, is a conflict; inspect and resolve
 it explicitly before retrying. Do not run another Codex installer concurrently.
 
-For the separate minimal flow, `./install-linux --ai-sandbox --sandbox-mise`
-retains its isolated Go/Rust mise profile and does not link workstation files.
-The isolated mise state from an older `setup-local` is left on disk but no
-longer activated by the full setup. Minimal setup reserves an empty
+Advanced minimal flows remain available: `./install-linux --ai-sandbox`
+installs the AI CLIs (with `--aperture` if requested) without linking
+workstation files, and `./install-linux --ai-sandbox --sandbox-mise` also
+retains its isolated Go/Rust mise profile. These cannot be combined with
+`--agents`. The isolated mise state from an older full setup is left on disk
+but no longer activated by `--agents`. Minimal setup reserves an empty
 `~/.local/share/dotfiles-sandbox/mise-system.toml` and `mise-config` directory,
 records its selected mise executable there, and rejects conflicting contents.
 Its mise operations ignore inherited global, system and project configuration.
@@ -254,7 +265,7 @@ default. If no default exists, it may set one only when the isolated
 mise-selected version matches exactly one installed rustup toolchain; this
 changes the user's default for other projects too.
 
-For `setup-local`, `--skip-packages` assumes the needed dependencies are
+For `--agents`, `--skip-packages` assumes the needed dependencies are
 already available, including Python 3. If Python 3 is missing and packages are
 enabled, setup first installs Python alone so it can check existing
 configuration before installing the remaining baseline packages, agents, or
@@ -268,7 +279,7 @@ and before Fish migration, links, or login-shell changes, including with
 `--skip-mise-tools` configures mise without installing its tools;
 `--skip-shell` leaves the login shell unchanged; `--force` backs up conflicting
 configuration before linking. `--dry-run` previews changes, and `--yes` skips the installer confirmation. Sudo may still
-prompt. See `./setup-local --help`.
+prompt. See `./install-linux --agents --help`.
 
 The shared mise manifest installs Starship, zoxide, fzf and Atuin before the
 login-shell change; macOS also uses mise rather than Homebrew for these tools.
@@ -287,7 +298,8 @@ mise configuration overrides and use the linked global config. They retain the
 caller's XDG data, cache and state directories (or mise's defaults when unset),
 as well as proxy, certificate, Cargo/Rustup, `MISE_OFFLINE` and mise token, API
 key and credential-command variables. Normal system and project config discovery
-remains active. Direct `install-linux` retains its existing environment behavior.
+remains active. Plain `install-linux` (without `--agents`) retains its existing
+environment behavior.
 
 The full setup writes generated Fish profiles under
 `~/.local/share/dotfiles-sandbox/fish`, outside the linked checkout. It requires
