@@ -48,7 +48,6 @@ ripgrep = { version = "latest", os = ["linux"] }
 "npm:npm-check-updates" = "latest"
 "npm:shellcheck" = "latest"
 "npm:svgo" = "latest"
-"npm:trakt-to-letterboxd" = "latest"
 "npm:typescript-language-server" = "latest"
 "npm:yarn" = "latest"
 
@@ -57,7 +56,6 @@ ripgrep = { version = "latest", os = ["linux"] }
 "cargo:cargo-hack" = "latest"
 "cargo:cargo-minimal-versions" = "latest"
 "cargo:cargo-update" = "latest"
-"cargo:starship-jj" = "latest"
 
 ## Go packages
 "go:github.com/Gelio/go-global-update" = "latest"
