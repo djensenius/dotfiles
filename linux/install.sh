@@ -20,6 +20,8 @@ FORCE=false
 AI_SANDBOX=false
 SANDBOX_MISE=false
 FULL_SETUP=false
+AGENTS=false
+SHOW_HELP=false
 DO_SHELL=true
 MIGRATE_FISH=false
 APERTURE=false
@@ -28,6 +30,25 @@ COPILOT_VERSION="v1.0.119"
 OPENCODE_VERSION="1.19.6"
 CODEX_INSTALLER_URL="https://github.com/openai/codex/releases/download/rust-v0.173.0/install.sh"
 CODEX_INSTALLER_SHA256="58a00f6540fe1abc76766e329ae799172836af75c1766e30e9dcc6c22f20ba99"
+# Debian-family hosts use the official static Fish release instead of apt Fish.
+FISH_VERSION="4.9.3"
+FISH_SHA256_X86_64="8f643d10ad1abb0ef7072764c01ceb5cf61b2d373fda400cf60f0bad69b7e095"
+FISH_SHA256_AARCH64="57349f0111728c64b703a84e611aa97ff4d1fa8466385d64e67bd5bc3ffa49fc"
+# SHA-256 of every extracted `fish` binary this installer has placed at
+# $FISH_PATH. A matching file is treated as managed and replaced on a pin bump.
+# PRs bumping FISH_VERSION must APPEND the previous pin's x86_64 and aarch64
+# binary hashes here (never remove entries), or old installs will be preserved.
+FISH_MANAGED_SHA256=(
+    95f99899a210debeb483a6d63cc4d713b394037581833ec19c32f3cfd07f78ee # 4.9.3 x86_64
+    5b1fcfe99b26e80d1843a4549a8a9ce09d0993d0c1ade8f89561332560631eb9 # 4.9.3 aarch64
+)
+# INSTALL_LINUX_FISH_PATH is a test hook, like INSTALL_LINUX_OS_RELEASE; it is
+# validated below once die() is defined.
+FISH_PATH="${INSTALL_LINUX_FISH_PATH:-/usr/local/bin/fish}"
+FISH_ARCH=""
+FISH_SHA256=""
+FISH_PRESENT=false
+FISH_REPLACE=false
 DISTRO_FAMILY=""
 DISTRO_PRETTY=""
 SUDO=""
@@ -39,7 +60,6 @@ DEBIAN_PACKAGES=(
     gpg
     git
     git-lfs
-    fish
     unzip
     zip
     xz-utils
@@ -47,6 +67,8 @@ DEBIAN_PACKAGES=(
     rsync
     less
     locales
+    # gping (mise) execs the system ping for the ping abbreviation.
+    iputils-ping
     build-essential
     pkg-config
     libssl-dev
@@ -72,6 +94,8 @@ ARCH_PACKAGES=(
     rsync
     less
     glibc
+    # In Arch's base, but minimal containers may lack it; gping needs ping.
+    iputils
     base-devel
     pkgconf
     openssl
@@ -97,6 +121,14 @@ die()  { log "${C_RED}✗${C_RESET} $*"; exit 1; }
 
 have() { command -v "$1" >/dev/null 2>&1; }
 
+case "$FISH_PATH" in
+    /*) ;;
+    *) die "INSTALL_LINUX_FISH_PATH must be an absolute path: $FISH_PATH" ;;
+esac
+case "$FISH_PATH" in
+    *:*|*$'\n'*|*$'\r'*) die "INSTALL_LINUX_FISH_PATH must not contain ':', newlines or carriage returns" ;;
+esac
+
 select_sandbox_python() {
     SANDBOX_PYTHON="$(command -v python3)" || return 1
     if [ "${1:-}" != tomlkit ] || "$SANDBOX_PYTHON" -c 'import tomlkit' >/dev/null 2>&1; then
@@ -110,20 +142,23 @@ select_sandbox_python() {
 }
 
 show_help() {
-    if $FULL_SETUP; then
+    if $AGENTS; then
         cat <<'EOF'
-setup-local — full Linux dotfiles and AI setup
+install-linux --agents — full Linux dotfiles and AI agent setup
 
-Usage: ./setup-local [--aperture] [--skip-packages] [--skip-mise]
-                     [--skip-mise-tools] [--skip-shell] [--force] [--dry-run] [--yes]
+Usage: ./install-linux --agents [--aperture] [--skip-packages] [--skip-mise]
+                                [--skip-mise-tools] [--skip-shell] [--force] [--dry-run] [--yes]
 
 Links shared dotfiles, installs their packages and mise tools, and installs AI CLIs.
 --aperture explicitly enables the private providers and MCP servers.
 Fish becomes your login shell by default; --skip-shell leaves it unchanged.
 The shared Fish configuration requires Fish 3.5 or newer, even with --skip-shell.
+On Debian/Ubuntu, Fish 4.9.3 is installed from the checksum-verified official
+release as /usr/local/bin/fish; Arch uses pacman Fish.
 Keep an existing SSH session open until a new login works. The current shell is not replaced.
 --force backs up conflicting config paths; --skip-mise-tools skips mise tool installation.
 --skip-packages requires existing Git and libatomic.so.1 for a new Hermes install.
+Use ./install-linux --remote [options] to run this on another host over SSH.
 --help shows this help.
 EOF
         return
@@ -148,22 +183,33 @@ Supports distro families detected from /etc/os-release:
 
 Runs, in order:
   1. baseline OS packages for the detected package manager
+     (Debian/Ubuntu: official Fish 4.9.3 binary as /usr/local/bin/fish)
   2. common dotfile symlinks into ~/.config, keeping Herdr state dirs real
   3. mise installation, ~/.config/mise link, and global tool install
   4. optional AI/coding-agent tooling stack (with --ai-tools)
 
 Options:
+  --agents           Full setup: shared dotfiles, packages, mise tools, Fish login
+                     shell and AI agent CLIs (see ./install-linux --agents --help)
+  --remote           Prompt for an SSH user and host and run --agents there
+                     (see ./install-linux --remote --help); works from macOS
   --skip-packages    Do not install baseline OS packages
   --skip-links       Do not create common ~/.config symlinks (mise link uses --skip-mise)
   --skip-mise        Do not install mise or run mise install
   --skip-mise-tools  Install/link mise, but do not run mise install
+  --skip-shell       With --agents, leave the login shell unchanged
   --ai-tools         Install ./ai-tools/install.sh after Linux setup (needs Git >= 2.45)
-  --ai-sandbox       Minimal non-Codespaces sandbox: fish, Python, curl and AI CLIs
-  --aperture         Opt in to Aperture providers and MCP (requires --ai-sandbox)
+  --aperture         Opt in to Aperture providers and MCP (requires --agents or --ai-sandbox)
   --force            Replace existing config paths instead of leaving them alone
   --dry-run          Print what would run without changing anything
   --yes, -y          Do not prompt for confirmation
   --help, -h         Show this help
+
+Advanced:
+  --ai-sandbox       Minimal non-Codespaces sandbox: fish, Python, curl and AI CLIs,
+                     without shared dotfile links
+  --ai-sandbox --sandbox-mise
+                     Minimal sandbox plus an isolated Go/Rust mise profile
 
 Unsupported distro families and Raspberry Pi OS fail before package-manager changes.
 EOF
@@ -258,6 +304,7 @@ preflight() {
     [ -d "$DOTFILES_DIR/fish" ] || die "$DOTFILES_DIR does not look like the dotfiles repo (no fish/ directory)."
     detect_distro_family
     ok "OS: $DISTRO_PRETTY ($DISTRO_FAMILY family)"
+    check_official_fish
     ok "Dotfiles: $DOTFILES_DIR"
     if $DRY_RUN; then
         ok "Dry run: no changes will be made"
@@ -270,6 +317,119 @@ preflight() {
         case "$reply" in
             [nN]*) die "Aborted." ;;
         esac
+    fi
+}
+
+check_official_fish() {
+    # Debian-family package installs own $FISH_PATH; check it before any changes.
+    [ "$DISTRO_FAMILY" = debian ] && $DO_PACKAGES || return 0
+    local machine version=""
+    machine="$(uname -m)"
+    case "$machine" in
+        x86_64) FISH_ARCH=x86_64; FISH_SHA256="$FISH_SHA256_X86_64" ;;
+        aarch64|arm64) FISH_ARCH=aarch64; FISH_SHA256="$FISH_SHA256_AARCH64" ;;
+        *) die "Official Fish $FISH_VERSION is published only for Linux x86_64 and aarch64; found '$machine'. Install Fish 3.5 or newer yourself and rerun with --skip-packages." ;;
+    esac
+    FISH_PRESENT=false
+    FISH_REPLACE=false
+    [ -e "$FISH_PATH" ] || [ -L "$FISH_PATH" ] || return 0
+    # An exact pinned release is reused and a known managed binary is replaced;
+    # anything else is preserved.
+    if [ ! -L "$FISH_PATH" ] && [ -f "$FISH_PATH" ] && [ -x "$FISH_PATH" ]; then
+        version="$("$FISH_PATH" --version 2>/dev/null </dev/null || true)"
+    fi
+    if [ "$version" = "fish, version $FISH_VERSION" ]; then
+        FISH_PRESENT=true
+    elif is_managed_fish "$FISH_PATH"; then
+        FISH_REPLACE=true
+        log "Existing $FISH_PATH is an earlier official Fish installed by this setup${version:+ ($version)}; it will be replaced with Fish $FISH_VERSION."
+    else
+        die "Existing $FISH_PATH is not a regular Fish $FISH_VERSION executable${version:+ ($version)}; preserving it. Move it aside to install the official Fish $FISH_VERSION, or rerun with --skip-packages to use it as is."
+    fi
+}
+
+# Succeeds when PATH is a regular file whose SHA-256 is a known managed Fish.
+is_managed_fish() {
+    local path="$1" digest known
+    [ ! -L "$path" ] && [ -f "$path" ] || return 1
+    have sha256sum || return 1
+    digest="$(sha256sum "$path" 2>/dev/null)" || return 1
+    digest="${digest%% *}"
+    for known in "${FISH_MANAGED_SHA256[@]}"; do
+        [ "$digest" = "$known" ] && return 0
+    done
+    return 1
+}
+
+install_official_fish() (
+    [ "$DISTRO_FAMILY" = debian ] || exit 0
+    if $FISH_PRESENT; then
+        skip "Official Fish $FISH_VERSION already installed at $FISH_PATH"
+        exit 0
+    fi
+    local url="https://github.com/fish-shell/fish-shell/releases/download/$FISH_VERSION/fish-$FISH_VERSION-linux-$FISH_ARCH.tar.xz"
+    local tool tmp archive digest names listing binary version dir staged
+    if $DRY_RUN; then
+        log "${C_DIM}[dry-run] Download $url, verify SHA-256 $FISH_SHA256 and install it as $FISH_PATH${C_RESET}"
+        $FISH_REPLACE && log "${C_DIM}[dry-run] Replace the earlier managed Fish at $FISH_PATH${C_RESET}"
+        exit 0
+    fi
+    for tool in curl sha256sum tar xz mktemp install; do
+        have "$tool" || die "$tool is required to install the official Fish $FISH_VERSION release"
+    done
+    umask 077
+    tmp="$(mktemp -d "${TMPDIR:-/tmp}/dotfiles-fish.XXXXXX")" ||
+        die "Cannot create a private temporary directory for the Fish download"
+    trap 'rm -rf -- "$tmp"' EXIT
+    archive="$tmp/fish.tar.xz"
+    curl -fsSL --proto '=https' --tlsv1.2 --output "$archive" "$url" ||
+        die "Could not download Fish $FISH_VERSION from $url"
+    digest="$(sha256sum "$archive")" || die "Could not hash the Fish $FISH_VERSION release"
+    [ "${digest%% *}" = "$FISH_SHA256" ] ||
+        die "Fish $FISH_VERSION release checksum mismatch; refusing to install"
+    names="$(tar -tJf "$archive")" || die "Cannot read the Fish $FISH_VERSION release archive"
+    listing="$(tar -tvJf "$archive")" || die "Cannot read the Fish $FISH_VERSION release archive"
+    # The release contains exactly one regular file named fish.
+    if [ "$names" != fish ] || [[ "$listing" == *$'\n'* ]] || [ "${listing:0:1}" != - ]; then
+        die "Unexpected Fish $FISH_VERSION release archive contents; refusing to install"
+    fi
+    mkdir "$tmp/extract"
+    tar -xJf "$archive" -C "$tmp/extract" fish || die "Cannot extract the Fish $FISH_VERSION release"
+    binary="$tmp/extract/fish"
+    [ -f "$binary" ] && [ ! -L "$binary" ] ||
+        die "Unexpected Fish $FISH_VERSION release archive contents; refusing to install"
+    chmod 0755 "$binary"
+    version="$(env -i HOME="$tmp" PATH=/usr/bin:/bin "$binary" --version 2>/dev/null </dev/null || true)"
+    [ "$version" = "fish, version $FISH_VERSION" ] ||
+        die "Downloaded Fish reports '${version:-nothing}', expected $FISH_VERSION; refusing to install"
+
+    dir="$(dirname "$FISH_PATH")"
+    staged="$dir/.fish.dotfiles-new.$$"
+    [ -d "$dir" ] || as_root mkdir -p -m 0755 "$dir" || die "Cannot create $dir"
+    as_root install -m 0755 "$binary" "$staged" || die "Could not stage Fish $FISH_VERSION in $dir"
+    # Preserve anything that appeared or changed since preflight instead of
+    # replacing it; only a still-managed earlier Fish is replaced.
+    if [ -e "$FISH_PATH" ] || [ -L "$FISH_PATH" ]; then
+        if ! $FISH_REPLACE || ! is_managed_fish "$FISH_PATH"; then
+            as_root rm -f -- "$staged"
+            die "$FISH_PATH appeared or changed during setup; preserving it. Rerun setup to check it."
+        fi
+    fi
+    if ! as_root mv -f -- "$staged" "$FISH_PATH"; then
+        as_root rm -f -- "$staged"
+        die "Could not install Fish $FISH_VERSION as $FISH_PATH"
+    fi
+    [ "$("$FISH_PATH" --version 2>/dev/null </dev/null || true)" = "fish, version $FISH_VERSION" ] ||
+        die "Installed Fish at $FISH_PATH is not usable"
+    ok "Installed official Fish $FISH_VERSION at $FISH_PATH"
+)
+
+selected_fish() {
+    # On Debian-family hosts prefer the managed path over any leftover apt Fish.
+    if [ "$DISTRO_FAMILY" = debian ] && { [ -e "$FISH_PATH" ] || [ -L "$FISH_PATH" ]; }; then
+        printf '%s\n' "$FISH_PATH"
+    elif [ "$DISTRO_FAMILY" != debian ] || ! $DO_PACKAGES; then
+        command -v fish || true
     fi
 }
 
@@ -292,14 +452,15 @@ install_packages() {
             as_root env DEBIAN_FRONTEND=noninteractive apt-get update
             if $AI_SANDBOX && ! $FULL_SETUP; then
                 if $SANDBOX_MISE; then
-                    as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl fish python3 git build-essential libatomic1 "${toml_package[@]}"
+                    as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl xz-utils python3 git build-essential libatomic1 "${toml_package[@]}"
                 else
-                    as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl fish python3 git libatomic1 "${toml_package[@]}"
+                    as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl xz-utils python3 git libatomic1 "${toml_package[@]}"
                 fi
             else
                 as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${DEBIAN_PACKAGES[@]}" "${toml_package[@]}" "${sandbox_package[@]}"
             fi
             ok "Installed Debian/Ubuntu baseline packages"
+            install_official_fish
             ;;
         arch)
             have pacman || die "pacman not found for Arch family install"
@@ -1359,19 +1520,19 @@ install_sandbox_mise() {
 
 check_full_fish_version() {
     local fish version major minor
-    fish="$(command -v fish || true)"
+    fish="$(selected_fish)"
     if [ -z "$fish" ] && $DRY_RUN && $DO_PACKAGES; then
         warn "Fish version cannot be checked in this dry run; full setup requires Fish 3.5 or newer after package installation."
         return
     fi
     if [ -z "$fish" ] || ! version="$("$fish" --version 2>/dev/null)" ||
         [[ ! "$version" =~ ^fish,\ version\ ([0-9]{1,3})\.([0-9]{1,3})([.~-][a-zA-Z0-9.+~_-]+)?$ ]]; then
-        die "Cannot determine Fish version; install Fish 3.5 or newer and rerun setup-local."
+        die "Cannot determine Fish version; install Fish 3.5 or newer and rerun ./install-linux --agents."
     fi
     major=$((10#${BASH_REMATCH[1]}))
     minor=$((10#${BASH_REMATCH[2]}))
     if (( major < 3 || (major == 3 && minor < 5) )); then
-        die "Full setup requires Fish 3.5 or newer; found $version. Install a newer Fish and rerun setup-local before linking the shared configuration."
+        die "Full setup requires Fish 3.5 or newer; found $version. Install a newer Fish and rerun ./install-linux --agents before linking the shared configuration."
     fi
 }
 
@@ -1457,7 +1618,7 @@ configure_login_shell() {
     if [ -z "$user" ] || [ "$passwd_uid" != "$uid" ] || [ "$uid" = 0 ]; then
         die "Cannot identify a non-root invoking account in the passwd database."
     fi
-    fish="$(command -v fish || true)"
+    fish="$(selected_fish)"
     if [ -z "$fish" ] && $DRY_RUN && $DO_PACKAGES; then
         log "[dry-run] Register the installed Fish executable in /etc/shells and set it as $user's login shell."
         return
@@ -1495,8 +1656,24 @@ configure_login_shell() {
 }
 
 main() {
+    # --remote runs on the operator's machine, so dispatch before any local
+    # Linux, root, sudo or distro checks (and before the banner).
+    local arg remote=false
+    local -a remote_args=()
+    for arg in "$@"; do
+        if [ "$arg" = --remote ]; then
+            remote=true
+        else
+            remote_args+=("$arg")
+        fi
+    done
+    if $remote; then
+        exec bash "$LINUX_DIR/remote.sh" ${remote_args[@]+"${remote_args[@]}"}
+    fi
+
     while [ $# -gt 0 ]; do
         case "$1" in
+            --agents)          AGENTS=true ;;
             --skip-packages)   DO_PACKAGES=false ;;
             --skip-links)      DO_LINKS=false ;;
             --skip-mise)       DO_MISE=false ;;
@@ -1504,29 +1681,35 @@ main() {
             --ai-tools)        DO_AI_TOOLS=true ;;
             --ai-sandbox)      AI_SANDBOX=true ;;
             --sandbox-mise)    SANDBOX_MISE=true ;;
-            --full-setup)      FULL_SETUP=true ;;
             --skip-shell)      DO_SHELL=false ;;
             --aperture)        APERTURE=true ;;
             --force)           FORCE=true ;;
             --dry-run)         DRY_RUN=true ;;
             --yes|-y)          ASSUME_YES=true ;;
-            --help|-h)         show_help; exit 0 ;;
+            --help|-h)         SHOW_HELP=true ;;
             *) printf 'Unknown option: %s\nUse --help for usage.\n' "$1" >&2; exit 1 ;;
         esac
         shift
     done
 
+    # Help is chosen after parsing so option order does not matter.
+    if $SHOW_HELP; then
+        show_help
+        exit 0
+    fi
+    if $AGENTS; then
+        $AI_SANDBOX && die "--agents already includes the AI sandbox; omit --ai-sandbox."
+        $SANDBOX_MISE && die "--agents cannot be combined with --sandbox-mise; use ./install-linux --ai-sandbox --sandbox-mise for the minimal flow."
+        $DO_AI_TOOLS && die "--agents cannot be combined with --ai-tools; run ./install-linux --ai-tools separately."
+        $DO_LINKS || die "--agents requires shared links; omit --skip-links."
+        AI_SANDBOX=true
+        FULL_SETUP=true
+    fi
     if $APERTURE && ! $AI_SANDBOX; then
-        die "--aperture requires --ai-sandbox"
+        die "--aperture requires --agents or --ai-sandbox"
     fi
     if $SANDBOX_MISE && ! $AI_SANDBOX; then
         die "--sandbox-mise requires --ai-sandbox"
-    fi
-    if $FULL_SETUP && { ! $AI_SANDBOX || $SANDBOX_MISE; }; then
-        die "--full-setup requires --ai-sandbox and cannot be combined with --sandbox-mise"
-    fi
-    if $FULL_SETUP && ! $DO_LINKS; then
-        die "--full-setup requires shared links; omit --skip-links."
     fi
     if $SANDBOX_MISE && [[ "$HOME" == *:* ]]; then
         die "Sandbox mise does not support a HOME containing ':'"
@@ -1534,6 +1717,9 @@ main() {
     if $AI_SANDBOX; then
         $DO_AI_TOOLS && die "--ai-sandbox cannot be combined with --ai-tools; run the full stack separately"
         if [ -n "${CODESPACES:-}" ] || [ -d /workspaces/github ]; then
+            if $FULL_SETUP; then
+                die "--agents is for non-Codespaces Linux only; use ./install.sh in Codespaces"
+            fi
             die "--ai-sandbox is for non-Codespaces Linux only"
         fi
         $FULL_SETUP || DO_LINKS=false

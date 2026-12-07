@@ -1,3 +1,0 @@
-#!/usr/bin/env bash
-# Full local dotfiles and AI setup.
-exec bash "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/linux/install.sh" --ai-sandbox --full-setup "$@"

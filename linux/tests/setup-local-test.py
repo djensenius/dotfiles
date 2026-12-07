@@ -110,6 +110,11 @@ class LocalSetupTest(unittest.TestCase):
         (self.bin / "ruby").symlink_to(self.ruby)
         if shutil.which("fish"):
             (self.bin / "fish").symlink_to(shutil.which("fish"))
+        # Debian-family setup reuses this stand-in for the pinned official Fish.
+        self.managed_fish = self.case / "usr-local-bin/fish"
+        self.managed_fish.parent.mkdir()
+        self.managed_fish.write_text('#!/bin/sh\necho "fish, version 4.9.3"\n')
+        self.managed_fish.chmod(0o755)
         self.log = self.case / "mise-env"
         self.release = self.case / "release"
         self.release.write_text('ID=ubuntu\nPRETTY_NAME="Ubuntu"\n')
@@ -126,6 +131,7 @@ class LocalSetupTest(unittest.TestCase):
             self.env.pop(key, None)
         self.env.update(HOME=str(self.home), PATH=f"{self.bin}:/usr/bin:/bin",
                         INSTALL_LINUX_OS_RELEASE=str(self.release),
+                        INSTALL_LINUX_FISH_PATH=str(self.managed_fish),
                         FIXTURE_CONFIG_LOG=str(self.case / "mise-config-calls"),
                         MISE_ENV="hostile", MISE_GO_VERSION="old",
                         MISE_AUTO_INSTALL="true", MISE_SYSTEM_CONFIG_FILE="/hostile",
@@ -197,13 +203,14 @@ class LocalSetupTest(unittest.TestCase):
                 os.setgid(65534)
                 os.setuid(65534)
             preexec = drop_privileges
-        result = subprocess.run([str(ROOT / "setup-local"), *args, "--yes"],
+        result = subprocess.run([str(ROOT / "install-linux"), "--agents", *args, "--yes"],
                                 env=self.env, cwd=ROOT, text=True, capture_output=True,
                                 preexec_fn=preexec, umask=umask)
         self.assertEqual(result.returncode == 0, success, result.stdout + result.stderr)
         return result.stdout + result.stderr
 
     def mock_login_shell(self, current="/bin/bash", fail=False):
+        self.managed_fish.unlink(missing_ok=True)
         self.mock("fish", 'echo "fish, version 3.7.0"')
         uid = 65534 if os.geteuid() == 0 else os.geteuid()
         self.mock("getent", f'[ "$1" = passwd ] && [ "$2" = {uid} ]\necho "fixture:x:{uid}:{uid}:Fixture:{self.home}:{current}"')
@@ -1658,6 +1665,38 @@ set -gx COPILOT_MODEL anthropic/claude-opus-5-5
                 self.run_full("--skip-packages", "--skip-mise", "--skip-shell")
                 self.assertEqual((self.home / ".config/fish").resolve(), ROOT / "fish")
 
+    def test_full_debian_uses_managed_fish_and_arch_uses_path_fish(self):
+        for distro, expected in (("ubuntu", self.managed_fish), ("arch", self.bin / "fish")):
+            with self.subTest(distro=distro):
+                self.mock_login_shell()
+                # A leftover distro Fish on PATH must not be chosen on Debian-family hosts.
+                self.mock("fish", 'echo "fish, version 3.3.1"' if distro == "ubuntu"
+                          else 'echo "fish, version 3.7.0"')
+                self.managed_fish.write_text('#!/bin/sh\necho "fish, version 4.9.3"\n')
+                self.managed_fish.chmod(0o755)
+                self.release.write_text(f'ID={distro}\nPRETTY_NAME="{distro}"\n')
+                (self.case / "chsh-log").unlink(missing_ok=True)
+                output = self.run_full("--skip-mise")
+                if distro == "ubuntu":
+                    self.assertIn(f"Official Fish 4.9.3 already installed at {self.managed_fish}", output)
+                self.assertEqual((self.case / "chsh-log").read_text(), f"-s {expected} fixture\n")
+                self.assertEqual((self.case / "shells").read_bytes(),
+                                 b"/bin/bash\n\n" + os.fsencode(expected) + b"\n")
+
+    def test_full_skip_packages_debian_prefers_managed_fish_over_path(self):
+        self.mock_login_shell()
+        # Too old on PATH: choosing it would fail the Fish version check.
+        self.mock("fish", 'echo "fish, version 3.3.1"')
+        self.managed_fish.write_text('#!/bin/sh\necho "fish, version 4.9.3"\n')
+        self.managed_fish.chmod(0o755)
+        self.run_full("--skip-packages", "--skip-mise")
+        self.assertEqual((self.case / "chsh-log").read_text(), f"-s {self.managed_fish} fixture\n")
+        # Without the managed Fish, --skip-packages falls back to PATH Fish.
+        self.mock_login_shell()
+        (self.case / "chsh-log").unlink()
+        self.run_full("--skip-packages", "--skip-mise")
+        self.assertEqual((self.case / "chsh-log").read_text(), f"-s {self.bin / 'fish'} fixture\n")
+
     def test_full_current_passwd_shell_needs_no_chsh(self):
         self.mock_login_shell(current=str(self.bin / "fish"))
         self.run_full("--skip-packages", "--skip-mise")
@@ -1814,8 +1853,8 @@ exec /usr/bin/python3 "$@"
         self.assertFalse((self.case / "chsh-log").exists())
 
     def test_full_aperture_baseline_includes_dependencies(self):
-        for distro, packages in (("ubuntu", ("git-lfs", "libatomic1", "python3-tomlkit", "ruby-psych")),
-                                 ("arch", ("git-lfs", "base-devel", "python-tomlkit", "ruby"))):
+        for distro, packages in (("ubuntu", ("git-lfs", "iputils-ping", "libatomic1", "python3-tomlkit", "ruby-psych")),
+                                 ("arch", ("git-lfs", "iputils", "base-devel", "python-tomlkit", "ruby"))):
             with self.subTest(distro=distro):
                 self.release.write_text(f'ID={distro}\nPRETTY_NAME="{distro}"\n')
                 output = self.run_full("--aperture", "--skip-shell", "--skip-mise", "--dry-run")
@@ -1862,7 +1901,7 @@ else:
 
     def test_hermes_dependencies_follow_package_install_on_debian_and_arch(self):
         for distro, manager, expected in (
-                ("ubuntu", "apt-get", "ca-certificates curl fish python3 git libatomic1"),
+                ("ubuntu", "apt-get", "ca-certificates curl xz-utils python3 git libatomic1"),
                 ("arch", "pacman", "ca-certificates curl fish python git gcc-libs")):
             with self.subTest(distro=distro):
                 self.release.write_text(f'ID={distro}\nPRETTY_NAME="{distro}"\n')
@@ -1982,7 +2021,8 @@ printf "%s\\n" "$*" >>"{self.log}" """)
                 self.env["USER"] = username
                 self.run_setup("--aperture")
         package_cmd = (self.case / "packages").read_text()
-        self.assertIn("ca-certificates curl fish python3 git build-essential", package_cmd)
+        self.assertIn("ca-certificates curl xz-utils python3 git build-essential", package_cmd)
+        self.assertNotIn(" fish ", package_cmd)
         self.assertIn("libatomic1", package_cmd)
         self.assertIn("python3-tomlkit", package_cmd)
         self.assertIn("ruby ruby-psych", package_cmd)

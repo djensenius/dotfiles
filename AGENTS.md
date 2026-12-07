@@ -144,9 +144,11 @@ it is not a second task source.
   Neovim, tmux, Herdr, macOS, Raspberry Pi, and GitHub Codespaces setup.
 - Setup entry points: `./install.sh` for Codespaces, `./install-mac` for macOS,
   `./install-pi` for Raspberry Pi, `./install-linux` for supported
-  Arch/Ubuntu/Debian-family Linux hosts, and `./ai-tools/install.sh` for the
-  generalized AI/coding-agent tooling documented in the README coordinator
-  section. `./install-agent-stack` remains only as a compatibility wrapper.
+  Arch/Ubuntu/Debian-family Linux hosts (`./install-linux --agents` for the full
+  dotfiles plus AI agent setup, `./install-linux --remote` to run that over
+  SSH), and `./ai-tools/install.sh` for the generalized AI/coding-agent
+  tooling documented in the README coordinator section.
+  `./install-agent-stack` remains only as a compatibility wrapper.
 - Required validation from `.github/copilot-instructions.md`: run `yamllint .`
   after YAML changes; run `pip install tomllint && for f in **/*.toml; do [ -f
   "$f" ] && tomllint "$f"; done` after TOML changes; run `curl -L
