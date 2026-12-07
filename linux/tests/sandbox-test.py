@@ -109,6 +109,11 @@ class SandboxTest(unittest.TestCase):
         self.bin.mkdir()
         (self.bin / "ruby").symlink_to(self.ruby)
         self.log = self.case / "commands"
+        # Debian-family setup reuses this stand-in for the pinned official Fish.
+        managed_fish = self.case / "usr-local-bin/fish"
+        managed_fish.parent.mkdir()
+        managed_fish.write_text('#!/bin/sh\necho "fish, version 4.9.3"\n')
+        managed_fish.chmod(0o755)
         self.release = self.case / "os-release"
         self.release.write_text('ID=ubuntu\nID_LIKE=debian\nPRETTY_NAME="Ubuntu"\n')
         self.env = os.environ.copy()
@@ -124,7 +129,8 @@ class SandboxTest(unittest.TestCase):
                     "KILO_TEST_HOME", "KILO_TEST_MANAGED_CONFIG_DIR", "KILO_PLATFORM", "KILOCODE_FEATURE"):
             self.env.pop(key, None)
         self.env.update(HOME=str(self.home), PATH=f"{self.bin}:/usr/bin:/bin",
-                        INSTALL_LINUX_OS_RELEASE=str(self.release), LOG=str(self.log))
+                        INSTALL_LINUX_OS_RELEASE=str(self.release), LOG=str(self.log),
+                        INSTALL_LINUX_FISH_PATH=str(managed_fish))
         self.mock("id", 'if [ "$1" = -u ]; then echo 1000; else exec /usr/bin/id "$@"; fi')
         self.mock("sudo", 'echo "sudo:$*" >>"$LOG"; if [ "$1" = -n ]; then exit 0; fi; exec "$@"')
         self.mock("apt-get", 'echo "apt:$* HOME=$HOME" >>"$LOG"')
@@ -6031,7 +6037,8 @@ else:
     def test_sandbox_opt_out_and_sudo_home(self):
         self.install("--ai-sandbox")
         commands = self.log.read_text()
-        self.assertIn("apt:install -y --no-install-recommends ca-certificates curl fish python3", commands)
+        self.assertIn("apt:install -y --no-install-recommends ca-certificates curl xz-utils python3", commands)
+        self.assertNotIn(" fish ", commands)
         self.assertIn(f"curl:-fsSL https://gh.io/copilot-install HOME={self.home}", commands)
         self.assertIn(f"installer:VERSION=v1.0.119 PREFIX={self.home}/.local HOME={self.home}", commands)
         self.assertNotIn("mise:", commands)

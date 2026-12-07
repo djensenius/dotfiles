@@ -36,17 +36,60 @@ assert_symlink_to() {
     [ "$actual" = "$expected" ] || fail "expected $link -> $expected, got $actual"
 }
 
+FISH_X86_64_SHA256=8f643d10ad1abb0ef7072764c01ceb5cf61b2d373fda400cf60f0bad69b7e095
+FISH_AARCH64_SHA256=57349f0111728c64b703a84e611aa97ff4d1fa8466385d64e67bd5bc3ffa49fc
+
+# Build a stand-in release archive; sha256sum is mocked to report the pinned digest.
+write_fish_archive() {
+    local archive="$1" version="${2:-4.9.3}" extra="${3:-}"
+    python3 - "$archive" "$version" "$extra" <<'PY'
+import io, sys, tarfile
+archive, version, extra = sys.argv[1:]
+with tarfile.open(archive, "w:xz") as release:
+    names = ["fish"] + ([extra] if extra else [])
+    for name in names:
+        data = f'#!/bin/sh\necho "fish, version {version}"\n'.encode()
+        member = tarfile.TarInfo(name)
+        member.size = len(data)
+        member.mode = 0o755
+        release.addfile(member, io.BytesIO(data))
+PY
+}
+
 write_common_mocks() {
     local bin="$1" log="$2"
     mkdir -p "$bin"
-    cat >"$bin/uname" <<'MOCK'
+    local case_dir
+    case_dir="$(dirname "$bin")"
+    printf 'x86_64\n' >"$case_dir/machine"
+    printf '%s\n' "$FISH_X86_64_SHA256" >"$case_dir/fish-sha256"
+    mkdir -p "$case_dir/usr-local-bin"
+    write_fish_archive "$case_dir/fish-release.tar.xz"
+    cat >"$bin/uname" <<MOCK
 #!/usr/bin/env bash
 set -euo pipefail
-case "${1:-}" in
-    -s) printf 'Linux\n' ;;
-    -m) printf 'x86_64\n' ;;
-    *) printf 'Linux\n' ;;
+case "\${1:-}" in
+    -s) printf 'Linux\\n' ;;
+    -m) cat "$case_dir/machine" ;;
+    *) printf 'Linux\\n' ;;
 esac
+MOCK
+    cat >"$bin/curl" <<MOCK
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'curl:%s\n' "\${*: -1}" >>"$log"
+output=""
+while [ \$# -gt 0 ]; do
+    if [ "\$1" = --output ]; then output="\$2"; shift; fi
+    shift
+done
+[ -n "\$output" ]
+cp "$case_dir/fish-release.tar.xz" "\$output"
+MOCK
+    cat >"$bin/sha256sum" <<MOCK
+#!/usr/bin/env bash
+set -euo pipefail
+printf '%s  %s\\n' "\$(cat "$case_dir/fish-sha256")" "\$1"
 MOCK
     cat >"$bin/id" <<'MOCK'
 #!/usr/bin/env bash
@@ -120,10 +163,12 @@ write_os_release() {
 
 run_installer() {
     local os_release="$1" log="$2" output="$3" home="$4" bin="$5"
+    shift 5
     INSTALL_LINUX_OS_RELEASE="$os_release" \
+    INSTALL_LINUX_FISH_PATH="$(dirname "$bin")/usr-local-bin/fish" \
     HOME="$home" \
     PATH="$bin:/usr/bin:/bin:/usr/sbin:/sbin" \
-        "$INSTALLER" --skip-links --skip-mise --yes >"$output" 2>&1
+        "$INSTALLER" --skip-links --skip-mise --yes "$@" >"$output" 2>&1
 }
 
 run_debian_family_uses_apt() {
@@ -140,8 +185,16 @@ PRETTY_NAME="Ubuntu Test"'
 
     assert_contains 'OS: Ubuntu Test (debian family)' "$output"
     assert_contains 'apt-get:update' "$log"
-    assert_contains 'apt-get:install -y --no-install-recommends ca-certificates curl wget gpg git git-lfs fish' "$log"
+    assert_contains 'apt-get:install -y --no-install-recommends ca-certificates curl wget gpg git git-lfs unzip' "$log"
+    grep '^apt-get:install' "$log" | grep -qw fish && fail 'Debian packages still include apt fish'
     assert_not_contains 'pacman:' "$log"
+    assert_contains 'curl:https://github.com/fish-shell/fish-shell/releases/download/4.9.3/fish-4.9.3-linux-x86_64.tar.xz' "$log"
+    assert_contains "Installed official Fish 4.9.3 at $case_dir/usr-local-bin/fish" "$output"
+    local fish="$case_dir/usr-local-bin/fish"
+    [ -f "$fish" ] && [ ! -L "$fish" ] || fail 'official Fish was not installed as a regular file'
+    [ "$(stat -c %a "$fish" 2>/dev/null || stat -f %Lp "$fish")" = 755 ] || fail 'official Fish is not mode 0755'
+    [ "$("$fish" --version)" = 'fish, version 4.9.3' ] || fail 'installed Fish reports the wrong version'
+    [ "$(ls -A "$case_dir/usr-local-bin")" = fish ] || fail 'Fish staging files were left behind'
 }
 
 run_debian_id_like_uses_apt() {
@@ -321,6 +374,109 @@ PRETTY_NAME="Debian Test"'
     [ ! -s "$log" ] || fail 'dry-run ai-tools path ran package-manager commands'
 }
 
+fish_case() {
+    local name="$1"
+    case_dir="$tmp/$name" bin="$tmp/$name/bin" log="$tmp/$name/commands.log"
+    output="$tmp/$name/output.txt" os_release="$tmp/$name/os-release" home="$tmp/$name/home"
+    managed="$tmp/$name/usr-local-bin/fish"
+    mkdir -p "$case_dir" "$home"
+    : >"$log"
+    write_common_mocks "$bin" "$log"
+    write_os_release "$os_release" 'ID=debian
+PRETTY_NAME="Debian Test"'
+}
+
+expect_fish_failure() {
+    local message="$1" status
+    shift
+    set +e
+    run_installer "$os_release" "$log" "$output" "$home" "$bin" "$@"
+    status=$?
+    set -e
+    [ "$status" -ne 0 ] || fail "expected failure: $message"
+    assert_contains "$message" "$output"
+}
+
+run_fish_aarch64_uses_matching_asset() {
+    local case_dir bin log output os_release home managed
+    fish_case fish-aarch64
+    printf 'aarch64\n' >"$case_dir/machine"
+    printf '%s\n' "$FISH_AARCH64_SHA256" >"$case_dir/fish-sha256"
+    run_installer "$os_release" "$log" "$output" "$home" "$bin"
+    assert_contains 'curl:https://github.com/fish-shell/fish-shell/releases/download/4.9.3/fish-4.9.3-linux-aarch64.tar.xz' "$log"
+    [ -f "$managed" ] || fail 'aarch64 official Fish was not installed'
+}
+
+run_fish_checksum_mismatch_stops_before_install() {
+    local case_dir bin log output os_release home managed
+    fish_case fish-checksum
+    printf '%064d\n' 0 >"$case_dir/fish-sha256"
+    expect_fish_failure 'Fish 4.9.3 release checksum mismatch; refusing to install'
+    [ ! -e "$managed" ] || fail 'checksum mismatch installed Fish'
+    [ -z "$(ls -A "$case_dir/usr-local-bin")" ] || fail 'checksum mismatch staged files'
+}
+
+run_fish_unexpected_archive_is_refused() {
+    local case_dir bin log output os_release home managed
+    fish_case fish-archive
+    write_fish_archive "$case_dir/fish-release.tar.xz" 4.9.3 extra
+    expect_fish_failure 'Unexpected Fish 4.9.3 release archive contents'
+    [ ! -e "$managed" ] || fail 'unexpected archive installed Fish'
+    write_fish_archive "$case_dir/fish-release.tar.xz" 4.9.2
+    expect_fish_failure "Downloaded Fish reports 'fish, version 4.9.2', expected 4.9.3"
+    [ -z "$(ls -A "$case_dir/usr-local-bin")" ] || fail 'wrong release version staged files'
+}
+
+run_fish_unsupported_arch_stops_before_changes() {
+    local case_dir bin log output os_release home managed
+    fish_case fish-arch
+    printf 'riscv64\n' >"$case_dir/machine"
+    expect_fish_failure "Official Fish 4.9.3 is published only for Linux x86_64 and aarch64; found 'riscv64'"
+    [ ! -s "$log" ] || fail 'unsupported architecture ran package-manager or download commands'
+    [ ! -e "$managed" ] || fail 'unsupported architecture installed Fish'
+}
+
+run_fish_dry_run_makes_no_changes() {
+    local case_dir bin log output os_release home managed
+    fish_case fish-dry-run
+    run_installer "$os_release" "$log" "$output" "$home" "$bin" --dry-run
+    assert_contains '[dry-run] Download https://github.com/fish-shell/fish-shell/releases/download/4.9.3/fish-4.9.3-linux-x86_64.tar.xz' "$output"
+    [ ! -s "$log" ] || fail 'dry run ran package-manager or download commands'
+    [ ! -e "$managed" ] || fail 'dry run installed Fish'
+}
+
+run_fish_existing_pinned_release_is_skipped() {
+    local case_dir bin log output os_release home managed
+    fish_case fish-existing
+    printf '#!/bin/sh\necho "fish, version 4.9.3"\n' >"$managed"
+    chmod 755 "$managed"
+    cp "$managed" "$case_dir/expected-fish"
+    run_installer "$os_release" "$log" "$output" "$home" "$bin"
+    assert_contains "Official Fish 4.9.3 already installed at $managed" "$output"
+    assert_not_contains 'curl:' "$log"
+    cmp -s "$managed" "$case_dir/expected-fish" || fail 'existing pinned Fish was changed'
+}
+
+run_fish_foreign_existing_binary_is_preserved() {
+    local case_dir bin log output os_release home managed
+    fish_case fish-foreign
+    printf '#!/bin/sh\necho "fish, version 3.7.0"\n' >"$managed"
+    chmod 755 "$managed"
+    cp "$managed" "$case_dir/expected-fish"
+    expect_fish_failure "Existing $managed is not a regular Fish 4.9.3 executable (fish, version 3.7.0); preserving it."
+    [ ! -s "$log" ] || fail 'foreign Fish check ran package-manager or download commands'
+    cmp -s "$managed" "$case_dir/expected-fish" || fail 'foreign Fish was changed'
+    rm "$managed"
+    ln -s "$case_dir/expected-fish" "$managed"
+    printf '#!/bin/sh\necho "fish, version 4.9.3"\n' >"$case_dir/expected-fish"
+    expect_fish_failure "Existing $managed is not a regular Fish 4.9.3 executable; preserving it."
+    [ -L "$managed" ] || fail 'Fish symlink was replaced'
+    [ ! -s "$log" ] || fail 'Fish symlink check ran package-manager or download commands'
+    # Users managing Fish themselves can still skip package installation.
+    run_installer "$os_release" "$log" "$output" "$home" "$bin" --skip-packages
+    [ ! -s "$log" ] || fail '--skip-packages ran package-manager or download commands'
+}
+
 run_debian_family_uses_apt
 run_debian_id_like_uses_apt
 run_arch_family_uses_pacman
@@ -331,5 +487,12 @@ run_refuses_sudo_root
 run_links_herdr_config_as_real_dir
 run_mise_links_global_config_and_installs_from_home
 run_ai_tools_dry_run_message
+run_fish_aarch64_uses_matching_asset
+run_fish_checksum_mismatch_stops_before_install
+run_fish_unexpected_archive_is_refused
+run_fish_unsupported_arch_stops_before_changes
+run_fish_dry_run_makes_no_changes
+run_fish_existing_pinned_release_is_skipped
+run_fish_foreign_existing_binary_is_preserved
 
 printf 'install-linux tests passed\n'
