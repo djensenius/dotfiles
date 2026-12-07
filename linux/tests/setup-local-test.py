@@ -1853,8 +1853,8 @@ exec /usr/bin/python3 "$@"
         self.assertFalse((self.case / "chsh-log").exists())
 
     def test_full_aperture_baseline_includes_dependencies(self):
-        for distro, packages in (("ubuntu", ("git-lfs", "libatomic1", "python3-tomlkit", "ruby-psych")),
-                                 ("arch", ("git-lfs", "base-devel", "python-tomlkit", "ruby"))):
+        for distro, packages in (("ubuntu", ("git-lfs", "iputils-ping", "libatomic1", "python3-tomlkit", "ruby-psych")),
+                                 ("arch", ("git-lfs", "iputils", "base-devel", "python-tomlkit", "ruby"))):
             with self.subTest(distro=distro):
                 self.release.write_text(f'ID={distro}\nPRETTY_NAME="{distro}"\n')
                 output = self.run_full("--aperture", "--skip-shell", "--skip-mise", "--dry-run")

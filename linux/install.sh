@@ -67,6 +67,8 @@ DEBIAN_PACKAGES=(
     rsync
     less
     locales
+    # gping (mise) execs the system ping for the ping abbreviation.
+    iputils-ping
     build-essential
     pkg-config
     libssl-dev
@@ -92,6 +94,8 @@ ARCH_PACKAGES=(
     rsync
     less
     glibc
+    # In Arch's base, but minimal containers may lack it; gping needs ping.
+    iputils
     base-devel
     pkgconf
     openssl

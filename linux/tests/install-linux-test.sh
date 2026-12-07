@@ -196,6 +196,7 @@ PRETTY_NAME="Ubuntu Test"'
     assert_contains 'OS: Ubuntu Test (debian family)' "$output"
     assert_contains 'apt-get:update' "$log"
     assert_contains 'apt-get:install -y --no-install-recommends ca-certificates curl wget gpg git git-lfs unzip' "$log"
+    grep -qw iputils-ping <<<"$(grep '^apt-get:install' "$log")" || fail 'Debian packages omit iputils-ping for gping'
     grep -qw fish <<<"$(grep '^apt-get:install' "$log")" && fail 'Debian packages still include apt fish'
     assert_not_contains 'pacman:' "$log"
     assert_contains 'curl:https://github.com/fish-shell/fish-shell/releases/download/4.9.3/fish-4.9.3-linux-x86_64.tar.xz' "$log"
@@ -236,6 +237,7 @@ PRETTY_NAME="Arch Test"'
 
     assert_contains 'OS: Arch Test (arch family)' "$output"
     assert_contains 'pacman:-Syu --needed --noconfirm ca-certificates curl wget gnupg git git-lfs fish' "$log"
+    grep -qw iputils <<<"$(grep '^pacman:' "$log")" || fail 'Arch packages omit iputils for gping'
     assert_not_contains 'apt-get:' "$log"
 }
 

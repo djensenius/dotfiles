@@ -130,7 +130,9 @@ On Linux, the shared mise manifest also installs Neovim, eza, bat, ripgrep, fd,
 dust, gping, bottom, lazygit and delta (git-delta). These entries use mise's
 `os = ["linux"]` option, so macOS keeps installing them from `mac/Brewfile`;
 `mac/tests/brewfile-mise-lint.sh` ignores such Linux-only entries but still
-rejects any unrestricted overlap between mise and the Brewfiles.
+rejects any unrestricted overlap between mise and the Brewfiles. Because gping
+runs the system `ping`, the baseline packages include `iputils-ping` on
+Debian/Ubuntu and `iputils` on Arch.
 
 If you connect to a remote Linux host from Ghostty and `infocmp xterm-ghostty`
 fails on that host, install the terminfo from your **local Ghostty client**
