@@ -35,6 +35,7 @@ gping = { version = "latest", os = ["linux"] }
 lazygit = { version = "latest", os = ["linux"] }
 neovim = { version = "latest", os = ["linux"] }
 ripgrep = { version = "latest", os = ["linux"] }
+tree-sitter = { version = "latest", os = ["linux"] }
 
 ## NPM packages
 "npm:@githubnext/github-copilot-cli" = "latest"
