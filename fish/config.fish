@@ -2,7 +2,7 @@
 
 # Security-sensitive mise settings must come from env because ~/.config/mise
 # is symlinked into this repo and mise treats the real path as non-global.
-set -gx MISE_TRUSTED_CONFIG_PATHS "$HOME/Developer:$HOME/Code:/workspaces"
+set -gx MISE_TRUSTED_CONFIG_PATHS "$HOME/Developer:$HOME/Code:/workspaces:$HOME/code"
 set -gx MISE_GITHUB_CREDENTIAL_COMMAND "gh auth token"
 set -gx MISE_PARANOID false
 set -gx MISE_YES false
