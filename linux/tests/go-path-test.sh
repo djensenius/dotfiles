@@ -51,7 +51,10 @@ setup_case() {
     BEFORE="$CASE_DIR/before"
     AFTER="$CASE_DIR/after"
     INITIAL_PATH="$TEST_BIN:$BEFORE:$AFTER"
-    mkdir -p "$HOME_DIR/.config/fish/conf.d" "$TEST_BIN" "$BEFORE" "$AFTER"
+    mkdir -p "$HOME_DIR/.config/fish/conf.d" "$HOME_DIR/.local/share/fish/vendor_conf.d" \
+        "$TEST_BIN" "$BEFORE" "$AFTER"
+    # Mask any host vendor mise hook rather than sourcing it during tests.
+    touch "$HOME_DIR/.local/share/fish/vendor_conf.d/mise-activate.fish"
     # Fish derives USER from the OS, so set the fixture user before 30-host.
     /bin/cp <(printf '%s\n' "set -gx USER \"\$GO_PATH_TEST_USER\"" \
         "if set -q GO_PATH_TEST_ISOLATE
@@ -95,6 +98,45 @@ check_path() {
         fail "$label: Fish failed: $output"
     [ "$output" = "$expected" ] || fail "$label: expected <$expected>, got <$output>"
     printf 'ok: %s\n' "$label"
+}
+
+find_safe_go() {
+    local candidate="${GO_PATH_TEST_GO:-}" realpath_tool file_tool resolved format
+    if [ -z "$candidate" ]; then
+        candidate="$(command -v go || true)"
+    fi
+    [ -n "$candidate" ] || return 1
+    realpath_tool="$(command -p -v realpath)" || return 1
+    file_tool="$(command -p -v file)" || return 1
+    resolved="$("$realpath_tool" "$candidate")" || return 1
+    case "$resolved" in
+        */bin/go) ;;
+        *) return 1 ;;
+    esac
+    [ -x "$resolved" ] && [ -d "${resolved%/bin/go}/src/runtime" ] || return 1
+    format="$("$file_tool" -b "$resolved")" || return 1
+    case "$format" in
+        *ELF*|*Mach-O*) printf '%s\n' "$resolved" ;;
+        *) return 1 ;;
+    esac
+}
+
+run_go_install() {
+    local target="$1"
+    local -a variables=(
+        "HOME=$HOME_DIR" "PATH=$TEST_BIN" "TMPDIR=$CASE_DIR/tmp" "GOCACHE=$CASE_DIR/go-cache"
+        "XDG_CONFIG_HOME=$HOME_DIR/.config" "XDG_CACHE_HOME=$HOME_DIR/.cache"
+        "GO_PATH_TEST_CASE=$CASE_DIR" GO111MODULE=off GOENV=off GOTOOLCHAIN=local
+        GOPROXY=off GOSUMDB=off GOTELEMETRY=off GOWORK=off CGO_ENABLED=0
+    )
+    if [ -n "$target" ]; then
+        variables+=("GOBIN=$target")
+    fi
+    (
+        cd "$HOME_DIR/go/src/go-path-fixture"
+        env -i "${variables[@]}" "$go_binary" install .
+    ) || fail "isolated go install failed for ${target:-default GOBIN}"
+    [ ! -e "$CASE_DIR/git-invoked" ] || fail 'isolated go install invoked git'
 }
 
 # Keep only fixture executables on PATH in the full linked-config test. Existing
@@ -190,15 +232,64 @@ if [ "$native_os" = Linux ]; then
 fi
 check_path 'native operating-system detection' "$native_os" "$expected"
 
-setup_case host-override
-mkdir -p "$HOME_DIR/go/bin" "$CASE_DIR/explicit" "$CASE_DIR/workspace/bin"
-output="$(run_fish Linux "$INITIAL_PATH" GO_PATH_TEST_USER=djensenius GO_PATH_TEST_ISOLATE=1 \
-    "GOBIN=$CASE_DIR/explicit" "GOPATH=$CASE_DIR/workspace" \
-    -c "printf '%s\n' \"\$GOBIN\"; string join : -- \$PATH" 2>&1)" ||
-    fail "host override: Fish failed: $output"
-expected="$(printf '%s\n%s' /Users/djensenius/go "$INITIAL_PATH")"
-[ "$output" = "$expected" ] || fail "host override was not honored: $output"
-printf 'ok: existing host override takes precedence\n'
+for user in david djensenius; do
+    setup_case "host-$user"
+    mkdir -p "$HOME_DIR/go/bin" "$CASE_DIR/explicit" "$CASE_DIR/workspace/bin"
+    check_path "$user on Linux uses the default Go target" Linux "$INITIAL_PATH:$HOME_DIR/go/bin" \
+        "GO_PATH_TEST_USER=$user"
+    output="$(run_fish Linux "$INITIAL_PATH" "GO_PATH_TEST_USER=$user" -c \
+        "if set -q GOBIN; printf 'set\n'; else; printf 'unset\n'; end" 2>&1)" ||
+        fail "$user unset GOBIN: Fish failed: $output"
+    [ "$output" = unset ] || fail "$user unset GOBIN was changed: $output"
+    printf 'ok: %s on Linux leaves an unset GOBIN unset\n' "$user"
+    check_path "$user on Linux honors explicit GOBIN" Linux "$INITIAL_PATH:$CASE_DIR/explicit" \
+        "GO_PATH_TEST_USER=$user" "GOBIN=$CASE_DIR/explicit" "GOPATH=$CASE_DIR/workspace"
+    check_path "$user on Linux honors GOPATH" Linux "$INITIAL_PATH:$CASE_DIR/workspace/bin" \
+        "GO_PATH_TEST_USER=$user" "GOPATH=$CASE_DIR/workspace"
+    output="$(run_fish Linux "$INITIAL_PATH" "GO_PATH_TEST_USER=$user" GOBIN= "GOPATH=$CASE_DIR/workspace" \
+        -c "set -q GOBIN; or exit 1; printf 'GOBIN=<%s>\n' \"\$GOBIN\"; string join : -- \$PATH" 2>&1)" ||
+        fail "$user empty GOBIN: Fish failed: $output"
+    expected="$(printf 'GOBIN=<>\n%s' "$INITIAL_PATH:$CASE_DIR/workspace/bin")"
+    [ "$output" = "$expected" ] || fail "$user empty GOBIN was changed: $output"
+    printf 'ok: %s on Linux preserves an explicitly empty GOBIN\n' "$user"
+    for os in Darwin FreeBSD; do
+        output="$(run_fish "$os" "$INITIAL_PATH" "GO_PATH_TEST_USER=$user" "GOBIN=$CASE_DIR/explicit" \
+            -c "printf '%s\n' \"\$GOBIN\"; string join : -- \$PATH" 2>&1)" ||
+            fail "$user $os override: Fish failed: $output"
+        expected="$(printf '%s\n%s' "/Users/$user/go" "$INITIAL_PATH")"
+        [ "$output" = "$expected" ] || fail "$user $os override changed: $output"
+        printf 'ok: %s retains the existing %s GOBIN override\n' "$user" "$os"
+    done
+done
+
+if go_binary="$(find_safe_go)"; then
+    setup_case real-go
+    mkdir -p "$HOME_DIR/go/src/go-path-fixture" "$CASE_DIR/tmp" "$CASE_DIR/go-cache" "$CASE_DIR/explicit bin"
+    /bin/cp <(printf '%s\n' 'package main' 'import "fmt"' \
+        'func main() { fmt.Println("real Go tool is available") }') \
+        "$HOME_DIR/go/src/go-path-fixture/main.go"
+    run_go_install ""
+    for user in david djensenius; do
+        output="$(run_fish Linux "$INITIAL_PATH" "GO_PATH_TEST_USER=$user" -c \
+            "printf 'TOOL=%s\n' (command -s go-path-fixture); command go-path-fixture" 2>&1)" ||
+            fail "$user real default tool: Fish failed: $output"
+        expected="$(printf 'TOOL=%s\n%s' "$HOME_DIR/go/bin/go-path-fixture" 'real Go tool is available')"
+        [ "$output" = "$expected" ] || fail "$user real default tool was not found: $output"
+        printf 'ok: %s runs a real Go-installed default tool\n' "$user"
+    done
+    run_go_install "$CASE_DIR/explicit bin"
+    for user in david djensenius; do
+        output="$(run_fish Linux "$INITIAL_PATH" "GO_PATH_TEST_USER=$user" "GOBIN=$CASE_DIR/explicit bin" -c \
+            "printf 'TOOL=%s\n' (command -s go-path-fixture); command go-path-fixture" 2>&1)" ||
+            fail "$user real GOBIN tool: Fish failed: $output"
+        expected="$(printf 'TOOL=%s\n%s' "$CASE_DIR/explicit bin/go-path-fixture" 'real Go tool is available')"
+        [ "$output" = "$expected" ] || fail "$user real GOBIN tool was not found: $output"
+        printf 'ok: %s runs a real Go-installed GOBIN tool\n' "$user"
+    done
+else
+    [ -z "${GO_PATH_TEST_GO:-}" ] || fail 'GO_PATH_TEST_GO is not a safe Go distribution executable'
+    printf 'SKIP: real Go install (no safe non-shim Go executable available)\n'
+fi
 
 setup_case universal
 mkdir -p "$HOME_DIR/go/bin" "$CASE_DIR/user-path"
@@ -224,18 +315,30 @@ helper="$(run_fish Linux "$INITIAL_PATH" --no-config -c \
     fail "could not capture the stock Fish path helper: $helper"
 rm -rf -- "$HOME_DIR/.config/fish"
 ln -s "$ROOT/fish" "$HOME_DIR/.config/fish"
-mkdir -p "$HOME_DIR/go/bin" "$CASE_DIR/mise-bin" "$HOME_DIR/.local/share/fish/vendor_functions.d"
+mkdir -p "$HOME_DIR/go/bin" "$CASE_DIR/explicit/bin" "$CASE_DIR/mise-bin" \
+    "$HOME_DIR/.local/share/fish/vendor_functions.d"
 /bin/cp <(printf '%s\n%s\n%s\n' "$helper" "$ISOLATE_PATH" \
     "function fish_add_path
     set -gx USER \"\$GO_PATH_TEST_USER\"
     __go_path_test_real_add_path \$argv
 end") "$HOME_DIR/.local/share/fish/vendor_functions.d/fish_add_path.fish"
 ln -s "$TEST_FILE" "$HOME_DIR/go/bin/gopls"
+ln -s "$TEST_FILE" "$CASE_DIR/explicit/bin/gopls"
 ln -s "$TEST_FILE" "$TEST_BIN/mise"
-output="$(run_fish Linux "$INITIAL_PATH" -i -c \
-    "status is-interactive; or exit 1; printf 'PATH=%s\n' (string join : -- \$PATH); printf 'GOPLS=%s\n' (command -s gopls); command gopls" 2>&1)" ||
-    fail "linked interactive startup: Fish failed: $output"
-expected="$(printf 'PATH=%s\nGOPLS=%s\n%s' \
-    "$CASE_DIR/mise-bin:$INITIAL_PATH:$HOME_DIR/go/bin" "$HOME_DIR/go/bin/gopls" 'fixture Go tool is available')"
-[ "$output" = "$expected" ] || fail "linked interactive startup produced unexpected output: $output"
-printf 'ok: full linked interactive startup retains and runs a Go-installed tool\n'
+for user in david djensenius; do
+    for mode in default explicit; do
+        variables=("GO_PATH_TEST_USER=$user")
+        target="$HOME_DIR/go/bin"
+        if [ "$mode" = explicit ]; then
+            target="$CASE_DIR/explicit/bin"
+            variables+=("GOBIN=$target")
+        fi
+        output="$(run_fish Linux "$INITIAL_PATH" "${variables[@]}" -i -c \
+            "status is-interactive; or exit 1; printf 'PATH=%s\n' (string join : -- \$PATH); printf 'GOPLS=%s\n' (command -s gopls); command gopls" 2>&1)" ||
+            fail "$user $mode linked interactive startup: Fish failed: $output"
+        expected="$(printf 'PATH=%s\nGOPLS=%s\n%s' \
+            "$CASE_DIR/mise-bin:$INITIAL_PATH:$target" "$target/gopls" 'fixture Go tool is available')"
+        [ "$output" = "$expected" ] || fail "$user $mode linked interactive startup produced unexpected output: $output"
+        printf 'ok: %s linked interactive startup retains the %s Go tool\n' "$user" "$mode"
+    done
+done
