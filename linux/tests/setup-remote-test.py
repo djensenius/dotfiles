@@ -97,7 +97,7 @@ else:
         self.assertIn("# user change", setup.read_text())
 
     def test_forwards_only_whitelisted_options(self):
-        options = ("--skip-packages", "--skip-mise", "--skip-mise-tools",
+        options = ("--skip-packages", "--skip-mise", "--skip-mise-tools", "--skip-shell", "--force",
                    "--dry-run", "--yes", "--aperture")
         for option in options:
             with self.subTest(option=option):

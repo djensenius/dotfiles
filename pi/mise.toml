@@ -24,8 +24,7 @@ delta = "latest"    # git-delta
 herdr = "latest"    # agent multiplexer for the terminal
 pi = "latest"       # coding agent used by the Herdr subagent stack
 
-# Sourced unconditionally by fish/config.fish, so fish errors on every prompt
-# without them.
+# Fish initializes these integrations when available.
 zoxide = "latest"
 fzf = "latest"
 

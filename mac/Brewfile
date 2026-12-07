@@ -7,13 +7,11 @@
 brew "bash"
 brew "coreutils"
 brew "fish"
-brew "fzf"
 brew "git"
 brew "git-filter-repo"
 brew "git-lfs"
 brew "gnu-sed"
 brew "mise"
-brew "starship"
 brew "wget"
 
 # category: terminal
@@ -21,7 +19,6 @@ brew "wget"
 tap "arl/arl"
 tap "dlvhdr/formulae"
 brew "arl/arl/gitmux", trusted: true
-brew "atuin"
 brew "bat"
 brew "bat-extras"
 brew "bottom"
@@ -45,7 +42,6 @@ brew "tmux"
 brew "tree-sitter-cli"
 brew "yazi"
 brew "zellij"
-brew "zoxide"
 
 # category: development
 # Language-adjacent CLIs, build tools, linters and formatters not owned by mise.

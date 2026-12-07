@@ -5778,7 +5778,7 @@ else:
         config = self.home / ".pi/agent/settings.json"
         config.parent.mkdir(parents=True)
         config.write_text('{"keep":true}\n')
-        args = [str(ROOT / "setup-local"), "--skip-packages", "--skip-mise", "--yes"]
+        args = [str(ROOT / "setup-local"), "--skip-packages", "--skip-mise", "--skip-shell", "--yes"]
         for _ in range(2):
             result = subprocess.run(args, env=self.env, text=True, capture_output=True,
                                     preexec_fn=lambda: os.umask(0o777))
@@ -5788,6 +5788,8 @@ else:
         self.assertEqual(subprocess.check_output([target, "--version"], text=True).strip(), "1.7.0")
         self.assertEqual(self.log.read_text().count("download"), 1)
         self.assertEqual(config.read_text(), '{"keep":true}\n')
+        self.assertEqual((self.home / ".config/fish").resolve(), ROOT / "fish")
+        self.assertTrue((self.home / ".local/share/dotfiles-sandbox/fish/dotfiles-ai-sandbox.fish").is_file())
         self.assertEqual((target.resolve().parent / "docs/models.md").read_text(), "docs")
         self.assertEqual(target.resolve().parent.stat().st_mode & 0o777, 0o700)
 
@@ -5858,7 +5860,7 @@ else:
         self.mock("copilot", "echo 1")
         script = self.mock_opencode_download()
         (self.home / ".bashrc").write_text("keep\n")
-        args = [str(ROOT / "setup-local"), "--skip-packages", "--skip-mise", "--yes"]
+        args = [str(ROOT / "setup-local"), "--skip-packages", "--skip-mise", "--skip-shell", "--yes"]
         for _ in range(2):
             result = subprocess.run(args, env=self.env, text=True, capture_output=True)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -5866,6 +5868,8 @@ else:
         self.assertEqual(target.read_bytes(), script)
         self.assertEqual(self.log.read_text().count("download"), 1)
         self.assertEqual((self.home / ".bashrc").read_text(), "keep\n")
+        self.assertEqual((self.home / ".config/fish").resolve(), ROOT / "fish")
+        self.assertTrue((self.home / ".local/share/dotfiles-sandbox/fish/dotfiles-ai-sandbox.fish").is_file())
 
     def test_opencode_install_as_nonroot_with_restrictive_umask(self):
         (self.bin / "opencode").unlink()
@@ -5893,7 +5897,7 @@ else:
             if os.geteuid() == 0:
                 raise RuntimeError("test must run as a non-root user")
 
-        args = [str(ROOT / "setup-local"), "--skip-packages", "--skip-mise", "--yes"]
+        args = [str(ROOT / "setup-local"), "--skip-packages", "--skip-mise", "--skip-shell", "--yes"]
         for _ in range(2):
             result = subprocess.run(args, env=self.env, text=True, capture_output=True,
                                     preexec_fn=nonroot_with_umask)
@@ -5902,6 +5906,11 @@ else:
         self.assertEqual(target.read_bytes(), script)
         self.assertEqual(self.log.read_text().count("download"), 1)
         self.assertEqual(local_dir.stat().st_mode & 0o777, 0o750)
+        self.assertEqual((self.home / ".config/fish").resolve(), ROOT / "fish")
+        self.assertTrue((self.home / ".local/share/dotfiles-sandbox/fish/dotfiles-ai-sandbox.fish").is_file())
+        for relative in (".config", ".config/gh", ".config/gh-dash",
+                         ".config/herdr", ".config/herdr-app"):
+            self.assertEqual((self.home / relative).stat().st_mode & 0o777, 0o700, relative)
         self.assertEqual(target.stat().st_mode & 0o777, 0o755)
         self.assertEqual(list(target.parent.glob(".opencode-install-*")), [])
 
@@ -6115,6 +6124,62 @@ else:
                            'fish_add_path --path "$HOME/.local/bin"\n')
         self.configure("--apply")
         self.assertIn('fish_add_path --path --move "$HOME/.local/bin"', profile.read_text())
+
+    def test_external_fish_profiles_with_linked_config_and_idempotency(self):
+        fish = self.home / ".config/fish"
+        fish.parent.mkdir()
+        fish.symlink_to(ROOT / "fish", target_is_directory=True)
+        directory = self.home / ".local/share/dotfiles-sandbox/fish"
+        args = ("--aperture", "--fish-profile-dir", str(directory))
+        self.configure("--check", *args)
+        self.assertFalse(directory.exists())
+        self.configure("--apply", *args)
+        profiles = [directory / "dotfiles-ai-sandbox.fish", directory / "dotfiles-aperture.fish"]
+        before = [(path.read_bytes(), path.stat().st_mtime_ns) for path in profiles]
+        self.configure("--check", *args)
+        self.configure("--apply", *args)
+        self.assertEqual(before, [(path.read_bytes(), path.stat().st_mtime_ns) for path in profiles])
+        for path in profiles:
+            self.assertFalse((ROOT / "fish/conf.d" / path.name).exists())
+        profiles[1].write_text("custom\n")
+        self.assertIn("Conflicting Fish profile", self.configure("--check", *args, success=False))
+        self.assertIn("Conflicting Fish profile", self.configure("--apply", *args, success=False))
+        self.assertEqual(profiles[1].read_text(), "custom\n")
+
+    def test_external_fish_profile_symlinks_are_rejected(self):
+        directory = self.home / "profiles"
+        directory.symlink_to(self.case / "elsewhere", target_is_directory=True)
+        args = ("--fish-profile-dir", str(directory))
+        for action in ("--check", "--apply"):
+            self.assertIn("Refusing symlink", self.configure(action, *args, success=False))
+            self.assertIn("Path must be absolute",
+                          self.configure(action, "--fish-profile-dir", "relative", success=False))
+        directory.unlink()
+        directory.mkdir()
+        (directory / "dotfiles-ai-sandbox.fish").symlink_to(self.case / "elsewhere")
+        for action in ("--check", "--apply"):
+            self.assertIn("Refusing symlink", self.configure(action, *args, success=False))
+        self.assertIn("--fish-profile-dir requires --check or --apply",
+                      self.configure("--check-codex-install", *args, success=False))
+
+    def test_shared_fish_loader_only_sources_external_generated_profiles(self):
+        fish_executable = shutil.which("fish")
+        if not fish_executable:
+            self.skipTest("fish is unavailable")
+        fish = self.home / ".config/fish"
+        fish.parent.mkdir()
+        fish.symlink_to(ROOT / "fish", target_is_directory=True)
+        loader = fish / "conf.d/dotfiles-sandbox-loader.fish"
+        command = f"source {shlex.quote(str(loader))}; printf '%s\\n' \"$COPILOT_PROVIDER_TYPE\" \"$UNEXPECTED_PROFILE\""
+        run = lambda: subprocess.run([fish_executable, "--no-config", "-c", command], env=self.env,
+                                     text=True, capture_output=True, check=True)
+        self.assertEqual(run().stdout.splitlines(), ["", ""])
+        directory = self.home / ".local/share/dotfiles-sandbox/fish"
+        self.configure("--apply", "--aperture", "--fish-profile-dir", str(directory))
+        (directory / "mise.fish").write_text("set -gx UNEXPECTED_PROFILE loaded\n")
+        result = run()
+        self.assertEqual(result.stdout.splitlines(), ["anthropic", ""])
+        self.assertEqual(result.stderr, "")
 
     def test_fish_overrides_are_reported(self):
         if not shutil.which("fish"):
