@@ -104,6 +104,27 @@ Raspberry Pi OS). Add `--ai-tools` when this Linux machine should also get the
 AI/coding-agent tooling stack from [`ai-tools/`](ai-tools/); that optional stack
 requires system Git 2.45.0 or newer.
 
+Fish comes from pacman on Arch-family systems. On Debian/Ubuntu-family systems
+it is **not** installed from apt: setup downloads the official
+[Fish 4.9.3 release](https://github.com/fish-shell/fish-shell/releases/tag/4.9.3)
+for x86_64 or aarch64, checks its pinned SHA-256 before extracting it, requires
+the archive to contain only the `fish` executable reporting 4.9.3, and installs
+it atomically as root-owned `/usr/local/bin/fish`. Other architectures stop
+before any changes, and a download or checksum failure leaves nothing replaced.
+An existing `/usr/local/bin/fish` reporting exactly 4.9.3 is reused; anything
+else at that path (another version, a symlink or a non-executable) is preserved
+and setup stops before package changes, so move it aside or use
+`--skip-packages` to keep it. An earlier apt `fish` is not removed, but
+Debian-family setup uses `/usr/local/bin/fish` for the Fish version check,
+`/etc/shells` and the login shell. With `--skip-packages`, setup uses
+`/usr/local/bin/fish` when present and otherwise Fish from PATH.
+
+On Linux, the shared mise manifest also installs Neovim, eza, bat, ripgrep, fd,
+dust, gping, bottom, lazygit and delta (git-delta). These entries use mise's
+`os = ["linux"]` option, so macOS keeps installing them from `mac/Brewfile`;
+`mac/tests/brewfile-mise-lint.sh` ignores such Linux-only entries but still
+rejects any unrestricted overlap between mise and the Brewfiles.
+
 If you connect to a remote Linux host from Ghostty and `infocmp xterm-ghostty`
 fails on that host, install the terminfo from your **local Ghostty client**
 to the remote host. The remote host needs `tic` installed; run this locally,
@@ -238,9 +259,10 @@ already available, including Python 3. If Python 3 is missing and packages are
 enabled, setup first installs Python alone so it can check existing
 configuration before installing the remaining baseline packages, agents, or
 linking Fish. A Python-free dry run previews this bootstrap and reports checks
-that cannot yet run. The shared Fish configuration requires Fish 3.5 or newer:
-if the distribution supplies an older version (such as Ubuntu 22.04), install a
-newer Fish and rerun setup. The version is checked after package installation
+that cannot yet run. The shared Fish configuration requires Fish 3.5 or newer.
+Debian/Ubuntu setup installs the pinned official Fish 4.9.3 described above;
+with `--skip-packages`, or on another distribution whose Fish is older, install
+a newer Fish and rerun setup. The version is checked after package installation
 and before Fish migration, links, or login-shell changes, including with
 `--skip-shell`. `--skip-mise` skips mise and its tools;
 `--skip-mise-tools` configures mise without installing its tools;
@@ -250,6 +272,8 @@ prompt. See `./setup-local --help`.
 
 The shared mise manifest installs Starship, zoxide, fzf and Atuin before the
 login-shell change; macOS also uses mise rather than Homebrew for these tools.
+On Linux it also installs the CLI tools listed above, so Fish shortcuts such as
+`vi`/`vim` → `nvim`, `ls` → `eza` and `cat` → `bat` are available after setup.
 Existing Homebrew installations are not automatically removed.
 Skipping mise or its tools leaves them to you to install. Fish initializes each
 integration only when its command is available. Full setup prefers
@@ -646,7 +670,8 @@ Rust version. When using Aperture, check the
 `COPILOT_PROVIDER_API_KEY` matches the profile. Resolve any overrides before
 proceeding. The placeholder `not-needed` is not a credential.
 
-Full local setup registers Fish in `/etc/shells` as needed and makes it the
+Full local setup registers Fish (on Debian/Ubuntu, `/usr/local/bin/fish`) in
+`/etc/shells` as needed and makes it the
 invoking non-root user's login shell by default, without replacing the current
 shell. Use `--skip-shell` to opt out. Keep an existing SSH session open and
 verify a new login before closing it; use
