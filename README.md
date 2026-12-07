@@ -111,12 +111,17 @@ it is **not** installed from apt: setup downloads the official
 [Fish 4.9.3 release](https://github.com/fish-shell/fish-shell/releases/tag/4.9.3)
 for x86_64 or aarch64, checks its pinned SHA-256 before extracting it, requires
 the archive to contain only the `fish` executable reporting 4.9.3, and installs
-it atomically as root-owned `/usr/local/bin/fish`. Other architectures stop
-before any changes, and a download or checksum failure leaves nothing replaced.
-An existing `/usr/local/bin/fish` reporting exactly 4.9.3 is reused; anything
-else at that path (another version, a symlink or a non-executable) is preserved
-and setup stops before package changes, so move it aside or use
-`--skip-packages` to keep it. An earlier apt `fish` is not removed, but
+it atomically as root-owned `/usr/local/bin/fish`. Other architectures, such
+as 32-bit `armv7l`, stop on Debian/Ubuntu-family systems before any changes;
+install Fish 3.5 or newer yourself and rerun with `--skip-packages`. (Raspberry
+Pi OS is always redirected to `./install-pi`, which targets 64-bit `arm64`; see
+[pi/README.md](pi/README.md).) A download or checksum failure leaves nothing
+replaced. An existing `/usr/local/bin/fish` reporting exactly 4.9.3 is reused.
+A regular file there whose SHA-256 matches an official Fish binary previously
+installed by this setup is treated as managed and atomically replaced when the
+pinned version changes. Anything else at that path (another version, a symlink
+or a non-executable) is preserved and setup stops before package changes, so
+move it aside or use `--skip-packages` to keep it. An earlier apt `fish` is not removed, but
 Debian-family setup uses `/usr/local/bin/fish` for the Fish version check,
 `/etc/shells` and the login shell. With `--skip-packages`, setup uses
 `/usr/local/bin/fish` when present and otherwise Fish from PATH.

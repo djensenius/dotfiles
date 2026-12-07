@@ -1683,6 +1683,20 @@ set -gx COPILOT_MODEL anthropic/claude-opus-5-5
                 self.assertEqual((self.case / "shells").read_bytes(),
                                  b"/bin/bash\n\n" + os.fsencode(expected) + b"\n")
 
+    def test_full_skip_packages_debian_prefers_managed_fish_over_path(self):
+        self.mock_login_shell()
+        # Too old on PATH: choosing it would fail the Fish version check.
+        self.mock("fish", 'echo "fish, version 3.3.1"')
+        self.managed_fish.write_text('#!/bin/sh\necho "fish, version 4.9.3"\n')
+        self.managed_fish.chmod(0o755)
+        self.run_full("--skip-packages", "--skip-mise")
+        self.assertEqual((self.case / "chsh-log").read_text(), f"-s {self.managed_fish} fixture\n")
+        # Without the managed Fish, --skip-packages falls back to PATH Fish.
+        self.mock_login_shell()
+        (self.case / "chsh-log").unlink()
+        self.run_full("--skip-packages", "--skip-mise")
+        self.assertEqual((self.case / "chsh-log").read_text(), f"-s {self.bin / 'fish'} fixture\n")
+
     def test_full_current_passwd_shell_needs_no_chsh(self):
         self.mock_login_shell(current=str(self.bin / "fish"))
         self.run_full("--skip-packages", "--skip-mise")

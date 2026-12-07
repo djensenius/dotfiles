@@ -34,11 +34,21 @@ CODEX_INSTALLER_SHA256="58a00f6540fe1abc76766e329ae799172836af75c1766e30e9dcc6c2
 FISH_VERSION="4.9.3"
 FISH_SHA256_X86_64="8f643d10ad1abb0ef7072764c01ceb5cf61b2d373fda400cf60f0bad69b7e095"
 FISH_SHA256_AARCH64="57349f0111728c64b703a84e611aa97ff4d1fa8466385d64e67bd5bc3ffa49fc"
-# INSTALL_LINUX_FISH_PATH is a test hook, like INSTALL_LINUX_OS_RELEASE.
+# SHA-256 of every extracted `fish` binary this installer has placed at
+# $FISH_PATH. A matching file is treated as managed and replaced on a pin bump.
+# PRs bumping FISH_VERSION must APPEND the previous pin's x86_64 and aarch64
+# binary hashes here (never remove entries), or old installs will be preserved.
+FISH_MANAGED_SHA256=(
+    95f99899a210debeb483a6d63cc4d713b394037581833ec19c32f3cfd07f78ee # 4.9.3 x86_64
+    5b1fcfe99b26e80d1843a4549a8a9ce09d0993d0c1ade8f89561332560631eb9 # 4.9.3 aarch64
+)
+# INSTALL_LINUX_FISH_PATH is a test hook, like INSTALL_LINUX_OS_RELEASE; it is
+# validated below once die() is defined.
 FISH_PATH="${INSTALL_LINUX_FISH_PATH:-/usr/local/bin/fish}"
 FISH_ARCH=""
 FISH_SHA256=""
 FISH_PRESENT=false
+FISH_REPLACE=false
 DISTRO_FAMILY=""
 DISTRO_PRETTY=""
 SUDO=""
@@ -106,6 +116,14 @@ warn() { log "${C_YELLOW}⚠${C_RESET} $*"; }
 die()  { log "${C_RED}✗${C_RESET} $*"; exit 1; }
 
 have() { command -v "$1" >/dev/null 2>&1; }
+
+case "$FISH_PATH" in
+    /*) ;;
+    *) die "INSTALL_LINUX_FISH_PATH must be an absolute path: $FISH_PATH" ;;
+esac
+case "$FISH_PATH" in
+    *:*|*$'\n'*|*$'\r'*) die "INSTALL_LINUX_FISH_PATH must not contain ':', newlines or carriage returns" ;;
+esac
 
 select_sandbox_python() {
     SANDBOX_PYTHON="$(command -v python3)" || return 1
@@ -309,14 +327,34 @@ check_official_fish() {
         *) die "Official Fish $FISH_VERSION is published only for Linux x86_64 and aarch64; found '$machine'. Install Fish 3.5 or newer yourself and rerun with --skip-packages." ;;
     esac
     FISH_PRESENT=false
+    FISH_REPLACE=false
     [ -e "$FISH_PATH" ] || [ -L "$FISH_PATH" ] || return 0
-    # Only an exact pinned release is reused; anything else is preserved.
+    # An exact pinned release is reused and a known managed binary is replaced;
+    # anything else is preserved.
     if [ ! -L "$FISH_PATH" ] && [ -f "$FISH_PATH" ] && [ -x "$FISH_PATH" ]; then
         version="$("$FISH_PATH" --version 2>/dev/null </dev/null || true)"
     fi
-    [ "$version" = "fish, version $FISH_VERSION" ] ||
+    if [ "$version" = "fish, version $FISH_VERSION" ]; then
+        FISH_PRESENT=true
+    elif is_managed_fish "$FISH_PATH"; then
+        FISH_REPLACE=true
+        log "Existing $FISH_PATH is an earlier official Fish installed by this setup${version:+ ($version)}; it will be replaced with Fish $FISH_VERSION."
+    else
         die "Existing $FISH_PATH is not a regular Fish $FISH_VERSION executable${version:+ ($version)}; preserving it. Move it aside to install the official Fish $FISH_VERSION, or rerun with --skip-packages to use it as is."
-    FISH_PRESENT=true
+    fi
+}
+
+# Succeeds when PATH is a regular file whose SHA-256 is a known managed Fish.
+is_managed_fish() {
+    local path="$1" digest known
+    [ ! -L "$path" ] && [ -f "$path" ] || return 1
+    have sha256sum || return 1
+    digest="$(sha256sum "$path" 2>/dev/null)" || return 1
+    digest="${digest%% *}"
+    for known in "${FISH_MANAGED_SHA256[@]}"; do
+        [ "$digest" = "$known" ] && return 0
+    done
+    return 1
 }
 
 install_official_fish() (
@@ -329,6 +367,7 @@ install_official_fish() (
     local tool tmp archive digest names listing binary version dir staged
     if $DRY_RUN; then
         log "${C_DIM}[dry-run] Download $url, verify SHA-256 $FISH_SHA256 and install it as $FISH_PATH${C_RESET}"
+        $FISH_REPLACE && log "${C_DIM}[dry-run] Replace the earlier managed Fish at $FISH_PATH${C_RESET}"
         exit 0
     fi
     for tool in curl sha256sum tar xz mktemp install; do
@@ -364,10 +403,13 @@ install_official_fish() (
     staged="$dir/.fish.dotfiles-new.$$"
     [ -d "$dir" ] || as_root mkdir -p -m 0755 "$dir" || die "Cannot create $dir"
     as_root install -m 0755 "$binary" "$staged" || die "Could not stage Fish $FISH_VERSION in $dir"
-    # Preserve anything that appeared since preflight instead of replacing it.
+    # Preserve anything that appeared or changed since preflight instead of
+    # replacing it; only a still-managed earlier Fish is replaced.
     if [ -e "$FISH_PATH" ] || [ -L "$FISH_PATH" ]; then
-        as_root rm -f -- "$staged"
-        die "$FISH_PATH appeared during setup; preserving it. Rerun setup to check it."
+        if ! $FISH_REPLACE || ! is_managed_fish "$FISH_PATH"; then
+            as_root rm -f -- "$staged"
+            die "$FISH_PATH appeared or changed during setup; preserving it. Rerun setup to check it."
+        fi
     fi
     if ! as_root mv -f -- "$staged" "$FISH_PATH"; then
         as_root rm -f -- "$staged"

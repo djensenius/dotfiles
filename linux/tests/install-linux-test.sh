@@ -89,7 +89,17 @@ MOCK
     cat >"$bin/sha256sum" <<MOCK
 #!/usr/bin/env bash
 set -euo pipefail
-printf '%s  %s\\n' "\$(cat "$case_dir/fish-sha256")" "\$1"
+# The downloaded archive reports the pinned digest; an existing-fish-sha256
+# file stands in for the digest of other files (default: an unknown digest).
+case "\$1" in
+    *.tar.xz) printf '%s  %s\\n' "\$(cat "$case_dir/fish-sha256")" "\$1" ;;
+    *)
+        if [ -f "$case_dir/existing-fish-sha256" ]; then
+            printf '%s  %s\\n' "\$(cat "$case_dir/existing-fish-sha256")" "\$1"
+        else
+            printf '%064d  %s\\n' 0 "\$1"
+        fi ;;
+esac
 MOCK
     cat >"$bin/id" <<'MOCK'
 #!/usr/bin/env bash
@@ -490,6 +500,72 @@ expect_flag_failure() {
     assert_not_contains 'Linux dotfiles setup' "$output"
 }
 
+run_fish_arm64_alias_uses_aarch64_asset() {
+    local case_dir bin log output os_release home managed
+    fish_case fish-arm64
+    printf 'arm64\n' >"$case_dir/machine"
+    printf '%s\n' "$FISH_AARCH64_SHA256" >"$case_dir/fish-sha256"
+    run_installer "$os_release" "$log" "$output" "$home" "$bin"
+    assert_contains 'curl:https://github.com/fish-shell/fish-shell/releases/download/4.9.3/fish-4.9.3-linux-aarch64.tar.xz' "$log"
+    [ "$("$managed" --version)" = 'fish, version 4.9.3' ] || fail 'arm64 alias did not install aarch64 Fish'
+}
+
+run_fish_managed_earlier_release_is_replaced() {
+    local case_dir bin log output os_release home managed
+    fish_case fish-managed
+    printf '#!/bin/sh\necho "fish, version 4.9.0"\n' >"$managed"
+    chmod 755 "$managed"
+    # Pretend the file hashes to the recorded 4.9.3 x86_64 managed binary.
+    printf '95f99899a210debeb483a6d63cc4d713b394037581833ec19c32f3cfd07f78ee\n' >"$case_dir/existing-fish-sha256"
+    run_installer "$os_release" "$log" "$output" "$home" "$bin" --dry-run
+    assert_contains "it will be replaced with Fish 4.9.3" "$output"
+    assert_contains "[dry-run] Replace the earlier managed Fish at $managed" "$output"
+    [ "$("$managed" --version)" = 'fish, version 4.9.0' ] || fail 'dry run replaced managed Fish'
+    run_installer "$os_release" "$log" "$output" "$home" "$bin"
+    assert_contains "Existing $managed is an earlier official Fish installed by this setup (fish, version 4.9.0)" "$output"
+    assert_contains 'curl:https://github.com/fish-shell/fish-shell/releases/download/4.9.3/fish-4.9.3-linux-x86_64.tar.xz' "$log"
+    assert_contains "Installed official Fish 4.9.3 at $managed" "$output"
+    [ -f "$managed" ] && [ ! -L "$managed" ] || fail 'managed Fish was not replaced by a regular file'
+    [ "$("$managed" --version)" = 'fish, version 4.9.3' ] || fail 'managed Fish was not replaced'
+    [ "$(ls -A "$case_dir/usr-local-bin")" = fish ] || fail 'Fish staging files were left behind'
+
+    # A symlink is preserved even if its target hashes to a managed binary.
+    printf '#!/bin/sh\necho "fish, version 4.9.0"\n' >"$case_dir/link-target"
+    chmod 755 "$case_dir/link-target"
+    rm "$managed"
+    ln -s "$case_dir/link-target" "$managed"
+    : >"$log"
+    expect_fish_failure "Existing $managed is not a regular Fish 4.9.3 executable; preserving it."
+    [ -L "$managed" ] || fail 'managed-hash symlink was replaced'
+    [ ! -s "$log" ] || fail 'managed-hash symlink check ran package-manager or download commands'
+
+    # An unknown digest for another version is preserved.
+    rm "$managed" "$case_dir/existing-fish-sha256"
+    printf '#!/bin/sh\necho "fish, version 4.9.0"\n' >"$managed"
+    chmod 755 "$managed"
+    cp "$managed" "$case_dir/expected-fish"
+    expect_fish_failure "Existing $managed is not a regular Fish 4.9.3 executable (fish, version 4.9.0); preserving it."
+    cmp -s "$managed" "$case_dir/expected-fish" || fail 'unknown Fish was changed'
+    [ ! -s "$log" ] || fail 'unknown Fish check ran package-manager or download commands'
+}
+
+run_fish_path_hook_is_validated() {
+    local case_dir bin log output os_release home managed bad status
+    fish_case fish-path-hook
+    for bad in relative/fish '/tmp/a:b/fish' $'/tmp/a\nb/fish' $'/tmp/a\rb/fish'; do
+        set +e
+        INSTALL_LINUX_OS_RELEASE="$os_release" INSTALL_LINUX_FISH_PATH="$bad" HOME="$home" \
+            PATH="$bin:/usr/bin:/bin:/usr/sbin:/sbin" \
+            "$INSTALLER" --skip-links --skip-mise --yes >"$output" 2>&1
+        status=$?
+        set -e
+        [ "$status" -eq 1 ] || fail "invalid INSTALL_LINUX_FISH_PATH was accepted: $bad"
+        assert_contains 'INSTALL_LINUX_FISH_PATH must' "$output"
+        assert_not_contains 'Linux dotfiles setup' "$output"
+    done
+    [ ! -s "$log" ] || fail 'invalid INSTALL_LINUX_FISH_PATH ran commands'
+}
+
 run_flag_validation() {
     local case_dir="$tmp/flags" bin="$tmp/flags/bin" log="$tmp/flags/commands.log"
     local home="$tmp/flags/home" output status
@@ -542,6 +618,9 @@ run_fish_unsupported_arch_stops_before_changes
 run_fish_dry_run_makes_no_changes
 run_fish_existing_pinned_release_is_skipped
 run_fish_foreign_existing_binary_is_preserved
+run_fish_arm64_alias_uses_aarch64_asset
+run_fish_managed_earlier_release_is_replaced
+run_fish_path_hook_is_validated
 run_flag_validation
 
 printf 'install-linux tests passed\n'
