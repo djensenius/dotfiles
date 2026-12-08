@@ -883,6 +883,9 @@ install_workstation_plugins() (
 
     # A missing mise-managed tool must not install itself through a shim.
     export MISE_AUTO_INSTALL=false MISE_NOT_FOUND_AUTO_INSTALL=false MISE_EXEC_AUTO_INSTALL=false
+    # Shims and the helpers' mise must use the data directory setup installed into.
+    MISE_DATA_DIR="$(mise_data_dir)"
+    export MISE_DATA_DIR
     add_mise_paths_to_path
     local active_nvim="${XDG_CONFIG_HOME:-$HOME/.config}/${NVIM_APPNAME:-nvim}"
     local nvim_bin="" nvim_helper="$LINUX_DIR/nvim-plugins.sh" status

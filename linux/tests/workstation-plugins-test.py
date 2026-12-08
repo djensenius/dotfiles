@@ -138,6 +138,7 @@ assert active.samefile(pathlib.Path(os.environ["FIXTURE_REPO"]) / "nvim")
 assert os.environ.get("MISE_AUTO_INSTALL") == "false"
 assert os.environ.get("MISE_NOT_FOUND_AUTO_INSTALL") == "false"
 assert os.environ.get("MISE_EXEC_AUTO_INSTALL") == "false"
+assert os.environ.get("MISE_DATA_DIR") == os.environ.get("FIXTURE_EXPECT_MISE_DATA_DIR", os.environ.get("MISE_DATA_DIR")), os.environ.get("MISE_DATA_DIR")
 assert pathlib.Path(os.environ["TMPDIR"]).is_dir()
 with open(os.environ["FIXTURE_LOG"], "a") as log:
     log.write("nvim:start:" + os.environ.get("NVIM_APPNAME", "nvim") + ":" + str(shutil.which("nvim")) + "\\n")
@@ -157,6 +158,7 @@ home = pathlib.Path(os.environ["HOME"])
 assert os.environ.get("MISE_AUTO_INSTALL") == "false"
 assert os.environ.get("MISE_NOT_FOUND_AUTO_INSTALL") == "false"
 assert os.environ.get("MISE_EXEC_AUTO_INSTALL") == "false"
+assert os.environ.get("MISE_DATA_DIR") == os.environ.get("FIXTURE_EXPECT_MISE_DATA_DIR", os.environ.get("MISE_DATA_DIR")), os.environ.get("MISE_DATA_DIR")
 assert pathlib.Path(os.environ["TMPDIR"]).is_dir()
 with open(os.environ["FIXTURE_LOG"], "a") as log:
     log.write("tmux:start\\n")
@@ -176,6 +178,7 @@ home = pathlib.Path(os.environ["HOME"])
 assert os.environ.get("MISE_AUTO_INSTALL") == "false"
 assert os.environ.get("MISE_NOT_FOUND_AUTO_INSTALL") == "false"
 assert os.environ.get("MISE_EXEC_AUTO_INSTALL") == "false"
+assert os.environ.get("MISE_DATA_DIR") == os.environ.get("FIXTURE_EXPECT_MISE_DATA_DIR", os.environ.get("MISE_DATA_DIR")), os.environ.get("MISE_DATA_DIR")
 assert pathlib.Path(os.environ["TMPDIR"]).is_dir()
 with open(os.environ["FIXTURE_LOG"], "a") as log:
     log.write("herdr:start\\n")
@@ -345,6 +348,8 @@ sys.exit(127)
                 saved = dict(self.env)
                 for key, value in env.items():
                     self.env[key] = str(self.home / value)
+                # Helpers must see the same mise data root that provided the shims.
+                self.env["FIXTURE_EXPECT_MISE_DATA_DIR"] = str(self.home / data_dir)
                 shim = self.home / data_dir / "shims/nvim"
                 shim.parent.mkdir(parents=True)
                 shutil.copy2(self.bin / "nvim", shim)
