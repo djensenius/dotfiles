@@ -78,21 +78,65 @@ def main():
             fail("submodules are not supported")
         committed.add(path)
 
+    indexed_dirs = set()
+    for path in indexed:
+        parts = path.split(b"/")
+        indexed_dirs.update(b"/".join(parts[:i]) for i in range(1, len(parts)))
+
+    directory_names = {}
+
+    def exact_entry(path):
+        try:
+            mode = os.lstat(path).st_mode
+        except FileNotFoundError:
+            return None
+        parent, name = os.path.split(path)
+        parent = parent or b"."
+        if parent not in directory_names:
+            with os.scandir(parent) as directory:
+                directory_names[parent] = {entry.name for entry in directory}
+        # A successful lookup with a different spelling can resolve an
+        # untracked or ignored name on case-folding/normalizing filesystems.
+        if name not in directory_names[parent]:
+            fail(f"filesystem-equivalent obstruction at {os.fsdecode(path)!r}; no changes made")
+        return mode
+
+    def check_indexed_directory(path):
+        if path not in indexed_dirs:
+            fail(f"obstruction at {os.fsdecode(path)!r}; no changes made")
+        pending = [path]
+        while pending:
+            parent = pending.pop()
+            with os.scandir(parent) as directory:
+                for entry in directory:
+                    child = parent + b"/" + entry.name
+                    mode = entry.stat(follow_symlinks=False).st_mode
+                    if stat.S_ISDIR(mode):
+                        if child not in indexed_dirs:
+                            fail(f"obstruction at {os.fsdecode(child)!r}; no changes made")
+                        pending.append(child)
+                    elif (child not in indexed or
+                          not (stat.S_ISREG(mode) or stat.S_ISLNK(mode))):
+                        fail(f"obstruction at {os.fsdecode(child)!r}; no changes made")
+
     # Check actual filesystem paths, including ignored entries and special
     # files that Git's untracked-file enumeration may not report.
     for path in committed | indexed:
         parts = path.split(b"/")
         for i in range(1, len(parts) + 1):
             current = b"/".join(parts[:i])
-            try:
-                mode = os.lstat(current).st_mode
-            except FileNotFoundError:
+            mode = exact_entry(current)
+            if mode is None:
                 break
             if i < len(parts):
                 if not stat.S_ISDIR(mode):
-                    fail(f"obstruction at {os.fsdecode(current)!r}; no changes made")
-            elif (stat.S_ISDIR(mode) or
-                  not (stat.S_ISREG(mode) or stat.S_ISLNK(mode)) or
+                    if (current not in indexed or
+                            not (stat.S_ISREG(mode) or stat.S_ISLNK(mode))):
+                        fail(f"obstruction at {os.fsdecode(current)!r}; no changes made")
+                    break
+            elif stat.S_ISDIR(mode):
+                check_indexed_directory(current)
+            elif (not (stat.S_ISREG(mode) or stat.S_ISLNK(mode)) or
                   (path in committed and path not in indexed)):
                 fail(f"obstruction at {os.fsdecode(current)!r}; no changes made")
 

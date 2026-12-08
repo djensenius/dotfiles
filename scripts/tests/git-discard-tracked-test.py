@@ -166,6 +166,162 @@ class DiscardTrackedTest(unittest.TestCase):
         self.assertEqual((path / "keep.ignored").read_text(), "ignored\n")
         self.assertEqual(self.git("stash", "list").stdout, b"")
 
+    def test_staged_file_to_directory_is_discarded(self):
+        self.git("rm", "-q", "tracked")
+        self.write("tracked/child", "staged child\n")
+        self.git("add", "tracked/child")
+        self.write("tracked/child", "unstaged child change\n")
+        self.write("other new", "keep untracked\n")
+        result = self.alias()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.repo / "tracked").read_text(), "base\n")
+        self.assertEqual(self.git("status", "--porcelain", "--untracked-files=no").stdout, b"")
+        self.git("stash", "pop")
+        self.assertEqual((self.repo / "other new").read_text(), "keep untracked\n")
+
+    def check_file_to_directory_obstruction(self, name):
+        self.git("rm", "-q", "tracked")
+        self.write("tracked/child", "staged child\n")
+        self.git("add", "tracked/child")
+        self.write("tracked/" + name, "keep obstruction\n")
+        self.write("other new", "keep untracked\n")
+        index = (self.repo / ".git" / "index").read_bytes()
+        result = self.alias()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"obstruction", result.stderr)
+        self.assertEqual((self.repo / ".git" / "index").read_bytes(), index)
+        self.assertEqual((self.repo / "tracked/child").read_text(), "staged child\n")
+        self.assertEqual((self.repo / "tracked" / name).read_text(), "keep obstruction\n")
+        self.assertEqual((self.repo / "other new").read_text(), "keep untracked\n")
+        self.assertEqual(self.git("stash", "list").stdout, b"")
+
+    def test_file_to_directory_with_untracked_child_aborts(self):
+        self.check_file_to_directory_obstruction("extra")
+
+    def test_file_to_directory_with_ignored_child_aborts(self):
+        self.check_file_to_directory_obstruction("extra.ignored")
+
+    def test_file_to_directory_with_nested_ignored_child_aborts(self):
+        self.git("rm", "-q", "tracked")
+        self.write("tracked/staged/child", "staged child\n")
+        self.git("add", "tracked/staged/child")
+        self.write("tracked/staged/extra.ignored", "keep ignored\n")
+        index = (self.repo / ".git" / "index").read_bytes()
+        result = self.alias()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"obstruction", result.stderr)
+        self.assertEqual((self.repo / ".git" / "index").read_bytes(), index)
+        self.assertEqual((self.repo / "tracked/staged/extra.ignored").read_text(), "keep ignored\n")
+        self.assertEqual(self.git("stash", "list").stdout, b"")
+
+    def test_file_to_directory_with_differently_cased_child_aborts(self):
+        self.git("rm", "-q", "tracked")
+        self.write("tracked/child", "staged child\n")
+        self.git("add", "tracked/child")
+        (self.repo / "tracked/child").unlink()
+        self.write("tracked/CHILD", "keep replacement\n")
+        index = (self.repo / ".git" / "index").read_bytes()
+        result = self.alias()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"obstruction", result.stderr)
+        self.assertEqual((self.repo / ".git" / "index").read_bytes(), index)
+        self.assertEqual((self.repo / "tracked/CHILD").read_text(), "keep replacement\n")
+        self.assertEqual(self.git("stash", "list").stdout, b"")
+
+    def test_staged_directory_to_file_is_discarded(self):
+        self.git("rm", "-qr", "nested name")
+        self.write("nested name", "staged file\n")
+        self.git("add", "nested name")
+        self.write("nested name", "unstaged file change\n")
+        self.write("other new", "keep untracked\n")
+        result = self.alias()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.repo / "nested name/target").read_text(), "base\n")
+        self.assertEqual((self.repo / "nested name/target.ignored").read_text(), "base\n")
+        self.assertEqual(self.git("status", "--porcelain", "--untracked-files=no").stdout, b"")
+        self.git("stash", "pop")
+        self.assertEqual((self.repo / "other new").read_text(), "keep untracked\n")
+
+    def check_directory_to_file_obstruction(self, name):
+        self.git("rm", "-qr", "nested name")
+        self.write("nested name", "staged file\n")
+        self.git("add", "nested name")
+        (self.repo / "nested name").unlink()
+        self.write("nested name/" + name, "keep obstruction\n")
+        self.write("other new", "keep untracked\n")
+        index = (self.repo / ".git" / "index").read_bytes()
+        result = self.alias()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"obstruction", result.stderr)
+        self.assertEqual((self.repo / ".git" / "index").read_bytes(), index)
+        self.assertEqual((self.repo / "nested name" / name).read_text(), "keep obstruction\n")
+        self.assertEqual((self.repo / "other new").read_text(), "keep untracked\n")
+        self.assertEqual(self.git("stash", "list").stdout, b"")
+
+    def test_directory_to_file_with_untracked_child_aborts(self):
+        self.check_directory_to_file_obstruction("extra")
+
+    def test_directory_to_file_with_ignored_child_aborts(self):
+        self.check_directory_to_file_obstruction("extra.ignored")
+
+    def check_equivalent_name(self, original, replacement, ignored):
+        if original != "tracked":
+            self.write(original, "base\n")
+            self.git("add", original)
+            self.git("commit", "-qm", "name fixture")
+        self.write(".gitignore", "*.ignored\n" + (replacement + "\n" if ignored else ""))
+        (self.repo / original).unlink()
+        self.write(replacement, "keep replacement\n")
+        self.write("other new", "keep untracked\n")
+        equivalent = (self.repo / original).exists()
+        index = (self.repo / ".git" / "index").read_bytes()
+        ignore = (self.repo / ".gitignore").read_bytes()
+        result = self.alias()
+        if equivalent:
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(b"filesystem-equivalent obstruction", result.stderr)
+            self.assertEqual((self.repo / ".git" / "index").read_bytes(), index)
+            self.assertEqual((self.repo / ".gitignore").read_bytes(), ignore)
+            self.assertEqual((self.repo / "other new").read_text(), "keep untracked\n")
+            self.assertEqual(self.git("stash", "list").stdout, b"")
+        else:
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual((self.repo / original).read_text(), "base\n")
+            self.git("stash", "pop")
+        self.assertEqual((self.repo / replacement).read_text(), "keep replacement\n")
+
+    def test_case_equivalent_ignored_name(self):
+        self.check_equivalent_name("tracked", "TRACKED", True)
+
+    def test_case_equivalent_untracked_name(self):
+        self.check_equivalent_name("tracked", "TRACKED", False)
+
+    def test_unicode_equivalent_ignored_name(self):
+        self.check_equivalent_name("café", "cafe\u0301", True)
+
+    def test_unicode_equivalent_untracked_name(self):
+        self.check_equivalent_name("café", "cafe\u0301", False)
+
+    def test_case_equivalent_parent_directory(self):
+        (self.repo / "nested name").rename(self.repo / "NESTED NAME")
+        self.write("tracked", "keep tracked change\n")
+        self.write("other new", "keep untracked\n")
+        equivalent = (self.repo / "nested name").exists()
+        index = (self.repo / ".git" / "index").read_bytes()
+        result = self.alias()
+        if equivalent:
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(b"filesystem-equivalent obstruction", result.stderr)
+            self.assertEqual((self.repo / ".git" / "index").read_bytes(), index)
+            self.assertEqual((self.repo / "tracked").read_text(), "keep tracked change\n")
+            self.assertEqual((self.repo / "other new").read_text(), "keep untracked\n")
+            self.assertEqual(self.git("stash", "list").stdout, b"")
+        else:
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.git("stash", "pop")
+        self.assertEqual((self.repo / "NESTED NAME/target").read_text(), "base\n")
+        self.assertEqual((self.repo / "NESTED NAME/target.ignored").read_text(), "base\n")
+
     def test_intent_to_add_replacement_aborts_without_changes(self):
         self.git("rm", "--cached", "-q", "tracked")
         self.write("tracked", "replacement\n")

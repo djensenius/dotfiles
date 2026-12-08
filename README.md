@@ -907,7 +907,9 @@ nested repositories, alternate Git metadata environments, and Git config
 environment files inside the worktree or command-line config overrides. Link
 the global gitconfig to this repo's `gitconfig`; a copied config without the
 adjacent helper cannot run the alias. Do not modify the worktree concurrently
-while it runs.
+while it runs. It also aborts if the filesystem reports an existing path under
+a different spelling from the Git index or HEAD, including case or Unicode
+normalization differences; this can conservatively reject legitimate paths.
 Git uses delta for its pager and interactive patch display when available, and
 otherwise passes output through unchanged. Its default editor honors `VISUAL`
 (except on a dumb terminal) and `EDITOR`, then prefers Neovim, `vi`, and
