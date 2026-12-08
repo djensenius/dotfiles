@@ -207,8 +207,17 @@ to `$HOME/go/bin`; it does not discover values stored only by `go env -w`.
 Linux setup installs Herdr plugins when the repo Herdr config is linked; see
 [Plugin prerequisites](#plugin-prerequisites) for what they need.
 
+`./install-linux` (including `--agents`, but not the minimal `--ai-sandbox`),
+Codespaces `./install.sh` and `./install-pi` install terminfo for SSH
+sessions from Kitty and Ghostty: `kitty-terminfo` provides `xterm-kitty`,
+and `ncurses-term` provides ncurses' `ghostty` entry on Debian/Ubuntu
+(`kitty-terminfo` and `ghostty-terminfo` on Arch). Where only `ghostty`
+exists, as on Ubuntu 26.04 and Debian 13, the installers compile a
+system-wide `xterm-ghostty` alias of it into `/etc/terminfo`.
+
 If you connect to a remote Linux host from Ghostty and `infocmp xterm-ghostty`
-fails on that host, install the terminfo from your **local Ghostty client**
+still fails on that host (for example Ubuntu 24.04 Codespaces, whose ncurses
+has no Ghostty entry), install the terminfo from your **local Ghostty client**
 to the remote host. The remote host needs `tic` installed; run this locally,
 substituting your SSH destination:
 
