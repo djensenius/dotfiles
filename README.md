@@ -113,10 +113,12 @@ available, setup installs TPM/tmux plugins, missing Lazy.nvim plugins,
 configured Mason language servers, debug adapters and tools, and Tree-sitter
 parsers. The Tree-sitter CLI is in the Linux mise tool set. If a custom
 configuration remains active after linking, its plugin step is skipped rather
-than changing it. Missing prerequisites are skipped or reported as appropriate;
-an attempted provisioning failure makes local or remote setup exit nonzero.
-Check the output for skips: success does not mean every tool or parser was
-installed. The first run may take a while.
+than changing it. When plugin provisioning is requested for an active repo-owned
+configuration, a missing required executable such as `nvim`, `tmux` or `git`
+causes local or remote setup to fail with a clear error and nonzero exit, even
+with `--skip-mise` or `--skip-packages`. Other provisioning failures also
+propagate. Check the output for skipped custom configurations: success does not
+mean every plugin, tool or parser was installed. The first run may take a while.
 
 **Go tool updates:** When go.nvim's build runs, its upstream-recommended
 `update_all_sync()` updates Go tools and can replace matching executables in
@@ -128,8 +130,9 @@ warns, but cannot stop another non-cooperating Neovim from starting after the
 check. Concurrent startup can cause upstream Lazy to remove a plugin checkout
 or its rocks; the check does not make concurrent use race-free.
 
-Use `--skip-plugins` to skip workstation plugin provisioning; it does not
-itself skip package or mise tool installation, and `--remote` forwards it.
+Use `--skip-plugins` to skip workstation plugin provisioning and its
+required-executable checks; it does not itself skip package or mise tool
+installation, and `--remote` forwards it.
 The minimal `--ai-sandbox` flows do not run workstation plugin provisioning.
 
 Even after TPM installs [tmux-thumbs](https://github.com/fcsonline/tmux-thumbs),
