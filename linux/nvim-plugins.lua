@@ -83,6 +83,9 @@ local function treesitter_step()
 				building[lang] = nil
 				if results[lang] then
 					failed[lang] = results[lang]
+				elseif not pcall(vim.treesitter.language.inspect, lang) then
+					-- Do not rebuild a parser that built but still does not load.
+					failed[lang] = "Arborist reported a successful build, but the parser does not load"
 				end
 			end
 		end)

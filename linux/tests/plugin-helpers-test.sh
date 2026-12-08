@@ -3,7 +3,7 @@
 set -euo pipefail
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)"
-tmp="$(mktemp -d)"
+tmp="$(cd -- "$(mktemp -d)" && pwd -P)"
 trap 'rm -rf -- "$tmp"' EXIT
 
 fail() {

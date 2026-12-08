@@ -144,8 +144,9 @@ than changing it. When plugin provisioning is requested for an active repo-owned
 configuration, a missing required executable such as `nvim`, `tmux`, `git` or
 `herdr` causes local or remote setup to fail with a clear error and nonzero
 exit, even with `--skip-mise` or `--skip-packages`. Check the output for
-skipped custom configurations. The first run may take a while: run setup on a fresh login and
-do not use the machine (for example, do not open Neovim) until it finishes.
+skipped custom configurations. The first run may take a while: run setup on a
+fresh login and do not use the machine (for example, do not open Neovim) until
+it finishes.
 
 **Go tool updates:** When go.nvim's build runs, its upstream-recommended
 `update_all_sync()` updates Go tools and can replace matching executables in

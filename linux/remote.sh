@@ -17,7 +17,7 @@ unchanged) and runs ./install-linux --agents there with the options above.
 --agents is implied. --dry-run still connects and clones; only the remote
 installation is previewed.
 --skip-plugins bypasses plugin setup; active repository configs otherwise
-require usable Neovim, tmux and Git executables.
+require usable Neovim, tmux, Git and Herdr executables.
 EOF
 }
 

@@ -166,4 +166,73 @@ exit, err = run_mason({ stylua = { installed = true }, selene = { installed = tr
 check("unknown package fails", exit == "cq!" and err:find("lua-language-server (unknown package)", 1, true), err)
 print("ok: Mason step fails for unknown packages")
 
+-- Run the Tree-sitter step with parser "good" loadable and parser "broken"
+-- never loadable, while Arborist reports every build as successful.
+local function run_treesitter()
+	local stderr, result, batches, now = {}, nil, 0, 0
+	local stub_modules = {
+		["config.treesitter-parsers"] = { "good", "broken" },
+		["arborist.install"] = {
+			is_installing = function()
+				return false
+			end,
+			install_batch = function(_, callback)
+				batches = batches + 1
+				callback({})
+			end,
+		},
+	}
+	local original_require = require
+	_G.require = function(name)
+		return stub_modules[name] or original_require(name)
+	end
+	_G.vim = {
+		env = { DOTFILES_NVIM_STEP = "treesitter" },
+		uv = {
+			now = function()
+				return now
+			end,
+		},
+		treesitter = {
+			language = {
+				inspect = function(lang)
+					assert(lang == "good", "no parser for " .. lang)
+				end,
+			},
+		},
+		cmd = function(cmd)
+			result = cmd
+		end,
+		-- Poll like vim.wait, advancing a fake clock, for at most 100 polls.
+		wait = function(_, condition, interval)
+			for _ = 1, 100 do
+				if condition() then
+					return true
+				end
+				now = now + interval
+			end
+			return false
+		end,
+	}
+	local real_stderr = io.stderr
+	io.stderr = {
+		write = function(_, text)
+			stderr[#stderr + 1] = text
+		end,
+	}
+	local ok, load_err = pcall(dofile, script)
+	io.stderr = real_stderr
+	_G.require = original_require
+	assert(ok, load_err)
+	return result, table.concat(stderr), batches
+end
+
+local batches
+exit, err, batches = run_treesitter()
+check("unloadable parser fails", exit == "cq!", err)
+check("unloadable parser named", err:find("Missing Tree-sitter parsers: broken", 1, true), err)
+check("unloadable parser reason", err:find("successful build, but the parser does not load", 1, true), err)
+check("unloadable parser built once", batches == 1, "install_batch calls: " .. batches)
+print("ok: Tree-sitter step fails, without rebuilding, for a built parser that does not load")
+
 print("nvim-plugins Lua tests passed")
