@@ -7,7 +7,9 @@ GHOSTTY_TERMINFO_DIR=/etc/terminfo
 
 # Ghostty sends TERM=xterm-ghostty, but Debian 13 / Ubuntu 26.04 ncurses-term
 # only names its entry `ghostty`. When just that name exists, compile a
-# system-wide xterm-ghostty alias of it.
+# system-wide xterm-ghostty alias of it. The alias is a compiled snapshot in
+# /etc/terminfo (searched first), so it does not track later ncurses-term
+# changes; to refresh it, `sudo rm /etc/terminfo/x/xterm-ghostty` and rerun.
 # Argument: root-command runner (for example as_root or sudo).
 # Sets GHOSTTY_TERMINFO_STATUS to present, aliased, missing or failed and
 # always returns 0, so callers warn rather than abort.

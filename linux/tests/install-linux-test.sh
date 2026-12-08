@@ -140,6 +140,8 @@ MOCK
 set -euo pipefail
 printf 'tic:%s\n' "\$*" >>"$log"
 cat >"$case_dir/tic-input"
+# A tic-fails marker simulates tic failing (for example an unwritable target).
+[ ! -e "$case_dir/tic-fails" ] || exit 1
 : >"$case_dir/terminfo/xterm-ghostty"
 MOCK
     cat >"$bin/mise" <<MOCK
@@ -278,10 +280,32 @@ run_debian_without_ghostty_terminfo_warns() {
 VERSION_ID="24.04"
 PRETTY_NAME="Ubuntu Old"'
 
-    run_installer "$os_release" "$log" "$output" "$home" "$bin"
+    local status=0
+    run_installer "$os_release" "$log" "$output" "$home" "$bin" || status=$?
 
+    [ "$status" -eq 0 ] || fail "installer exited $status after the missing Ghostty terminfo warning"
     assert_not_contains 'tic:' "$log"
     assert_contains 'No Ghostty terminfo on this host; from your local Ghostty client run: infocmp -x xterm-ghostty | ssh THIS-HOST -- tic -x -' "$output"
+}
+
+run_debian_ghostty_alias_failure_warns() {
+    local case_dir="$tmp/tic-fails" bin="$tmp/tic-fails/bin" log="$tmp/tic-fails/commands.log"
+    local output="$tmp/tic-fails/output.txt" os_release="$tmp/tic-fails/os-release" home="$tmp/tic-fails/home"
+    mkdir -p "$case_dir" "$home"
+    : >"$log"
+    write_common_mocks "$bin" "$log"
+    : >"$case_dir/tic-fails"
+    write_os_release "$os_release" 'ID=ubuntu
+PRETTY_NAME="Ubuntu Tic Fails"'
+
+    local status=0
+    run_installer "$os_release" "$log" "$output" "$home" "$bin" || status=$?
+
+    [ "$status" -eq 0 ] || fail "installer exited $status after the xterm-ghostty alias failed"
+    assert_contains 'tic:-x -o /etc/terminfo -' "$log"
+    [ ! -e "$case_dir/terminfo/xterm-ghostty" ] || fail 'failed tic still produced xterm-ghostty'
+    assert_contains 'Could not add the xterm-ghostty terminfo alias in /etc/terminfo; from your local Ghostty client run: infocmp -x xterm-ghostty | ssh THIS-HOST -- tic -x -' "$output"
+    assert_not_contains 'Added xterm-ghostty terminfo alias' "$output"
 }
 
 run_unsupported_is_guarded() {
@@ -662,6 +686,7 @@ run_debian_family_uses_apt
 run_debian_id_like_uses_apt
 run_arch_family_uses_pacman
 run_debian_without_ghostty_terminfo_warns
+run_debian_ghostty_alias_failure_warns
 run_unsupported_is_guarded
 run_raspberry_pi_os_is_redirected
 run_os_release_is_parsed_as_text

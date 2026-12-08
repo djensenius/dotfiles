@@ -213,11 +213,13 @@ sessions from Kitty and Ghostty: `kitty-terminfo` provides `xterm-kitty`,
 and `ncurses-term` provides ncurses' `ghostty` entry on Debian/Ubuntu
 (`kitty-terminfo` and `ghostty-terminfo` on Arch). Where only `ghostty`
 exists, as on Ubuntu 26.04 and Debian 13, the installers compile a
-system-wide `xterm-ghostty` alias of it into `/etc/terminfo`.
+system-wide `xterm-ghostty` alias of it into `/etc/terminfo`. The alias is
+a compiled snapshot that does not follow later `ncurses-term` updates; to
+refresh it, run `sudo rm /etc/terminfo/x/xterm-ghostty` and rerun the installer.
 
 If you connect to a remote Linux host from Ghostty and `infocmp xterm-ghostty`
-still fails on that host (for example Ubuntu 24.04 Codespaces, whose ncurses
-has no Ghostty entry), install the terminfo from your **local Ghostty client**
+still fails on that host (hosts whose ncurses lacks a `ghostty` entry, such
+as older Ubuntu releases), install the terminfo from your **local Ghostty client**
 to the remote host. The remote host needs `tic` installed; run this locally,
 substituting your SSH destination:
 
