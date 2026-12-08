@@ -238,6 +238,9 @@ cd ~/dotfiles
 ./install-linux --agents --aperture
 ```
 
+`./linux/install-workstation` is a shortcut for
+`./install-linux --agents --aperture`; any extra flags are forwarded.
+
 Alternatively, run from a checkout on the operator's machine (Linux or macOS):
 
 ```bash
