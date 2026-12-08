@@ -220,6 +220,23 @@ check_path 'Darwin leaves PATH unchanged' Darwin "$INITIAL_PATH" \
 check_path 'other non-Linux leaves PATH unchanged' FreeBSD "$INITIAL_PATH" \
     "GOBIN=$CASE_DIR/explicit" "GOPATH=$CASE_DIR/workspace"
 
+setup_case no-uname
+rm -- "$TEST_BIN/uname"
+mkdir -p "$HOME_DIR/go/bin" "$CASE_DIR/explicit" "$CASE_DIR/workspace/bin"
+for user in fixture david djensenius; do
+    # Keep a sentinel after the combined output so even stderr-only newlines
+    # cannot be stripped by command substitution.
+    output="$(
+        run_fish Linux "$INITIAL_PATH" "GO_PATH_TEST_USER=$user" \
+            "GOBIN=$CASE_DIR/explicit" "GOPATH=$CASE_DIR/workspace" \
+            -c "printf 'PATH=%s\nGOBIN=%s\n' (string join : -- \$PATH) \"\$GOBIN\"" 2>&1 &&
+            printf '%s' '<end>'
+    )" || fail "$user missing uname: Fish failed: $output"
+    expected="$(printf 'PATH=%s\nGOBIN=%s\n%s' "$INITIAL_PATH" "$CASE_DIR/explicit" '<end>')"
+    [ "$output" = "$expected" ] || fail "$user missing uname: unexpected stdout or stderr: $output"
+    printf 'ok: %s missing uname preserves PATH and GOBIN without stderr\n' "$user"
+done
+
 setup_case native-os
 mkdir -p "$HOME_DIR/go/bin"
 native_uname="$(command -p -v uname)" || fail 'system uname is unavailable'
