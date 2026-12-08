@@ -178,7 +178,7 @@ run_installer() {
     INSTALL_LINUX_FISH_PATH="$(dirname "$bin")/usr-local-bin/fish" \
     HOME="$home" \
     PATH="$bin:/usr/bin:/bin:/usr/sbin:/sbin" \
-        "$INSTALLER" --skip-links --skip-mise --yes "$@" >"$output" 2>&1
+        "$INSTALLER" --skip-links --skip-mise --skip-plugins --yes "$@" >"$output" 2>&1
 }
 
 run_debian_family_uses_apt() {
@@ -317,7 +317,7 @@ PRETTY_NAME="Ubuntu Test"'
     HOME="$home" \
     SUDO_USER=alice \
     PATH="$bin:/usr/bin:/bin:/usr/sbin:/sbin" \
-        "$INSTALLER" --skip-packages --skip-links --skip-mise --yes >"$output" 2>&1
+        "$INSTALLER" --skip-packages --skip-links --skip-mise --skip-plugins --yes >"$output" 2>&1
     status=$?
     set -e
 
@@ -338,7 +338,7 @@ PRETTY_NAME="Debian Test"'
     INSTALL_LINUX_OS_RELEASE="$os_release" \
     HOME="$home" \
     PATH="$bin:/usr/bin:/bin:/usr/sbin:/sbin" \
-        "$INSTALLER" --skip-packages --skip-mise --yes >"$output" 2>&1
+        "$INSTALLER" --skip-packages --skip-mise --skip-plugins --yes >"$output" 2>&1
 
     [ -d "$home/.config/herdr" ] && [ ! -L "$home/.config/herdr" ] || fail 'Herdr config directory is not a real directory'
     assert_symlink_to "$home/.config/herdr/config.toml" "$REPO_ROOT/herdr/config.toml"
@@ -359,7 +359,7 @@ PRETTY_NAME="Debian Test"'
     INSTALL_LINUX_OS_RELEASE="$os_release" \
     HOME="$home" \
     PATH="$bin:/usr/bin:/bin:/usr/sbin:/sbin" \
-        "$INSTALLER" --skip-packages --skip-links --yes >"$output" 2>&1
+        "$INSTALLER" --skip-packages --skip-links --skip-plugins --yes >"$output" 2>&1
 
     assert_symlink_to "$home/.config/mise" "$REPO_ROOT/mise"
     assert_contains "mise:trust $REPO_ROOT/mise/config.toml" "$log"
@@ -379,7 +379,7 @@ PRETTY_NAME="Debian Test"'
     INSTALL_LINUX_OS_RELEASE="$os_release" \
     HOME="$home" \
     PATH="$bin:/usr/bin:/bin:/usr/sbin:/sbin" \
-        "$INSTALLER" --skip-packages --skip-links --skip-mise --ai-tools --dry-run --yes >"$output" 2>&1
+        "$INSTALLER" --skip-packages --skip-links --skip-mise --skip-plugins --ai-tools --dry-run --yes >"$output" 2>&1
 
     assert_contains "[dry-run] $REPO_ROOT/ai-tools/install.sh" "$output"
     assert_contains 'AI/coding-agent tooling was requested with ./install-linux --ai-tools.' "$output"
@@ -558,7 +558,7 @@ run_fish_path_hook_is_validated() {
         set +e
         INSTALL_LINUX_OS_RELEASE="$os_release" INSTALL_LINUX_FISH_PATH="$bad" HOME="$home" \
             PATH="$bin:/usr/bin:/bin:/usr/sbin:/sbin" \
-            "$INSTALLER" --skip-links --skip-mise --yes >"$output" 2>&1
+            "$INSTALLER" --skip-links --skip-mise --skip-plugins --yes >"$output" 2>&1
         status=$?
         set -e
         [ "$status" -eq 1 ] || fail "invalid INSTALL_LINUX_FISH_PATH was accepted: $bad"
@@ -595,14 +595,20 @@ run_flag_validation() {
     HOME="$home" PATH="$bin:/usr/bin:/bin:/usr/sbin:/sbin" "$INSTALLER" --agents --help >"$after" 2>&1
     cmp -s "$before" "$after" || fail '--help --agents differs from --agents --help'
     assert_contains 'install-linux --agents — full Linux dotfiles and AI agent setup' "$before"
+    assert_contains '--skip-plugins' "$before"
+    HOME="$home" PATH="$bin:/usr/bin:/bin:/usr/sbin:/sbin" "$INSTALLER" --agents --skip-links --help >"$output" 2>&1
+    assert_contains 'install-linux --agents — full Linux dotfiles and AI agent setup' "$output"
     HOME="$home" PATH="$bin:/usr/bin:/bin:/usr/sbin:/sbin" "$INSTALLER" --help >"$output" 2>&1
     assert_contains '--agents ' "$output"
     assert_contains '--remote ' "$output"
+    assert_contains '--skip-plugins ' "$output"
+    assert_contains 'repository configs require usable tools' "$output"
     assert_contains 'Advanced:' "$output"
     assert_contains '--ai-sandbox --sandbox-mise' "$output"
     assert_not_contains 'full-setup' "$output"
     HOME="$home" PATH="$bin:/usr/bin:/bin:/usr/sbin:/sbin" "$INSTALLER" --help --remote >"$output" 2>&1
     assert_contains 'Usage: ./install-linux --remote' "$output"
+    assert_contains '--skip-plugins' "$output"
     [ ! -s "$log" ] || fail 'flag validation ran commands'
 }
 

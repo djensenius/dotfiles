@@ -8,13 +8,16 @@ usage() {
 install-linux --remote — run ./install-linux --agents on a remote Linux host over SSH
 
 Usage: ./install-linux --remote [--aperture] [--skip-packages] [--skip-mise]
-                                [--skip-mise-tools] [--skip-shell] [--force] [--dry-run] [--yes]
+                                [--skip-mise-tools] [--skip-plugins] [--skip-shell]
+                                [--force] [--dry-run] [--yes]
 
 Prompts for an SSH username (empty means ubuntu) and hostname, clones the
 dotfiles to ~/dotfiles on the remote host (an existing checkout is reused
 unchanged) and runs ./install-linux --agents there with the options above.
 --agents is implied. --dry-run still connects and clones; only the remote
 installation is previewed.
+--skip-plugins bypasses plugin setup; active repository configs otherwise
+require usable Neovim, tmux and Git executables.
 EOF
 }
 
@@ -22,7 +25,7 @@ options=()
 help=false
 while (($#)); do
     case "$1" in
-        --aperture|--skip-packages|--skip-mise|--skip-mise-tools|--skip-shell|--force|--dry-run|--yes)
+        --aperture|--skip-packages|--skip-mise|--skip-mise-tools|--skip-plugins|--skip-shell|--force|--dry-run|--yes)
             options+=("$1") ;;
         --agents) ;; # implied by --remote
         --help|-h) help=true ;;

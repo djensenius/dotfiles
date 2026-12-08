@@ -38,6 +38,8 @@ assert_noninteractive() {
        ${GIT_CONFIG_COUNT:-} = 1 && ${GIT_CONFIG_KEY_0:-} = credential.helper &&
        -n ${GIT_CONFIG_VALUE_0+x} && -z $GIT_CONFIG_VALUE_0 ]] ||
         fail 'test Git credential helpers were not disabled'
+    [[ ${MISE_AUTO_INSTALL:-} = false && ${MISE_NOT_FOUND_AUTO_INSTALL:-} = false &&
+       ${MISE_EXEC_AUTO_INSTALL:-} = false ]] || fail 'mise auto-install was not disabled'
 }
 
 make_mock_tpm() {
@@ -68,6 +70,11 @@ mock_git_root() {
 mock_git() {
     assert_noninteractive
     [[ -z ${TMUX+x} ]] || fail 'Git inherited TMUX'
+    if [[ ${1:-} = --version ]]; then
+        [[ ${MOCK_MISSING_GIT:-false} = false ]] || return 1
+        printf 'git version fixture\n'
+        return 0
+    fi
     if [[ ${MOCK_GIT_MODE:-fake} = real ]]; then
         exec "$REAL_GIT" "$@"
     fi
@@ -106,6 +113,11 @@ mock_git() {
 mock_tmux() {
     assert_noninteractive
     [[ -z ${TMUX+x} && -z ${TMUX_PANE+x} ]] || fail 'tmux inherited a live session'
+    if [[ ${1:-} = -V ]]; then
+        [[ ${MOCK_MISSING_TMUX:-false} = false ]] || return 1
+        printf 'tmux fixture\n'
+        return 0
+    fi
     [[ -d ${TMUX_TMPDIR:-} && $TMUX_TMPDIR = "$MOCK_TMP_ROOT/"* ]] ||
         fail 'tmux did not receive its own socket directory'
     local mode
@@ -260,6 +272,8 @@ setup_case() {
     mock_broken_plugin=
     mock_tmux_mode=fake
     mock_git_mode=fake
+    mock_missing_tmux=false
+    mock_missing_git=false
     output=
 }
 
@@ -274,6 +288,7 @@ run_helper() {
         "MOCK_CLONE_STATUS=$mock_clone_status" "MOCK_INSTALL_STATUS=$mock_install_status"
         "MOCK_BROKEN_PLUGIN=$mock_broken_plugin"
         "MOCK_TMUX_MODE=$mock_tmux_mode" "MOCK_GIT_MODE=$mock_git_mode"
+        "MOCK_MISSING_TMUX=$mock_missing_tmux" "MOCK_MISSING_GIT=$mock_missing_git"
         "REAL_TMUX=$REAL_TMUX" "REAL_GIT=$REAL_GIT"
     )
     [[ -z ${case_xdg+x} ]] || test_env+=("XDG_CONFIG_HOME=$case_xdg")
@@ -372,8 +387,8 @@ test_missing_dependencies() {
     ln -s "$(command -v dirname)" "$case_dir/limited/dirname"
     ln -s "$TEST_SCRIPT" "$case_dir/limited/git"
     path_override="$case_dir/limited"
-    run_ok
-    assert_contains 'Skipping tmux plugins: tmux is unavailable'
+    expect_status 1
+    assert_contains 'Tmux plugin setup requires a usable tmux executable'
     [[ ! -e $repo/tmux/plugins ]] || fail 'missing tmux changed plugin state'
 
     setup_case no-git
@@ -382,14 +397,30 @@ test_missing_dependencies() {
     ln -s "$(command -v dirname)" "$case_dir/limited/dirname"
     ln -s "$TEST_SCRIPT" "$case_dir/limited/tmux"
     path_override="$case_dir/limited"
-    run_ok
-    assert_contains 'Skipping tmux plugins: git is unavailable'
+    expect_status 1
+    assert_contains 'Tmux plugin setup requires a usable Git executable'
     assert_not_contains 'mock-tmux:'
     [[ ! -e $repo/tmux/plugins ]] || fail 'missing Git changed plugin state'
-    run_ok --dry-run
-    assert_contains 'Skipping tmux plugins: git is unavailable'
+    expect_status 1 --dry-run
+    assert_contains 'Tmux plugin setup requires a usable Git executable'
     [[ ! -e $repo/tmux/plugins && -z $(ls -A "$scratch") ]] || fail 'missing Git dry run changed state'
-    printf 'ok: missing tmux and Git\n'
+
+    setup_case missing-tmux-shim
+    mock_missing_tmux=true
+    expect_status 1
+    assert_contains 'Tmux plugin setup requires a usable tmux executable'
+    expect_status 1 --dry-run
+    assert_contains 'Tmux plugin setup requires a usable tmux executable'
+    [[ ! -e $repo/tmux/plugins && -z $(ls -A "$scratch") ]] || fail 'missing tmux shim changed state'
+
+    setup_case missing-git-shim
+    mock_missing_git=true
+    expect_status 1
+    assert_contains 'Tmux plugin setup requires a usable Git executable'
+    expect_status 1 --dry-run
+    assert_contains 'Tmux plugin setup requires a usable Git executable'
+    [[ ! -e $repo/tmux/plugins && -z $(ls -A "$scratch") ]] || fail 'missing Git shim changed state'
+    printf 'ok: missing tmux, Git, and unusable shims fail without installation\n'
 }
 
 test_custom_configs() {

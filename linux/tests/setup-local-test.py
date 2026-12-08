@@ -203,7 +203,7 @@ class LocalSetupTest(unittest.TestCase):
                 os.setgid(65534)
                 os.setuid(65534)
             preexec = drop_privileges
-        result = subprocess.run([str(ROOT / "install-linux"), "--agents", *args, "--yes"],
+        result = subprocess.run([str(ROOT / "install-linux"), "--agents", "--skip-plugins", *args, "--yes"],
                                 env=self.env, cwd=ROOT, text=True, capture_output=True,
                                 preexec_fn=preexec, umask=umask)
         self.assertEqual(result.returncode == 0, success, result.stdout + result.stderr)
@@ -276,6 +276,7 @@ fi""")
     def workstation_tmpdir_command(self, agents, *args, packages=False):
         command = [str(ROOT / "install-linux")]
         command += ["--agents", "--skip-shell"] if agents else ["--skip-links"]
+        command.append("--skip-plugins")
         if not packages:
             command.append("--skip-packages")
         return command + [*args, "--yes"]
@@ -792,7 +793,7 @@ before="$(umask)"
 before_hup="$(trap -p HUP)"
 before_int="$(trap -p INT)"
 before_term="$(trap -p TERM)"
-source "$1" --skip-packages --skip-links --yes
+source "$1" --skip-packages --skip-links --skip-plugins --yes
 test -z "${TMPDIR+x}"
 test -z "$(trap -p EXIT)"
 test "$(umask)" = "$before"
@@ -814,7 +815,7 @@ test "$(trap -p TERM)" = "$before_term"
 trap 'printf "previous\\n" >> "$FIXTURE_TRAP_LOG"' EXIT
 before_term="$(trap -p TERM)"
 status=0
-source "$1" --agents --skip-packages --skip-shell --yes || status=$?
+source "$1" --agents --skip-packages --skip-shell --skip-plugins --yes || status=$?
 test "$status" -eq 1
 test -z "${TMPDIR+x}"
 test "$(trap -p TERM)" = "$before_term"
@@ -1144,7 +1145,7 @@ fi
         self.env.update(PATH=f"{relative_bin}:/usr/bin:/bin",
                         REAL_MISE=str(real))
         result = subprocess.run(
-            [str(ROOT / "linux/install.sh"), "--skip-packages", "--skip-links",
+            [str(ROOT / "linux/install.sh"), "--skip-packages", "--skip-links", "--skip-plugins",
              "--skip-mise-tools", "--yes"],
             env=self.env, cwd=ROOT, text=True, capture_output=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -1175,7 +1176,7 @@ fi
                 wrapper.chmod(0o755)
                 self.env["PATH"] = f"{path_dir}:/usr/bin:/bin"
                 result = subprocess.run(
-                    [str(ROOT / "linux/install.sh"), "--skip-packages", "--skip-links",
+                    [str(ROOT / "linux/install.sh"), "--skip-packages", "--skip-links", "--skip-plugins",
                      "--skip-mise-tools", "--yes"],
                     env=self.env, cwd=cwd, text=True, capture_output=True)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -1202,7 +1203,7 @@ fi
                 wrapper.chmod(0o755)
                 self.env["PATH"] = f"{path_dir}:{self.bin}:/usr/bin:/bin"
                 result = subprocess.run(
-                    [str(ROOT / "linux/install.sh"), "--skip-packages", "--skip-links",
+                    [str(ROOT / "linux/install.sh"), "--skip-packages", "--skip-links", "--skip-plugins",
                      "--skip-mise-tools", "--yes"],
                     env=self.env, cwd=self.case, text=True, capture_output=True)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -1220,7 +1221,7 @@ fi
                          {"PROBE_BYPASS": "yes"}):
             with self.subTest(injected=injected):
                 result = subprocess.run(
-                    [str(ROOT / "linux/install.sh"), "--skip-packages", "--skip-links",
+                    [str(ROOT / "linux/install.sh"), "--skip-packages", "--skip-links", "--skip-plugins",
                      "--skip-mise-tools", "--yes"],
                     env={**self.env, **injected}, cwd=ROOT, text=True, capture_output=True)
                 self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -1234,7 +1235,7 @@ fi
         config.parent.mkdir(parents=True)
         config.write_text('[tools]\nnode = "22.0.0"\n')
         result = subprocess.run(
-            [str(ROOT / "linux/install.sh"), "--skip-packages", "--skip-links",
+            [str(ROOT / "linux/install.sh"), "--skip-packages", "--skip-links", "--skip-plugins",
              "--skip-mise-tools", "--yes"],
             env={**self.env, "REAL_MISE": str(real), "PROBE_BYPASS": "yes",
                  "BASH_FUNC_exec%%": "() { return 0; }"},
@@ -1248,7 +1249,7 @@ fi
         executable.write_text("#!/bin/sh\nexit 0\n")
         executable.chmod(0o755)
         result = subprocess.run(
-            [str(ROOT / "linux/install.sh"), "--skip-packages", "--skip-links",
+            [str(ROOT / "linux/install.sh"), "--skip-packages", "--skip-links", "--skip-plugins",
              "--skip-mise-tools", "--yes"],
             env={**self.env, "BASH_FUNC_mise%%": "() { return 0; }"},
             cwd=self.case, text=True, capture_output=True)
@@ -1284,7 +1285,7 @@ exit 99""")
         self.run_full("--skip-packages", "--skip-shell", "--skip-mise-tools", "--dry-run")
         self.assertFalse(probe_env.exists())
         result = subprocess.run(
-            [str(ROOT / "linux/install.sh"), "--skip-packages", "--skip-links",
+            [str(ROOT / "linux/install.sh"), "--skip-packages", "--skip-links", "--skip-plugins",
              "--skip-mise-tools", "--yes"],
             env=self.env, cwd=ROOT, text=True, capture_output=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -2091,7 +2092,7 @@ test "$MISE_AUTO_INSTALL" = true
 test "$XDG_DATA_HOME" = {shlex.quote(str(self.case / "hostile-data"))}
 printf '%s\\n' "$*" >> {shlex.quote(str(self.log))}""")
         result = subprocess.run(
-            [str(ROOT / "install-linux"), "--skip-packages", "--skip-links", "--yes"],
+            [str(ROOT / "install-linux"), "--skip-packages", "--skip-links", "--skip-plugins", "--yes"],
             env=self.env, cwd=ROOT, text=True, capture_output=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.log.read_text().splitlines(), [

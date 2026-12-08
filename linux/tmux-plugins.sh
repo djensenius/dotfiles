@@ -43,21 +43,23 @@ if [[ ! -d "$runtime_dir" || ! "$runtime_dir" -ef "$repo_dir/tmux" ]]; then
     exit 0
 fi
 
-if ! command -v tmux >/dev/null 2>&1; then
-    printf 'Skipping tmux plugins: tmux is unavailable.\n'
-    exit 0
-fi
-if ! command -v git >/dev/null 2>&1; then
-    printf 'Skipping tmux plugins: git is unavailable.\n'
-    exit 0
-fi
-
 # Do not let a surrounding tmux session or Git worktree redirect our work.
 # Retain the user's Git configuration and credential helpers, but prohibit
 # terminal/askpass prompts for both the TPM clone and TPM's plugin clones.
 unset TMUX TMUX_PANE GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
 export GIT_TERMINAL_PROMPT=0 GIT_ASKPASS=/bin/false
 export SSH_ASKPASS=/bin/false SSH_ASKPASS_REQUIRE=force GCM_INTERACTIVE=Never
+export MISE_AUTO_INSTALL=false MISE_NOT_FOUND_AUTO_INSTALL=false MISE_EXEC_AUTO_INSTALL=false
+
+# Executable shims can exist even when their managed tool is missing.
+if ! command -v tmux >/dev/null 2>&1 || ! command tmux -V </dev/null >/dev/null 2>&1; then
+    printf 'Tmux plugin setup requires a usable tmux executable for the active repository config; install it or use --skip-plugins.\n' >&2
+    exit 1
+fi
+if ! command -v git >/dev/null 2>&1 || ! command git --version </dev/null >/dev/null 2>&1; then
+    printf 'Tmux plugin setup requires a usable Git executable for the active repository config; install it or use --skip-plugins.\n' >&2
+    exit 1
+fi
 
 is_git_root() {
     local root
