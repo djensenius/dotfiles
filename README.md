@@ -118,6 +118,10 @@ an attempted provisioning failure makes local or remote setup exit nonzero.
 Check the output for skips: success does not mean every tool or parser was
 installed. The first run may take a while.
 
+**Go tool updates:** When go.nvim's build runs, its upstream-recommended
+`update_all_sync()` updates Go tools and can replace matching executables in
+`GOBIN` (or Go's default tool bin).
+
 On the target, close all other Neovim sessions before plugin provisioning and
 keep them closed until it finishes. Setup checks for existing sessions and
 warns, but cannot stop another non-cooperating Neovim from starting after the
