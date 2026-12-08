@@ -13,6 +13,8 @@ if [[ ${BASH_SOURCE[0]} != "$0" ]]; then
             printf 'mock TPM inherited a tmux session or lacks a private socket directory\n' >&2
             return 1
         fi
+        # TPM emits an empty line when the legacy @tpm_plugins option is unset.
+        printf '\n'
         awk '/^[ \t]*set(-option)? +-g +@plugin/ {
             gsub(/["\047]/, "", $4); print $4
         }' "${XDG_CONFIG_HOME:-$HOME/.config}/tmux/tmux.conf"
@@ -41,15 +43,34 @@ assert_noninteractive() {
 make_mock_tpm() {
     local target="$1"
     mkdir -p "$target/.git" "$target/bin" "$target/scripts/helpers"
+    ln -s "$MOCK_TEST_SCRIPT" "$target/tpm"
     ln -s "$MOCK_TEST_SCRIPT" "$target/bin/install_plugins"
     ln -s "$MOCK_TEST_SCRIPT" "$target/scripts/install_plugins.sh"
+    ln -s "$MOCK_TEST_SCRIPT" "$target/scripts/source_plugins.sh"
     ln -s "$MOCK_TEST_SCRIPT" "$target/scripts/helpers/plugin_functions.sh"
     touch "$target/scripts/helpers/utility.sh" "$target/scripts/helpers/shell_echo_functions.sh"
+}
+
+mock_git_root() {
+    local root
+    root="$(cd -P -- "$1" && pwd -P)" || return 1
+    while :; do
+        if [[ -d $root/.git || -f $root/.git ]]; then
+            printf '%s\n' "$root"
+            return 0
+        fi
+        [[ $root != / ]] || return 1
+        root="${root%/*}"
+        [[ -n $root ]] || root=/
+    done
 }
 
 mock_git() {
     assert_noninteractive
     [[ -z ${TMUX+x} ]] || fail 'Git inherited TMUX'
+    if [[ ${MOCK_GIT_MODE:-fake} = real ]]; then
+        exec "$REAL_GIT" "$@"
+    fi
     if [[ ${1:-} = clone ]]; then
         [[ $# = 3 && $2 = https://github.com/tmux-plugins/tpm &&
            $3 = "$HOME/.config/tmux/plugins/tpm" ]] || fail 'unexpected TPM clone'
@@ -60,9 +81,23 @@ mock_git() {
             return "$MOCK_CLONE_STATUS"
         fi
         make_mock_tpm "$3"
-    elif [[ ${1:-} = -C && ${3:-} = rev-parse && ${4:-} = --show-toplevel ]]; then
-        [[ -d $2/.git || -f $2/.git ]] || return 1
-        printf '%s\n' "$2"
+    elif [[ ${1:-} = -C ]]; then
+        local root
+        root="$(mock_git_root "$2")" || return 1
+        case "${3:-}:${4:-}" in
+            rev-parse:--show-toplevel) printf '%s\n' "$root" ;;
+            rev-parse:--verify)
+                [[ $# = 5 && $5 = 'HEAD^{commit}' ]] || fail 'unexpected Git revision query'
+                [[ ! -e $root/.git/no-head ]] || return 1
+                printf 'mock-commit\n'
+                ;;
+            ls-files:--error-unmatch)
+                [[ $# = 6 && $5 = -- ]] || fail 'unexpected Git file query'
+                [[ ! -e $root/.git/untracked-entrypoint && -e $root/$6 ]] || return 1
+                printf '%s\n' "$6"
+                ;;
+            *) fail "unexpected Git command: $*" ;;
+        esac
     else
         fail "unexpected Git command: $*"
     fi
@@ -151,10 +186,15 @@ mock_install_plugins() {
         name="${name##*/}"
         name="${name%.git}"
         destination="$HOME/.config/tmux/plugins/$name"
-        if [[ -d $destination/.git ]]; then
+        if [[ ${MOCK_BROKEN_PLUGIN:-} = "$name" && ! -e $destination && ! -L $destination ]]; then
+            mkdir -p "$destination"
+            touch "$destination/partial"
+            printf 'mock-plugin:incomplete:%s\n' "$name"
+        elif [[ -d $destination/.git ]]; then
             printf 'mock-plugin:already:%s\n' "$name"
         else
             mkdir -p "$destination/.git"
+            ln -s "$MOCK_TEST_SCRIPT" "$destination/$name.tmux"
             touch "$destination/installed"
             printf 'mock-plugin:installed:%s\n' "$name"
         fi
@@ -169,7 +209,7 @@ case "${0##*/}" in
     git) mock_git "$@"; exit ;;
     tmux) mock_tmux "$@"; exit ;;
     install_plugins) mock_install_plugins "$@"; exit ;;
-    tmux-load-plugins.sh) touch "$MOCK_CASE/unexpected-loader"; exit ;;
+    tmux-load-plugins.sh|tpm|source_plugins.sh) touch "$MOCK_CASE/unexpected-loader"; exit ;;
 esac
 
 # Test subprocesses never inherit the host's session, Herdr, or Git credentials.
@@ -185,6 +225,7 @@ ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)"
 TEST_SCRIPT="$ROOT/linux/tests/tmux-plugins-test.sh"
 MOCK_TEST_SCRIPT="$TEST_SCRIPT"
 REAL_TMUX="$(command -v tmux)" || fail 'real tmux is required for the socket isolation test'
+REAL_GIT="$(command -v git)" || fail 'real Git is required for the parent checkout test'
 tmp="$(mktemp -d /tmp/tmux-plugins-test.XXXXXX)"
 active_live_dir=
 active_live_home=
@@ -206,7 +247,7 @@ setup_case() {
     home="$case_dir/home"
     bin="$case_dir/bin"
     scratch="$tmp/s/$1"
-    mkdir -p "$repo/linux" "$repo/tmux" "$repo/scripts" "$home/.config" "$bin" "$scratch"
+    mkdir -p "$repo/.git" "$repo/linux" "$repo/tmux" "$repo/scripts" "$home/.config" "$bin" "$scratch"
     cp "$ROOT/linux/tmux-plugins.sh" "$repo/linux/tmux-plugins.sh"
     cp "$ROOT/tmux/tmux.conf" "$repo/tmux/tmux.conf"
     ln -s "$repo/tmux" "$home/.config/tmux"
@@ -216,7 +257,9 @@ setup_case() {
     unset case_xdg incoming_tmux incoming_tmpdir incoming_pane path_override socket_root_override
     mock_clone_status=0
     mock_install_status=0
+    mock_broken_plugin=
     mock_tmux_mode=fake
+    mock_git_mode=fake
     output=
 }
 
@@ -229,7 +272,9 @@ run_helper() {
         "GIT_CONFIG_COUNT=1" "GIT_CONFIG_KEY_0=credential.helper" "GIT_CONFIG_VALUE_0="
         "MOCK_TEST_SCRIPT=$TEST_SCRIPT" "MOCK_CASE=$case_dir" "MOCK_TMP_ROOT=$socket_root"
         "MOCK_CLONE_STATUS=$mock_clone_status" "MOCK_INSTALL_STATUS=$mock_install_status"
-        "MOCK_TMUX_MODE=$mock_tmux_mode" "REAL_TMUX=$REAL_TMUX"
+        "MOCK_BROKEN_PLUGIN=$mock_broken_plugin"
+        "MOCK_TMUX_MODE=$mock_tmux_mode" "MOCK_GIT_MODE=$mock_git_mode"
+        "REAL_TMUX=$REAL_TMUX" "REAL_GIT=$REAL_GIT"
     )
     [[ -z ${case_xdg+x} ]] || test_env+=("XDG_CONFIG_HOME=$case_xdg")
     [[ -z ${incoming_tmux+x} ]] || test_env+=("TMUX=$incoming_tmux")
@@ -288,6 +333,7 @@ test_already_present() {
     setup_case present
     make_mock_tpm "$repo/tmux/plugins/tpm"
     mkdir -p "$repo/tmux/plugins/tmux-yank/.git" "$repo/tmux/plugins/unlisted"
+    ln -s "$TEST_SCRIPT" "$repo/tmux/plugins/tmux-yank/yank.tmux"
     touch "$repo/tmux/plugins/tmux-yank/keep" "$repo/tmux/plugins/unlisted/keep"
     run_ok
     assert_not_contains 'mock-git:clone'
@@ -346,10 +392,12 @@ test_custom_configs() {
     setup_case custom-xdg
     case_xdg="$case_dir/other-config"
     mkdir -p "$case_xdg/tmux"
-    cp "$repo/tmux/tmux.conf" "$case_xdg/tmux/tmux.conf"
+    cp "$ROOT/tmux/post-tpm.conf" "$case_xdg/tmux/tmux.conf"
     run_ok
     assert_contains 'active XDG config is not the repository config'
-    cmp -s "$case_xdg/tmux/tmux.conf" "$repo/tmux/tmux.conf" || fail 'custom XDG config changed'
+    assert_not_contains 'mock-git:clone'
+    assert_not_contains 'mock-tmux:'
+    cmp -s "$case_xdg/tmux/tmux.conf" "$ROOT/tmux/post-tpm.conf" || fail 'custom XDG config changed'
     [[ ! -e $repo/tmux/plugins ]] || fail 'custom XDG config caused installation'
 
     setup_case xdg-missing
@@ -364,18 +412,24 @@ test_custom_configs() {
     ln -s "$repo/tmux/tmux.conf" "$case_xdg/tmux/tmux.conf"
     rm "$home/.config/tmux"
     mkdir -p "$home/.config/tmux"
-    touch "$home/.config/tmux/tmux.conf"
+    cp "$ROOT/tmux/post-tpm.conf" "$home/.config/tmux/tmux.conf"
     run_ok
     assert_contains 'preserving other tmux config'
+    assert_not_contains 'mock-git:clone'
+    assert_not_contains 'mock-tmux:'
     [[ -f $home/.config/tmux/tmux.conf && ! -e $home/.config/tmux/plugins ]] ||
         fail 'retained default config was modified'
+    cmp -s "$home/.config/tmux/tmux.conf" "$ROOT/tmux/post-tpm.conf" || fail 'default config changed'
 
     setup_case custom-legacy
-    touch "$home/.tmux.conf"
+    cp "$ROOT/tmux/post-tpm.conf" "$home/.tmux.conf"
     run_ok
     assert_contains 'preserving other tmux config'
+    assert_not_contains 'mock-git:clone'
+    assert_not_contains 'mock-tmux:'
     [[ -f $home/.tmux.conf && ! -e $repo/tmux/plugins ]] || fail 'legacy config was modified'
-    printf 'ok: retained XDG, default and legacy configurations\n'
+    cmp -s "$home/.tmux.conf" "$ROOT/tmux/post-tpm.conf" || fail 'legacy config changed'
+    printf 'ok: active custom XDG, default and legacy configurations are preserved\n'
 }
 
 test_linked_xdg_config() {
@@ -409,6 +463,7 @@ test_failed_plugin_install() {
     setup_case install-fail
     make_mock_tpm "$repo/tmux/plugins/tpm"
     mkdir -p "$repo/tmux/plugins/tmux-yank/.git"
+    ln -s "$TEST_SCRIPT" "$repo/tmux/plugins/tmux-yank/yank.tmux"
     touch "$repo/tmux/plugins/tmux-yank/keep"
     mock_install_status=37
     expect_status 37
@@ -453,6 +508,9 @@ test_conflicting_plugin_path() {
     setup_case plugin-conflict
     make_mock_tpm "$repo/tmux/plugins/tpm"
     mkdir -p "$repo/tmux/plugins/tmux-yank"
+    local parent_root
+    parent_root="$(mock_git_root "$repo/tmux/plugins/tmux-yank")"
+    [[ $parent_root -ef $repo ]] || fail 'empty plugin fixture did not inherit the parent Git root'
     touch "$repo/tmux/plugins/tmux-yank/keep"
     expect_status 1
     assert_contains 'Plugin path is incomplete or conflicting'
@@ -480,6 +538,82 @@ test_conflicting_plugin_path() {
         fail 'dangling plugin symlink was replaced'
     assert_socket_cleaned
     printf 'ok: conflicting plugin path is preserved\n'
+}
+
+real_git() {
+    env -i HOME="$home" PATH=/usr/bin:/bin:/usr/sbin:/sbin \
+        GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+        GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=credential.helper GIT_CONFIG_VALUE_0= \
+        GIT_TERMINAL_PROMPT=0 GIT_ASKPASS=/bin/false SSH_ASKPASS=/bin/false \
+        SSH_ASKPASS_REQUIRE=force GCM_INTERACTIVE=Never "$REAL_GIT" "$@"
+}
+
+test_real_parent_git_inheritance() {
+    setup_case parent-git
+    rm -rf "$repo/.git"
+    real_git init -q -b main "$repo"
+    make_mock_tpm "$repo/tmux/plugins/tpm"
+    rm -rf "$repo/tmux/plugins/tpm/.git"
+    real_git init -q -b main "$repo/tmux/plugins/tpm"
+    mkdir -p "$repo/tmux/plugins/tmux-yank"
+    touch "$repo/tmux/plugins/tmux-yank/keep"
+
+    local parent_root
+    parent_root="$(real_git -C "$repo/tmux/plugins/tmux-yank" rev-parse --show-toplevel)"
+    [[ $parent_root -ef $repo ]] || fail 'real Git did not find the enclosing dotfiles checkout'
+    real_git -C "$repo/tmux/plugins/tmux-yank" remote || fail 'real Git did not accept the parent checkout'
+    mock_git_mode=real
+    expect_status 1
+    assert_contains 'Plugin path is incomplete or conflicting'
+    assert_not_contains 'mock-tpm:start'
+    [[ -f $repo/tmux/plugins/tmux-yank/keep && ! -e $repo/tmux/plugins/tmux-yank/.git ]] ||
+        fail 'parent-checkout conflict was altered'
+    assert_socket_cleaned
+    printf 'ok: real Git parent checkout cannot mask a conflicting plugin\n'
+}
+
+test_post_install_validation() {
+    setup_case false-success
+    mock_broken_plugin=tmux-yank
+    expect_status 1
+    assert_contains 'mock-tpm:finished'
+    assert_contains 'Installed plugin is not a usable Git checkout'
+    [[ -f $repo/tmux/plugins/tmux-yank/partial && ! -e $repo/tmux/plugins/tmux-yank/.git ]] ||
+        fail 'false-success plugin directory was altered'
+    local parent_root
+    parent_root="$(mock_git_root "$repo/tmux/plugins/tmux-yank")"
+    [[ $parent_root -ef $repo ]] || fail 'false-success fixture did not inherit the parent Git root'
+    assert_socket_cleaned
+
+    setup_case no-entrypoint
+    make_mock_tpm "$repo/tmux/plugins/tpm"
+    mkdir -p "$repo/tmux/plugins/tmux-yank/.git"
+    touch "$repo/tmux/plugins/tmux-yank/keep"
+    expect_status 1
+    assert_contains 'Installed plugin has no tracked executable .tmux file'
+    [[ -f $repo/tmux/plugins/tmux-yank/keep ]] || fail 'incomplete checkout was altered'
+    assert_socket_cleaned
+
+    setup_case untracked-entrypoint
+    make_mock_tpm "$repo/tmux/plugins/tpm"
+    mkdir -p "$repo/tmux/plugins/tmux-yank/.git"
+    ln -s "$TEST_SCRIPT" "$repo/tmux/plugins/tmux-yank/yank.tmux"
+    touch "$repo/tmux/plugins/tmux-yank/.git/untracked-entrypoint"
+    expect_status 1
+    assert_contains 'Installed plugin has no tracked executable .tmux file'
+    [[ -L $repo/tmux/plugins/tmux-yank/yank.tmux ]] || fail 'untracked entrypoint was altered'
+    assert_socket_cleaned
+
+    setup_case no-head
+    make_mock_tpm "$repo/tmux/plugins/tpm"
+    mkdir -p "$repo/tmux/plugins/tmux-yank/.git"
+    ln -s "$TEST_SCRIPT" "$repo/tmux/plugins/tmux-yank/yank.tmux"
+    touch "$repo/tmux/plugins/tmux-yank/.git/no-head"
+    expect_status 1
+    assert_contains 'Installed plugin is not a usable Git checkout'
+    [[ -f $repo/tmux/plugins/tmux-yank/.git/no-head ]] || fail 'unborn checkout was altered'
+    assert_socket_cleaned
+    printf 'ok: post-TPM checkout roots and usable files are validated\n'
 }
 
 test_long_tmpdir() {
@@ -566,6 +700,8 @@ test_failed_clone
 test_failed_plugin_install
 test_conflicting_tpm_paths
 test_conflicting_plugin_path
+test_real_parent_git_inheritance
+test_post_install_validation
 test_long_tmpdir
 test_tpm_path_mismatch
 test_live_socket_isolation

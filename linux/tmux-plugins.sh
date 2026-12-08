@@ -58,8 +58,10 @@ is_git_root() {
 }
 
 valid_tpm() {
-    [[ -d "$tpm_dir" && -f "$tpm_dir/bin/install_plugins" && -x "$tpm_dir/bin/install_plugins" &&
+    [[ -d "$tpm_dir" && -f "$tpm_dir/tpm" && -x "$tpm_dir/tpm" &&
+       -f "$tpm_dir/bin/install_plugins" && -x "$tpm_dir/bin/install_plugins" &&
        -f "$tpm_dir/scripts/install_plugins.sh" && -x "$tpm_dir/scripts/install_plugins.sh" &&
+       -f "$tpm_dir/scripts/source_plugins.sh" && -x "$tpm_dir/scripts/source_plugins.sh" &&
        -f "$tpm_dir/scripts/helpers/plugin_functions.sh" &&
        -f "$tpm_dir/scripts/helpers/utility.sh" &&
        -f "$tpm_dir/scripts/helpers/shell_echo_functions.sh" ]] && is_git_root "$tpm_dir"
@@ -151,8 +153,10 @@ fi
 
 # TPM can clone into an existing empty directory. Refuse all conflicting
 # destinations first rather than changing user-owned or incomplete plugins.
+plugin_names=()
 while IFS= read -r line; do
     read -r -a entries <<<"$line"
+    [ "${#entries[@]}" -gt 0 ] || continue
     for plugin in "${entries[@]}"; do
         plugin="${plugin%%#*}"
         plugin="${plugin##*/}"
@@ -161,6 +165,7 @@ while IFS= read -r line; do
             printf 'Invalid TPM plugin destination; refusing installation.\n' >&2
             exit 1
         fi
+        plugin_names+=("$plugin")
         path="$plugin_dir/$plugin"
         if [[ -e "$path" || -L "$path" ]]; then
             if [[ ! -d "$path" ]] || ! is_git_root "$path"; then
@@ -171,10 +176,48 @@ while IFS= read -r line; do
     done
 done <<<"$plugins"
 
+if [ "${#plugin_names[@]}" -eq 0 ]; then
+    printf 'No TPM plugins were found; refusing installation.\n' >&2
+    exit 1
+fi
+
 if "$tpm_dir/bin/install_plugins" </dev/null; then
-    printf 'Tmux plugin installation complete.\n'
+    :
 else
     status=$?
     printf 'Tmux plugin installation failed (exit %s).\n' "$status" >&2
     exit "$status"
 fi
+
+# TPM considers a directory installed if "git remote" succeeds, even when
+# Git actually found the enclosing dotfiles checkout. Confirm each result is
+# its own checkout and has the executable files TPM will load.
+has_plugin_entrypoint() {
+    local entry
+    for entry in "$1"/*.tmux; do
+        if [[ -f "$entry" && -x "$entry" ]] &&
+            git -C "$1" ls-files --error-unmatch -- "${entry##*/}" </dev/null >/dev/null 2>&1; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+for plugin in "${plugin_names[@]}"; do
+    path="$plugin_dir/$plugin"
+    if [[ ! -d "$path" ]] || ! is_git_root "$path" ||
+        ! git -C "$path" rev-parse --verify 'HEAD^{commit}' </dev/null >/dev/null 2>&1; then
+        printf 'Installed plugin is not a usable Git checkout; preserving: %s\n' "$path" >&2
+        exit 1
+    fi
+    if [[ "$plugin" = tpm ]]; then
+        if ! valid_tpm; then
+            printf 'Installed TPM is incomplete; preserving: %s\n' "$path" >&2
+            exit 1
+        fi
+    elif ! has_plugin_entrypoint "$path"; then
+        printf 'Installed plugin has no tracked executable .tmux file; preserving: %s\n' "$path" >&2
+        exit 1
+    fi
+done
+printf 'Tmux plugin installation complete.\n'
