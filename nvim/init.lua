@@ -2,6 +2,7 @@ if vim.loader then
 	vim.loader.enable()
 end
 vim.opt.termguicolors = true
+vim.opt.shell = vim.fn.executable("/bin/zsh") == 1 and "/bin/zsh" or "/bin/sh"
 require("basic")
 -- require("vim._core.ui2").enable({})
 local lazypath = vim.fn.stdpath("data") .. "/lazy/lazy.nvim"
@@ -26,5 +27,4 @@ require("lazy").setup({
 	-- automatically check for plugin updates
 	checker = { enabled = true },
 })
-vim.opt.shell = "/bin/zsh"
 require("keys")

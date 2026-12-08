@@ -143,8 +143,8 @@ else:
         self.assertIn("# user change", setup.read_text())
 
     def test_forwards_only_whitelisted_options(self):
-        options = ("--skip-packages", "--skip-mise", "--skip-mise-tools", "--skip-shell", "--force",
-                   "--dry-run", "--yes", "--aperture")
+        options = ("--skip-packages", "--skip-mise", "--skip-mise-tools", "--skip-plugins",
+                   "--skip-shell", "--force", "--dry-run", "--yes", "--aperture")
         for option in options:
             with self.subTest(option=option):
                 self.run_setup(args=(option,))
@@ -152,7 +152,7 @@ else:
         self.run_setup(args=options)
         self.assertIn("local:--agents " + " ".join(options) + "\n", self.log())
         (self.case / "ssh-log").unlink()
-        for option in ("--unknown", "--yes;touch injected", "--skip-packages=1",
+        for option in ("--unknown", "--yes;touch injected", "--skip-packages=1", "--skip-plugins;touch injected",
                        "--aperture $(touch injected)", "--ai-sandbox", "--sandbox-mise",
                        "--ai-tools", "--skip-links", "--full-setup"):
             with self.subTest(invalid=option):
@@ -166,6 +166,7 @@ else:
             with self.subTest(args=args):
                 output = self.run_setup(args=args)
                 self.assertIn("Usage: ./install-linux --remote", output)
+                self.assertIn("--skip-plugins", output)
                 self.assertNotIn("SSH username [ubuntu]:", output)
         result = subprocess.run([str(ROOT / "install-linux"), "--help", "--remote"],
                                 text=True, capture_output=True, env=self.env)

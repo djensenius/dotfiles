@@ -25,6 +25,18 @@ jobs:
         run: herdr/tests/herdr-cli-update-test.sh
       - name: 'Test Ghostty terminfo setup'
         run: bash linux/tests/ghostty-terminfo-test.sh
+      - name: 'Test Linux Tree-sitter compatibility'
+        run: python3 -B linux/tests/tree-sitter-compat-test.py
+      - name: 'Test Linux Neovim and Herdr plugin helpers'
+        run: bash linux/tests/plugin-helpers-test.sh
+      - name: 'Install tmux and Lua for Linux plugin tests'
+        run: sudo apt-get update && sudo apt-get install -y tmux lua5.1
+      - name: 'Test Linux Neovim plugin verification Lua'
+        run: lua5.1 linux/tests/nvim-plugins-lua-test.lua
+      - name: 'Test Linux tmux plugin helper'
+        run: bash linux/tests/tmux-plugins-test.sh
+      - name: 'Test Linux workstation plugin setup'
+        run: python3 -B linux/tests/workstation-plugins-test.py
       - name: 'Test macOS bootstrap'
         run: |
           mac/tests/brewfile-mise-lint.sh

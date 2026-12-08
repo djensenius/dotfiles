@@ -5784,7 +5784,8 @@ else:
         config = self.home / ".pi/agent/settings.json"
         config.parent.mkdir(parents=True)
         config.write_text('{"keep":true}\n')
-        args = [str(ROOT / "install-linux"), "--agents", "--skip-packages", "--skip-mise", "--skip-shell", "--yes"]
+        args = [str(ROOT / "install-linux"), "--agents", "--skip-packages", "--skip-mise",
+                "--skip-shell", "--skip-plugins", "--yes"]
         for _ in range(2):
             result = subprocess.run(args, env=self.env, text=True, capture_output=True,
                                     preexec_fn=lambda: os.umask(0o777))
@@ -5866,7 +5867,8 @@ else:
         self.mock("copilot", "echo 1")
         script = self.mock_opencode_download()
         (self.home / ".bashrc").write_text("keep\n")
-        args = [str(ROOT / "install-linux"), "--agents", "--skip-packages", "--skip-mise", "--skip-shell", "--yes"]
+        args = [str(ROOT / "install-linux"), "--agents", "--skip-packages", "--skip-mise",
+                "--skip-shell", "--skip-plugins", "--yes"]
         for _ in range(2):
             result = subprocess.run(args, env=self.env, text=True, capture_output=True)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -5903,7 +5905,8 @@ else:
             if os.geteuid() == 0:
                 raise RuntimeError("test must run as a non-root user")
 
-        args = [str(ROOT / "install-linux"), "--agents", "--skip-packages", "--skip-mise", "--skip-shell", "--yes"]
+        args = [str(ROOT / "install-linux"), "--agents", "--skip-packages", "--skip-mise",
+                "--skip-shell", "--skip-plugins", "--yes"]
         for _ in range(2):
             result = subprocess.run(args, env=self.env, text=True, capture_output=True,
                                     preexec_fn=nonroot_with_umask)

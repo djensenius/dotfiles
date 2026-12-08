@@ -86,7 +86,7 @@ run_installer() {
         cd "$tmp/elsewhere"
         case "$platform" in
             mac) bash "$TEST_REPO/mac/install.sh" --only links "$@" ;;
-            linux) bash "$TEST_REPO/linux/install.sh" --skip-packages --skip-mise --yes "$@" ;;
+            linux) bash "$TEST_REPO/linux/install.sh" --skip-packages --skip-mise --skip-plugins --yes "$@" ;;
             pi)
                 bash "$TEST_REPO/pi/install.sh" --skip-apt --skip-mise --skip-tmux \
                     --skip-nvim --skip-herdr --yes "$@"

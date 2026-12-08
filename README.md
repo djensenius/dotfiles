@@ -106,6 +106,70 @@ requires system Git 2.45.0 or newer. For the full workstation setup with AI
 agent CLIs, use `./install-linux --agents`, or `./install-linux --remote` from
 another machine (see [Full Linux setup and AI agents](#full-linux-setup-and-ai-agents)).
 
+Both `./install-linux` and `./install-linux --agents` install workstation
+plugins synchronously, like the Codespaces `./install.sh` steps but waiting
+for each to finish; `--remote` runs the latter on the target. With the
+repo-owned configurations active, setup runs:
+
+- **Neovim** (`linux/nvim-plugins.sh`, which runs `linux/nvim-plugins.lua` in
+  headless Neovim because `nvim +cmd +qa` exits 0 even when the command fails):
+  1. Lazy sync. It fails if lazy.nvim itself did not load (for example, its
+     first-run clone failed), or if any configured plugin is not installed or
+     reported a clone, update or build error.
+  2. Installs every parser in `nvim/lua/config/treesitter-parsers.lua` that
+     does not load yet (native builds; Arborist's WASM builds are off), once
+     any install already in progress finishes. A parser that fails to build
+     is not retried; the step fails, naming each missing parser and its
+     error, and gives up after about 15 minutes. The `latex` parser needs
+     `node` (from mise); without it, setup warns and `latex` fails.
+  3. `MasonToolsInstallSync`, then waits up to 10 minutes for the
+     mason-tool-installer and mason-lspconfig `ensure_installed` packages
+     (lspconfig names mapped to Mason packages); it fails and names any that
+     are unknown or not installed. A package that Mason itself reports as
+     unsupported on this platform (such as `selene` on Linux arm64) is
+     skipped with a warning instead. The DAP adapter (`delve`) is in the
+     mason-tool-installer list.
+
+  Every step runs even if an earlier one fails; setup then exits nonzero and
+  lists the failed steps. Other plugin startup errors are not checked.
+- **tmux** (`linux/tmux-plugins.sh`): TPM and its plugins.
+- **Herdr** (`linux/herdr-plugins.sh`): the same marketplace plugins as
+  Codespaces `./install.sh`, removing the legacy `herdr-picker-plus` first.
+  Every plugin is attempted; a failed install or legacy removal makes setup
+  exit nonzero and lists the failures.
+
+The Tree-sitter CLI and Herdr are in the Linux mise tool set. If a custom
+configuration remains active after linking, its plugin step is skipped rather
+than changing it. When plugin provisioning is requested for an active repo-owned
+configuration, a missing required executable such as `nvim`, `tmux`, `git` or
+`herdr` causes local or remote setup to fail with a clear error and nonzero
+exit, even with `--skip-mise` or `--skip-packages`. Check the output for
+skipped custom configurations. The first run may take a while: run setup on a
+fresh login and do not use the machine (for example, do not open Neovim) until
+it finishes.
+
+**Go tool updates:** When go.nvim's build runs, its upstream-recommended
+`update_all_sync()` updates Go tools and can replace matching executables in
+`GOBIN` (or Go's default tool bin).
+
+Use `--skip-plugins` to skip workstation plugin provisioning and its
+required-executable checks; it does not itself skip package or mise tool
+installation, and `--remote` forwards it.
+The minimal `--ai-sandbox` flows do not run workstation plugin provisioning.
+
+Even after TPM installs [tmux-thumbs](https://github.com/fcsonline/tmux-thumbs),
+a missing native binary triggers its separate interactive installer on first
+use; Linux setup does not run it.
+For updates, that upstream installer removes the existing `thumbs` binary
+before prompting.
+
+On a non-dry-run workstation setup, if `TMPDIR` is unset, setup creates an
+owned private temporary directory under `$HOME` for mise and plugin builds and
+cleans it on exit. This can avoid a small default `/tmp` when `$HOME` has more
+space. An explicitly set `TMPDIR` is preserved even if empty. Local `--dry-run`
+writes no state; neither dry-runs nor the minimal sandbox create this temporary
+directory.
+
 Fish comes from pacman on Arch-family systems. On Debian/Ubuntu-family systems
 it is **not** installed from apt: setup downloads the official
 [Fish 4.9.3 release](https://github.com/fish-shell/fish-shell/releases/tag/4.9.3)
@@ -126,13 +190,22 @@ Debian-family setup uses `/usr/local/bin/fish` for the Fish version check,
 `/etc/shells` and the login shell. With `--skip-packages`, setup uses
 `/usr/local/bin/fish` when present and otherwise Fish from PATH.
 
-On Linux, the shared mise manifest also installs Neovim, eza, bat, ripgrep, fd,
-dust, gping, bottom, lazygit and delta (git-delta). These entries use mise's
-`os = ["linux"]` option, so macOS keeps installing them from `mac/Brewfile`;
-`mac/tests/brewfile-mise-lint.sh` ignores such Linux-only entries but still
-rejects any unrestricted overlap between mise and the Brewfiles. Because gping
-runs the system `ping`, the baseline packages include `iputils-ping` on
-Debian/Ubuntu and `iputils` on Arch.
+On Linux, the shared mise manifest also installs Neovim, the Tree-sitter CLI,
+eza, bat, ripgrep, fd, dust, gping, bottom, lazygit, delta (git-delta) and
+Television (`tv`, for the Herdr `termscope` plugin). These
+entries use mise's `os = ["linux"]` option, so macOS keeps installing them from
+`mac/Brewfile`; `mac/tests/brewfile-mise-lint.sh` ignores such Linux-only entries
+but still rejects any unrestricted overlap between mise and the Brewfiles.
+Because gping runs the system `ping`, the baseline packages include
+`iputils-ping` on Debian/Ubuntu and `iputils` on Arch.
+
+The manifest already includes `cargo-binstall`; mise uses it for supported
+prebuilt Cargo tools when available and can fall back to source builds. Linux
+Fish honors exported `GOBIN` or `GOPATH` when locating Go tools, falling back
+to `$HOME/go/bin`; it does not discover values stored only by `go env -w`.
+
+Linux setup installs Herdr plugins when the repo Herdr config is linked; see
+[Plugin prerequisites](#plugin-prerequisites) for what they need.
 
 If you connect to a remote Linux host from Ghostty and `infocmp xterm-ghostty`
 fails on that host, install the terminfo from your **local Ghostty client**
@@ -191,8 +264,9 @@ whose installer has no `--agents` option), remote setup stops before
 installing anything and asks you to update `~/dotfiles` on the remote host
 deliberately (for example with `git pull`) and retry.
 Remote setup forwards only `--aperture`, `--skip-packages`, `--skip-mise`,
-`--skip-mise-tools`, `--skip-shell`, `--force`, `--dry-run` and `--yes`; other
-options are rejected before connecting, and `--help` shows remote usage.
+`--skip-mise-tools`, `--skip-plugins`, `--skip-shell`, `--force`, `--dry-run`
+and `--yes`; other options are rejected before connecting, and `--help` shows
+remote usage.
 Remote `--dry-run` still connects over SSH and clones the repository if needed;
 only the remote `install-linux --agents` installation is previewed.
 
@@ -284,6 +358,7 @@ a newer Fish and rerun setup. The version is checked after package installation
 and before Fish migration, links, or login-shell changes, including with
 `--skip-shell`. `--skip-mise` skips mise and its tools;
 `--skip-mise-tools` configures mise without installing its tools;
+`--skip-plugins` skips workstation plugin provisioning;
 `--skip-shell` leaves the login shell unchanged; `--force` backs up conflicting
 configuration before linking. `--dry-run` previews changes, and `--yes` skips the installer confirmation. Sudo may still
 prompt. See `./install-linux --agents --help`.
@@ -853,6 +928,9 @@ plugin manifests:
 git pull
 ./install-pi                     # or ./install-pi --dry-run to preview
 
+# Linux workstation: relink and sync repo-owned Neovim/tmux/Herdr plugins
+./install-linux                  # or --agents; use --dry-run to preview
+
 # AI/coding-agent tools: rerun whenever ai-tools/ changes
 ./ai-tools/install.sh              # ./install-agent-stack still forwards here
 ```
@@ -866,6 +944,11 @@ it links repo configs, copies the Pi-specific mise manifest, and re-runs the
 package/plugin sync steps that plain symlinks cannot cover. Run
 `./install-pi --ai-tools` when that Raspberry Pi should also receive the full
 AI/coding-agent tooling stack.
+
+On Linux, the workstation plugin step runs `Lazy! sync`, which installs,
+updates and cleans Lazy plugins to match the repo spec, and re-runs the Herdr
+plugin installs (which also update them). Pass `--skip-plugins` to omit that
+step.
 
 `./ai-tools/install.sh` merges shared Pi coding-agent config into `~/.pi/agent`
 instead of replacing the directory. Non-overlapping user state, such as extra
@@ -918,7 +1001,8 @@ For local installation, most configurations can be symlinked to your `~/.config`
    ln -sf ~/.dotfiles/herdr/config.toml ~/.config/herdr/config.toml
    ln -sfn ~/.dotfiles/herdr/scripts ~/.config/herdr/scripts
    ```
-   Then install the plugins listed in the [herdr](#herdr) section below.
+   Then choose and install the plugins you need; see
+   [Plugin prerequisites](#plugin-prerequisites).
    The separate desktop app uses only a
    [settings.json file link](#herdr-app); do not link its whole directory.
 
@@ -1878,28 +1962,27 @@ silently:
 | `python3` (3.11+) | `termscope`, `kuwa72.focus-attention` |
 | `jq` | `vim-herdr-navigation`, `herdr-floax`, `jt.command-palette` |
 | `fzf` | `jt.command-palette` |
-| `fd` | `termscope` file picker |
-| [Television](https://github.com/alexpasmantier/television) 0.15+ | `termscope` — its build step installs this **via Homebrew**, so `brew` must be on `PATH` or the plugin install fails |
+| `fd` | `termscope` file picker (Linux: mise; macOS: `mac/Brewfile`) |
+| [Television](https://github.com/alexpasmantier/television) 0.15+ | [`termscope`](https://github.com/iurysza/termscope#requirements) — an existing `tv` on `PATH`, at the absolute `TERMSCOPE_TV` path, or in its Homebrew search paths works; otherwise its installer needs Homebrew to install or upgrade it. Linux `./install-linux` installs `tv` with mise; macOS uses `mac/Brewfile` |
 | Clipboard command (`pbcopy` on macOS, `wl-copy` on Wayland, `xclip`/`xsel` on X11) | `herdr-pluck` |
 | OpenSSH server with host keys | `heeler` pairing (`Remote Login` on macOS; run `sudo ssh-keygen -A` if host keys are missing) |
 
-`install.sh` does **not** install Herdr itself. Once `herdr` is on `PATH`, re-running
-`./install.sh` installs or refreshes every plugin (`install` doubles as the update
-path, so a rerun pulls the latest revision). Without `herdr`, the script logs a warning
-and skips the plugin phase entirely — which is what happens in a fresh Codespace. To do
-it by hand:
+Codespaces `./install.sh` and Linux `./install-linux` (via
+`linux/herdr-plugins.sh`, only when `${XDG_CONFIG_HOME:-~/.config}/herdr/config.toml`
+is the repo's)
+install the same subset of plugins with `--yes`, refreshing them on reruns
+(`install` is also Herdr's update path), and remove the legacy
+`herdr-picker-plus`. Without `herdr` on `PATH`, Codespaces warns and skips the
+plugin phase, while Linux fails when its repo Herdr config is linked (use
+`--skip-plugins` to bypass). Codespaces does **not** install Herdr itself;
+Linux gets it from mise.
+`./install-mac` installs missing plugins from the full
+[`herdr/plugins.txt`](herdr/plugins.txt) list. To install other plugins from
+that list by hand:
 
 ```bash
-herdr plugin install paulbkim-dev/vim-herdr-navigation --yes
-herdr plugin install JanTvrdik/herdr-command-palette --yes
-herdr plugin install rmarganti/herdr-pluck --yes
-herdr plugin install Tyru5/herdr-floax --yes
-herdr plugin install thanhdat77/herdr-navigator --yes
-herdr plugin install iurysza/termscope --yes
+herdr plugin list
 herdr plugin install wyattjoh/herdr-plugin-renamer --yes
-herdr plugin install kuwa72/herdr-focus-attention --yes
-herdr plugin install juninaba/herdr-slack-notify --yes
-herdr plugin install ZingerLittleBee/Heeler/plugin --yes
 ```
 
 ### [k9s](https://k9scli.io) ([repo](https://github.com/derailed/k9s))

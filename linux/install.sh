@@ -13,6 +13,7 @@ DO_PACKAGES=true
 DO_LINKS=true
 DO_MISE=true
 DO_MISE_TOOLS=true
+DO_PLUGINS=true
 DO_AI_TOOLS=false
 DRY_RUN=false
 ASSUME_YES=false
@@ -147,7 +148,8 @@ show_help() {
 install-linux --agents — full Linux dotfiles and AI agent setup
 
 Usage: ./install-linux --agents [--aperture] [--skip-packages] [--skip-mise]
-                                [--skip-mise-tools] [--skip-shell] [--force] [--dry-run] [--yes]
+                                [--skip-mise-tools] [--skip-plugins] [--skip-shell]
+                                [--force] [--dry-run] [--yes]
 
 Links shared dotfiles, installs their packages and mise tools, and installs AI CLIs.
 --aperture explicitly enables the private providers and MCP servers.
@@ -157,6 +159,8 @@ On Debian/Ubuntu, Fish 4.9.3 is installed from the checksum-verified official
 release as /usr/local/bin/fish; Arch uses pacman Fish.
 Keep an existing SSH session open until a new login works. The current shell is not replaced.
 --force backs up conflicting config paths; --skip-mise-tools skips mise tool installation.
+--skip-plugins skips Neovim, tmux and Herdr plugin setup; otherwise active
+repository configs require usable executables and missing tools cause setup to fail.
 --skip-packages requires existing Git and libatomic.so.1 for a new Hermes install.
 Use ./install-linux --remote [options] to run this on another host over SSH.
 --help shows this help.
@@ -186,7 +190,8 @@ Runs, in order:
      (Debian/Ubuntu: official Fish 4.9.3 binary as /usr/local/bin/fish)
   2. common dotfile symlinks into ~/.config, keeping Herdr state dirs real
   3. mise installation, ~/.config/mise link, and global tool install
-  4. optional AI/coding-agent tooling stack (with --ai-tools)
+  4. Neovim, tmux and Herdr plugin setup
+  5. optional AI/coding-agent tooling stack (with --ai-tools)
 
 Options:
   --agents           Full setup: shared dotfiles, packages, mise tools, Fish login
@@ -197,6 +202,8 @@ Options:
   --skip-links       Do not create common ~/.config symlinks (mise link uses --skip-mise)
   --skip-mise        Do not install mise or run mise install
   --skip-mise-tools  Install/link mise, but do not run mise install
+  --skip-plugins     Do not install Neovim, tmux or Herdr plugins (otherwise active
+                     repository configs require usable tools)
   --skip-shell       With --agents, leave the login shell unchanged
   --ai-tools         Install ./ai-tools/install.sh after Linux setup (needs Git >= 2.45)
   --aperture         Opt in to Aperture providers and MCP (requires --agents or --ai-sandbox)
@@ -552,8 +559,22 @@ mise_config_points_to_repo() {
     [ "$active_resolved" = "$repo_resolved" ]
 }
 
+# mise's data directory as setup's mise commands see it. full_mise_command
+# clears MISE_* (including MISE_DATA_DIR) but keeps XDG_DATA_HOME; other runs
+# inherit the caller's environment.
+mise_data_dir() {
+    local xdg_data="${XDG_DATA_HOME:-$HOME/.local/share}"
+    if $FULL_SETUP; then
+        printf '%s/mise\n' "$xdg_data"
+    else
+        printf '%s\n' "${MISE_DATA_DIR:-$xdg_data/mise}"
+    fi
+}
+
+# Put ~/.local/bin and mise's shims on PATH. The shims directory defaults to
+# the one setup's mise commands use (see mise_data_dir).
 add_mise_paths_to_path() {
-    local bin_dir="$HOME/.local/bin" shims="$HOME/.local/share/mise/shims"
+    local bin_dir="$HOME/.local/bin" shims="${1:-$(mise_data_dir)/shims}"
     case ":$PATH:" in
         *":$bin_dir:"*) ;;
         *) export PATH="$bin_dir:$PATH" ;;
@@ -651,6 +672,65 @@ full_mise_command() (
     cd -- "$HOME" || die "Cannot enter HOME for mise: $HOME"
     as_user "${clean_env[@]}" "$@"
 )
+
+cleanup_workstation_build_tmpdir() {
+    local status="$1"
+    rm -rf -- "$WORKSTATION_BUILD_TMPDIR" ||
+        warn "Could not remove temporary build directory: $WORKSTATION_BUILD_TMPDIR" || true
+    exit "$status"
+}
+
+workstation_build_signal() {
+    if $WORKSTATION_BUILD_TMPDIR_READY; then
+        exit "$1"
+    fi
+    [ "$WORKSTATION_PENDING_SIGNAL" -ne 0 ] || WORKSTATION_PENDING_SIGNAL="$1"
+}
+
+setup_workstation_build_tmpdir() {
+    WORKSTATION_BUILD_TMPDIR_READY=false
+    WORKSTATION_PENDING_SIGNAL=0
+    # Record signals until mktemp's result is assigned and cleanup is installed.
+    trap 'workstation_build_signal 129' HUP
+    trap 'workstation_build_signal 130' INT
+    trap 'workstation_build_signal 143' TERM
+    WORKSTATION_BUILD_TMPDIR="$(
+        # A process-group signal must not kill mktemp before it reports its path.
+        trap '' HUP INT TERM
+        umask 077
+        mktemp -d "$HOME/.dotfiles-build.XXXXXXXXXX"
+    )" ||
+        { [ "$WORKSTATION_PENDING_SIGNAL" -eq 0 ] || exit "$WORKSTATION_PENDING_SIGNAL"
+          die "Cannot create a private build temporary directory under $HOME"; }
+    trap 'cleanup_workstation_build_tmpdir "$?"' EXIT
+    export TMPDIR="$WORKSTATION_BUILD_TMPDIR"
+    WORKSTATION_BUILD_TMPDIR_READY=true
+    [ "$WORKSTATION_PENDING_SIGNAL" -eq 0 ] || exit "$WORKSTATION_PENDING_SIGNAL"
+}
+
+run_with_workstation_build_tmpdir() {
+    local status
+    local -a temporary_signal_traps=()
+    # Wait for the scoped cleanup before exiting when only this shell is signaled.
+    if [ -z "$(trap -p HUP)" ]; then
+        trap 'exit 129' HUP
+        temporary_signal_traps+=(HUP)
+    fi
+    if [ -z "$(trap -p INT)" ]; then
+        trap 'exit 130' INT
+        temporary_signal_traps+=(INT)
+    fi
+    if [ -z "$(trap -p TERM)" ]; then
+        trap 'exit 143' TERM
+        temporary_signal_traps+=(TERM)
+    fi
+    (setup_workstation_build_tmpdir; run_installation)
+    status=$?
+    if [ "${#temporary_signal_traps[@]}" -gt 0 ]; then
+        trap - "${temporary_signal_traps[@]}"
+    fi
+    return "$status"
+}
 
 check_mise_config() {
     if $FULL_SETUP; then
@@ -789,6 +869,72 @@ install_mise() {
     add_mise_paths_to_path
     ok "mise tools installed"
 }
+
+install_workstation_plugins() (
+    $DO_PLUGINS || { skip "Skipping workstation plugins (--skip-plugins)"; return; }
+    step "Installing workstation plugins"
+    if $DRY_RUN; then
+        log "[dry-run] If the repository Neovim config is active, would install plugins via $LINUX_DIR/nvim-plugins.sh"
+        log "[dry-run] If the repository tmux config is active and compatible, would install plugins via $LINUX_DIR/tmux-plugins.sh"
+        log "[dry-run] If the repository Herdr config is active, would install plugins via $LINUX_DIR/herdr-plugins.sh"
+        log "[dry-run] Plugin prerequisites will be checked during setup."
+        return
+    fi
+
+    # A missing mise-managed tool must not install itself through a shim.
+    export MISE_AUTO_INSTALL=false MISE_NOT_FOUND_AUTO_INSTALL=false MISE_EXEC_AUTO_INSTALL=false
+    # Shims and the helpers' mise must use the data directory setup installed into.
+    MISE_DATA_DIR="$(mise_data_dir)"
+    export MISE_DATA_DIR
+    add_mise_paths_to_path
+    local active_nvim="${XDG_CONFIG_HOME:-$HOME/.config}/${NVIM_APPNAME:-nvim}"
+    local nvim_bin="" nvim_helper="$LINUX_DIR/nvim-plugins.sh" status
+    if [ ! -d "$active_nvim" ] || [ ! "$active_nvim" -ef "$DOTFILES_DIR/nvim" ]; then
+        skip "Skipping Neovim plugins: active config is not the repository config: $active_nvim"
+    else
+        if ! nvim_bin="$(command -v nvim)" || ! selected_command_path "$nvim_bin" >/dev/null ||
+            ! "$nvim_bin" --version </dev/null >/dev/null 2>&1; then
+            die "Neovim plugin setup requires a usable nvim executable for the active repository config; install it or use --skip-plugins."
+        fi
+        [ -f "$nvim_helper" ] && [ -x "$nvim_helper" ] ||
+            die "Neovim plugin helper is missing or not executable: $nvim_helper"
+        if "$nvim_helper"; then
+            :
+        else
+            status=$?
+            warn "Neovim plugin setup failed (exit $status)."
+            return "$status"
+        fi
+    fi
+
+    if [ ! -f "$DOTFILES_DIR/tmux/tmux.conf" ]; then
+        skip "Skipping tmux plugins: repository tmux config is unavailable"
+    else
+        [ -f "$LINUX_DIR/tmux-plugins.sh" ] && [ -x "$LINUX_DIR/tmux-plugins.sh" ] ||
+            die "Tmux plugin helper is missing or not executable: $LINUX_DIR/tmux-plugins.sh"
+        if "$LINUX_DIR/tmux-plugins.sh"; then
+            :
+        else
+            status=$?
+            warn "Tmux plugin setup failed (exit $status)."
+            return "$status"
+        fi
+    fi
+
+    if [ ! -f "$DOTFILES_DIR/herdr/config.toml" ]; then
+        skip "Skipping Herdr plugins: repository Herdr config is unavailable"
+    else
+        [ -f "$LINUX_DIR/herdr-plugins.sh" ] && [ -x "$LINUX_DIR/herdr-plugins.sh" ] ||
+            die "Herdr plugin helper is missing or not executable: $LINUX_DIR/herdr-plugins.sh"
+        if "$LINUX_DIR/herdr-plugins.sh"; then
+            :
+        else
+            status=$?
+            warn "Herdr plugin setup failed (exit $status)."
+            return "$status"
+        fi
+    fi
+)
 
 install_ai_tools() {
     $DO_AI_TOOLS || return 0
@@ -1417,7 +1563,8 @@ install_sandbox_mise() {
             done
             (cd -- "$HOME" && "${mise_env[@]}" "${installer_env[@]}" bash -o pipefail -c 'curl -fsSL https://mise.run | sh')
         fi
-        add_mise_paths_to_path
+        # The sandbox runs mise with env -i, so it uses the default data directory.
+        add_mise_paths_to_path "$HOME/.local/share/mise/shims"
         mise_env[3]="PATH=$PATH"
         have mise || $DRY_RUN || die "mise install failed"
         if have mise; then mise_bin="$(command -v mise)"; fi
@@ -1678,6 +1825,7 @@ main() {
             --skip-links)      DO_LINKS=false ;;
             --skip-mise)       DO_MISE=false ;;
             --skip-mise-tools) DO_MISE_TOOLS=false ;;
+            --skip-plugins)    DO_PLUGINS=false ;;
             --ai-tools)        DO_AI_TOOLS=true ;;
             --ai-sandbox)      AI_SANDBOX=true ;;
             --sandbox-mise)    SANDBOX_MISE=true ;;
@@ -1726,6 +1874,19 @@ main() {
     fi
     printf '%s🐧 install-linux — Linux dotfiles setup%s\n' "$C_BOLD" "$C_RESET"
     preflight
+
+    if ! $DRY_RUN && { ! $AI_SANDBOX || $FULL_SETUP; } && [[ ! ${TMPDIR+x} ]]; then
+        # A sourced installer or existing cleanup/signal traps need their own scope.
+        if [[ ${BASH_SOURCE[0]} != "$0" ]] || [ -n "$(trap -p EXIT HUP INT TERM)" ]; then
+            run_with_workstation_build_tmpdir
+            return
+        fi
+        setup_workstation_build_tmpdir
+    fi
+    run_installation
+}
+
+run_installation() {
     preflight_full_mise before
     if $AI_SANDBOX; then
         if $FULL_SETUP; then
@@ -1824,6 +1985,7 @@ main() {
             fi
             link_configs
             install_mise
+            install_workstation_plugins || return "$?"
             check_full_fish_version
             configure_login_shell
         fi
@@ -1836,6 +1998,7 @@ main() {
     fi
     link_configs
     install_mise
+    install_workstation_plugins || return "$?"
     install_ai_tools
 
     step "Done"
