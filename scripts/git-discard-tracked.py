@@ -27,11 +27,37 @@ def main():
     if len(sys.argv) != 1:
         fail("arguments are not supported")
 
+    # These can put Git's mutable metadata in the worktree, where it could
+    # otherwise be mistaken for an untracked file by the temporary index.
+    for name in ("GIT_INDEX_FILE", "GIT_WORK_TREE", "GIT_DIR", "GIT_COMMON_DIR",
+                 "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+                 "GIT_SHALLOW_FILE", "GIT_GRAFT_FILE", "GIT_CONFIG",
+                 "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"):
+        if os.environ.get(name):
+            fail(f"{name} is not supported; no changes made")
+
     root = git("rev-parse", "--show-toplevel")
     if not root.endswith(b"\n"):
         fail("cannot determine worktree root")
     os.chdir(os.fsdecode(root[:-1]))
+    for name in ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM"):
+        value = os.environ.get(name)
+        if value:
+            path = os.path.abspath(value)
+            link_path = os.path.join(os.path.realpath(os.path.dirname(path)), os.path.basename(path))
+            for path in (link_path, os.path.realpath(path)):
+                if os.path.commonpath((os.getcwd(), path)) == os.getcwd():
+                    fail(f"{name} inside the worktree is not supported; no changes made")
     head = git("rev-parse", "--verify", "HEAD").strip()
+
+    # Intent-to-add entries look like ordinary indexed paths in ls-files.
+    # Compare both index views so even a missing or empty intent-to-add file
+    # is detected, without misclassifying a genuinely staged empty file.
+    diff_args = ("diff", "--cached", "--raw", "-z", "--no-renames", "--no-ext-diff")
+    visible = git(*diff_args, "--ita-visible-in-index", "HEAD", "--")
+    invisible = git(*diff_args, "--ita-invisible-in-index", "HEAD", "--")
+    if visible != invisible:
+        fail("intent-to-add entries are not supported; no changes made")
 
     indexed = set()
     for entry in entries(git("ls-files", "--stage", "-z")):

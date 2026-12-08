@@ -41,7 +41,7 @@
 [alias]
   m = !git rev-parse --abbrev-ref origin/HEAD | cut -c8- | xargs -n 1 git checkout
   mp = !git rev-parse --abbrev-ref origin/HEAD | cut -c8- | xargs -n 1 git checkout && git pull origin $(git rev-parse --abbrev-ref HEAD)
-  discard-tracked = "!python3 -c 'import os, subprocess, sys; p = subprocess.check_output([\"git\", \"config\", \"--show-origin\", \"--null\", \"--get\", \"alias.discard-tracked\"]).split(bytes([0]), 1)[0]; p.startswith(b\"file:\") or sys.exit(\"discard-tracked: config must come from a file\"); os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.realpath(os.fsdecode(p[5:]))), \"scripts\", \"git-discard-tracked.py\")] + sys.argv[1:])'"
+  discard-tracked = "!python3 -c 'import os, subprocess, sys; p = subprocess.check_output([\"git\", \"config\", \"--show-origin\", \"--null\", \"--get\", \"alias.discard-tracked\"]).split(bytes([0]), 1)[0]; p.startswith(b\"file:\") or sys.exit(\"discard-tracked: config must come from a file\"); h = os.path.join(os.path.dirname(os.path.realpath(os.fsdecode(p[5:]))), \"scripts\", \"git-discard-tracked.py\"); os.path.isfile(h) and os.access(h, os.R_OK) or sys.exit(\"discard-tracked: helper not found or unreadable; link your global gitconfig to the repository gitconfig\"); os.execv(sys.executable, [sys.executable, h] + sys.argv[1:])'"
 
 [help]
 	autocorrect = 20

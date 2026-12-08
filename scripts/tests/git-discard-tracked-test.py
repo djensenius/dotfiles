@@ -166,6 +166,160 @@ class DiscardTrackedTest(unittest.TestCase):
         self.assertEqual((path / "keep.ignored").read_text(), "ignored\n")
         self.assertEqual(self.git("stash", "list").stdout, b"")
 
+    def test_intent_to_add_replacement_aborts_without_changes(self):
+        self.git("rm", "--cached", "-q", "tracked")
+        self.write("tracked", "replacement\n")
+        self.git("add", "-N", "tracked")
+        self.write("other new", "keep\n")
+        index = (self.repo / ".git" / "index").read_bytes()
+        head = self.git("rev-parse", "HEAD").stdout
+        result = self.alias()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"intent-to-add", result.stderr)
+        self.assertEqual((self.repo / "tracked").read_text(), "replacement\n")
+        self.assertEqual((self.repo / "other new").read_text(), "keep\n")
+        self.assertEqual((self.repo / ".git" / "index").read_bytes(), index)
+        self.assertEqual(self.git("rev-parse", "HEAD").stdout, head)
+        self.assertEqual(self.git("stash", "list").stdout, b"")
+
+    def test_empty_and_missing_intent_to_add_abort(self):
+        for missing in (False, True):
+            with self.subTest(missing=missing):
+                self.write("empty intent", "")
+                self.git("add", "-N", "empty intent")
+                path = self.repo / "empty intent"
+                if missing:
+                    path.unlink()
+                index = (self.repo / ".git" / "index").read_bytes()
+                result = self.alias()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(b"intent-to-add", result.stderr)
+                self.assertEqual(path.exists(), not missing)
+                self.assertEqual((self.repo / ".git" / "index").read_bytes(), index)
+                self.assertEqual(self.git("stash", "list").stdout, b"")
+                self.git("rm", "-f", "--cached", "-q", "empty intent")
+                if not missing:
+                    path.unlink()
+
+    def test_regular_staged_empty_file_is_not_intent_to_add(self):
+        self.write("staged empty", "")
+        self.git("add", "staged empty")
+        result = self.alias()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((self.repo / "staged empty").exists())
+
+    def test_alternate_index_in_worktree_aborts_without_changes(self):
+        self.write("tracked", "keep tracked change\n")
+        self.write("other new", "keep untracked\n")
+        default_index = (self.repo / ".git" / "index").read_bytes()
+        alternate = self.repo / "alt-index"
+        self.env["GIT_INDEX_FILE"] = str(alternate)
+        self.git("read-tree", "HEAD")
+        alternate_index = alternate.read_bytes()
+        result = self.alias()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"GIT_INDEX_FILE", result.stderr)
+        self.assertEqual(alternate.read_bytes(), alternate_index)
+        self.assertEqual((self.repo / ".git" / "index").read_bytes(), default_index)
+        self.assertEqual((self.repo / "tracked").read_text(), "keep tracked change\n")
+        self.assertEqual((self.repo / "other new").read_text(), "keep untracked\n")
+        self.assertEqual(self.git("stash", "list").stdout, b"")
+
+    def test_alternate_metadata_environments_abort_without_changes(self):
+        self.write("tracked", "keep tracked change\n")
+        self.write("other new", "keep untracked\n")
+        self.write("shallow", "")
+        self.write("grafts", "")
+        index = (self.repo / ".git" / "index").read_bytes()
+        values = {
+            "GIT_DIR": self.repo / ".git",
+            "GIT_WORK_TREE": self.repo,
+            "GIT_COMMON_DIR": self.repo / ".git",
+            "GIT_OBJECT_DIRECTORY": self.repo / ".git" / "objects",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES": self.repo / ".git" / "objects",
+            "GIT_SHALLOW_FILE": self.repo / "shallow",
+            "GIT_GRAFT_FILE": self.repo / "grafts",
+            "GIT_CONFIG": self.home / ".gitconfig",
+        }
+        for name, value in values.items():
+            with self.subTest(name=name):
+                self.env[name] = str(value)
+                result = self.alias()
+                del self.env[name]
+                self.assertNotEqual(result.returncode, 0, result.stderr)
+                self.assertIn(name.encode(), result.stderr)
+                self.assertEqual((self.repo / ".git" / "index").read_bytes(), index)
+                self.assertEqual((self.repo / "tracked").read_text(), "keep tracked change\n")
+                self.assertEqual((self.repo / "other new").read_text(), "keep untracked\n")
+                self.assertEqual(self.git("stash", "list").stdout, b"")
+
+    def test_command_line_config_overrides_abort_without_changes(self):
+        self.write("tracked", "keep tracked change\n")
+        self.write("other new", "keep untracked\n")
+        index = (self.repo / ".git" / "index").read_bytes()
+        result = self.git("-c", "core.quotepath=false", "discard-tracked", check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"GIT_CONFIG_PARAMETERS", result.stderr)
+        self.assertEqual((self.repo / ".git" / "index").read_bytes(), index)
+        self.assertEqual((self.repo / "tracked").read_text(), "keep tracked change\n")
+        self.assertEqual((self.repo / "other new").read_text(), "keep untracked\n")
+        self.assertEqual(self.git("stash", "list").stdout, b"")
+
+    def test_config_count_environment_aborts_without_changes(self):
+        self.write("tracked", "keep tracked change\n")
+        self.write("other new", "keep untracked\n")
+        index = (self.repo / ".git" / "index").read_bytes()
+        self.env.update(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="core.quotepath",
+                        GIT_CONFIG_VALUE_0="false")
+        result = self.alias()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"GIT_CONFIG_COUNT", result.stderr)
+        self.assertEqual((self.repo / ".git" / "index").read_bytes(), index)
+        self.assertEqual((self.repo / "tracked").read_text(), "keep tracked change\n")
+        self.assertEqual((self.repo / "other new").read_text(), "keep untracked\n")
+        self.assertEqual(self.git("stash", "list").stdout, b"")
+
+    def test_config_environment_files_in_worktree_abort(self):
+        self.write("tracked", "keep tracked change\n")
+        self.write("other new", "keep untracked\n")
+        system = self.repo / "system config"
+        system.write_text("# fixture\n")
+        global_config = self.repo / "global config"
+        global_config.symlink_to(self.home / ".gitconfig")
+        outside_link = self.root / "system-link"
+        outside_link.symlink_to(system)
+        index = (self.repo / ".git" / "index").read_bytes()
+        for name, path in (("GIT_CONFIG_SYSTEM", system), ("GIT_CONFIG_GLOBAL", global_config),
+                           ("GIT_CONFIG_SYSTEM", outside_link)):
+            with self.subTest(name=name):
+                self.env[name] = str(path)
+                result = self.alias()
+                del self.env[name]
+                self.assertNotEqual(result.returncode, 0, result.stderr)
+                self.assertIn(name.encode(), result.stderr)
+                self.assertEqual((self.repo / ".git" / "index").read_bytes(), index)
+                self.assertEqual((self.repo / "tracked").read_text(), "keep tracked change\n")
+                self.assertEqual((self.repo / "other new").read_text(), "keep untracked\n")
+                self.assertEqual(system.read_text(), "# fixture\n")
+                self.assertTrue(global_config.is_symlink())
+                self.assertEqual(self.git("stash", "list").stdout, b"")
+
+    def test_copied_config_without_helper_fails_clearly(self):
+        config = self.home / ".gitconfig"
+        config.unlink()
+        config.write_bytes((ROOT / "gitconfig").read_bytes())
+        self.write("tracked", "keep tracked change\n")
+        self.write("other new", "keep untracked\n")
+        index = (self.repo / ".git" / "index").read_bytes()
+        result = self.alias()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"link your global gitconfig to the repository gitconfig", result.stderr)
+        self.assertNotIn(b"Traceback", result.stderr)
+        self.assertEqual((self.repo / ".git" / "index").read_bytes(), index)
+        self.assertEqual((self.repo / "tracked").read_text(), "keep tracked change\n")
+        self.assertEqual((self.repo / "other new").read_text(), "keep untracked\n")
+        self.assertEqual(self.git("stash", "list").stdout, b"")
+
     def test_special_file_obstruction_aborts(self):
         path = self.repo / "nested name/target"
         path.unlink()

@@ -902,8 +902,12 @@ so machines that already link `~/.gitconfig` continue to commit after a pull.
 stashes currently untracked files using normal Git stash filters. It leaves
 ignored files in place and aborts before changing anything if files obstruct
 tracked paths. It requires Python 3 and conservatively rejects submodules,
-unmerged, skip-worktree or assume-unchanged entries, and untracked nested
-repositories. Do not modify the worktree concurrently while it runs.
+unmerged, intent-to-add, skip-worktree or assume-unchanged entries, untracked
+nested repositories, alternate Git metadata environments, and Git config
+environment files inside the worktree or command-line config overrides. Link
+the global gitconfig to this repo's `gitconfig`; a copied config without the
+adjacent helper cannot run the alias. Do not modify the worktree concurrently
+while it runs.
 Git uses delta for its pager and interactive patch display when available, and
 otherwise passes output through unchanged. Its default editor honors `VISUAL`
 (except on a dumb terminal) and `EDITOR`, then prefers Neovim, `vi`, and
