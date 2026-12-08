@@ -19,27 +19,35 @@ pass() { printf 'ok: %s\n' "$*"; }
 # A disposable repository so the Herdr helper's repo-owned check is isolated.
 repo="$tmp/repo"
 mkdir -p "$repo/linux" "$repo/herdr" "$tmp/bin"
-cp "$ROOT/linux/nvim-plugins.sh" "$ROOT/linux/herdr-plugins.sh" "$repo/linux/"
+cp "$ROOT/linux/nvim-plugins.sh" "$ROOT/linux/nvim-plugins.lua" "$ROOT/linux/herdr-plugins.sh" "$repo/linux/"
 printf '# disposable\n' >"$repo/herdr/config.toml"
 log="$tmp/log"
-export FIXTURE_LOG="$log"
+export FIXTURE_LOG="$log" FIXTURE_REPO="$repo"
 export PATH="$tmp/bin:$PATH"
 
+# Real headless nvim exits 0 when a +command fails, so the helper must run
+# nvim-plugins.lua (which exits with cq on failure) and end with +cq. This mock
+# accepts only that payload and exits nonzero as the Lua would for a failure.
 cat >"$tmp/bin/nvim" <<'EOF'
 #!/usr/bin/env bash
-case "$*" in
-    *"Lazy! sync"*) step=lazy ;;
-    *treesitter-parsers*) step=treesitter ;;
-    *MasonToolsInstallSync*) step=mason ;;
-    *) step="unknown:$*" ;;
-esac
+step="${DOTFILES_NVIM_STEP:-}"
+if [ "$*" != "--headless +lua dofile(vim.env.DOTFILES_NVIM_LUA) +cq" ] ||
+    [ "${DOTFILES_NVIM_LUA:-}" != "$FIXTURE_REPO/linux/nvim-plugins.lua" ] ||
+    [ ! -f "$DOTFILES_NVIM_LUA" ]; then
+    step="unexpected:$step:$*"
+fi
 printf 'nvim:%s\n' "$step" >>"$FIXTURE_LOG"
-case ",${FIXTURE_NVIM_FAIL:-}," in *",$step,"*) exit 7 ;; esac
+case ",${FIXTURE_NVIM_FAIL:-}," in *",$step,"*) exit 1 ;; esac
 EOF
 chmod +x "$tmp/bin/nvim"
 
 cat >"$tmp/bin/herdr" <<'EOF'
 #!/usr/bin/env bash
+if [ "$*" = --version ]; then
+    [ -z "${FIXTURE_HERDR_UNUSABLE:-}" ] || exit 127
+    printf 'herdr 0.7.0\n'
+    exit 0
+fi
 printf 'herdr:%s\n' "$*" >>"$FIXTURE_LOG"
 if [ "$*" = "plugin list" ]; then
     printf '%s' "${FIXTURE_HERDR_LIST:-}"
@@ -86,7 +94,8 @@ test_nvim_dry_run_and_arguments() {
     run "$repo/linux/nvim-plugins.sh" --dry-run
     [ "$status" -eq 0 ] || fail "dry-run exited $status"
     [ ! -s "$log" ] || fail 'dry-run executed nvim'
-    [[ $output == *"[dry-run] Would run: nvim --headless +Lazy! sync +qa"* ]] || fail 'dry-run output missing'
+    [[ $output == *"[dry-run] Would run: DOTFILES_NVIM_STEP=mason nvim --headless +lua dofile(vim.env.DOTFILES_NVIM_LUA) +cq"* ]] ||
+        fail 'dry-run output missing'
     run "$repo/linux/nvim-plugins.sh" --bogus
     [ "$status" -eq 2 ] || fail "bad argument exited $status"
     pass 'nvim helper dry-run executes nothing; bad arguments rejected'
@@ -129,7 +138,7 @@ test_herdr_failure_reported() {
     pass 'herdr helper reports failures, attempts the rest and exits nonzero'
 }
 
-test_herdr_missing_or_not_repo_config_skips() {
+test_herdr_missing_fails_or_not_repo_config_skips() {
     new_home missing
     # Only the tools the helper needs, so no host herdr can be found.
     mkdir -p "$tmp/minbin"
@@ -138,9 +147,16 @@ test_herdr_missing_or_not_repo_config_skips() {
         ln -sf "$(command -v "$tool")" "$tmp/minbin/$tool"
     done
     PATH="$tmp/minbin" run "$repo/linux/herdr-plugins.sh"
-    [ "$status" -eq 0 ] || fail "missing herdr exited $status"
-    [[ $output == *"herdr not installed - skipping Herdr plugin setup"* ]] || fail 'missing herdr not reported'
+    [ "$status" -eq 1 ] || fail "missing herdr exited $status"
+    [[ $output == *"requires a usable herdr executable"*"install it or use --skip-plugins"* ]] ||
+        fail 'missing herdr not reported'
     [ ! -s "$log" ] || fail 'herdr ran although missing'
+
+    new_home unusable
+    FIXTURE_HERDR_UNUSABLE=1 run "$repo/linux/herdr-plugins.sh"
+    [ "$status" -eq 1 ] || fail "unusable herdr exited $status"
+    [[ $output == *"requires a usable herdr executable"* ]] || fail 'unusable herdr not reported'
+    [ ! -s "$log" ] || fail 'plugins installed with an unusable herdr'
 
     new_home custom
     rm "$HOME/.config/herdr/config.toml"
@@ -151,7 +167,7 @@ test_herdr_missing_or_not_repo_config_skips() {
         fail 'custom config not skipped'
     [ ! -s "$log" ] || fail 'herdr ran for a custom config'
     [ "$(cat "$HOME/.config/herdr/config.toml")" = personal ] || fail 'custom config changed'
-    pass 'herdr helper skips when herdr is missing or the config is not the repo config'
+    pass 'herdr helper fails without a usable herdr and skips a non-repo config'
 }
 
 test_herdr_dry_run() {
@@ -170,6 +186,6 @@ test_nvim_dry_run_and_arguments
 test_herdr_installs_plugins
 test_herdr_removes_legacy_plugin
 test_herdr_failure_reported
-test_herdr_missing_or_not_repo_config_skips
+test_herdr_missing_fails_or_not_repo_config_skips
 test_herdr_dry_run
 printf 'plugin helper tests passed\n'

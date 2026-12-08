@@ -862,7 +862,7 @@ install_workstation_plugins() (
     if $DRY_RUN; then
         log "[dry-run] If the repository Neovim config is active, would install plugins via $LINUX_DIR/nvim-plugins.sh"
         log "[dry-run] If the repository tmux config is active and compatible, would install plugins via $LINUX_DIR/tmux-plugins.sh"
-        log "[dry-run] If the repository Herdr config is active and herdr is installed, would install plugins via $LINUX_DIR/herdr-plugins.sh"
+        log "[dry-run] If the repository Herdr config is active, would install plugins via $LINUX_DIR/herdr-plugins.sh"
         log "[dry-run] Plugin prerequisites will be checked during setup."
         return
     fi

@@ -359,7 +359,7 @@ sys.exit(127)
                 output = self.run_installer("--dry-run", agents=agents)
                 self.assertIn("[dry-run] If the repository Neovim config is active, would install plugins", output)
                 self.assertIn("[dry-run] If the repository tmux config is active and compatible, would install plugins", output)
-                self.assertIn("[dry-run] If the repository Herdr config is active and herdr is installed, would install plugins", output)
+                self.assertIn("[dry-run] If the repository Herdr config is active, would install plugins", output)
                 self.assertEqual(self.events(), [])
                 self.assertEqual(list(self.home.iterdir()), [])
                 self.assertEqual(list(self.scratch.iterdir()), [])
@@ -396,7 +396,7 @@ sys.exit(127)
                 output = self.run_installer("--skip-links", "--skip-mise", "--dry-run")
                 self.assertIn("[dry-run] If the repository Neovim config is active, would install plugins", output)
                 self.assertIn("[dry-run] If the repository tmux config is active and compatible, would install plugins", output)
-                self.assertIn("[dry-run] If the repository Herdr config is active and herdr is installed, would install plugins", output)
+                self.assertIn("[dry-run] If the repository Herdr config is active, would install plugins", output)
                 self.assertIn("Plugin prerequisites will be checked during setup", output)
                 self.assertEqual(self.events(), [])
                 self.assertFalse((self.home / ".unexpected-auto-install").exists())
@@ -455,16 +455,46 @@ sys.exit(127)
         custom.mkdir()
         (custom / "init.lua").write_text("personal nvim\n")
         (self.home / ".tmux.conf").write_text("personal tmux\n")
+        herdr_config = self.home / ".config/herdr/config.toml"
+        herdr_config.parent.mkdir()
+        herdr_config.write_text("personal herdr\n")
         self.env["NVIM_APPNAME"] = "custom-nvim"
         for tool in ("nvim", "tmux", "git", "herdr"):
             (self.bin / tool).unlink()
         output = self.run_installer("--skip-mise", agents=True)
         self.assertIn("Skipping Neovim plugins: active config is not the repository config", output)
         self.assertIn("Skipping tmux plugins: preserving other tmux config", output)
-        self.assertIn("herdr not installed - skipping Herdr plugin setup", output)
+        self.assertIn("Skipping Herdr plugins: active config is not the repository config", output)
         self.assertEqual((custom / "init.lua").read_text(), "personal nvim\n")
         self.assertEqual((self.home / ".tmux.conf").read_text(), "personal tmux\n")
+        self.assertEqual(herdr_config.read_text(), "personal herdr\n")
         self.assertEqual(self.events(), [])
+
+    def test_missing_or_unusable_herdr_fails_for_linked_repo_config(self):
+        self.use_reviewed_herdr_helper()
+        self.env["MISE_AUTO_INSTALL"] = "true"
+        self.env["MISE_NOT_FOUND_AUTO_INSTALL"] = "true"
+        (self.bin / "herdr").unlink()
+        for agents in (False, True):
+            for case in ("missing", "shim"):
+                with self.subTest(agents=agents, case=case):
+                    self.new_home(f"missing-herdr-{agents}-{case}")
+                    if case == "shim":
+                        self.missing_shim("herdr")
+                    flags = ["--skip-mise"] if agents else ["--skip-mise-tools"]
+                    output = self.run_installer(*flags, agents=agents, status=1)
+                    self.assertTrue((self.home / ".config/herdr/config.toml").samefile(
+                        self.repo / "herdr/config.toml"))
+                    self.assertIn("Herdr plugin setup requires a usable herdr executable", output)
+                    self.assertIn("install it or use --skip-plugins", output)
+                    self.assertIn("Herdr plugin setup failed (exit 1)", output)
+                    self.assertNotIn("==> Done", output)
+                    self.assertFalse((self.home / ".unexpected-auto-install").exists())
+                    expected = ["shim:missing:herdr"] if case == "shim" else []
+                    self.assertEqual([line for line in self.events() if not line.startswith(("nvim:", "tmux:"))],
+                                     expected)
+                    output = self.run_installer(*flags, "--skip-plugins", agents=agents)
+                    self.assertIn("Skipping workstation plugins (--skip-plugins)", output)
 
     def test_agents_still_checks_config_home_before_linking_mise(self):
         redirected = self.case / "redirected-config"
@@ -630,6 +660,8 @@ sys.exit(127)
         self.use_reviewed_herdr_helper()
         self.python_mock(self.bin / "herdr", """
 import os, sys
+if sys.argv[1:] == ["--version"]:
+    sys.exit(0)
 with open(os.environ["FIXTURE_LOG"], "a") as log:
     log.write("herdr-cli:" + " ".join(sys.argv[1:]) + "\\n")
 """)

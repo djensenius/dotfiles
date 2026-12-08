@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Install the Herdr marketplace plugins synchronously.
 # Mirrors setup_herdr_plugins in install.sh; keep the plugin list in sync.
+# Unlike install.sh, a missing herdr fails when the repo config is active.
 set -euo pipefail
 
 dry_run=false
@@ -24,9 +25,12 @@ if [[ ! -f "$active_config" || ! "$active_config" -ef "$repo_dir/herdr/config.to
     exit 0
 fi
 
-if ! command -v herdr >/dev/null 2>&1; then
-    printf 'Warning: herdr not installed - skipping Herdr plugin setup.\n' >&2
-    exit 0
+# A missing mise-managed tool must not install itself through a shim, and
+# executable shims can exist even when their managed tool is missing.
+export MISE_AUTO_INSTALL=false MISE_NOT_FOUND_AUTO_INSTALL=false MISE_EXEC_AUTO_INSTALL=false
+if ! command -v herdr >/dev/null 2>&1 || ! command herdr --version </dev/null >/dev/null 2>&1; then
+    printf 'Herdr plugin setup requires a usable herdr executable for the active repository config; install it or use --skip-plugins.\n' >&2
+    exit 1
 fi
 
 # Same list as setup_herdr_plugins in install.sh. herdr-floax and
@@ -52,7 +56,9 @@ failed=()
 
 # herdr-navigator <= v0.3.1 used the plugin id `herdr-picker-plus`; the config
 # binds `herdr-navigator.*`, so the stale id has to go.
-if herdr plugin list </dev/null 2>/dev/null | grep -q '^- herdr-picker-plus '; then
+# Capture the list first: grep -q can close the pipe early under pipefail.
+installed="$(herdr plugin list </dev/null 2>/dev/null || true)"
+if grep -q '^- herdr-picker-plus ' <<<"$installed"; then
     printf '==> Herdr: removing legacy plugin herdr-picker-plus\n'
     if ! herdr plugin uninstall herdr-picker-plus </dev/null; then
         printf 'Failed to remove legacy Herdr plugin herdr-picker-plus.\n' >&2

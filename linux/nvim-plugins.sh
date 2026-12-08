@@ -17,28 +17,28 @@ case "$#" in
     *) printf 'Usage: %s [--dry-run]\n' "$0" >&2; exit 2 ;;
 esac
 
-# Wait until every configured parser is loadable; report any that are not.
-treesitter_lua="lua local p=require('config.treesitter-parsers')
-local function missing() local m={} for _,l in ipairs(p) do if not pcall(vim.treesitter.language.inspect,l) then m[#m+1]=l end end return m end
-local ok=vim.wait(890000, function() return #missing()==0 end, 2000)
-if not ok then io.stderr:write('Missing Tree-sitter parsers: '..table.concat(missing(),' ')..'\n') end
-vim.cmd(ok and 'qa!' or 'cq!')"
+# Headless `nvim +cmd +qa` exits 0 even when the command fails, so each step
+# runs nvim-plugins.lua, which verifies its result and exits nonzero on failure.
+# The trailing +cq exits nonzero if the Lua file itself cannot run.
+DOTFILES_NVIM_LUA="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)/nvim-plugins.lua"
+export DOTFILES_NVIM_LUA
+nvim_step=(nvim --headless "+lua dofile(vim.env.DOTFILES_NVIM_LUA)" +cq)
 
-treesitter_cmd=(nvim --headless "+$treesitter_lua")
+treesitter_cmd=("${nvim_step[@]}")
 if command -v timeout >/dev/null 2>&1; then
-    treesitter_cmd=(timeout 900 "${treesitter_cmd[@]}")
+    treesitter_cmd=(timeout 900 "${nvim_step[@]}")
 fi
 
 failed=()
 run_step() {
-    local name="$1"
-    shift
+    local name="$1" step="$2"
+    shift 2
     printf '==> Neovim: %s\n' "$name"
     if "$dry_run"; then
-        printf '[dry-run] Would run: %s\n' "$*"
+        printf '[dry-run] Would run: DOTFILES_NVIM_STEP=%s %s\n' "$step" "$*"
         return
     fi
-    if "$@" </dev/null; then
+    if DOTFILES_NVIM_STEP="$step" "$@" </dev/null; then
         printf 'Neovim: %s completed.\n' "$name"
     else
         local status=$?
@@ -47,9 +47,9 @@ run_step() {
     fi
 }
 
-run_step "Lazy plugin sync" nvim --headless "+Lazy! sync" +qa
-run_step "Tree-sitter parsers" "${treesitter_cmd[@]}"
-run_step "Mason tools" nvim --headless "+MasonToolsInstallSync" +qa
+run_step "Lazy plugin sync" lazy "${nvim_step[@]}"
+run_step "Tree-sitter parsers" treesitter "${treesitter_cmd[@]}"
+run_step "Mason tools" mason "${nvim_step[@]}"
 
 if [ "${#failed[@]}" -gt 0 ]; then
     printf 'Neovim plugin setup failed:' >&2
