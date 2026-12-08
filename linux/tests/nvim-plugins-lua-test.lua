@@ -1,0 +1,169 @@
+-- Run linux/nvim-plugins.lua's Mason step against stub Neovim, lazy.nvim and
+-- Mason modules. Usage: lua linux/tests/nvim-plugins-lua-test.lua
+-- The stubs replace the Neovim and require globals the script uses.
+--# selene: allow(global_usage)
+local script = arg[0]:gsub("tests/nvim%-plugins%-lua%-test%.lua$", "nvim-plugins.lua")
+
+-- Run the Mason step once. `packages` maps package name to
+-- { installed = bool, install_ok = bool, parse_error = string? }.
+local function run_mason(packages)
+	local calls, stderr, exit = {}, {}, nil
+	local stub_modules = {
+		["lazy.core.config"] = {
+			plugins = {
+				["mason-tool-installer.nvim"] = {
+					opts = { ensure_installed = { "stylua", { "selene", version = "1" } } },
+				},
+				["mason-lspconfig.nvim"] = { opts = { ensure_installed = { "lua_ls" } } },
+			},
+		},
+		["lazy.core.plugin"] = {
+			values = function(plugin)
+				return plugin.opts
+			end,
+		},
+		["mason-lspconfig"] = {
+			get_mappings = function()
+				return { lspconfig_to_package = { lua_ls = "lua-language-server" } }
+			end,
+		},
+		["mason-core.installer.compiler"] = {
+			parse = function(spec, _)
+				local err = packages[spec.name] and packages[spec.name].parse_error
+				return {
+					is_failure = function()
+						return err ~= nil
+					end,
+					err_or_nil = function()
+						return err
+					end,
+				}
+			end,
+		},
+		["mason-registry"] = {
+			get_package = function(name)
+				local state = packages[name]
+				if not state then
+					error("Cannot find package " .. name)
+				end
+				return {
+					name = name,
+					spec = { name = name },
+					is_installed = function()
+						return state.installed
+					end,
+					is_installing = function()
+						return false
+					end,
+					install = function()
+						calls[#calls + 1] = "install " .. name
+						state.installed = state.install_ok
+					end,
+				}
+			end,
+		},
+	}
+	for name in pairs(stub_modules) do
+		package.loaded[name] = nil
+	end
+	package.loaded.lazy = {}
+	local original_require = require
+	_G.require = function(name)
+		return stub_modules[name] or original_require(name)
+	end
+	_G.vim = {
+		env = { DOTFILES_NVIM_STEP = "mason" },
+		fn = {
+			exists = function()
+				return 2
+			end,
+		},
+		cmd = function(cmd)
+			if cmd == "qa!" or cmd == "cq!" then
+				exit = cmd
+			else
+				calls[#calls + 1] = cmd
+			end
+		end,
+		wait = function(_, condition)
+			return condition()
+		end,
+	}
+	local real_stderr = io.stderr
+	io.stderr = {
+		write = function(_, text)
+			stderr[#stderr + 1] = text
+		end,
+	}
+	local ok, err = pcall(dofile, script)
+	io.stderr = real_stderr
+	_G.require = original_require
+	assert(ok, err)
+	return exit, table.concat(stderr), calls
+end
+
+local function check(name, condition, detail)
+	if not condition then
+		io.stderr:write("not ok: " .. name .. "\n" .. tostring(detail) .. "\n")
+		os.exit(1)
+	end
+end
+
+local function contains(list, value)
+	for _, item in ipairs(list) do
+		if item == value then
+			return true
+		end
+	end
+	return false
+end
+
+-- Everything installed: success, no warning.
+local exit, err = run_mason({
+	stylua = { installed = true },
+	selene = { installed = true },
+	["lua-language-server"] = { installed = true },
+})
+check("all installed succeeds", exit == "qa!" and err == "", err)
+print("ok: Mason step succeeds when every package is installed")
+
+-- selene unsupported on this platform: warn, do not install, still succeed.
+local calls
+exit, err, calls = run_mason({
+	stylua = { installed = true },
+	selene = { installed = false, parse_error = "PLATFORM_UNSUPPORTED" },
+	["lua-language-server"] = { installed = false, install_ok = true },
+})
+check("unsupported platform is a warning", exit == "qa!", err)
+check("warning printed", err:find("Warning: Mason package selene is not supported on this platform", 1, true), err)
+check("unsupported package not installed", not contains(calls, "install selene"), table.concat(calls, ","))
+check("missing supported package installed", contains(calls, "install lua-language-server"), table.concat(calls, ","))
+check("MasonToolsInstallSync ran", contains(calls, "MasonToolsInstallSync"), table.concat(calls, ","))
+print("ok: Mason step warns and succeeds for a platform-unsupported package")
+
+-- A supported package that fails to install still fails, naming it.
+exit, err = run_mason({
+	stylua = { installed = false, install_ok = false },
+	selene = { installed = false, parse_error = "PLATFORM_UNSUPPORTED" },
+	["lua-language-server"] = { installed = true },
+})
+check("failed install fails", exit == "cq!", err)
+check("failed package named", err:find("Mason packages not installed: stylua", 1, true), err)
+print("ok: Mason step fails for a supported package that does not install")
+
+-- Any other parse error (not a platform restriction) is still a failure.
+exit, err = run_mason({
+	stylua = { installed = true },
+	selene = { installed = false, install_ok = false, parse_error = "unsupported schema" },
+	["lua-language-server"] = { installed = true },
+})
+check("other parse error fails", exit == "cq!" and err:find("not installed: selene", 1, true), err)
+check("other parse error has no platform warning", not err:find("Warning", 1, true), err)
+print("ok: Mason step fails for packages unavailable for other reasons")
+
+-- Unknown package names fail.
+exit, err = run_mason({ stylua = { installed = true }, selene = { installed = true } })
+check("unknown package fails", exit == "cq!" and err:find("lua-language-server (unknown package)", 1, true), err)
+print("ok: Mason step fails for unknown packages")
+
+print("nvim-plugins Lua tests passed")

@@ -125,7 +125,9 @@ repo-owned configurations active, setup runs:
   3. `MasonToolsInstallSync`, then waits up to 10 minutes for the
      mason-tool-installer and mason-lspconfig `ensure_installed` packages
      (lspconfig names mapped to Mason packages); it fails and names any that
-     are unknown or not installed. The DAP adapter (`delve`) is in the
+     are unknown or not installed. A package that Mason itself reports as
+     unsupported on this platform (such as `selene` on Linux arm64) is
+     skipped with a warning instead. The DAP adapter (`delve`) is in the
      mason-tool-installer list.
 
   Every step runs even if an earlier one fails; setup then exits nonzero and

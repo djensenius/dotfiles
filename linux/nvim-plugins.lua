@@ -126,11 +126,22 @@ local function mason_step()
 		wanted[#wanted + 1] = to_package[server] or server
 	end
 
+	-- Mason's installer compiler reports PLATFORM_UNSUPPORTED for a package
+	-- with no build for this platform (such as selene on linux-arm64); that is
+	-- a warning, not a failure.
+	local compiler = require("mason-core.installer.compiler")
+	local function unsupported_platform(pkg)
+		local ok, result = pcall(compiler.parse, pkg.spec, {})
+		return ok and result:is_failure() and result:err_or_nil() == "PLATFORM_UNSUPPORTED"
+	end
+
 	local registry = require("mason-registry")
 	local packages, failed = {}, {}
 	for _, name in ipairs(wanted) do
 		local ok, pkg = pcall(registry.get_package, name)
-		if ok then
+		if ok and not pkg:is_installed() and unsupported_platform(pkg) then
+			report("Warning: Mason package " .. name .. " is not supported on this platform; skipping it.")
+		elseif ok then
 			if not pkg:is_installed() and not pkg:is_installing() then
 				pkg:install()
 			end
