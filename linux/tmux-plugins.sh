@@ -16,7 +16,8 @@ esac
 repo_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 repo_config="$repo_dir/tmux/tmux.conf"
 active_config="${XDG_CONFIG_HOME:-$HOME/.config}/tmux/tmux.conf"
-plugin_dir="$HOME/.config/tmux/plugins"
+runtime_dir="$HOME/.config/tmux"
+plugin_dir="$runtime_dir/plugins"
 tpm_dir="$plugin_dir/tpm"
 
 if [[ ! -f "$active_config" || ! "$active_config" -ef "$repo_config" ]]; then
@@ -35,13 +36,20 @@ for config in "$HOME/.tmux.conf" "$HOME/.config/tmux/tmux.conf"; do
     fi
 done
 
+# The repo config's loader and plugin path are hard-coded under ~/.config/tmux,
+# even when the active XDG config is a symlink somewhere else.
+if [[ ! -d "$runtime_dir" || ! "$runtime_dir" -ef "$repo_dir/tmux" ]]; then
+    printf 'Skipping tmux plugins: default tmux runtime directory is not the repository directory: %s\n' "$runtime_dir"
+    exit 0
+fi
+
 if ! command -v tmux >/dev/null 2>&1; then
     printf 'Skipping tmux plugins: tmux is unavailable.\n'
     exit 0
 fi
 if ! command -v git >/dev/null 2>&1; then
-    printf 'Cannot install tmux plugins: git is unavailable.\n' >&2
-    exit 1
+    printf 'Skipping tmux plugins: git is unavailable.\n'
+    exit 0
 fi
 
 # Do not let a surrounding tmux session or Git worktree redirect our work.

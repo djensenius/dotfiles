@@ -382,9 +382,13 @@ test_missing_dependencies() {
     ln -s "$(command -v dirname)" "$case_dir/limited/dirname"
     ln -s "$TEST_SCRIPT" "$case_dir/limited/tmux"
     path_override="$case_dir/limited"
-    expect_status 1
-    assert_contains 'git is unavailable'
+    run_ok
+    assert_contains 'Skipping tmux plugins: git is unavailable'
+    assert_not_contains 'mock-tmux:'
     [[ ! -e $repo/tmux/plugins ]] || fail 'missing Git changed plugin state'
+    run_ok --dry-run
+    assert_contains 'Skipping tmux plugins: git is unavailable'
+    [[ ! -e $repo/tmux/plugins && -z $(ls -A "$scratch") ]] || fail 'missing Git dry run changed state'
     printf 'ok: missing tmux and Git\n'
 }
 
@@ -430,6 +434,54 @@ test_custom_configs() {
     [[ -f $home/.tmux.conf && ! -e $repo/tmux/plugins ]] || fail 'legacy config was modified'
     cmp -s "$home/.tmux.conf" "$ROOT/tmux/post-tpm.conf" || fail 'legacy config changed'
     printf 'ok: active custom XDG, default and legacy configurations are preserved\n'
+}
+
+test_default_runtime_path() {
+    setup_case runtime-absent
+    case_xdg="$case_dir/other-config"
+    mkdir -p "$case_xdg/tmux"
+    ln -s "$repo/tmux/tmux.conf" "$case_xdg/tmux/tmux.conf"
+    rm "$home/.config/tmux"
+    run_ok
+    assert_contains 'default tmux runtime directory is not the repository directory'
+    assert_not_contains 'mock-git:clone'
+    assert_not_contains 'mock-tmux:'
+    [[ ! -e $home/.config/tmux && ! -L $home/.config/tmux && ! -e $repo/tmux/plugins ]] ||
+        fail 'missing default runtime directory was created'
+    run_ok --dry-run
+    assert_contains 'default tmux runtime directory is not the repository directory'
+    [[ ! -e $home/.config/tmux && ! -L $home/.config/tmux && -z $(ls -A "$scratch") ]] ||
+        fail 'missing default runtime directory changed in dry run'
+
+    setup_case runtime-custom
+    case_xdg="$case_dir/other-config"
+    mkdir -p "$case_xdg/tmux"
+    ln -s "$repo/tmux/tmux.conf" "$case_xdg/tmux/tmux.conf"
+    rm "$home/.config/tmux"
+    mkdir -p "$home/.config/tmux"
+    touch "$home/.config/tmux/keep"
+    run_ok
+    assert_contains 'default tmux runtime directory is not the repository directory'
+    assert_not_contains 'mock-git:clone'
+    assert_not_contains 'mock-tmux:'
+    [[ -f $home/.config/tmux/keep && ! -e $home/.config/tmux/tmux.conf &&
+       ! -e $home/.config/tmux/plugins && ! -e $repo/tmux/plugins ]] ||
+        fail 'retained default runtime directory was modified'
+
+    setup_case runtime-file-link
+    case_xdg="$case_dir/other-config"
+    mkdir -p "$case_xdg/tmux"
+    ln -s "$repo/tmux/tmux.conf" "$case_xdg/tmux/tmux.conf"
+    rm "$home/.config/tmux"
+    mkdir -p "$home/.config/tmux"
+    ln -s "$repo/tmux/tmux.conf" "$home/.config/tmux/tmux.conf"
+    touch "$home/.config/tmux/keep"
+    run_ok
+    assert_contains 'default tmux runtime directory is not the repository directory'
+    [[ -L $home/.config/tmux/tmux.conf && -f $home/.config/tmux/keep &&
+       ! -e $home/.config/tmux/plugins && ! -e $repo/tmux/plugins ]] ||
+        fail 'default directory containing only a config symlink was modified'
+    printf 'ok: absent and retained default runtime directories are preserved\n'
 }
 
 test_linked_xdg_config() {
@@ -695,6 +747,7 @@ test_already_present
 test_dry_run_and_arguments
 test_missing_dependencies
 test_custom_configs
+test_default_runtime_path
 test_linked_xdg_config
 test_failed_clone
 test_failed_plugin_install
