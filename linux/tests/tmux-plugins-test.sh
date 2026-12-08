@@ -1,5 +1,15 @@
 #!/usr/bin/env bash
 
+# TPM selects an existing XDG config first, otherwise the legacy config.
+mock_tpm_config() {
+    local xdg_config="${XDG_CONFIG_HOME:-$HOME/.config}/tmux/tmux.conf"
+    if [[ -f $xdg_config ]]; then
+        printf '%s\n' "$xdg_config"
+    else
+        printf '%s\n' "$HOME/.tmux.conf"
+    fi
+}
+
 # The fake TPM checkout sources this file as its plugin-list helper.
 if [[ ${BASH_SOURCE[0]} != "$0" ]]; then
     tpm_path() {
@@ -17,7 +27,7 @@ if [[ ${BASH_SOURCE[0]} != "$0" ]]; then
         printf '\n'
         awk '/^[ \t]*set(-option)? +-g +@plugin/ {
             gsub(/["\047]/, "", $4); print $4
-        }' "${XDG_CONFIG_HOME:-$HOME/.config}/tmux/tmux.conf"
+        }' "$(mock_tpm_config)"
     }
 else
 set -euo pipefail
@@ -212,7 +222,7 @@ mock_install_plugins() {
         fi
     done < <(awk '/^[ \t]*set(-option)? +-g +@plugin/ {
         gsub(/["\047]/, "", $4); print $4
-    }' "${XDG_CONFIG_HOME:-$HOME/.config}/tmux/tmux.conf")
+    }' "$(mock_tpm_config)")
     touch "$MOCK_CASE/tpm-finished"
     printf 'mock-tpm:finished\n'
 }
@@ -420,6 +430,17 @@ test_missing_dependencies() {
     expect_status 1 --dry-run
     assert_contains 'Tmux plugin setup requires a usable Git executable'
     [[ ! -e $repo/tmux/plugins && -z $(ls -A "$scratch") ]] || fail 'missing Git shim changed state'
+
+    setup_case legacy-no-tmux
+    case_xdg="$case_dir/missing-config"
+    ln -s "$repo/tmux/tmux.conf" "$home/.tmux.conf"
+    mkdir -p "$case_dir/limited"
+    ln -s "$(command -v bash)" "$case_dir/limited/bash"
+    ln -s "$(command -v dirname)" "$case_dir/limited/dirname"
+    path_override="$case_dir/limited"
+    expect_status 1
+    assert_contains 'Tmux plugin setup requires a usable tmux executable'
+    [[ ! -e $repo/tmux/plugins ]] || fail 'missing tmux changed legacy plugin state'
     printf 'ok: missing tmux, Git, and unusable shims fail without installation\n'
 }
 
@@ -464,6 +485,50 @@ test_custom_configs() {
     assert_not_contains 'mock-tmux:'
     [[ -f $home/.tmux.conf && ! -e $repo/tmux/plugins ]] || fail 'legacy config was modified'
     cmp -s "$home/.tmux.conf" "$ROOT/tmux/post-tpm.conf" || fail 'legacy config changed'
+
+    setup_case legacy-with-custom-xdg
+    case_xdg="$case_dir/other-config"
+    mkdir -p "$case_xdg/tmux"
+    cp "$ROOT/tmux/post-tpm.conf" "$case_xdg/tmux/tmux.conf"
+    ln -s "$repo/tmux/tmux.conf" "$home/.tmux.conf"
+    rm "$bin/git" "$bin/tmux"
+    run_ok
+    assert_contains 'active XDG config is not the repository config'
+    cmp -s "$case_xdg/tmux/tmux.conf" "$ROOT/tmux/post-tpm.conf" || fail 'custom XDG config changed'
+    [[ -L $home/.tmux.conf && ! -e $repo/tmux/plugins ]] || fail 'custom XDG config caused installation'
+
+    setup_case legacy-with-dangling-xdg
+    case_xdg="$case_dir/other-config"
+    mkdir -p "$case_xdg/tmux"
+    ln -s "$case_dir/missing" "$case_xdg/tmux/tmux.conf"
+    ln -s "$repo/tmux/tmux.conf" "$home/.tmux.conf"
+    rm "$bin/git" "$bin/tmux"
+    run_ok
+    assert_contains 'active XDG config is not the repository config'
+    [[ -L $case_xdg/tmux/tmux.conf && ! -e $repo/tmux/plugins ]] ||
+        fail 'dangling XDG config was replaced or caused installation'
+
+    setup_case missing-xdg-with-custom-legacy
+    case_xdg="$case_dir/missing-config"
+    cp "$ROOT/tmux/post-tpm.conf" "$home/.tmux.conf"
+    rm "$bin/git" "$bin/tmux"
+    run_ok
+    assert_contains 'preserving other tmux config'
+    cmp -s "$home/.tmux.conf" "$ROOT/tmux/post-tpm.conf" || fail 'custom legacy config changed'
+    [[ ! -e $repo/tmux/plugins ]] || fail 'custom legacy config caused installation'
+
+    setup_case legacy-with-custom-default
+    case_xdg="$case_dir/missing-config"
+    ln -s "$repo/tmux/tmux.conf" "$home/.tmux.conf"
+    rm "$home/.config/tmux"
+    mkdir -p "$home/.config/tmux"
+    cp "$ROOT/tmux/post-tpm.conf" "$home/.config/tmux/tmux.conf"
+    rm "$bin/git" "$bin/tmux"
+    run_ok
+    assert_contains 'preserving other tmux config'
+    cmp -s "$home/.config/tmux/tmux.conf" "$ROOT/tmux/post-tpm.conf" || fail 'custom default config changed'
+    [[ ! -e $repo/tmux/plugins && ! -e $home/.config/tmux/plugins ]] ||
+        fail 'custom default config caused installation'
     printf 'ok: active custom XDG, default and legacy configurations are preserved\n'
 }
 
@@ -525,6 +590,32 @@ test_linked_xdg_config() {
     [[ -d $repo/tmux/plugins/tmux-yank/.git ]] || fail 'linked XDG config was not installed'
     assert_socket_cleaned
     printf 'ok: repo-owned XDG config symlink\n'
+}
+
+test_linked_legacy_config() {
+    setup_case linked-legacy
+    case_xdg="$case_dir/missing-config"
+    ln -s "$repo/tmux/tmux.conf" "$home/.tmux.conf"
+    run_ok --dry-run
+    assert_contains '[dry-run] Would clone official TPM'
+    assert_not_contains 'mock-git:clone'
+    assert_not_contains 'mock-tmux:'
+    [[ ! -e $repo/tmux/plugins && -z $(ls -A "$scratch") ]] || fail 'legacy dry run changed plugin state'
+
+    run_ok
+    assert_contains 'mock-git:clone'
+    assert_contains 'mock-plugin:installed:tmux-yank'
+    assert_contains 'Tmux plugin installation complete.'
+    [[ -d $repo/tmux/plugins/tmux-yank/.git && ! -e $case_xdg ]] ||
+        fail 'TPM did not discover plugins through the legacy config'
+    assert_socket_cleaned
+    rm "$case_dir/tpm-started" "$case_dir/tpm-finished" "$case_dir/killed" "$case_dir/socket"
+
+    run_ok
+    assert_not_contains 'mock-git:clone'
+    assert_contains 'mock-plugin:already:tmux-yank'
+    assert_socket_cleaned
+    printf 'ok: repo-owned legacy config discovers plugins with absent XDG config and reruns\n'
 }
 
 test_failed_clone() {
@@ -780,6 +871,7 @@ test_missing_dependencies
 test_custom_configs
 test_default_runtime_path
 test_linked_xdg_config
+test_linked_legacy_config
 test_failed_clone
 test_failed_plugin_install
 test_conflicting_tpm_paths

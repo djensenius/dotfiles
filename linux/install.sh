@@ -860,8 +860,8 @@ install_workstation_plugins() (
     $DO_PLUGINS || { skip "Skipping workstation plugins (--skip-plugins)"; return; }
     step "Installing workstation plugins"
     if $DRY_RUN; then
-        log "[dry-run] Would bootstrap Neovim plugins via $DOTFILES_DIR/nvim/bootstrap-linux"
-        log "[dry-run] Would install tmux plugins via $LINUX_DIR/tmux-plugins.sh"
+        log "[dry-run] If the repository Neovim config is active, would bootstrap plugins via $DOTFILES_DIR/nvim/bootstrap-linux"
+        log "[dry-run] If the repository tmux config is active and compatible, would install plugins via $LINUX_DIR/tmux-plugins.sh"
         log "[dry-run] Plugin prerequisites will be checked during setup."
         return
     fi

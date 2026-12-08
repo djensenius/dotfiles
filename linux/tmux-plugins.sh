@@ -16,25 +16,30 @@ esac
 repo_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 repo_config="$repo_dir/tmux/tmux.conf"
 active_config="${XDG_CONFIG_HOME:-$HOME/.config}/tmux/tmux.conf"
+legacy_config="$HOME/.tmux.conf"
 runtime_dir="$HOME/.config/tmux"
 plugin_dir="$runtime_dir/plugins"
 tpm_dir="$plugin_dir/tpm"
 
-if [[ ! -f "$active_config" || ! "$active_config" -ef "$repo_config" ]]; then
-    printf 'Skipping tmux plugins: active XDG config is not the repository config: %s\n' "$active_config"
-    exit 0
-fi
-
-# Depending on the tmux version, these can also be loaded alongside the XDG
-# file. Do not provision into a retained, conflicting configuration.
-for config in "$HOME/.tmux.conf" "$HOME/.config/tmux/tmux.conf"; do
+# Depending on the tmux version, these files can be loaded together. TPM
+# reads the XDG file when present and otherwise falls back to the legacy file.
+for config in "$active_config" "$legacy_config" "$runtime_dir/tmux.conf"; do
     if [[ -e "$config" || -L "$config" ]]; then
         if [[ ! -f "$config" || ! "$config" -ef "$repo_config" ]]; then
-            printf 'Skipping tmux plugins: preserving other tmux config: %s\n' "$config"
+            if [[ "$config" = "$active_config" ]]; then
+                printf 'Skipping tmux plugins: active XDG config is not the repository config: %s\n' "$config"
+            else
+                printf 'Skipping tmux plugins: preserving other tmux config: %s\n' "$config"
+            fi
             exit 0
         fi
     fi
 done
+
+if [[ ! -f "$active_config" && ! -f "$legacy_config" ]]; then
+    printf 'Skipping tmux plugins: active XDG config is not the repository config and no repository legacy config exists: %s\n' "$active_config"
+    exit 0
+fi
 
 # The repo config's loader and plugin path are hard-coded under ~/.config/tmux,
 # even when the active XDG config is a symlink somewhere else.

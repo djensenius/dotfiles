@@ -330,11 +330,59 @@ sys.exit(127)
                 self.new_home(f"dry-run-{agents}")
                 self.env.pop("TMPDIR")
                 output = self.run_installer("--dry-run", agents=agents)
-                self.assertIn("[dry-run] Would bootstrap Neovim plugins", output)
-                self.assertIn("[dry-run] Would install tmux plugins", output)
+                self.assertIn("[dry-run] If the repository Neovim config is active, would bootstrap plugins", output)
+                self.assertIn("[dry-run] If the repository tmux config is active and compatible, would install plugins", output)
                 self.assertEqual(self.events(), [])
                 self.assertEqual(list(self.home.iterdir()), [])
                 self.assertEqual(list(self.scratch.iterdir()), [])
+
+        for agents in (False, True):
+            with self.subTest(dry_run_skip_plugins_agents=agents):
+                self.new_home(f"dry-skip-{agents}")
+                self.env.pop("TMPDIR")
+                output = self.run_installer("--dry-run", "--skip-plugins", agents=agents)
+                self.assertIn("Skipping workstation plugins (--skip-plugins)", output)
+                self.assertNotIn("would bootstrap plugins", output)
+                self.assertNotIn("would install plugins", output)
+                self.assertEqual(self.events(), [])
+                self.assertEqual(list(self.home.iterdir()), [])
+                self.assertEqual(list(self.scratch.iterdir()), [])
+
+    def test_skip_links_dry_run_reports_conditional_plugins_without_probing_shims(self):
+        self.env["MISE_AUTO_INSTALL"] = "true"
+        self.env["MISE_NOT_FOUND_AUTO_INSTALL"] = "true"
+        for config_type in ("missing", "custom", "custom-xdg"):
+            with self.subTest(config_type=config_type):
+                self.new_home(f"dry-skip-links-{config_type}")
+                if config_type != "missing":
+                    config = self.home / (".config" if config_type == "custom" else "custom-config")
+                    (config / "nvim").mkdir(parents=True)
+                    (config / "tmux").mkdir()
+                    (config / "nvim/init.lua").write_text("personal nvim\n")
+                    (config / "tmux/tmux.conf").write_text("personal tmux\n")
+                    if config_type == "custom-xdg":
+                        self.env["XDG_CONFIG_HOME"] = str(config)
+                for tool in ("nvim", "tmux", "git"):
+                    self.missing_shim(tool)
+                before = {path.relative_to(self.home): path.read_bytes() if path.is_file() else None
+                          for path in self.home.rglob("*")}
+                output = self.run_installer("--skip-links", "--skip-mise", "--dry-run")
+                self.assertIn("[dry-run] If the repository Neovim config is active, would bootstrap plugins", output)
+                self.assertIn("[dry-run] If the repository tmux config is active and compatible, would install plugins", output)
+                self.assertIn("Plugin prerequisites will be checked during setup", output)
+                self.assertEqual(self.events(), [])
+                self.assertFalse((self.home / ".unexpected-auto-install").exists())
+                self.assertFalse((self.home / ".fixture-nvim").exists())
+                self.assertFalse((self.home / ".fixture-tmux").exists())
+                self.assertEqual(list(self.scratch.iterdir()), [])
+                after = {path.relative_to(self.home): path.read_bytes() if path.is_file() else None
+                         for path in self.home.rglob("*")}
+                self.assertEqual(after, before)
+                if config_type == "missing":
+                    self.assertFalse((self.home / ".config").exists())
+                else:
+                    self.assertEqual((config / "nvim/init.lua").read_text(), "personal nvim\n")
+                    self.assertEqual((config / "tmux/tmux.conf").read_text(), "personal tmux\n")
 
     def test_minimal_sandboxes_never_run_plugins_even_with_active_configs(self):
         for sandbox_mise in (False, True):
