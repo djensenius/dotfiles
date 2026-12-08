@@ -898,6 +898,12 @@ machine-local Git settings there, for example:
 
 The repo `gitconfig` keeps the shared identity (`user.name` and `user.email`)
 so machines that already link `~/.gitconfig` continue to commit after a pull.
+`git discard-tracked` permanently discards tracked and staged changes and
+stashes currently untracked files using normal Git stash filters. It leaves
+ignored files in place and aborts before changing anything if files obstruct
+tracked paths. It requires Python 3 and conservatively rejects submodules,
+unmerged, skip-worktree or assume-unchanged entries, and untracked nested
+repositories. Do not modify the worktree concurrently while it runs.
 Git uses delta for its pager and interactive patch display when available, and
 otherwise passes output through unchanged. Its default editor honors `VISUAL`
 (except on a dumb terminal) and `EDITOR`, then prefers Neovim, `vi`, and
