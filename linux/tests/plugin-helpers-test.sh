@@ -96,7 +96,7 @@ test_nvim_dry_run_and_arguments() {
     run "$repo/linux/nvim-plugins.sh" --dry-run
     [ "$status" -eq 0 ] || fail "dry-run exited $status"
     [ ! -s "$log" ] || fail 'dry-run executed nvim'
-    [[ $output == *"[dry-run] Would run: DOTFILES_NVIM_STEP=mason nvim --headless +lua dofile(vim.env.DOTFILES_NVIM_LUA) +cq"* ]] ||
+    [[ $output == *"[dry-run] Would run: DOTFILES_NVIM_STEP=mason "*"nvim --headless +lua dofile(vim.env.DOTFILES_NVIM_LUA) +cq"* ]] ||
         fail 'dry-run output missing'
     run "$repo/linux/nvim-plugins.sh" --bogus
     [ "$status" -eq 2 ] || fail "bad argument exited $status"
@@ -124,6 +124,31 @@ test_nvim_warns_without_node() {
     PATH="$nonode" run "$repo/linux/nvim-plugins.sh"
     [[ $output != *"node is not on PATH"* ]] || fail 'warned although node is on PATH'
     pass 'nvim helper warns, but still runs every step, when node is missing'
+}
+
+test_nvim_steps_time_out() {
+    # A mock timeout records each limit and reports exit 124 for one step.
+    local tbin="$tmp/bin-timeout"
+    mkdir -p "$tbin"
+    cat >"$tbin/timeout" <<'EOF'
+#!/usr/bin/env bash
+seconds="$1"
+shift
+printf 'timeout:%s:%s\n' "$DOTFILES_NVIM_STEP" "$seconds" >>"$FIXTURE_LOG"
+[ "$DOTFILES_NVIM_STEP" != "${FIXTURE_TIMEOUT_STEP:-}" ] || exit 124
+exec "$@"
+EOF
+    chmod +x "$tbin/timeout"
+    PATH="$tbin:$PATH" FIXTURE_TIMEOUT_STEP=mason run "$repo/linux/nvim-plugins.sh"
+    [ "$status" -ne 0 ] || fail 'nvim helper succeeded although Mason timed out'
+    [ "$(cat "$log")" = $'timeout:lazy:1800\nnvim:lazy\ntimeout:treesitter:900\nnvim:treesitter\ntimeout:mason:1800' ] ||
+        fail "unexpected timeout limits: $(cat "$log")"
+    [[ $output == *"Neovim: Mason tools timed out after 1800s."* && $output == *"[Mason tools]"* ]] ||
+        fail 'missing timeout report'
+    PATH="$tbin:$PATH" run "$repo/linux/nvim-plugins.sh" --dry-run
+    [[ $output == *"[dry-run] Would run: DOTFILES_NVIM_STEP=lazy timeout 1800 nvim --headless"* ]] ||
+        fail 'dry-run does not show the Lazy timeout'
+    pass 'nvim helper bounds every step with timeout and reports a timed-out step'
 }
 
 # --- Herdr helper ----------------------------------------------------------
@@ -230,6 +255,7 @@ test_nvim_runs_steps_in_order
 test_nvim_failure_runs_all_steps
 test_nvim_dry_run_and_arguments
 test_nvim_warns_without_node
+test_nvim_steps_time_out
 test_herdr_installs_plugins
 test_herdr_removes_legacy_plugin
 test_herdr_failure_reported
