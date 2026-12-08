@@ -111,22 +111,35 @@ plugins synchronously, like the Codespaces `./install.sh` steps but waiting
 for each to finish; `--remote` runs the latter on the target. With the
 repo-owned configurations active, setup runs:
 
-- **Neovim** (`linux/nvim-plugins.sh`): `Lazy! sync`, then waits until every
-  configured Tree-sitter parser loads, then `MasonToolsInstallSync`. Every step
-  runs; any failure makes setup exit nonzero and lists the failed steps.
+- **Neovim** (`linux/nvim-plugins.sh`, which runs `linux/nvim-plugins.lua` in
+  headless Neovim because `nvim +cmd +qa` exits 0 even when the command fails):
+  1. Lazy sync. It fails if lazy.nvim itself did not load (for example, its
+     first-run clone failed), or if any configured plugin is not installed or
+     reported a clone, update or build error.
+  2. Waits up to about 15 minutes until every parser in
+     `nvim/lua/config/treesitter-parsers.lua` loads; it fails and names the
+     missing parsers otherwise.
+  3. `MasonToolsInstallSync`, then waits up to 10 minutes for the
+     mason-tool-installer and mason-lspconfig `ensure_installed` packages
+     (lspconfig names mapped to Mason packages); it fails and names any that
+     are unknown or not installed. The DAP adapter (`delve`) is in the
+     mason-tool-installer list.
+
+  Every step runs even if an earlier one fails; setup then exits nonzero and
+  lists the failed steps. Other plugin startup errors are not checked.
 - **tmux** (`linux/tmux-plugins.sh`): TPM and its plugins.
 - **Herdr** (`linux/herdr-plugins.sh`): the same marketplace plugins as
   Codespaces `./install.sh`, removing the legacy `herdr-picker-plus` first.
-  Without `herdr` on `PATH` it warns and skips; a failed plugin install makes
-  setup exit nonzero.
+  Every plugin is attempted; a failed install or legacy removal makes setup
+  exit nonzero and lists the failures.
 
 The Tree-sitter CLI and Herdr are in the Linux mise tool set. If a custom
 configuration remains active after linking, its plugin step is skipped rather
 than changing it. When plugin provisioning is requested for an active repo-owned
-configuration, a missing required executable such as `nvim`, `tmux` or `git`
-causes local or remote setup to fail with a clear error and nonzero exit, even
-with `--skip-mise` or `--skip-packages`. Check the output for skipped custom
-configurations. The first run may take a while: run setup on a fresh login and
+configuration, a missing required executable such as `nvim`, `tmux`, `git` or
+`herdr` causes local or remote setup to fail with a clear error and nonzero
+exit, even with `--skip-mise` or `--skip-packages`. Check the output for
+skipped custom configurations. The first run may take a while: run setup on a fresh login and
 do not use the machine (for example, do not open Neovim) until it finishes.
 
 **Go tool updates:** When go.nvim's build runs, its upstream-recommended
@@ -1951,8 +1964,10 @@ Codespaces `./install.sh` and Linux `./install-linux` (via
 `linux/herdr-plugins.sh`, only when `~/.config/herdr/config.toml` is the repo's)
 install the same subset of plugins with `--yes`, refreshing them on reruns
 (`install` is also Herdr's update path), and remove the legacy
-`herdr-picker-plus`. Without `herdr` on `PATH` they warn and skip the plugin
-phase. Codespaces does **not** install Herdr itself; Linux gets it from mise.
+`herdr-picker-plus`. Without `herdr` on `PATH`, Codespaces warns and skips the
+plugin phase, while Linux fails when its repo Herdr config is linked (use
+`--skip-plugins` to bypass). Codespaces does **not** install Herdr itself;
+Linux gets it from mise.
 `./install-mac` installs missing plugins from the full
 [`herdr/plugins.txt`](herdr/plugins.txt) list. To install other plugins from
 that list by hand:
