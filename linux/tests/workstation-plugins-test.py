@@ -328,6 +328,34 @@ sys.exit(127)
         self.run_installer("--skip-links", "--skip-mise")
         self.assert_phases(self.events(), nvim=shim)
 
+    def test_nvim_shim_follows_setup_mise_data_dir(self):
+        # Full (--agents) setup clears MISE_* for mise, so shims live under
+        # XDG_DATA_HOME; ordinary setup inherits MISE_DATA_DIR when set.
+        cases = (
+            ("ordinary-xdg", False, {"XDG_DATA_HOME": "xdg-data"}, "xdg-data/mise"),
+            ("ordinary-mise-dir", False,
+             {"XDG_DATA_HOME": "xdg-data", "MISE_DATA_DIR": "mise-data"}, "mise-data"),
+            ("agents-xdg", True,
+             {"XDG_DATA_HOME": "xdg-data", "MISE_DATA_DIR": "mise-data"}, "xdg-data/mise"),
+        )
+        for name, agents, env, data_dir in cases:
+            with self.subTest(case=name):
+                self.new_home(name)
+                self.active_repo_configs()
+                saved = dict(self.env)
+                for key, value in env.items():
+                    self.env[key] = str(self.home / value)
+                shim = self.home / data_dir / "shims/nvim"
+                shim.parent.mkdir(parents=True)
+                shutil.copy2(self.bin / "nvim", shim)
+                (self.bin / "nvim").unlink()
+                try:
+                    self.run_installer("--skip-mise", agents=agents)
+                    self.assert_phases(self.events(), nvim=shim)
+                finally:
+                    shutil.copy2(shim, self.bin / "nvim")
+                    self.env = saved
+
     def test_agents_skip_links_remains_rejected_before_any_setup(self):
         for extra in ((), ("--skip-mise",), ("--skip-plugins",)):
             with self.subTest(extra=extra):

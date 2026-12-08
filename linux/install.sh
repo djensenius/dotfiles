@@ -559,8 +559,22 @@ mise_config_points_to_repo() {
     [ "$active_resolved" = "$repo_resolved" ]
 }
 
+# mise's data directory as setup's mise commands see it. full_mise_command
+# clears MISE_* (including MISE_DATA_DIR) but keeps XDG_DATA_HOME; other runs
+# inherit the caller's environment.
+mise_data_dir() {
+    local xdg_data="${XDG_DATA_HOME:-$HOME/.local/share}"
+    if $FULL_SETUP; then
+        printf '%s/mise\n' "$xdg_data"
+    else
+        printf '%s\n' "${MISE_DATA_DIR:-$xdg_data/mise}"
+    fi
+}
+
+# Put ~/.local/bin and mise's shims on PATH. The shims directory defaults to
+# the one setup's mise commands use (see mise_data_dir).
 add_mise_paths_to_path() {
-    local bin_dir="$HOME/.local/bin" shims="$HOME/.local/share/mise/shims"
+    local bin_dir="$HOME/.local/bin" shims="${1:-$(mise_data_dir)/shims}"
     case ":$PATH:" in
         *":$bin_dir:"*) ;;
         *) export PATH="$bin_dir:$PATH" ;;
@@ -1546,7 +1560,8 @@ install_sandbox_mise() {
             done
             (cd -- "$HOME" && "${mise_env[@]}" "${installer_env[@]}" bash -o pipefail -c 'curl -fsSL https://mise.run | sh')
         fi
-        add_mise_paths_to_path
+        # The sandbox runs mise with env -i, so it uses the default data directory.
+        add_mise_paths_to_path "$HOME/.local/share/mise/shims"
         mise_env[3]="PATH=$PATH"
         have mise || $DRY_RUN || die "mise install failed"
         if have mise; then mise_bin="$(command -v mise)"; fi
