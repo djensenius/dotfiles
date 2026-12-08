@@ -23,12 +23,13 @@ class WorkstationPluginsTest(unittest.TestCase):
         self.bin = self.case / "bin"
         self.log = self.case / "events"
         self.bin.mkdir()
-        for directory in ("linux", "scripts/lib", "fish", "nvim", "tmux", "mise", "herdr-app"):
+        for directory in ("linux", "scripts/lib", "fish", "nvim", "tmux", "mise", "herdr", "herdr-app"):
             (self.repo / directory).mkdir(parents=True)
         for path in ("linux/install.sh", "linux/sandbox-config.py", "scripts/lib/herdr-app-settings.sh"):
             (self.repo / path).symlink_to(ROOT / path)
         (self.repo / "nvim/init.lua").write_text("-- disposable config\n")
         (self.repo / "tmux/tmux.conf").write_text("# disposable config\n")
+        (self.repo / "herdr/config.toml").write_text("# disposable config\n")
         (self.repo / "mise/config.toml").write_text("[tools]\n")
         (self.repo / "herdr-app/settings.json").write_text("{}\n")
         self.write_executable(self.repo / "mise/check-config.sh", "#!/bin/sh\nexit 0\n")
@@ -129,12 +130,11 @@ sys.exit(93)
         self.write_executable(self.bin / "hermes", '#!/bin/sh\nexec ' + shlex.quote(str(inner)) + ' "$@"\n')
 
     def write_plugin_mocks(self):
-        self.python_mock(self.repo / "nvim/bootstrap-linux", """
+        self.python_mock(self.repo / "linux/nvim-plugins.sh", """
 import os, pathlib, shutil, sys, time
 home = pathlib.Path(os.environ["HOME"])
 active = pathlib.Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config") / (os.environ.get("NVIM_APPNAME") or "nvim")
 assert active.samefile(pathlib.Path(os.environ["FIXTURE_REPO"]) / "nvim")
-assert os.environ.get("DOTFILES_LINUX_PLUGIN_BOOTSTRAP") == "1"
 assert os.environ.get("MISE_AUTO_INSTALL") == "false"
 assert os.environ.get("MISE_NOT_FOUND_AUTO_INSTALL") == "false"
 assert os.environ.get("MISE_EXEC_AUTO_INSTALL") == "false"
@@ -170,11 +170,35 @@ with open(os.environ["FIXTURE_LOG"], "a") as log:
     marker.touch()
     log.write("tmux:done\\n")
 """)
+        self.python_mock(self.repo / "linux/herdr-plugins.sh", """
+import os, pathlib, sys, time
+home = pathlib.Path(os.environ["HOME"])
+assert os.environ.get("MISE_AUTO_INSTALL") == "false"
+assert os.environ.get("MISE_NOT_FOUND_AUTO_INSTALL") == "false"
+assert os.environ.get("MISE_EXEC_AUTO_INSTALL") == "false"
+assert pathlib.Path(os.environ["TMPDIR"]).is_dir()
+with open(os.environ["FIXTURE_LOG"], "a") as log:
+    log.write("herdr:start\\n")
+    log.flush()
+    time.sleep(0.02)
+    status = int(os.environ.get("FIXTURE_HERDR_EXIT", "0"))
+    if status:
+        sys.exit(status)
+    marker = home / ".fixture-herdr"
+    log.write("herdr:existing\\n" if marker.exists() else "herdr:new\\n")
+    marker.touch()
+    log.write("herdr:done\\n")
+""")
 
     def use_reviewed_tmux_helper(self):
         helper = self.repo / "linux/tmux-plugins.sh"
         helper.unlink()
         helper.symlink_to(ROOT / "linux/tmux-plugins.sh")
+
+    def use_reviewed_herdr_helper(self):
+        helper = self.repo / "linux/herdr-plugins.sh"
+        helper.unlink()
+        helper.symlink_to(ROOT / "linux/herdr-plugins.sh")
 
     def usable_tmux(self):
         self.python_mock(self.bin / "tmux", """
@@ -210,7 +234,8 @@ sys.exit(127)
         self.scratch = self.case / ("scratch-" + name)
         self.scratch.mkdir()
         self.env.update(HOME=str(self.home), TMPDIR=str(self.scratch))
-        for key in ("XDG_CONFIG_HOME", "NVIM_APPNAME", "FIXTURE_NVIM_EXIT", "FIXTURE_TMUX_EXIT"):
+        for key in ("XDG_CONFIG_HOME", "NVIM_APPNAME", "FIXTURE_NVIM_EXIT", "FIXTURE_TMUX_EXIT",
+                    "FIXTURE_HERDR_EXIT"):
             self.env.pop(key, None)
         self.log.unlink(missing_ok=True)
 
@@ -234,10 +259,11 @@ sys.exit(127)
 
     def assert_phases(self, events, state="new", appname="nvim", nvim=None):
         nvim = nvim or self.bin / "nvim"
-        phases = [line for line in events if line.startswith(("nvim:", "tmux:"))]
+        phases = [line for line in events if line.startswith(("nvim:", "tmux:", "herdr:"))]
         self.assertEqual(phases, [
             f"nvim:start:{appname}:{nvim}", f"nvim:{state}", "nvim:done",
             "tmux:start", f"tmux:{state}", "tmux:done",
+            "herdr:start", f"herdr:{state}", "herdr:done",
         ])
         self.assertFalse(any(line.startswith("unexpected:") for line in events), events)
 
@@ -247,8 +273,7 @@ sys.exit(127)
         events = self.events()
         self.assertLess(events.index("mise:install"), events.index(f"nvim:start:nvim:{self.bin / 'nvim'}"))
         self.assert_phases(events)
-        self.assertIn("Close all other Neovim sessions", first)
-        self.assertIn("preflight is best-effort", first)
+        self.assertNotIn("Close all other Neovim sessions", first)
         self.assertIn("==> Done", first)
         self.assertTrue((self.home / ".config/nvim").samefile(self.repo / "nvim"))
         self.assertTrue((self.home / ".config/tmux").samefile(self.repo / "tmux"))
@@ -314,24 +339,27 @@ sys.exit(127)
                 self.assertEqual(self.events(), [])
 
     def test_skip_plugins_and_dry_run_do_not_invoke_helpers(self):
-        (self.repo / "nvim/bootstrap-linux").unlink()
+        for helper in ("nvim", "tmux", "herdr"):
+            (self.repo / f"linux/{helper}-plugins.sh").unlink()
         for agents in (False, True):
             with self.subTest(agents=agents):
                 self.new_home(f"skip-{agents}")
                 output = self.run_installer("--skip-plugins", agents=agents)
                 self.assertIn("Skipping workstation plugins (--skip-plugins)", output)
-                self.assertFalse(any(line.startswith(("nvim:", "tmux:", "unexpected:"))
+                self.assertFalse(any(line.startswith(("nvim:", "tmux:", "herdr:", "unexpected:"))
                                      for line in self.events()))
                 self.assertFalse((self.home / ".fixture-nvim").exists())
                 self.assertFalse((self.home / ".fixture-tmux").exists())
+                self.assertFalse((self.home / ".fixture-herdr").exists())
         self.write_plugin_mocks()
         for agents in (False, True):
             with self.subTest(dry_run_agents=agents):
                 self.new_home(f"dry-run-{agents}")
                 self.env.pop("TMPDIR")
                 output = self.run_installer("--dry-run", agents=agents)
-                self.assertIn("[dry-run] If the repository Neovim config is active, would bootstrap plugins", output)
+                self.assertIn("[dry-run] If the repository Neovim config is active, would install plugins", output)
                 self.assertIn("[dry-run] If the repository tmux config is active and compatible, would install plugins", output)
+                self.assertIn("[dry-run] If the repository Herdr config is active and herdr is installed, would install plugins", output)
                 self.assertEqual(self.events(), [])
                 self.assertEqual(list(self.home.iterdir()), [])
                 self.assertEqual(list(self.scratch.iterdir()), [])
@@ -342,7 +370,6 @@ sys.exit(127)
                 self.env.pop("TMPDIR")
                 output = self.run_installer("--dry-run", "--skip-plugins", agents=agents)
                 self.assertIn("Skipping workstation plugins (--skip-plugins)", output)
-                self.assertNotIn("would bootstrap plugins", output)
                 self.assertNotIn("would install plugins", output)
                 self.assertEqual(self.events(), [])
                 self.assertEqual(list(self.home.iterdir()), [])
@@ -367,8 +394,9 @@ sys.exit(127)
                 before = {path.relative_to(self.home): path.read_bytes() if path.is_file() else None
                           for path in self.home.rglob("*")}
                 output = self.run_installer("--skip-links", "--skip-mise", "--dry-run")
-                self.assertIn("[dry-run] If the repository Neovim config is active, would bootstrap plugins", output)
+                self.assertIn("[dry-run] If the repository Neovim config is active, would install plugins", output)
                 self.assertIn("[dry-run] If the repository tmux config is active and compatible, would install plugins", output)
+                self.assertIn("[dry-run] If the repository Herdr config is active and herdr is installed, would install plugins", output)
                 self.assertIn("Plugin prerequisites will be checked during setup", output)
                 self.assertEqual(self.events(), [])
                 self.assertFalse((self.home / ".unexpected-auto-install").exists())
@@ -394,13 +422,14 @@ sys.exit(127)
                     flags.append("--sandbox-mise")
                 output = self.run_installer(*flags)
                 self.assertNotIn("Installing workstation plugins", output)
-                self.assertFalse(any(line.startswith(("nvim:", "tmux:", "unexpected:"))
+                self.assertFalse(any(line.startswith(("nvim:", "tmux:", "herdr:", "unexpected:"))
                                      for line in self.events()))
                 if sandbox_mise:
                     self.assertIn("mise:install", self.events())
 
     def test_custom_xdg_configs_are_preserved_without_executables(self):
         self.use_reviewed_tmux_helper()
+        self.use_reviewed_herdr_helper()
         self.active_repo_configs()
         custom = self.case / "xdg"
         (custom / "nvim").mkdir(parents=True)
@@ -408,28 +437,31 @@ sys.exit(127)
         (custom / "nvim/init.lua").write_text("personal nvim\n")
         (custom / "tmux/tmux.conf").write_text("personal tmux\n")
         self.env["XDG_CONFIG_HOME"] = str(custom)
-        for tool in ("nvim", "tmux", "git"):
+        for tool in ("nvim", "tmux", "git", "herdr"):
             (self.bin / tool).unlink()
         output = self.run_installer("--skip-links", "--skip-mise")
         self.assertIn("Skipping Neovim plugins: active config is not the repository config", output)
         self.assertIn("Skipping tmux plugins: active XDG config is not the repository config", output)
+        self.assertIn("Skipping Herdr plugins: active config is not the repository config", output)
         self.assertEqual((custom / "nvim/init.lua").read_text(), "personal nvim\n")
         self.assertEqual((custom / "tmux/tmux.conf").read_text(), "personal tmux\n")
         self.assertEqual(self.events(), [])
 
     def test_agents_custom_configs_are_preserved_without_executables(self):
         self.use_reviewed_tmux_helper()
+        self.use_reviewed_herdr_helper()
         self.active_repo_configs()
         custom = self.home / ".config/custom-nvim"
         custom.mkdir()
         (custom / "init.lua").write_text("personal nvim\n")
         (self.home / ".tmux.conf").write_text("personal tmux\n")
         self.env["NVIM_APPNAME"] = "custom-nvim"
-        for tool in ("nvim", "tmux", "git"):
+        for tool in ("nvim", "tmux", "git", "herdr"):
             (self.bin / tool).unlink()
         output = self.run_installer("--skip-mise", agents=True)
         self.assertIn("Skipping Neovim plugins: active config is not the repository config", output)
         self.assertIn("Skipping tmux plugins: preserving other tmux config", output)
+        self.assertIn("herdr not installed - skipping Herdr plugin setup", output)
         self.assertEqual((custom / "init.lua").read_text(), "personal nvim\n")
         self.assertEqual((self.home / ".tmux.conf").read_text(), "personal tmux\n")
         self.assertEqual(self.events(), [])
@@ -454,7 +486,8 @@ sys.exit(127)
         output = self.run_installer("--skip-links", "--skip-mise")
         self.assertIn("Skipping Neovim plugins: active config is not the repository config", output)
         self.assertEqual((app / "init.lua").read_text(), "personal\n")
-        self.assertEqual(self.events(), ["tmux:start", "tmux:new", "tmux:done"])
+        self.assertEqual(self.events(), ["tmux:start", "tmux:new", "tmux:done",
+                                         "herdr:start", "herdr:new", "herdr:done"])
         shutil.rmtree(app)
         app.symlink_to(self.repo / "nvim", target_is_directory=True)
         self.log.unlink()
@@ -463,7 +496,8 @@ sys.exit(127)
         self.assertEqual(events[:3], [
             f"nvim:start:work/nvim:{self.bin / 'nvim'}", "nvim:new", "nvim:done",
         ])
-        self.assertEqual(events[3:], ["tmux:start", "tmux:existing", "tmux:done"])
+        self.assertEqual(events[3:], ["tmux:start", "tmux:existing", "tmux:done",
+                                      "herdr:start", "herdr:existing", "herdr:done"])
 
     def test_repo_linked_xdg_config_is_respected_with_skip_links(self):
         self.use_reviewed_tmux_helper()
@@ -492,6 +526,7 @@ sys.exit(127)
         self.assertEqual(legacy.read_text(), "personal tmux\n")
         self.assertEqual(self.events(), [
             f"nvim:start:nvim:{self.bin / 'nvim'}", "nvim:new", "nvim:done",
+            "herdr:start", "herdr:new", "herdr:done",
         ])
 
     def test_missing_nvim_fails_for_active_config_under_skip_flags(self):
@@ -577,16 +612,38 @@ sys.exit(127)
                         self.assertFalse((self.home / ".unexpected-auto-install").exists())
                         self.assertFalse((self.home / ".fixture-nvim").exists())
                         self.assertFalse((self.home / ".fixture-tmux").exists())
+                        self.assertFalse((self.home / ".fixture-herdr").exists())
                         self.assertEqual(list(self.scratch.iterdir()), [])
 
     def test_missing_configs_skip_without_executables(self):
         self.use_reviewed_tmux_helper()
-        for tool in ("nvim", "tmux", "git"):
+        self.use_reviewed_herdr_helper()
+        for tool in ("nvim", "tmux", "git", "herdr"):
             (self.bin / tool).unlink()
         output = self.run_installer("--skip-links", "--skip-mise")
         self.assertIn("Skipping Neovim plugins: active config is not the repository config", output)
         self.assertIn("Skipping tmux plugins: active XDG config is not the repository config", output)
+        self.assertIn("Skipping Herdr plugins: active config is not the repository config", output)
         self.assertEqual(self.events(), [])
+
+    def test_reviewed_herdr_helper_installs_only_for_linked_repo_config(self):
+        self.use_reviewed_herdr_helper()
+        self.python_mock(self.bin / "herdr", """
+import os, sys
+with open(os.environ["FIXTURE_LOG"], "a") as log:
+    log.write("herdr-cli:" + " ".join(sys.argv[1:]) + "\\n")
+""")
+        self.run_installer("--skip-mise", agents=True)
+        self.assertTrue((self.home / ".config/herdr/config.toml").samefile(self.repo / "herdr/config.toml"))
+        herdr = [line for line in self.events() if line.startswith("herdr-cli:")]
+        self.assertEqual(herdr[0], "herdr-cli:plugin list")
+        self.assertEqual(len(herdr), 7)
+        self.assertIn("herdr-cli:plugin install thanhdat77/herdr-navigator --yes", herdr)
+        self.new_home("herdr-not-linked")
+        self.active_repo_configs()
+        output = self.run_installer("--skip-links", "--skip-mise")
+        self.assertIn("Skipping Herdr plugins: active config is not the repository config", output)
+        self.assertFalse(any(line.startswith("herdr-cli:") for line in self.events()))
 
     def test_missing_git_is_reported_by_reviewed_tmux_helper(self):
         self.use_reviewed_tmux_helper()
@@ -607,11 +664,11 @@ sys.exit(127)
         self.assertIn("Neovim plugin setup requires a usable nvim executable", output)
         self.assertEqual(self.events(), [])
 
-    def test_missing_nvim_entry_point_fails_only_when_prerequisites_exist(self):
+    def test_missing_nvim_helper_fails_only_when_prerequisites_exist(self):
         self.active_repo_configs()
-        (self.repo / "nvim/bootstrap-linux").unlink()
+        (self.repo / "linux/nvim-plugins.sh").unlink()
         output = self.run_installer("--skip-links", "--skip-mise", status=1)
-        self.assertIn("Neovim bootstrap entry point is missing or not executable", output)
+        self.assertIn("Neovim plugin helper is missing or not executable", output)
         self.assertEqual(self.events(), [])
         self.new_home("missing-entry-custom-config")
         config = self.home / ".config"
@@ -621,7 +678,8 @@ sys.exit(127)
         output = self.run_installer("--skip-links", "--skip-mise")
         self.assertIn("Skipping Neovim plugins: active config is not the repository config", output)
         self.assertEqual((config / "nvim/init.lua").read_text(), "personal\n")
-        self.assertEqual(self.events(), ["tmux:start", "tmux:new", "tmux:done"])
+        self.assertEqual(self.events(), ["tmux:start", "tmux:new", "tmux:done",
+                                         "herdr:start", "herdr:new", "herdr:done"])
         self.new_home("missing-entry-no-nvim")
         self.active_repo_configs()
         (self.bin / "nvim").unlink()
@@ -631,7 +689,7 @@ sys.exit(127)
 
     def test_attempted_helper_failures_propagate_for_both_workstation_paths(self):
         for agents in (False, True):
-            for phase, exit_code in (("NVIM", 29), ("TMUX", 37)):
+            for phase, exit_code in (("NVIM", 29), ("TMUX", 37), ("HERDR", 41)):
                 with self.subTest(agents=agents, phase=phase):
                     self.new_home(f"failure-{agents}-{phase}")
                     self.active_repo_configs()
@@ -642,8 +700,14 @@ sys.exit(127)
                     self.assertNotIn("==> Done", output)
                     self.assertFalse(list(self.home.glob(".dotfiles-build.*")))
                     if phase == "NVIM":
-                        self.assertIn("Neovim plugin bootstrap failed (exit 29)", output)
+                        self.assertIn("Neovim plugin setup failed (exit 29)", output)
                         self.assertEqual(self.events(), [f"nvim:start:nvim:{self.bin / 'nvim'}"])
+                    elif phase == "HERDR":
+                        self.assertIn("Herdr plugin setup failed (exit 41)", output)
+                        self.assertEqual(self.events(), [
+                            f"nvim:start:nvim:{self.bin / 'nvim'}", "nvim:new", "nvim:done",
+                            "tmux:start", "tmux:new", "tmux:done", "herdr:start",
+                        ])
                     else:
                         self.assertIn("Tmux plugin setup failed (exit 37)", output)
                         self.assertEqual(self.events(), [
@@ -652,7 +716,7 @@ sys.exit(127)
 
     def test_sourced_installer_propagates_helper_failure(self):
         source = 'status=0; source "$1" "${@:2}" || status=$?; printf "source-status:%s\\n" "$status"; exit "$status"'
-        for agents, phase, code in ((False, "NVIM", 29), (True, "TMUX", 37)):
+        for agents, phase, code in ((False, "NVIM", 29), (True, "TMUX", 37), (True, "HERDR", 41)):
             with self.subTest(agents=agents, phase=phase):
                 self.new_home(f"sourced-{agents}-{phase}")
                 self.active_repo_configs()

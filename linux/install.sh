@@ -159,8 +159,8 @@ On Debian/Ubuntu, Fish 4.9.3 is installed from the checksum-verified official
 release as /usr/local/bin/fish; Arch uses pacman Fish.
 Keep an existing SSH session open until a new login works. The current shell is not replaced.
 --force backs up conflicting config paths; --skip-mise-tools skips mise tool installation.
---skip-plugins skips Neovim and tmux plugin setup; otherwise active repository
-configs require usable executables and missing tools cause setup to fail.
+--skip-plugins skips Neovim, tmux and Herdr plugin setup; otherwise active
+repository configs require usable executables and missing tools cause setup to fail.
 --skip-packages requires existing Git and libatomic.so.1 for a new Hermes install.
 Use ./install-linux --remote [options] to run this on another host over SSH.
 --help shows this help.
@@ -190,7 +190,7 @@ Runs, in order:
      (Debian/Ubuntu: official Fish 4.9.3 binary as /usr/local/bin/fish)
   2. common dotfile symlinks into ~/.config, keeping Herdr state dirs real
   3. mise installation, ~/.config/mise link, and global tool install
-  4. Neovim and tmux plugin setup
+  4. Neovim, tmux and Herdr plugin setup
   5. optional AI/coding-agent tooling stack (with --ai-tools)
 
 Options:
@@ -202,7 +202,7 @@ Options:
   --skip-links       Do not create common ~/.config symlinks (mise link uses --skip-mise)
   --skip-mise        Do not install mise or run mise install
   --skip-mise-tools  Install/link mise, but do not run mise install
-  --skip-plugins     Do not bootstrap Neovim or tmux plugins (otherwise active
+  --skip-plugins     Do not install Neovim, tmux or Herdr plugins (otherwise active
                      repository configs require usable tools)
   --skip-shell       With --agents, leave the login shell unchanged
   --ai-tools         Install ./ai-tools/install.sh after Linux setup (needs Git >= 2.45)
@@ -860,8 +860,9 @@ install_workstation_plugins() (
     $DO_PLUGINS || { skip "Skipping workstation plugins (--skip-plugins)"; return; }
     step "Installing workstation plugins"
     if $DRY_RUN; then
-        log "[dry-run] If the repository Neovim config is active, would bootstrap plugins via $DOTFILES_DIR/nvim/bootstrap-linux"
+        log "[dry-run] If the repository Neovim config is active, would install plugins via $LINUX_DIR/nvim-plugins.sh"
         log "[dry-run] If the repository tmux config is active and compatible, would install plugins via $LINUX_DIR/tmux-plugins.sh"
+        log "[dry-run] If the repository Herdr config is active and herdr is installed, would install plugins via $LINUX_DIR/herdr-plugins.sh"
         log "[dry-run] Plugin prerequisites will be checked during setup."
         return
     fi
@@ -870,7 +871,7 @@ install_workstation_plugins() (
     export MISE_AUTO_INSTALL=false MISE_NOT_FOUND_AUTO_INSTALL=false MISE_EXEC_AUTO_INSTALL=false
     add_mise_paths_to_path
     local active_nvim="${XDG_CONFIG_HOME:-$HOME/.config}/${NVIM_APPNAME:-nvim}"
-    local nvim_bin="" nvim_bootstrap="$DOTFILES_DIR/nvim/bootstrap-linux" status
+    local nvim_bin="" nvim_helper="$LINUX_DIR/nvim-plugins.sh" status
     if [ ! -d "$active_nvim" ] || [ ! "$active_nvim" -ef "$DOTFILES_DIR/nvim" ]; then
         skip "Skipping Neovim plugins: active config is not the repository config: $active_nvim"
     else
@@ -878,14 +879,13 @@ install_workstation_plugins() (
             ! "$nvim_bin" --version </dev/null >/dev/null 2>&1; then
             die "Neovim plugin setup requires a usable nvim executable for the active repository config; install it or use --skip-plugins."
         fi
-        [ -f "$nvim_bootstrap" ] && [ -x "$nvim_bootstrap" ] ||
-            die "Neovim bootstrap entry point is missing or not executable: $nvim_bootstrap"
-        warn "Close all other Neovim sessions before plugin setup; the helper's preflight is best-effort."
-        if DOTFILES_LINUX_PLUGIN_BOOTSTRAP=1 "$nvim_bootstrap"; then
+        [ -f "$nvim_helper" ] && [ -x "$nvim_helper" ] ||
+            die "Neovim plugin helper is missing or not executable: $nvim_helper"
+        if "$nvim_helper"; then
             :
         else
             status=$?
-            warn "Neovim plugin bootstrap failed (exit $status)."
+            warn "Neovim plugin setup failed (exit $status)."
             return "$status"
         fi
     fi
@@ -900,6 +900,20 @@ install_workstation_plugins() (
         else
             status=$?
             warn "Tmux plugin setup failed (exit $status)."
+            return "$status"
+        fi
+    fi
+
+    if [ ! -f "$DOTFILES_DIR/herdr/config.toml" ]; then
+        skip "Skipping Herdr plugins: repository Herdr config is unavailable"
+    else
+        [ -f "$LINUX_DIR/herdr-plugins.sh" ] && [ -x "$LINUX_DIR/herdr-plugins.sh" ] ||
+            die "Herdr plugin helper is missing or not executable: $LINUX_DIR/herdr-plugins.sh"
+        if "$LINUX_DIR/herdr-plugins.sh"; then
+            :
+        else
+            status=$?
+            warn "Herdr plugin setup failed (exit $status)."
             return "$status"
         fi
     fi

@@ -1,0 +1,175 @@
+#!/usr/bin/env bash
+# Exercise linux/nvim-plugins.sh and linux/herdr-plugins.sh with mock tools.
+set -euo pipefail
+
+ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)"
+tmp="$(mktemp -d)"
+trap 'rm -rf -- "$tmp"' EXIT
+
+fail() {
+    printf 'not ok: %s\n' "$*" >&2
+    if [[ -n ${output:-} ]]; then
+        printf 'Helper output:\n%s\n' "$output" >&2
+    fi
+    exit 1
+}
+
+pass() { printf 'ok: %s\n' "$*"; }
+
+# A disposable repository so the Herdr helper's repo-owned check is isolated.
+repo="$tmp/repo"
+mkdir -p "$repo/linux" "$repo/herdr" "$tmp/bin"
+cp "$ROOT/linux/nvim-plugins.sh" "$ROOT/linux/herdr-plugins.sh" "$repo/linux/"
+printf '# disposable\n' >"$repo/herdr/config.toml"
+log="$tmp/log"
+export FIXTURE_LOG="$log"
+export PATH="$tmp/bin:$PATH"
+
+cat >"$tmp/bin/nvim" <<'EOF'
+#!/usr/bin/env bash
+case "$*" in
+    *"Lazy! sync"*) step=lazy ;;
+    *treesitter-parsers*) step=treesitter ;;
+    *MasonToolsInstallSync*) step=mason ;;
+    *) step="unknown:$*" ;;
+esac
+printf 'nvim:%s\n' "$step" >>"$FIXTURE_LOG"
+case ",${FIXTURE_NVIM_FAIL:-}," in *",$step,"*) exit 7 ;; esac
+EOF
+chmod +x "$tmp/bin/nvim"
+
+cat >"$tmp/bin/herdr" <<'EOF'
+#!/usr/bin/env bash
+printf 'herdr:%s\n' "$*" >>"$FIXTURE_LOG"
+if [ "$*" = "plugin list" ]; then
+    printf '%s' "${FIXTURE_HERDR_LIST:-}"
+    exit 0
+fi
+case "$*" in *"${FIXTURE_HERDR_FAIL:-no-failure-configured}"*) exit 9 ;; esac
+EOF
+chmod +x "$tmp/bin/herdr"
+
+run() {
+    : >"$log"
+    set +e
+    output="$("$@" 2>&1)"
+    status=$?
+    set -e
+}
+
+# --- Neovim helper ---------------------------------------------------------
+
+test_nvim_runs_steps_in_order() {
+    run "$repo/linux/nvim-plugins.sh"
+    [ "$status" -eq 0 ] || fail "nvim helper exited $status"
+    [ "$(cat "$log")" = $'nvim:lazy\nnvim:treesitter\nnvim:mason' ] || fail "unexpected order: $(cat "$log")"
+    [[ $output == *"==> Neovim: Lazy plugin sync"* && $output == *"==> Neovim: Tree-sitter parsers"* &&
+       $output == *"==> Neovim: Mason tools"* && $output == *"Neovim plugin setup complete."* ]] ||
+        fail 'missing step lines'
+    pass 'nvim helper runs Lazy sync, Tree-sitter and Mason in order'
+}
+
+test_nvim_failure_runs_all_steps() {
+    local failing
+    for failing in lazy treesitter mason lazy,mason; do
+        FIXTURE_NVIM_FAIL="$failing" run "$repo/linux/nvim-plugins.sh"
+        [ "$status" -ne 0 ] || fail "nvim helper succeeded although $failing failed"
+        [ "$(cat "$log")" = $'nvim:lazy\nnvim:treesitter\nnvim:mason' ] ||
+            fail "not every step ran when $failing failed: $(cat "$log")"
+        [[ $output == *"Neovim plugin setup failed:"* ]] || fail 'missing failure summary'
+    done
+    [[ $output == *"[Lazy plugin sync] [Mason tools]"* ]] || fail 'failure summary does not list both steps'
+    pass 'nvim helper runs every step and exits nonzero listing failures'
+}
+
+test_nvim_dry_run_and_arguments() {
+    run "$repo/linux/nvim-plugins.sh" --dry-run
+    [ "$status" -eq 0 ] || fail "dry-run exited $status"
+    [ ! -s "$log" ] || fail 'dry-run executed nvim'
+    [[ $output == *"[dry-run] Would run: nvim --headless +Lazy! sync +qa"* ]] || fail 'dry-run output missing'
+    run "$repo/linux/nvim-plugins.sh" --bogus
+    [ "$status" -eq 2 ] || fail "bad argument exited $status"
+    pass 'nvim helper dry-run executes nothing; bad arguments rejected'
+}
+
+# --- Herdr helper ----------------------------------------------------------
+
+new_home() {
+    HOME="$tmp/home-$1"
+    export HOME
+    mkdir -p "$HOME/.config/herdr"
+    ln -s "$repo/herdr/config.toml" "$HOME/.config/herdr/config.toml"
+}
+
+test_herdr_installs_plugins() {
+    new_home install
+    run "$repo/linux/herdr-plugins.sh"
+    [ "$status" -eq 0 ] || fail "herdr helper exited $status"
+    [ "$(grep -c '^herdr:plugin install .* --yes$' "$log")" -eq 6 ] || fail "expected 6 installs: $(cat "$log")"
+    [ "$(head -n 1 "$log")" = 'herdr:plugin list' ] || fail 'plugin list not checked first'
+    ! grep -q uninstall "$log" || fail 'uninstalled without a legacy plugin'
+    pass 'herdr helper installs every plugin'
+}
+
+test_herdr_removes_legacy_plugin() {
+    new_home legacy
+    FIXTURE_HERDR_LIST=$'- herdr-picker-plus abc\n' run "$repo/linux/herdr-plugins.sh"
+    [ "$status" -eq 0 ] || fail "herdr helper exited $status"
+    grep -qx 'herdr:plugin uninstall herdr-picker-plus' "$log" || fail 'legacy plugin not removed'
+    pass 'herdr helper removes legacy herdr-picker-plus'
+}
+
+test_herdr_failure_reported() {
+    new_home failure
+    FIXTURE_HERDR_FAIL=rmarganti/herdr-pluck run "$repo/linux/herdr-plugins.sh"
+    [ "$status" -ne 0 ] || fail 'herdr helper succeeded despite a failed install'
+    [ "$(grep -c '^herdr:plugin install' "$log")" -eq 6 ] || fail 'later plugins were not attempted'
+    [[ $output == *"Failed to install Herdr plugin rmarganti/herdr-pluck"* &&
+       $output == *"Herdr plugin setup failed: [rmarganti/herdr-pluck]"* ]] || fail 'failure not reported'
+    pass 'herdr helper reports failures, attempts the rest and exits nonzero'
+}
+
+test_herdr_missing_or_not_repo_config_skips() {
+    new_home missing
+    # Only the tools the helper needs, so no host herdr can be found.
+    mkdir -p "$tmp/minbin"
+    local tool
+    for tool in bash dirname; do
+        ln -sf "$(command -v "$tool")" "$tmp/minbin/$tool"
+    done
+    PATH="$tmp/minbin" run "$repo/linux/herdr-plugins.sh"
+    [ "$status" -eq 0 ] || fail "missing herdr exited $status"
+    [[ $output == *"herdr not installed - skipping Herdr plugin setup"* ]] || fail 'missing herdr not reported'
+    [ ! -s "$log" ] || fail 'herdr ran although missing'
+
+    new_home custom
+    rm "$HOME/.config/herdr/config.toml"
+    printf 'personal\n' >"$HOME/.config/herdr/config.toml"
+    run "$repo/linux/herdr-plugins.sh"
+    [ "$status" -eq 0 ] || fail "custom config exited $status"
+    [[ $output == *"Skipping Herdr plugins: active config is not the repository config"* ]] ||
+        fail 'custom config not skipped'
+    [ ! -s "$log" ] || fail 'herdr ran for a custom config'
+    [ "$(cat "$HOME/.config/herdr/config.toml")" = personal ] || fail 'custom config changed'
+    pass 'herdr helper skips when herdr is missing or the config is not the repo config'
+}
+
+test_herdr_dry_run() {
+    new_home dry
+    run "$repo/linux/herdr-plugins.sh" --dry-run
+    [ "$status" -eq 0 ] || fail "dry-run exited $status"
+    [ ! -s "$log" ] || fail 'dry-run executed herdr'
+    [[ $output == *"[dry-run] Would run: herdr plugin install iurysza/termscope --yes"* ]] ||
+        fail 'dry-run output missing'
+    pass 'herdr helper dry-run executes nothing'
+}
+
+test_nvim_runs_steps_in_order
+test_nvim_failure_runs_all_steps
+test_nvim_dry_run_and_arguments
+test_herdr_installs_plugins
+test_herdr_removes_legacy_plugin
+test_herdr_failure_reported
+test_herdr_missing_or_not_repo_config_skips
+test_herdr_dry_run
+printf 'plugin helper tests passed\n'
