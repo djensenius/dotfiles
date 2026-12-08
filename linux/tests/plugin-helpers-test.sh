@@ -24,6 +24,8 @@ printf '# disposable\n' >"$repo/herdr/config.toml"
 log="$tmp/log"
 export FIXTURE_LOG="$log" FIXTURE_REPO="$repo"
 export PATH="$tmp/bin:$PATH"
+# The Herdr helper honours XDG_CONFIG_HOME; tests set it explicitly.
+unset XDG_CONFIG_HOME
 
 # Real headless nvim exits 0 when a +command fails, so the helper must run
 # nvim-plugins.lua (which exits with cq on failure) and end with +cq. This mock
@@ -193,6 +195,27 @@ test_herdr_missing_fails_or_not_repo_config_skips() {
     pass 'herdr helper fails without a usable herdr and skips a non-repo config'
 }
 
+test_herdr_respects_xdg_config_home() {
+    # The default path is linked, but Herdr would read a custom XDG config.
+    new_home xdg-custom
+    mkdir -p "$HOME/xdg/herdr"
+    printf 'personal\n' >"$HOME/xdg/herdr/config.toml"
+    XDG_CONFIG_HOME="$HOME/xdg" run "$repo/linux/herdr-plugins.sh"
+    [ "$status" -eq 0 ] || fail "custom XDG config exited $status"
+    [[ $output == *"Skipping Herdr plugins: active config is not the repository config: $HOME/xdg/herdr/config.toml"* ]] ||
+        fail 'custom XDG config not skipped'
+    [ ! -s "$log" ] || fail 'herdr ran for a custom XDG config'
+
+    # The repo config linked under XDG_CONFIG_HOME is active.
+    HOME="$tmp/home-xdg-linked"
+    mkdir -p "$HOME/xdg/herdr"
+    ln -s "$repo/herdr/config.toml" "$HOME/xdg/herdr/config.toml"
+    XDG_CONFIG_HOME="$HOME/xdg" run "$repo/linux/herdr-plugins.sh"
+    [ "$status" -eq 0 ] || fail "linked XDG config exited $status"
+    [ "$(grep -c '^herdr:plugin install .* --yes$' "$log")" -eq 6 ] || fail "expected 6 installs: $(cat "$log")"
+    pass 'herdr helper checks the config under XDG_CONFIG_HOME'
+}
+
 test_herdr_dry_run() {
     new_home dry
     run "$repo/linux/herdr-plugins.sh" --dry-run
@@ -211,5 +234,6 @@ test_herdr_installs_plugins
 test_herdr_removes_legacy_plugin
 test_herdr_failure_reported
 test_herdr_missing_fails_or_not_repo_config_skips
+test_herdr_respects_xdg_config_home
 test_herdr_dry_run
 printf 'plugin helper tests passed\n'

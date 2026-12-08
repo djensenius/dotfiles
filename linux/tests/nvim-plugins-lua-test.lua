@@ -235,4 +235,79 @@ check("unloadable parser reason", err:find("successful build, but the parser doe
 check("unloadable parser built once", batches == 1, "install_batch calls: " .. batches)
 print("ok: Tree-sitter step fails, without rebuilding, for a built parser that does not load")
 
+-- Run the Lazy step: every plugin installed, go.nvim configured with tools
+-- gopls and dlv. `executables` is the set vim.fn.executable() accepts and
+-- `go_env` maps `go env` names to their output.
+local function run_lazy(executables, go_env)
+	local stderr, result = {}, nil
+	local stub_modules = {
+		lazy = {
+			sync = function() end,
+		},
+		["lazy.core.config"] = {
+			plugins = {
+				["go.nvim"] = { _ = { installed = true, tasks = {} } },
+				["other.nvim"] = { _ = { installed = true, tasks = {} } },
+			},
+		},
+		["go.install"] = { tools = { "gopls", "dlv" } },
+	}
+	package.loaded.lazy = stub_modules.lazy
+	local original_require = require
+	_G.require = function(name)
+		return stub_modules[name] or original_require(name)
+	end
+	_G.vim = {
+		env = { DOTFILES_NVIM_STEP = "lazy", HOME = "/home/user" },
+		v = { shell_error = 0 },
+		fn = {
+			system = function(cmd)
+				return (go_env[cmd[3]] or "") .. "\n"
+			end,
+			executable = function(path)
+				return executables[path] and 1 or 0
+			end,
+		},
+		trim = function(text)
+			return (text:gsub("^%s+", ""):gsub("%s+$", ""))
+		end,
+		split = function(text, sep)
+			local parts = {}
+			for part in text:gmatch("[^" .. sep .. "]+") do
+				parts[#parts + 1] = part
+			end
+			return parts
+		end,
+		cmd = function(cmd)
+			result = cmd
+		end,
+	}
+	local real_stderr = io.stderr
+	io.stderr = {
+		write = function(_, text)
+			stderr[#stderr + 1] = text
+		end,
+	}
+	local ok, load_err = pcall(dofile, script)
+	io.stderr = real_stderr
+	_G.require = original_require
+	assert(ok, load_err)
+	return result, table.concat(stderr)
+end
+
+exit, err = run_lazy({ gopls = true, ["/gobin/dlv"] = true }, { GOBIN = "/gobin" })
+check("go tools on PATH or in GOBIN succeed", exit == "qa!" and err == "", err)
+exit, err = run_lazy({ ["/gopath/bin/gopls"] = true, ["/gopath/bin/dlv"] = true }, { GOPATH = "/gopath:/other" })
+check("go tools in the first GOPATH bin succeed", exit == "qa!" and err == "", err)
+print("ok: Lazy step accepts go.nvim tools on PATH, in GOBIN or in GOPATH/bin")
+
+exit, err = run_lazy({ gopls = true, ["/other/bin/dlv"] = true }, { GOPATH = "/gopath:/other" })
+check("failed go tool build fails", exit == "cq!", err)
+check("failed go tool named", err:find("go.nvim Go tools not installed: dlv", 1, true), err)
+exit, err = run_lazy({ gopls = true }, {})
+check("default go bin used", exit == "cq!" and err:find("not installed: dlv", 1, true), err)
+exit = run_lazy({ gopls = true, ["/home/user/go/bin/dlv"] = true }, {})
+check("default ~/go/bin accepted", exit == "qa!")
+print("ok: Lazy step fails, naming them, when go.nvim's Go tools did not build")
+
 print("nvim-plugins Lua tests passed")

@@ -35,6 +35,8 @@ gping = { version = "latest", os = ["linux"] }
 lazygit = { version = "latest", os = ["linux"] }
 neovim = { version = "latest", os = ["linux"] }
 ripgrep = { version = "latest", os = ["linux"] }
+# Television (`tv`) for the Herdr termscope plugin, whose installer otherwise needs Homebrew.
+television = { version = "latest", os = ["linux"] }
 # Keep the official prebuilt when usable; otherwise build the same release locally.
 # For a targeted install, select both: mise install rust tree-sitter.
 tree-sitter = { version = "latest", os = ["linux"], depends = ["rust"], postinstall = { run = 'bash "$(dirname "$(readlink -f "$MISE_CONFIG_FILE")")/../linux/tree-sitter-compat.sh"', when = "always" } }

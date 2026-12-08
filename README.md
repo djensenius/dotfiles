@@ -191,7 +191,8 @@ Debian-family setup uses `/usr/local/bin/fish` for the Fish version check,
 `/usr/local/bin/fish` when present and otherwise Fish from PATH.
 
 On Linux, the shared mise manifest also installs Neovim, the Tree-sitter CLI,
-eza, bat, ripgrep, fd, dust, gping, bottom, lazygit and delta (git-delta). These
+eza, bat, ripgrep, fd, dust, gping, bottom, lazygit, delta (git-delta) and
+Television (`tv`, for the Herdr `termscope` plugin). These
 entries use mise's `os = ["linux"]` option, so macOS keeps installing them from
 `mac/Brewfile`; `mac/tests/brewfile-mise-lint.sh` ignores such Linux-only entries
 but still rejects any unrestricted overlap between mise and the Brewfiles.
@@ -1961,13 +1962,14 @@ silently:
 | `python3` (3.11+) | `termscope`, `kuwa72.focus-attention` |
 | `jq` | `vim-herdr-navigation`, `herdr-floax`, `jt.command-palette` |
 | `fzf` | `jt.command-palette` |
-| `fd` | `termscope` file picker |
-| [Television](https://github.com/alexpasmantier/television) 0.15+ | [`termscope`](https://github.com/iurysza/termscope#requirements) — an existing `tv` on `PATH`, at the absolute `TERMSCOPE_TV` path, or in its Homebrew search paths works; otherwise its installer needs Homebrew to install or upgrade it |
+| `fd` | `termscope` file picker (Linux: mise; macOS: `mac/Brewfile`) |
+| [Television](https://github.com/alexpasmantier/television) 0.15+ | [`termscope`](https://github.com/iurysza/termscope#requirements) — an existing `tv` on `PATH`, at the absolute `TERMSCOPE_TV` path, or in its Homebrew search paths works; otherwise its installer needs Homebrew to install or upgrade it. Linux `./install-linux` installs `tv` with mise; macOS uses `mac/Brewfile` |
 | Clipboard command (`pbcopy` on macOS, `wl-copy` on Wayland, `xclip`/`xsel` on X11) | `herdr-pluck` |
 | OpenSSH server with host keys | `heeler` pairing (`Remote Login` on macOS; run `sudo ssh-keygen -A` if host keys are missing) |
 
 Codespaces `./install.sh` and Linux `./install-linux` (via
-`linux/herdr-plugins.sh`, only when `~/.config/herdr/config.toml` is the repo's)
+`linux/herdr-plugins.sh`, only when `${XDG_CONFIG_HOME:-~/.config}/herdr/config.toml`
+is the repo's)
 install the same subset of plugins with `--yes`, refreshing them on reruns
 (`install` is also Herdr's update path), and remove the legacy
 `herdr-picker-plus`. Without `herdr` on `PATH`, Codespaces warns and skips the

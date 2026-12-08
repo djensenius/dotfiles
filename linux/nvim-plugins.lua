@@ -23,6 +23,33 @@ local function plugin_opts(name)
 	return require("lazy.core.plugin").values(plugin, "opts", false)
 end
 
+-- go.nvim's build runs require("go.install").update_all_sync(), which reports
+-- failed `go install`s only as notifications, so Lazy does not see them.
+-- Return the go.nvim tools that are neither on PATH nor in Go's install
+-- directory (GOBIN, else the first GOPATH entry's bin, else ~/go/bin).
+local function missing_go_tools()
+	local function go_env(name)
+		local value = vim.fn.system({ "go", "env", name })
+		if vim.v.shell_error ~= 0 then
+			return ""
+		end
+		return vim.trim(value)
+	end
+	local bin = go_env("GOBIN")
+	if bin == "" then
+		local gopath = vim.split(go_env("GOPATH"), ":", { trimempty = true })[1]
+		bin = (gopath or (vim.env.HOME .. "/go")) .. "/bin"
+	end
+	local missing = {}
+	for _, tool in ipairs(require("go.install").tools) do
+		if vim.fn.executable(tool) ~= 1 and vim.fn.executable(bin .. "/" .. tool) ~= 1 then
+			missing[#missing + 1] = tool
+		end
+	end
+	table.sort(missing)
+	return missing
+end
+
 local function lazy_step()
 	local config = lazy_config()
 	require("lazy").sync({ wait = true, show = false })
@@ -39,8 +66,19 @@ local function lazy_step()
 		end
 	end
 	table.sort(failed)
+	local problems = {}
 	if #failed > 0 then
-		error("Lazy plugins not installed or with errors: " .. table.concat(failed, " "))
+		problems[#problems + 1] = "Lazy plugins not installed or with errors: " .. table.concat(failed, " ")
+	end
+	local go = config.plugins["go.nvim"]
+	if go and go._.installed then
+		local missing = missing_go_tools()
+		if #missing > 0 then
+			problems[#problems + 1] = "go.nvim Go tools not installed: " .. table.concat(missing, " ")
+		end
+	end
+	if #problems > 0 then
+		error(table.concat(problems, "\n"))
 	end
 end
 

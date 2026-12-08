@@ -17,7 +17,8 @@ case "$#" in
 esac
 
 repo_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
-active_config="$HOME/.config/herdr/config.toml"
+# Herdr resolves its config directory from XDG_CONFIG_HOME.
+active_config="${XDG_CONFIG_HOME:-$HOME/.config}/herdr/config.toml"
 
 # Only act when the linked repository Herdr config is active.
 if [[ ! -f "$active_config" || ! "$active_config" -ef "$repo_dir/herdr/config.toml" ]]; then
@@ -34,7 +35,8 @@ if ! command -v herdr >/dev/null 2>&1 || ! command herdr --version </dev/null >/
 fi
 
 # Same list as setup_herdr_plugins in install.sh. herdr-floax and
-# herdr-navigator build with cargo; termscope needs python3.
+# herdr-navigator build with cargo; termscope needs python3, fd and
+# Television (`tv`, from mise on Linux).
 plugins=(
     paulbkim-dev/vim-herdr-navigation
     JanTvrdik/herdr-command-palette
