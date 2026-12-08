@@ -520,7 +520,7 @@ run_fish_dry_run_makes_no_changes() {
     fish_case fish-dry-run
     run_installer "$os_release" "$log" "$output" "$home" "$bin" --dry-run
     assert_contains '[dry-run] Download https://github.com/fish-shell/fish-shell/releases/download/4.9.3/fish-4.9.3-linux-x86_64.tar.xz' "$output"
-    grep -F '[dry-run] sudo env DEBIAN_FRONTEND=noninteractive apt-get install' "$output" | grep -qw ncurses-term ||
+    grep -qw ncurses-term <<<"$(grep -F '[dry-run] sudo env DEBIAN_FRONTEND=noninteractive apt-get install' "$output")" ||
         fail 'dry run does not show the terminfo packages'
     assert_contains "[dry-run] Alias xterm-ghostty to ncurses' ghostty terminfo in /etc/terminfo if packages provide only ghostty" "$output"
     [ ! -s "$log" ] || fail 'dry run ran package-manager or download commands'

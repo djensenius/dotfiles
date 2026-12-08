@@ -13,8 +13,7 @@ fail() {
 packages="$(sed -n '/^APT_PACKAGES=(/,/^)/p' "$INSTALLER")"
 grep -qw kitty-terminfo <<<"$packages" || fail 'APT_PACKAGES omits kitty-terminfo'
 grep -qw ncurses-term <<<"$packages" || fail 'APT_PACKAGES omits ncurses-term'
-sed -n '/^install_apt_packages() {/,/^}/p' "$INSTALLER" |
-    grep -qx '    install_ghostty_terminfo_alias' ||
+grep -qx '    install_ghostty_terminfo_alias' <<<"$(sed -n '/^install_apt_packages() {/,/^}/p' "$INSTALLER")" ||
     fail 'install_apt_packages does not add the xterm-ghostty alias'
 printf 'ok: pi installs kitty-terminfo and ncurses-term, then aliases xterm-ghostty\n'
 
