@@ -236,10 +236,15 @@ check("unloadable parser built once", batches == 1, "install_batch calls: " .. b
 print("ok: Tree-sitter step fails, without rebuilding, for a built parser that does not load")
 
 -- Run the Lazy step: every plugin installed, go.nvim configured with tools
--- gopls and dlv. `executables` is the set vim.fn.executable() accepts and
--- `go_env` maps `go env` names to their output.
-local function run_lazy(executables, go_env)
-	local stderr, result = {}, nil
+-- gopls and dlv. `executables` is the set vim.fn.executable() accepts ("go"
+-- is added unless `no_go`), `go_env` maps `go env` names to their output and
+-- install_all_sync() adds `installs` to the set. Returns the exit command,
+-- stderr and the number of install_all_sync() calls.
+local function run_lazy(executables, go_env, installs, no_go)
+	local stderr, result, install_calls = {}, nil, 0
+	if not no_go then
+		executables.go = true
+	end
 	local stub_modules = {
 		lazy = {
 			sync = function() end,
@@ -250,7 +255,15 @@ local function run_lazy(executables, go_env)
 				["other.nvim"] = { _ = { installed = true, tasks = {} } },
 			},
 		},
-		["go.install"] = { tools = { "gopls", "dlv" } },
+		["go.install"] = {
+			tools = { "gopls", "dlv" },
+			install_all_sync = function()
+				install_calls = install_calls + 1
+				for _, path in ipairs(installs or {}) do
+					executables[path] = true
+				end
+			end,
+		},
 	}
 	package.loaded.lazy = stub_modules.lazy
 	local original_require = require
@@ -292,9 +305,10 @@ local function run_lazy(executables, go_env)
 	io.stderr = real_stderr
 	_G.require = original_require
 	assert(ok, load_err)
-	return result, table.concat(stderr)
+	return result, table.concat(stderr), install_calls
 end
 
+local install_calls
 exit, err = run_lazy({ gopls = true, ["/gobin/dlv"] = true }, { GOBIN = "/gobin" })
 check("go tools on PATH or in GOBIN succeed", exit == "qa!" and err == "", err)
 exit, err = run_lazy({ ["/gopath/bin/gopls"] = true, ["/gopath/bin/dlv"] = true }, { GOPATH = "/gopath:/other" })
@@ -309,5 +323,20 @@ check("default go bin used", exit == "cq!" and err:find("not installed: dlv", 1,
 exit = run_lazy({ gopls = true, ["/home/user/go/bin/dlv"] = true }, {})
 check("default ~/go/bin accepted", exit == "qa!")
 print("ok: Lazy step fails, naming them, when go.nvim's Go tools did not build")
+
+exit, err, install_calls = run_lazy({ gopls = true }, { GOBIN = "/gobin" }, { "/gobin/dlv" })
+check("missing go tool recovered", exit == "qa!" and err == "", err)
+check("install_all_sync ran once", install_calls == 1, "install_all_sync calls: " .. install_calls)
+exit, err, install_calls = run_lazy({ gopls = true }, { GOBIN = "/gobin" }, {})
+check("unrecovered go tool fails", exit == "cq!" and err:find("go.nvim Go tools not installed: dlv", 1, true), err)
+check("install_all_sync ran once before failing", install_calls == 1, "install_all_sync calls: " .. install_calls)
+exit, err, install_calls = run_lazy({ gopls = true, dlv = true }, {})
+check("no install when tools present", exit == "qa!" and install_calls == 0, err)
+print("ok: Lazy step installs missing go.nvim tools once and fails only if still missing")
+
+exit, err, install_calls = run_lazy({ gopls = true }, {}, { "dlv" }, true)
+check("missing go fails", exit == "cq!" and err:find("go.nvim Go tools need `go` on PATH", 1, true), err)
+check("missing go does not install", install_calls == 0, "install_all_sync calls: " .. install_calls)
+print("ok: Lazy step fails clearly when go is not on PATH")
 
 print("nvim-plugins Lua tests passed")

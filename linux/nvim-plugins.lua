@@ -72,9 +72,19 @@ local function lazy_step()
 	end
 	local go = config.plugins["go.nvim"]
 	if go and go._.installed then
-		local missing = missing_go_tools()
-		if #missing > 0 then
-			problems[#problems + 1] = "go.nvim Go tools not installed: " .. table.concat(missing, " ")
+		if vim.fn.executable("go") ~= 1 then
+			problems[#problems + 1] = "go.nvim Go tools need `go` on PATH"
+		else
+			local missing = missing_go_tools()
+			if #missing > 0 then
+				-- The build runs only when go.nvim is installed or updated, so
+				-- install the missing tools here to let a rerun recover.
+				require("go.install").install_all_sync()
+				missing = missing_go_tools()
+			end
+			if #missing > 0 then
+				problems[#problems + 1] = "go.nvim Go tools not installed: " .. table.concat(missing, " ")
+			end
 		end
 	end
 	if #problems > 0 then
