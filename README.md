@@ -116,9 +116,12 @@ repo-owned configurations active, setup runs:
   1. Lazy sync. It fails if lazy.nvim itself did not load (for example, its
      first-run clone failed), or if any configured plugin is not installed or
      reported a clone, update or build error.
-  2. Waits up to about 15 minutes until every parser in
-     `nvim/lua/config/treesitter-parsers.lua` loads; it fails and names the
-     missing parsers otherwise.
+  2. Installs every parser in `nvim/lua/config/treesitter-parsers.lua` that
+     does not load yet (native builds; Arborist's WASM builds are off), once
+     any install already in progress finishes. A parser that fails to build
+     is not retried; the step fails, naming each missing parser and its
+     error, and gives up after about 15 minutes. The `latex` parser needs
+     `node` (from mise); without it, setup warns and `latex` fails.
   3. `MasonToolsInstallSync`, then waits up to 10 minutes for the
      mason-tool-installer and mason-lspconfig `ensure_installed` packages
      (lspconfig names mapped to Mason packages); it fails and names any that
