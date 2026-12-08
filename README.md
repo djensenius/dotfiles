@@ -909,6 +909,23 @@ machine-local Git settings there, for example:
 
 The repo `gitconfig` keeps the shared identity (`user.name` and `user.email`)
 so machines that already link `~/.gitconfig` continue to commit after a pull.
+`git discard-tracked` permanently discards tracked and staged changes and
+stashes currently untracked files using normal Git stash filters. It leaves
+ignored files in place and aborts before changing anything if files obstruct
+tracked paths. It requires Python 3 and conservatively rejects submodules,
+unmerged, intent-to-add, skip-worktree or assume-unchanged entries, untracked
+nested repositories, alternate Git metadata environments, config files and
+selected config paths inside the worktree, and command-line config overrides.
+It supports normal linked worktrees but rejects separate Git directories,
+symlinks in Git metadata, and alternate object stores. The metadata checks
+scan the metadata directories and are best effort: unusual layouts,
+filesystem aliases or bind mounts can evade them and risk data loss.
+Link the global gitconfig to this repo's `gitconfig`; a copied config without
+the adjacent helper cannot run the alias. Do not modify the worktree or Git
+metadata concurrently while it runs. It also aborts if the filesystem reports
+an existing path under a different spelling from the Git index or HEAD,
+including case or Unicode normalization differences; this can conservatively
+reject legitimate paths.
 Git uses delta for its pager and interactive patch display when available, and
 otherwise passes output through unchanged. Its default editor honors `VISUAL`
 (except on a dumb terminal) and `EDITOR`, then prefers Neovim, `vi`, and
