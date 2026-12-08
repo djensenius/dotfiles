@@ -127,6 +127,21 @@ MOCK
 set -euo pipefail
 printf 'pacman:%s\n' "\$*" >>"$log"
 MOCK
+    # Terminfo names present on the mocked host; Debian 13 / Ubuntu 26.04
+    # ncurses-term ships only `ghostty`. The tic mock records the alias input.
+    mkdir -p "$case_dir/terminfo"
+    : >"$case_dir/terminfo/ghostty"
+    cat >"$bin/infocmp" <<MOCK
+#!/usr/bin/env bash
+[ -e "$case_dir/terminfo/\${1:-}" ]
+MOCK
+    cat >"$bin/tic" <<MOCK
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'tic:%s\n' "\$*" >>"$log"
+cat >"$case_dir/tic-input"
+: >"$case_dir/terminfo/xterm-ghostty"
+MOCK
     cat >"$bin/mise" <<MOCK
 #!/usr/bin/env bash
 set -euo pipefail
@@ -198,6 +213,12 @@ PRETTY_NAME="Ubuntu Test"'
     assert_contains 'apt-get:install -y --no-install-recommends ca-certificates curl wget gpg git git-lfs unzip' "$log"
     grep -qw iputils-ping <<<"$(grep '^apt-get:install' "$log")" || fail 'Debian packages omit iputils-ping for gping'
     grep -qw fish <<<"$(grep '^apt-get:install' "$log")" && fail 'Debian packages still include apt fish'
+    grep -qw kitty-terminfo <<<"$(grep '^apt-get:install' "$log")" || fail 'Debian packages omit kitty-terminfo'
+    grep -qw ncurses-term <<<"$(grep '^apt-get:install' "$log")" || fail 'Debian packages omit ncurses-term'
+    assert_contains 'tic:-x -o /etc/terminfo -' "$log"
+    [ "$(cat "$case_dir/tic-input")" = $'xterm-ghostty|Ghostty terminal emulator (alias),\n\tuse=ghostty,' ] ||
+        fail 'unexpected xterm-ghostty alias source'
+    assert_contains "Added xterm-ghostty terminfo alias of ncurses' ghostty in /etc/terminfo" "$output"
     assert_not_contains 'pacman:' "$log"
     assert_contains 'curl:https://github.com/fish-shell/fish-shell/releases/download/4.9.3/fish-4.9.3-linux-x86_64.tar.xz' "$log"
     assert_contains "Installed official Fish 4.9.3 at $case_dir/usr-local-bin/fish" "$output"
@@ -232,13 +253,35 @@ run_arch_family_uses_pacman() {
     write_common_mocks "$bin" "$log"
     write_os_release "$os_release" 'ID=arch
 PRETTY_NAME="Arch Test"'
+    : >"$case_dir/terminfo/xterm-ghostty"
 
     run_installer "$os_release" "$log" "$output" "$home" "$bin"
 
     assert_contains 'OS: Arch Test (arch family)' "$output"
     assert_contains 'pacman:-Syu --needed --noconfirm ca-certificates curl wget gnupg git git-lfs fish' "$log"
     grep -qw iputils <<<"$(grep '^pacman:' "$log")" || fail 'Arch packages omit iputils for gping'
+    grep -qw kitty-terminfo <<<"$(grep '^pacman:' "$log")" || fail 'Arch packages omit kitty-terminfo'
+    grep -qw ghostty-terminfo <<<"$(grep '^pacman:' "$log")" || fail 'Arch packages omit ghostty-terminfo'
     assert_not_contains 'apt-get:' "$log"
+    assert_not_contains 'tic:' "$log"
+    assert_contains 'Ghostty terminfo (xterm-ghostty) already installed' "$output"
+}
+
+run_debian_without_ghostty_terminfo_warns() {
+    local case_dir="$tmp/no-ghostty" bin="$tmp/no-ghostty/bin" log="$tmp/no-ghostty/commands.log"
+    local output="$tmp/no-ghostty/output.txt" os_release="$tmp/no-ghostty/os-release" home="$tmp/no-ghostty/home"
+    mkdir -p "$case_dir" "$home"
+    : >"$log"
+    write_common_mocks "$bin" "$log"
+    rm "$case_dir/terminfo/ghostty"
+    write_os_release "$os_release" 'ID=ubuntu
+VERSION_ID="24.04"
+PRETTY_NAME="Ubuntu Old"'
+
+    run_installer "$os_release" "$log" "$output" "$home" "$bin"
+
+    assert_not_contains 'tic:' "$log"
+    assert_contains 'No Ghostty terminfo on this host; from your local Ghostty client run: infocmp -x xterm-ghostty | ssh THIS-HOST -- tic -x -' "$output"
 }
 
 run_unsupported_is_guarded() {
@@ -453,6 +496,9 @@ run_fish_dry_run_makes_no_changes() {
     fish_case fish-dry-run
     run_installer "$os_release" "$log" "$output" "$home" "$bin" --dry-run
     assert_contains '[dry-run] Download https://github.com/fish-shell/fish-shell/releases/download/4.9.3/fish-4.9.3-linux-x86_64.tar.xz' "$output"
+    grep -F '[dry-run] sudo env DEBIAN_FRONTEND=noninteractive apt-get install' "$output" | grep -qw ncurses-term ||
+        fail 'dry run does not show the terminfo packages'
+    assert_contains "[dry-run] Alias xterm-ghostty to ncurses' ghostty terminfo in /etc/terminfo if packages provide only ghostty" "$output"
     [ ! -s "$log" ] || fail 'dry run ran package-manager or download commands'
     [ ! -e "$managed" ] || fail 'dry run installed Fish'
 }
@@ -615,6 +661,7 @@ run_flag_validation() {
 run_debian_family_uses_apt
 run_debian_id_like_uses_apt
 run_arch_family_uses_pacman
+run_debian_without_ghostty_terminfo_warns
 run_unsupported_is_guarded
 run_raspberry_pi_os_is_redirected
 run_os_release_is_parsed_as_text
