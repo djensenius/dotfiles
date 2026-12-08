@@ -4,6 +4,7 @@
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -48,6 +49,224 @@ class DiscardTrackedTest(unittest.TestCase):
 
     def alias(self, cwd=None):
         return self.git("discard-tracked", check=False, cwd=cwd)
+
+    def test_alias_isolates_bootstrap_and_helper_imports(self):
+        install = self.root / "install"
+        scripts = install / "scripts"
+        scripts.mkdir(parents=True)
+        (install / "gitconfig").write_bytes((ROOT / "gitconfig").read_bytes())
+        (scripts / "git-discard-tracked.py").write_bytes(
+            (ROOT / "scripts/git-discard-tracked.py").read_bytes()
+        )
+        (self.home / ".gitconfig").unlink()
+        (self.home / ".gitconfig").symlink_to(install / "gitconfig")
+        pythonpath = self.root / "pythonpath"
+        pythonpath.mkdir()
+        self.env["PYTHONPATH"] = str(pythonpath)
+        for directory in (self.repo, scripts, pythonpath):
+            marker = self.root / (directory.name + "-imported")
+            source = f"open({str(marker)!r}, 'w').write('imported')\n"
+            (directory / "subprocess.py").write_text(source)
+        self.write("tracked", "staged\n")
+        self.git("add", "tracked")
+        self.write("tracked", "unstaged\n")
+        self.write("new file", "untracked\n")
+        result = self.alias()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for directory in (self.repo, scripts, pythonpath):
+            self.assertFalse((self.root / (directory.name + "-imported")).exists())
+        self.assertEqual((self.repo / "tracked").read_text(), "base\n")
+        self.git("stash", "pop")
+        self.assertEqual((self.repo / "new file").read_text(), "untracked\n")
+        self.assertTrue((self.repo / "subprocess.py").is_file())
+
+    def make_separate_repo(self, metadata_in_worktree):
+        repo = self.root / "separate"
+        repo.mkdir()
+        metadata = repo / "metadata" if metadata_in_worktree else self.root / "metadata"
+        self.git("init", "-q", "--separate-git-dir", str(metadata), cwd=repo)
+        self.git("config", "user.name", "Fixture", cwd=repo)
+        self.git("config", "user.email", "fixture@example.test", cwd=repo)
+        (repo / "tracked").write_text("base\n")
+        self.git("add", "tracked", cwd=repo)
+        self.git("commit", "-qm", "base", cwd=repo)
+        (repo / "tracked").write_text("worktree\n")
+        (repo / "new file").write_text("untracked\n")
+        return repo, metadata
+
+    def assert_metadata_abort(self, repo, metadata):
+        index = (metadata / "index").read_bytes()
+        git_entry = (repo / ".git").read_bytes()
+        head = self.git("cat-file", "-p", "HEAD", cwd=repo).stdout
+        result = self.alias(cwd=repo)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"no changes made", result.stderr)
+        self.assertEqual((metadata / "index").read_bytes(), index)
+        self.assertEqual((repo / ".git").read_bytes(), git_entry)
+        self.assertEqual((repo / "tracked").read_text(), "worktree\n")
+        self.assertEqual((repo / "new file").read_text(), "untracked\n")
+        self.assertEqual(self.git("stash", "list", cwd=repo).stdout, b"")
+        self.assertEqual(self.git("cat-file", "-p", "HEAD", cwd=repo).stdout, head)
+
+    def test_separate_git_dir_inside_worktree_aborts(self):
+        repo, metadata = self.make_separate_repo(True)
+        self.assert_metadata_abort(repo, metadata)
+
+    def test_gitfile_symlink_inside_worktree_aborts(self):
+        repo, metadata = self.make_separate_repo(False)
+        link = repo / "metadata-link"
+        link.symlink_to(metadata, target_is_directory=True)
+        (repo / ".git").write_text(f"gitdir: {link}\n")
+        self.assert_metadata_abort(repo, metadata)
+        self.assertTrue(link.is_symlink())
+
+    def test_gitfile_external_symlink_into_worktree_aborts(self):
+        repo, metadata = self.make_separate_repo(True)
+        link = self.root / "metadata-link"
+        link.symlink_to(metadata, target_is_directory=True)
+        (repo / ".git").write_text(f"gitdir: {link}\n")
+        self.assert_metadata_abort(repo, metadata)
+        self.assertTrue(link.is_symlink())
+
+    def test_gitfile_symlink_chain_crossing_worktree_aborts(self):
+        repo, metadata = self.make_separate_repo(False)
+        inner = repo / "metadata-link"
+        inner.symlink_to(metadata, target_is_directory=True)
+        outer = self.root / "metadata-link"
+        outer.symlink_to(inner, target_is_directory=True)
+        (repo / ".git").write_text(f"gitdir: {outer}\n")
+        self.assert_metadata_abort(repo, metadata)
+        self.assertTrue(inner.is_symlink())
+        self.assertTrue(outer.is_symlink())
+
+    def test_object_directory_symlink_into_worktree_aborts(self):
+        metadata = self.repo / ".git"
+        objects = metadata / "objects"
+        exposed = self.repo / "object-store"
+        objects.rename(exposed)
+        objects.symlink_to(exposed, target_is_directory=True)
+        self.write("tracked", "worktree\n")
+        self.write("new file", "untracked\n")
+        index = (metadata / "index").read_bytes()
+        head = self.git("cat-file", "-p", "HEAD").stdout
+        result = self.alias()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"no changes made", result.stderr)
+        self.assertEqual((metadata / "index").read_bytes(), index)
+        self.assertTrue(objects.is_symlink())
+        self.assertEqual((self.repo / "tracked").read_text(), "worktree\n")
+        self.assertEqual((self.repo / "new file").read_text(), "untracked\n")
+        self.assertEqual(self.git("stash", "list").stdout, b"")
+        self.assertEqual(self.git("cat-file", "-p", "HEAD").stdout, head)
+
+    def test_loose_object_directory_symlink_into_worktree_aborts(self):
+        head = self.git("rev-parse", "HEAD").stdout.decode().strip()
+        objects = self.repo / ".git/objects" / head[:2]
+        exposed = self.repo / "loose-objects"
+        objects.rename(exposed)
+        objects.symlink_to(exposed, target_is_directory=True)
+        original = (exposed / head[2:]).read_bytes()
+        index = (self.repo / ".git/index").read_bytes()
+        self.write("tracked", "worktree\n")
+        self.write("new file", "untracked\n")
+        result = self.alias()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"no changes made", result.stderr)
+        self.assertEqual((exposed / head[2:]).read_bytes(), original)
+        self.assertEqual((self.repo / ".git/index").read_bytes(), index)
+        self.assertTrue(objects.is_symlink())
+        self.assertEqual((self.repo / "tracked").read_text(), "worktree\n")
+        self.assertEqual((self.repo / "new file").read_text(), "untracked\n")
+        self.assertEqual(self.git("stash", "list").stdout, b"")
+        self.assertEqual(self.git("rev-parse", "HEAD").stdout.decode().strip(), head)
+
+    def test_index_symlink_into_worktree_aborts(self):
+        metadata = self.repo / ".git"
+        index = metadata / "index"
+        exposed = self.repo / "live-index"
+        index.rename(exposed)
+        index.symlink_to(exposed)
+        self.write("tracked", "worktree\n")
+        self.write("new file", "untracked\n")
+        before = exposed.read_bytes()
+        result = self.alias()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"no changes made", result.stderr)
+        self.assertEqual(exposed.read_bytes(), before)
+        self.assertTrue(index.is_symlink())
+        self.assertEqual((self.repo / "tracked").read_text(), "worktree\n")
+        self.assertEqual((self.repo / "new file").read_text(), "untracked\n")
+        self.assertEqual(self.git("stash", "list").stdout, b"")
+
+    def test_alternate_object_directory_aborts(self):
+        alternate = self.repo / "alternate objects"
+        (alternate / "info").mkdir(parents=True)
+        (alternate / "pack").mkdir()
+        (alternate / "info" / "keep").write_text("metadata\n")
+        alternates = self.repo / ".git/objects/info/alternates"
+        alternates.write_text(f"{alternate}\n")
+        self.write("tracked", "worktree\n")
+        self.write("new file", "untracked\n")
+        index = (self.repo / ".git/index").read_bytes()
+        result = self.alias()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"no changes made", result.stderr)
+        self.assertEqual((self.repo / ".git/index").read_bytes(), index)
+        self.assertEqual((self.repo / "tracked").read_text(), "worktree\n")
+        self.assertEqual((self.repo / "new file").read_text(), "untracked\n")
+        self.assertEqual(self.git("stash", "list").stdout, b"")
+        self.assertEqual(alternates.read_text(), f"{alternate}\n")
+        self.assertEqual((alternate / "info" / "keep").read_text(), "metadata\n")
+
+    def test_regular_linked_worktree_succeeds(self):
+        linked = self.root / "linked worktree"
+        self.git("worktree", "add", "-qb", "linked-fixture", str(linked))
+        (linked / "tracked").write_text("worktree\n")
+        (linked / "new file").write_text("untracked\n")
+        result = self.alias(cwd=linked)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((linked / "tracked").read_text(), "base\n")
+        self.git("stash", "pop", cwd=linked)
+        self.assertEqual((linked / "new file").read_text(), "untracked\n")
+
+    def test_mismatched_inherited_git_dir_aborts_in_linked_worktree(self):
+        linked = self.root / "linked worktree"
+        self.git("worktree", "add", "-qb", "linked-fixture", str(linked))
+        (linked / "tracked").write_text("worktree\n")
+        (linked / "new file").write_text("untracked\n")
+        linked_index = linked / os.fsdecode(self.git("rev-parse", "--git-path", "index", cwd=linked).stdout[:-1])
+        index = linked_index.read_bytes()
+        env = self.env.copy()
+        env["GIT_DIR"] = str(self.repo / ".git")
+        result = subprocess.run(
+            [sys.executable, "-I", str(ROOT / "scripts/git-discard-tracked.py")],
+            cwd=linked, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"GIT_DIR", result.stderr)
+        self.assertIn(b"no changes made", result.stderr)
+        self.assertEqual(linked_index.read_bytes(), index)
+        self.assertEqual((linked / "tracked").read_text(), "worktree\n")
+        self.assertEqual((linked / "new file").read_text(), "untracked\n")
+        self.assertEqual(self.git("stash", "list", cwd=linked).stdout, b"")
+
+    def test_config_paths_inside_worktree_abort(self):
+        self.write("tracked", "worktree\n")
+        self.write("new file", "untracked\n")
+        self.write("config-data", "# configuration data\n")
+        index = (self.repo / ".git/index").read_bytes()
+        for key in ("include.path", "core.attributesfile", "core.excludesfile", "core.hookspath"):
+            with self.subTest(key=key):
+                self.git("config", key, str(self.repo / "config-data"))
+                result = self.alias()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(b"no changes made", result.stderr)
+                self.assertEqual((self.repo / ".git/index").read_bytes(), index)
+                self.assertEqual((self.repo / "tracked").read_text(), "worktree\n")
+                self.assertEqual((self.repo / "new file").read_text(), "untracked\n")
+                self.assertEqual((self.repo / "config-data").read_text(), "# configuration data\n")
+                self.assertEqual(self.git("stash", "list").stdout, b"")
+                self.git("config", "--unset", key)
 
     def test_normal_changes_stash_only_untracked(self):
         self.write("tracked", "staged\n")
