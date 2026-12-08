@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Entry point: ./linux/install-workstation
+# Shortcut for ./install-linux --agents --aperture; extra arguments are
+# forwarded to linux/install.sh. See README.md.
+exec "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/install.sh" --agents --aperture "$@"
