@@ -223,6 +223,608 @@ class LocalSetupTest(unittest.TestCase):
                          f'cat >>"{self.case / "shells"}"')
         self.mock("chsh", f'echo "$*" >>"{self.case / "chsh-log"}"\nexit {int(fail)}')
 
+    def workstation_tmpdir_prepare(self):
+        self.env.pop("TMPDIR", None)
+        self.env.pop("BASH_ENV", None)
+        self.env.pop("FIXTURE_PARENT_SHELL", None)
+        self.env.update(FIXTURE_INSTALL_STATUS="0", FIXTURE_WRITE_BUILD_MARKER="false")
+        self.mock("uname", 'case "${1:-}" in -m) echo x86_64;; *) echo Linux;; esac')
+        self.mock("mise", """if [ "${1:-}" = --version ]; then echo "mise 2026"; exit 0; fi
+mode=-
+if [ -n "${TMPDIR:-}" ] && [ -d "$TMPDIR" ]; then
+    mode="$(stat -c %a "$TMPDIR" 2>/dev/null || stat -f %Lp "$TMPDIR")"
+fi
+printf '%s|%s|%s|%s\\n' "$1" "${TMPDIR+x}" "${TMPDIR-}" "$mode" >> "$FIXTURE_TMP_LOG"
+""" + MISE_CONFIG_MOCK + """if [ "$1" = install ]; then
+    if [ -n "${FIXTURE_PARENT_SHELL:-}" ]; then kill -USR1 "$FIXTURE_PARENT_SHELL"; fi
+    /bin/sh -c '
+        set -eu
+        printf "build|%s|%s\\n" "${TMPDIR+x}" "${TMPDIR-}" >> "$FIXTURE_TMP_LOG"
+        if [ "${FIXTURE_FISH_CLEANUP:-false}" = true ]; then
+            test -f "$TMPDIR/fish-parent-marker"
+            for path in "$TMPDIR"/dotfiles-fish.*; do test ! -e "$path"; done
+        fi
+        if [ "$FIXTURE_WRITE_BUILD_MARKER" = true ]; then
+            umask 077
+            mkdir "$TMPDIR/build"
+            printf "work\\n" > "$TMPDIR/build/file"
+        fi
+        exit "$FIXTURE_INSTALL_STATUS"
+    '
+fi""")
+
+    def workstation_tmpdir_case(self, name):
+        self.home = self.case / f"home {name}"
+        self.home.mkdir()
+        self.env["HOME"] = str(self.home)
+        self.env["FIXTURE_TMP_LOG"] = str(self.case / f"tmp-log-{name}")
+
+    def workstation_tmpdir_preexec(self):
+        if os.geteuid() != 0:
+            return None
+        self.fixture.chmod(0o755)
+        for directory, dirs, files in os.walk(self.case, followlinks=False):
+            os.chown(directory, 65534, 65534)
+            for name in dirs + files:
+                os.chown(Path(directory) / name, 65534, 65534, follow_symlinks=False)
+        def drop_privileges():
+            os.setgroups([])
+            os.setgid(65534)
+            os.setuid(65534)
+        return drop_privileges
+
+    def workstation_tmpdir_command(self, agents, *args, packages=False):
+        command = [str(ROOT / "install-linux")]
+        command += ["--agents", "--skip-shell"] if agents else ["--skip-links"]
+        if not packages:
+            command.append("--skip-packages")
+        return command + [*args, "--yes"]
+
+    def workstation_tmpdir_run(self, command, *, env=None, umask=-1):
+        return subprocess.run(command, env=env or self.env, cwd=ROOT, text=True,
+                              capture_output=True, preexec_fn=self.workstation_tmpdir_preexec(),
+                              umask=umask, timeout=60)
+
+    def workstation_tmpdir_records(self):
+        return [line.split("|") for line in Path(self.env["FIXTURE_TMP_LOG"]).read_text().splitlines()]
+
+    def workstation_tmpdir_wait_for(self, marker, process):
+        deadline = time.monotonic() + 20
+        while not marker.exists() or marker.stat().st_size == 0:
+            if process.poll() is not None:
+                stdout, stderr = process.communicate()
+                self.fail(f"installer exited before {marker}: {stdout}{stderr}")
+            self.assertLess(time.monotonic(), deadline, f"timed out waiting for {marker}")
+            time.sleep(0.05)
+
+    def test_workstation_tmpdir_private_exported_and_unique(self):
+        self.workstation_tmpdir_prepare()
+        self.env["FIXTURE_WRITE_BUILD_MARKER"] = "true"
+        seen = set()
+        for agents in (False, True):
+            self.workstation_tmpdir_case("agents" if agents else "ordinary")
+            sentinel = self.home / ".dotfiles-build.foreign"
+            sentinel.mkdir()
+            (sentinel / "keep").write_text("unchanged\n")
+            for iteration, mask in enumerate((0o000, 0o077)):
+                with self.subTest(agents=agents, iteration=iteration):
+                    self.env["FIXTURE_TMP_LOG"] = str(self.case / f"log-{agents}-{iteration}")
+                    result = self.workstation_tmpdir_run(
+                        self.workstation_tmpdir_command(agents), umask=mask)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    records = self.workstation_tmpdir_records()
+                    commands = {r[0] for r in records}
+                    self.assertTrue({"trust", "install", "build"} <= commands)
+                    if agents or iteration == 0:
+                        self.assertIn("config", commands)
+                    scratch = Path(next(r[2] for r in records if r[0] == "build"))
+                    self.assertEqual(scratch.parent, self.home)
+                    self.assertTrue(scratch.name.startswith(".dotfiles-build."))
+                    self.assertNotIn(scratch, seen)
+                    seen.add(scratch)
+                    for record in records:
+                        self.assertEqual(record[1:3], ["x", str(scratch)])
+                        if record[0] != "build":
+                            self.assertEqual(record[3], "700")
+                    self.assertFalse(scratch.exists())
+                    self.assertEqual((sentinel / "keep").read_text(), "unchanged\n")
+        self.assertEqual(len(seen), 4)
+
+    def test_workstation_tmpdir_restrictive_umask_remains_usable(self):
+        self.workstation_tmpdir_prepare()
+        self.workstation_tmpdir_case("restrictive-umask")
+        (self.home / ".config").mkdir()
+        (self.home / ".config/mise").symlink_to(ROOT / "mise", target_is_directory=True)
+        Path(self.env["FIXTURE_TMP_LOG"]).touch(mode=0o600)
+        self.env["FIXTURE_WRITE_BUILD_MARKER"] = "true"
+        result = self.workstation_tmpdir_run(self.workstation_tmpdir_command(False), umask=0o777)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        records = self.workstation_tmpdir_records()
+        self.assertTrue(all(r[3] == "700" for r in records if r[0] != "build"))
+        scratch = Path(next(r[2] for r in records if r[0] == "build"))
+        self.assertFalse(scratch.exists())
+
+    def test_workstation_tmpdir_respects_explicit_and_empty(self):
+        self.workstation_tmpdir_prepare()
+        for agents in (False, True):
+            for variant in ("empty", "directory"):
+                with self.subTest(agents=agents, variant=variant):
+                    self.workstation_tmpdir_case(f"{agents}-{variant}")
+                    custom = self.home / ".dotfiles-build.user; kept"
+                    if variant == "directory":
+                        custom.mkdir(mode=0o750)
+                        (custom / "keep").write_text("unchanged\n")
+                        before_mode = custom.stat().st_mode & 0o777
+                    value = str(custom) if variant == "directory" else ""
+                    self.env["TMPDIR"] = value
+                    result = self.workstation_tmpdir_run(self.workstation_tmpdir_command(agents))
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    records = self.workstation_tmpdir_records()
+                    self.assertTrue({"install", "build"} <= {r[0] for r in records})
+                    self.assertTrue(all(r[1:3] == ["x", value] for r in records))
+                    if variant == "directory":
+                        self.assertEqual(sorted(p.name for p in custom.iterdir()), ["keep"])
+                        self.assertEqual((custom / "keep").read_text(), "unchanged\n")
+                        self.assertEqual(custom.stat().st_mode & 0o777, before_mode)
+                    else:
+                        self.assertFalse(list(self.home.glob(".dotfiles-build.*")))
+
+    def test_workstation_tmpdir_failure_cleanup_and_status(self):
+        self.workstation_tmpdir_prepare()
+        self.env.update(FIXTURE_INSTALL_STATUS="42", FIXTURE_WRITE_BUILD_MARKER="true")
+        for agents in (False, True):
+            with self.subTest(agents=agents):
+                self.workstation_tmpdir_case(str(agents))
+                result = self.workstation_tmpdir_run(self.workstation_tmpdir_command(agents))
+                self.assertEqual(result.returncode, 1 if agents else 42, result.stdout + result.stderr)
+                scratch = Path(next(r[2] for r in self.workstation_tmpdir_records() if r[0] == "build"))
+                self.assertFalse(scratch.exists())
+                if agents:
+                    self.assertIn("mise tool installation failed", result.stdout)
+
+    def test_workstation_tmpdir_signal_cleanup_and_status(self):
+        self.workstation_tmpdir_prepare()
+        self.mock("mise", """if [ "${1:-}" = --version ]; then echo "mise 2026"; exit 0; fi
+""" + MISE_CONFIG_MOCK + """if [ "$1" = install ]; then
+    printf '%s|%s|%s\\n' "$TMPDIR" "$PPID" "$$" > "$FIXTURE_READY"
+    exec sleep 15
+fi""")
+        for agents in (False, True):
+            for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+                with self.subTest(agents=agents, signal=sig.name):
+                    self.workstation_tmpdir_case(f"{agents}-{sig.name}")
+                    sentinel = self.home / ".dotfiles-build.foreign"
+                    sentinel.mkdir()
+                    (sentinel / "keep").write_text("unchanged\n")
+                    ready = self.case / f"ready-{agents}-{sig.name}"
+                    self.env["FIXTURE_READY"] = str(ready)
+                    process = subprocess.Popen(
+                        self.workstation_tmpdir_command(agents), env=self.env, cwd=ROOT,
+                        text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                        preexec_fn=self.workstation_tmpdir_preexec(), start_new_session=True)
+                    owned_pids = [process.pid]
+                    try:
+                        self.workstation_tmpdir_wait_for(ready, process)
+                        scratch, parent, child = ready.read_text().strip().split("|")
+                        owned_pids = list(dict.fromkeys((process.pid, int(parent), int(child))))
+                        self.assertTrue(Path(scratch).is_dir())
+                        for pid in owned_pids:
+                            try:
+                                os.kill(pid, sig)
+                            except ProcessLookupError:
+                                pass
+                        stdout, stderr = process.communicate(timeout=10)
+                        self.assertIn(process.returncode, (-sig, 128 + sig), stdout + stderr)
+                        self.assertFalse(Path(scratch).exists())
+                        self.assertEqual((sentinel / "keep").read_text(), "unchanged\n")
+                    finally:
+                        if process.poll() is None:
+                            for pid in owned_pids:
+                                try:
+                                    os.kill(pid, signal.SIGTERM)
+                                except ProcessLookupError:
+                                    pass
+                            try:
+                                process.communicate(timeout=5)
+                            except subprocess.TimeoutExpired:
+                                process.kill()
+                                process.communicate(timeout=5)
+
+    def test_workstation_tmpdir_parent_only_signal_waits_for_cleanup(self):
+        self.workstation_tmpdir_prepare()
+        startup = self.case / "bash-env"
+        startup.write_text("""case "$0" in
+    */linux/install.sh) trap 'printf "previous\\n" >> "$FIXTURE_TRAP_LOG"' EXIT ;;
+esac
+""")
+        self.mock("mise", """if [ "${1:-}" = --version ]; then echo "mise 2026"; exit 0; fi
+""" + MISE_CONFIG_MOCK + """if [ "$1" = install ]; then
+    printf '%s\\n' "$TMPDIR" > "$FIXTURE_READY"
+    exec sleep 1
+fi""")
+        for agents in (False, True):
+            for prior in (False, True):
+                for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+                    with self.subTest(agents=agents, prior=prior, signal=sig.name):
+                        name = f"{agents}-{prior}-{sig.name}"
+                        self.workstation_tmpdir_case(name)
+                        ready = self.case / f"prior-ready-{name}"
+                        trap_log = self.case / f"prior-trap-{name}"
+                        self.env.update(FIXTURE_READY=str(ready), FIXTURE_TRAP_LOG=str(trap_log))
+                        if prior:
+                            self.env["BASH_ENV"] = str(startup)
+                        else:
+                            self.env.pop("BASH_ENV", None)
+                        process = subprocess.Popen(
+                            self.workstation_tmpdir_command(agents), env=self.env, cwd=ROOT, text=True,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            preexec_fn=self.workstation_tmpdir_preexec(), start_new_session=True)
+                        try:
+                            self.workstation_tmpdir_wait_for(ready, process)
+                            scratch = Path(ready.read_text().strip())
+                            os.kill(process.pid, sig)
+                            self.assertEqual(process.wait(timeout=10), 128 + sig)
+                            self.assertFalse(scratch.exists())
+                            if prior:
+                                self.assertEqual(trap_log.read_text(), "previous\n")
+                            process.communicate(timeout=5)
+                        finally:
+                            if process.poll() is None:
+                                process.terminate()
+                                try:
+                                    process.communicate(timeout=5)
+                                except subprocess.TimeoutExpired:
+                                    process.kill()
+                                    process.communicate(timeout=5)
+
+    def test_workstation_tmpdir_signal_during_creation_cleans_owned_directory(self):
+        self.workstation_tmpdir_prepare()
+        self.mock("mktemp", """path="$(/usr/bin/mktemp "$@")"
+printf '%s|%s\\n' "$path" "$$" > "$FIXTURE_READY"
+sleep 1
+printf '%s\\n' "$path"
+""")
+        for agents in (False, True):
+            for signal_creator in (False, True):
+                for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+                    with self.subTest(agents=agents, signal_creator=signal_creator, signal=sig.name):
+                        name = f"{agents}-{signal_creator}-{sig.name}"
+                        self.workstation_tmpdir_case(name)
+                        ready = self.case / f"creation-ready-{name}"
+                        self.env["FIXTURE_READY"] = str(ready)
+                        process = subprocess.Popen(
+                            self.workstation_tmpdir_command(agents), env=self.env, cwd=ROOT, text=True,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            preexec_fn=self.workstation_tmpdir_preexec(), start_new_session=True)
+                        try:
+                            self.workstation_tmpdir_wait_for(ready, process)
+                            directory, creator = ready.read_text().strip().split("|")
+                            scratch = Path(directory)
+                            self.assertEqual(scratch.stat().st_mode & 0o777, 0o700)
+                            os.kill(process.pid, sig)
+                            if signal_creator:
+                                os.kill(int(creator), sig)
+                            self.assertEqual(process.wait(timeout=10), 128 + sig)
+                            self.assertFalse(scratch.exists())
+                            self.assertFalse(Path(self.env["FIXTURE_TMP_LOG"]).exists())
+                            process.communicate(timeout=5)
+                        finally:
+                            if process.poll() is None:
+                                process.terminate()
+                                try:
+                                    process.communicate(timeout=5)
+                                except subprocess.TimeoutExpired:
+                                    process.kill()
+                                    process.communicate(timeout=5)
+
+    def test_workstation_tmpdir_preserves_existing_signal_trap(self):
+        self.workstation_tmpdir_prepare()
+        self.workstation_tmpdir_case("existing-signal")
+        startup = self.case / "bash-env"
+        startup.write_text("""case "$0" in
+    */linux/install.sh) trap 'printf "term\\n" >> "$FIXTURE_TRAP_LOG"' TERM ;;
+esac
+""")
+        ready = self.case / "existing-signal-ready"
+        trap_log = self.case / "existing-signal-log"
+        self.env.update(BASH_ENV=str(startup), FIXTURE_READY=str(ready), FIXTURE_TRAP_LOG=str(trap_log))
+        self.mock("mise", """if [ "${1:-}" = --version ]; then echo "mise 2026"; exit 0; fi
+""" + MISE_CONFIG_MOCK + """if [ "$1" = install ]; then
+    printf '%s\\n' "$TMPDIR" > "$FIXTURE_READY"
+    exec sleep 1
+fi""")
+        process = subprocess.Popen(
+            self.workstation_tmpdir_command(False), env=self.env, cwd=ROOT, text=True,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            preexec_fn=self.workstation_tmpdir_preexec(), start_new_session=True)
+        try:
+            self.workstation_tmpdir_wait_for(ready, process)
+            scratch = Path(ready.read_text().strip())
+            os.kill(process.pid, signal.SIGTERM)
+            self.assertEqual(process.wait(timeout=10), 0)
+            self.assertFalse(scratch.exists())
+            self.assertEqual(trap_log.read_text(), "term\n")
+            process.communicate(timeout=5)
+        finally:
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.communicate(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.communicate(timeout=5)
+
+    def test_workstation_tmpdir_concurrent_invocations_are_independent(self):
+        self.workstation_tmpdir_prepare()
+        self.workstation_tmpdir_case("concurrent")
+        (self.home / ".config").mkdir()
+        (self.home / ".config/mise").symlink_to(ROOT / "mise", target_is_directory=True)
+        sentinel = self.home / ".dotfiles-build.foreign"
+        sentinel.mkdir()
+        (sentinel / "keep").write_text("unchanged\n")
+        self.mock("mise", """if [ "${1:-}" = --version ]; then echo "mise 2026"; exit 0; fi
+if [ "$1" = install ]; then
+    mkdir "$TMPDIR/work"
+    printf '%s\\n' "$TMPDIR" > "$FIXTURE_READY"
+    until [ -e "$FIXTURE_RELEASE" ]; do sleep 0.05; done
+fi""")
+        processes = []
+        ready = [self.case / f"concurrent-ready-{n}" for n in range(2)]
+        release = [self.case / f"concurrent-release-{n}" for n in range(2)]
+        try:
+            for index in range(2):
+                env = self.env | {"FIXTURE_READY": str(ready[index]), "FIXTURE_RELEASE": str(release[index])}
+                processes.append(subprocess.Popen(
+                    self.workstation_tmpdir_command(False), env=env, cwd=ROOT, text=True,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    preexec_fn=self.workstation_tmpdir_preexec()))
+            for marker, process in zip(ready, processes):
+                self.workstation_tmpdir_wait_for(marker, process)
+            scratch = [Path(marker.read_text().strip()) for marker in ready]
+            self.assertNotEqual(*scratch)
+            self.assertTrue(all(path.parent == self.home and (path / "work").is_dir() for path in scratch))
+            release[0].touch()
+            stdout, stderr = processes[0].communicate(timeout=10)
+            self.assertEqual(processes[0].returncode, 0, stdout + stderr)
+            self.assertFalse(scratch[0].exists())
+            self.assertTrue((scratch[1] / "work").is_dir())
+            self.assertEqual((sentinel / "keep").read_text(), "unchanged\n")
+            release[1].touch()
+            stdout, stderr = processes[1].communicate(timeout=10)
+            self.assertEqual(processes[1].returncode, 0, stdout + stderr)
+            self.assertFalse(scratch[1].exists())
+        finally:
+            for marker in release:
+                marker.touch()
+            for process in processes:
+                if process.poll() is None:
+                    try:
+                        process.communicate(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.communicate(timeout=5)
+
+    def test_workstation_tmpdir_creation_failure_stops_setup(self):
+        self.workstation_tmpdir_prepare()
+        self.mock("mktemp", "exit 73")
+        for agents in (False, True):
+            with self.subTest(agents=agents):
+                self.workstation_tmpdir_case(str(agents))
+                result = self.workstation_tmpdir_run(self.workstation_tmpdir_command(agents))
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("Cannot create a private build temporary directory", result.stdout)
+                self.assertFalse(Path(self.env["FIXTURE_TMP_LOG"]).exists())
+                self.assertEqual(list(self.home.iterdir()), [])
+
+    def test_workstation_tmpdir_cleanup_failure_keeps_original_status(self):
+        self.workstation_tmpdir_prepare()
+        self.mock("rm", "exit 47")
+        self.env["FIXTURE_WRITE_BUILD_MARKER"] = "true"
+        for status in (0, 42):
+            with self.subTest(status=status):
+                self.workstation_tmpdir_case(str(status))
+                self.env["FIXTURE_INSTALL_STATUS"] = str(status)
+                result = self.workstation_tmpdir_run(self.workstation_tmpdir_command(False))
+                self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+                scratch = Path(next(r[2] for r in self.workstation_tmpdir_records() if r[0] == "build"))
+                self.assertTrue((scratch / "build/file").is_file())
+                self.assertIn("Could not remove temporary build directory", result.stdout)
+
+    def test_workstation_tmpdir_dry_run_creates_no_temp_state(self):
+        self.workstation_tmpdir_prepare()
+        marker = self.case / "mktemp-called"
+        self.mock("mktemp", f'echo called >> {shlex.quote(str(marker))}\nexit 99')
+        for agents in (False, True):
+            for variant in ("unset", "empty"):
+                with self.subTest(agents=agents, variant=variant):
+                    self.workstation_tmpdir_case(f"{agents}-{variant}")
+                    (self.home / "keep").write_text("unchanged\n")
+                    self.env.pop("TMPDIR", None)
+                    if variant == "empty":
+                        self.env["TMPDIR"] = ""
+                    result = self.workstation_tmpdir_run(
+                        self.workstation_tmpdir_command(agents, "--dry-run"))
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertEqual(sorted(p.name for p in self.home.iterdir()), ["keep"])
+                    self.assertFalse(marker.exists())
+                    self.assertFalse(Path(self.env["FIXTURE_TMP_LOG"]).exists())
+
+    def test_workstation_tmpdir_minimal_sandbox_environments_unchanged(self):
+        self.workstation_tmpdir_prepare()
+        for sandbox_mise in (False, True):
+            for variant in ("unset", "empty", "directory"):
+                with self.subTest(sandbox_mise=sandbox_mise, variant=variant):
+                    self.workstation_tmpdir_case(f"{sandbox_mise}-{variant}")
+                    self.env.pop("TMPDIR", None)
+                    value = ""
+                    custom = self.home / "user temporary files"
+                    if variant == "directory":
+                        custom.mkdir()
+                        (custom / "keep").write_text("unchanged\n")
+                        value = str(custom)
+                    if variant != "unset":
+                        self.env["TMPDIR"] = value
+                    log = shlex.quote(self.env["FIXTURE_TMP_LOG"])
+                    self.mock("copilot", f'printf "copilot|%s|%s\\n" "${{TMPDIR+x}}" "${{TMPDIR-}}" >> {log}\n'
+                                         'echo 999.0.0')
+                    self.mock("mise", f'printf "mise|%s|%s\\n" "${{TMPDIR+x}}" "${{TMPDIR-}}" >> {log}\n'
+                                      'if [ "$1" = --version ]; then echo "mise 2026"; fi')
+                    command = [str(ROOT / "install-linux"), "--ai-sandbox", "--skip-packages", "--yes"]
+                    if sandbox_mise:
+                        command.append("--sandbox-mise")
+                    result = self.workstation_tmpdir_run(command)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    records = self.workstation_tmpdir_records()
+                    copilot = [r for r in records if r[0] == "copilot"]
+                    self.assertTrue(copilot)
+                    self.assertTrue(all(r[1:] == ["" if variant == "unset" else "x", value] for r in copilot))
+                    mise = [r for r in records if r[0] == "mise"]
+                    self.assertEqual(bool(mise), sandbox_mise)
+                    self.assertTrue(all(r[1:] == ["", ""] for r in mise))
+                    self.assertFalse(list(self.home.glob(".dotfiles-build.*")))
+                    if variant == "directory":
+                        self.assertEqual(sorted(p.name for p in custom.iterdir()), ["keep"])
+                        self.assertEqual((custom / "keep").read_text(), "unchanged\n")
+
+    def test_workstation_tmpdir_is_available_to_mise_bootstrap(self):
+        self.workstation_tmpdir_prepare()
+        self.workstation_tmpdir_case("bootstrap")
+        prototype = self.case / "mise-prototype"
+        (self.bin / "mise").rename(prototype)
+        self.env["FIXTURE_MISE_PROTOTYPE"] = str(prototype)
+        installer = 'cp "$FIXTURE_MISE_PROTOTYPE" "$HOME/.local/bin/mise"'
+        self.mock("curl", 'printf "bootstrap|%s|%s\\n" "${TMPDIR+x}" "${TMPDIR-}" >> "$FIXTURE_TMP_LOG"\n'
+                          f'printf "%s\\n" {shlex.quote(installer)}')
+        result = self.workstation_tmpdir_run(self.workstation_tmpdir_command(True))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        records = self.workstation_tmpdir_records()
+        scratch = Path(next(r[2] for r in records if r[0] == "bootstrap"))
+        self.assertEqual(scratch.parent, self.home)
+        self.assertTrue(all(r[1:3] == ["x", str(scratch)] for r in records))
+        self.assertIn("build", [r[0] for r in records])
+        self.assertFalse(scratch.exists())
+
+    def test_workstation_tmpdir_agents_skip_mise_still_exports_scratch(self):
+        self.workstation_tmpdir_prepare()
+        self.workstation_tmpdir_case("agents-skip-mise")
+        self.mock("copilot", 'printf "agent|%s|%s\\n" "${TMPDIR+x}" "${TMPDIR-}" >> "$FIXTURE_TMP_LOG"\n'
+                             'echo 999.0.0')
+        result = self.workstation_tmpdir_run(self.workstation_tmpdir_command(True, "--skip-mise"))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        records = self.workstation_tmpdir_records()
+        self.assertTrue(records)
+        scratch = Path(records[0][2])
+        self.assertTrue(all(r == ["agent", "x", str(scratch)] for r in records))
+        self.assertEqual(scratch.parent, self.home)
+        self.assertFalse(scratch.exists())
+
+    def test_workstation_tmpdir_preserves_fish_subshell_cleanup(self):
+        self.workstation_tmpdir_prepare()
+        archive = self.case / "fish-release.tar.xz"
+        data = b'#!/bin/sh\necho "fish, version 4.9.3"\n'
+        with tarfile.open(archive, "w:xz") as release:
+            member = tarfile.TarInfo("fish")
+            member.mode = 0o755
+            member.size = len(data)
+            release.addfile(member, io.BytesIO(data))
+        self.env.update(FIXTURE_FISH_ARCHIVE=str(archive), FIXTURE_FISH_CLEANUP="true")
+        self.mock("curl", """output=
+while [ "$#" -gt 0 ]; do
+    if [ "$1" = --output ]; then output="$2"; shift; fi
+    shift
+done
+printf 'fish|%s|%s|%s\\n' "${TMPDIR+x}" "${TMPDIR-}" "$output" >> "$FIXTURE_TMP_LOG"
+printf 'keep until mise\\n' > "$TMPDIR/fish-parent-marker"
+cp "$FIXTURE_FISH_ARCHIVE" "$output"
+""")
+        self.mock("sha256sum", 'printf "%s  %s\\n" "$FIXTURE_FISH_DIGEST" "$1"')
+        for valid in (True, False):
+            with self.subTest(valid=valid):
+                self.workstation_tmpdir_case(str(valid))
+                self.managed_fish.unlink(missing_ok=True)
+                self.env["FIXTURE_FISH_DIGEST"] = (
+                    "8f643d10ad1abb0ef7072764c01ceb5cf61b2d373fda400cf60f0bad69b7e095"
+                    if valid else "0" * 64)
+                result = self.workstation_tmpdir_run(self.workstation_tmpdir_command(False, packages=True))
+                self.assertEqual(result.returncode, 0 if valid else 1, result.stdout + result.stderr)
+                records = self.workstation_tmpdir_records()
+                fish = next(r for r in records if r[0] == "fish")
+                scratch = Path(fish[2])
+                self.assertEqual(fish[1], "x")
+                self.assertEqual(Path(fish[3]).parent.parent, scratch)
+                self.assertTrue(Path(fish[3]).parent.name.startswith("dotfiles-fish."))
+                self.assertFalse(scratch.exists())
+                if valid:
+                    self.assertIn("build", [r[0] for r in records])
+                    self.assertTrue(self.managed_fish.is_file())
+                else:
+                    self.assertIn("release checksum mismatch", result.stdout)
+                    self.assertFalse(self.managed_fish.exists())
+
+    def test_workstation_tmpdir_preserves_existing_traps_and_caller_environment(self):
+        self.workstation_tmpdir_prepare()
+        startup = self.case / "bash-env"
+        startup.write_text("""case "$0" in
+    */linux/install.sh)
+        trap 'printf "signal\\n" >> "$FIXTURE_TRAP_LOG"' USR1
+        trap 'printf "previous\\n" >> "$FIXTURE_TRAP_LOG"' EXIT
+        export FIXTURE_PARENT_SHELL="$$"
+        ;;
+esac
+""")
+        for status in (0, 42):
+            with self.subTest(status=status):
+                self.workstation_tmpdir_case(f"trap-{status}")
+                trap_log = self.case / f"trap-log-{status}"
+                self.env.update(BASH_ENV=str(startup), FIXTURE_TRAP_LOG=str(trap_log),
+                                FIXTURE_INSTALL_STATUS=str(status))
+                result = self.workstation_tmpdir_run(self.workstation_tmpdir_command(False))
+                self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+                self.assertEqual(trap_log.read_text().splitlines(), ["signal", "previous"])
+                scratch = Path(next(r[2] for r in self.workstation_tmpdir_records() if r[0] == "build"))
+                self.assertFalse(scratch.exists())
+        self.env.pop("BASH_ENV")
+        self.env.pop("FIXTURE_PARENT_SHELL", None)
+        self.env["FIXTURE_INSTALL_STATUS"] = "0"
+        self.workstation_tmpdir_case("sourced")
+        source = """trap ':' TERM
+before="$(umask)"
+before_hup="$(trap -p HUP)"
+before_int="$(trap -p INT)"
+before_term="$(trap -p TERM)"
+source "$1" --skip-packages --skip-links --yes
+test -z "${TMPDIR+x}"
+test -z "$(trap -p EXIT)"
+test "$(umask)" = "$before"
+test "$(trap -p HUP)" = "$before_hup"
+test "$(trap -p INT)" = "$before_int"
+test "$(trap -p TERM)" = "$before_term"
+"""
+        result = self.workstation_tmpdir_run(["bash", "-c", source, "source-test", str(ROOT / "linux/install.sh")])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        scratch = Path(next(r[2] for r in self.workstation_tmpdir_records() if r[0] == "build"))
+        self.assertFalse(scratch.exists())
+
+    def test_workstation_tmpdir_sourced_failure_preserves_status(self):
+        self.workstation_tmpdir_prepare()
+        self.workstation_tmpdir_case("sourced-failure")
+        self.env["FIXTURE_INSTALL_STATUS"] = "42"
+        self.env["FIXTURE_TRAP_LOG"] = str(self.case / "sourced-failure-trap")
+        source = """trap ':' TERM
+trap 'printf "previous\\n" >> "$FIXTURE_TRAP_LOG"' EXIT
+before_term="$(trap -p TERM)"
+status=0
+source "$1" --agents --skip-packages --skip-shell --yes || status=$?
+test "$status" -eq 1
+test -z "${TMPDIR+x}"
+test "$(trap -p TERM)" = "$before_term"
+"""
+        result = self.workstation_tmpdir_run(["bash", "-c", source, "source-test", str(ROOT / "linux/install.sh")])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        scratch = Path(next(r[2] for r in self.workstation_tmpdir_records() if r[0] == "build"))
+        self.assertFalse(scratch.exists())
+        self.assertEqual(Path(self.env["FIXTURE_TRAP_LOG"]).read_text(), "previous\n")
+
     def test_full_links_mise_and_reuses_claude(self):
         claude = self.home / ".local/bin/claude"
         claude.parent.mkdir(parents=True)
@@ -1727,7 +2329,8 @@ set -gx COPILOT_MODEL anthropic/claude-opus-5-5
 
     def hide_python_from_path(self):
         for name in ("bash", "dirname", "uname", "tr", "grep", "env", "mkdir",
-                     "ln", "readlink", "cmp", "cat", "sort", "head", "tail", "mv"):
+                     "ln", "readlink", "cmp", "cat", "sort", "head", "tail", "mv",
+                     "mktemp", "rm"):
             (self.bin / name).symlink_to(shutil.which(name))
         self.env["PATH"] = str(self.bin)
 

@@ -652,6 +652,65 @@ full_mise_command() (
     as_user "${clean_env[@]}" "$@"
 )
 
+cleanup_workstation_build_tmpdir() {
+    local status="$1"
+    rm -rf -- "$WORKSTATION_BUILD_TMPDIR" ||
+        warn "Could not remove temporary build directory: $WORKSTATION_BUILD_TMPDIR" || true
+    exit "$status"
+}
+
+workstation_build_signal() {
+    if $WORKSTATION_BUILD_TMPDIR_READY; then
+        exit "$1"
+    fi
+    [ "$WORKSTATION_PENDING_SIGNAL" -ne 0 ] || WORKSTATION_PENDING_SIGNAL="$1"
+}
+
+setup_workstation_build_tmpdir() {
+    WORKSTATION_BUILD_TMPDIR_READY=false
+    WORKSTATION_PENDING_SIGNAL=0
+    # Record signals until mktemp's result is assigned and cleanup is installed.
+    trap 'workstation_build_signal 129' HUP
+    trap 'workstation_build_signal 130' INT
+    trap 'workstation_build_signal 143' TERM
+    WORKSTATION_BUILD_TMPDIR="$(
+        # A process-group signal must not kill mktemp before it reports its path.
+        trap '' HUP INT TERM
+        umask 077
+        mktemp -d "$HOME/.dotfiles-build.XXXXXXXXXX"
+    )" ||
+        { [ "$WORKSTATION_PENDING_SIGNAL" -eq 0 ] || exit "$WORKSTATION_PENDING_SIGNAL"
+          die "Cannot create a private build temporary directory under $HOME"; }
+    trap 'cleanup_workstation_build_tmpdir "$?"' EXIT
+    export TMPDIR="$WORKSTATION_BUILD_TMPDIR"
+    WORKSTATION_BUILD_TMPDIR_READY=true
+    [ "$WORKSTATION_PENDING_SIGNAL" -eq 0 ] || exit "$WORKSTATION_PENDING_SIGNAL"
+}
+
+run_with_workstation_build_tmpdir() {
+    local status
+    local -a temporary_signal_traps=()
+    # Wait for the scoped cleanup before exiting when only this shell is signaled.
+    if [ -z "$(trap -p HUP)" ]; then
+        trap 'exit 129' HUP
+        temporary_signal_traps+=(HUP)
+    fi
+    if [ -z "$(trap -p INT)" ]; then
+        trap 'exit 130' INT
+        temporary_signal_traps+=(INT)
+    fi
+    if [ -z "$(trap -p TERM)" ]; then
+        trap 'exit 143' TERM
+        temporary_signal_traps+=(TERM)
+    fi
+    (setup_workstation_build_tmpdir; run_installation)
+    status=$?
+    if [ "${#temporary_signal_traps[@]}" -gt 0 ]; then
+        trap - "${temporary_signal_traps[@]}"
+    fi
+    return "$status"
+}
+
 check_mise_config() {
     if $FULL_SETUP; then
         full_mise_command bash "$DOTFILES_DIR/mise/check-config.sh" "$@"
@@ -1726,6 +1785,19 @@ main() {
     fi
     printf '%s🐧 install-linux — Linux dotfiles setup%s\n' "$C_BOLD" "$C_RESET"
     preflight
+
+    if ! $DRY_RUN && { ! $AI_SANDBOX || $FULL_SETUP; } && [[ ! ${TMPDIR+x} ]]; then
+        # A sourced installer or existing cleanup/signal traps need their own scope.
+        if [[ ${BASH_SOURCE[0]} != "$0" ]] || [ -n "$(trap -p EXIT HUP INT TERM)" ]; then
+            run_with_workstation_build_tmpdir
+            return
+        fi
+        setup_workstation_build_tmpdir
+    fi
+    run_installation
+}
+
+run_installation() {
     preflight_full_mise before
     if $AI_SANDBOX; then
         if $FULL_SETUP; then
