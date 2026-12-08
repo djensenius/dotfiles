@@ -11,6 +11,8 @@ PI_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DOTFILES_DIR="$(cd "$PI_DIR/.." && pwd)"
 # shellcheck source=scripts/lib/herdr-app-settings.sh disable=SC1091
 . "$DOTFILES_DIR/scripts/lib/herdr-app-settings.sh"
+# shellcheck source=scripts/lib/terminfo.sh disable=SC1091
+. "$DOTFILES_DIR/scripts/lib/terminfo.sh"
 # Filled in by detect_target_user and init_logging, once HOME is known to
 # point at the account being provisioned rather than root's.
 TARGET_USER=""
@@ -52,6 +54,10 @@ APT_PACKAGES=(
     python3-venv
     btop
     tmuxinator
+    # Terminfo for SSH sessions from Kitty (xterm-kitty) and Ghostty
+    # (ncurses' ghostty entry; xterm-ghostty is aliased to it below).
+    kitty-terminfo
+    ncurses-term
 )
 
 # ---------------------------------------------------------------- output ----
@@ -308,6 +314,25 @@ install_apt_packages() {
     fi
 
     ensure_locale
+    install_ghostty_terminfo_alias
+}
+
+install_ghostty_terminfo_alias() {
+    if $DRY_RUN; then
+        if infocmp xterm-ghostty >/dev/null 2>&1; then
+            skip "Ghostty terminfo (xterm-ghostty) already installed"
+        else
+            log "${C_DIM}[dry-run] Alias xterm-ghostty to ncurses' ghostty terminfo in $GHOSTTY_TERMINFO_DIR if packages provide only ghostty${C_RESET}"
+        fi
+        return 0
+    fi
+    ensure_ghostty_terminfo_alias as_root
+    case "$GHOSTTY_TERMINFO_STATUS" in
+        present) skip "Ghostty terminfo (xterm-ghostty) already installed" ;;
+        aliased) ok "Added xterm-ghostty terminfo alias of ncurses' ghostty in $GHOSTTY_TERMINFO_DIR" ;;
+        failed) warn "Could not add the xterm-ghostty terminfo alias in $GHOSTTY_TERMINFO_DIR; from your local Ghostty client run: infocmp -x xterm-ghostty | ssh THIS-HOST -- tic -x -" ;;
+        *) warn "No Ghostty terminfo on this host; from your local Ghostty client run: infocmp -x xterm-ghostty | ssh THIS-HOST -- tic -x -" ;;
+    esac
 }
 
 ensure_locale() {

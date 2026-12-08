@@ -25,7 +25,8 @@ class WorkstationPluginsTest(unittest.TestCase):
         self.bin.mkdir()
         for directory in ("linux", "scripts/lib", "fish", "nvim", "tmux", "mise", "herdr", "herdr-app"):
             (self.repo / directory).mkdir(parents=True)
-        for path in ("linux/install.sh", "linux/sandbox-config.py", "scripts/lib/herdr-app-settings.sh"):
+        for path in ("linux/install.sh", "linux/sandbox-config.py", "scripts/lib/herdr-app-settings.sh",
+                     "scripts/lib/terminfo.sh"):
             (self.repo / path).symlink_to(ROOT / path)
         (self.repo / "nvim/init.lua").write_text("-- disposable config\n")
         (self.repo / "tmux/tmux.conf").write_text("# disposable config\n")

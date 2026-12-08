@@ -6,6 +6,8 @@ PARALLEL_MODE=${PARALLEL_MODE:-true}
 DOTFILES_DIR="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=scripts/lib/herdr-app-settings.sh disable=SC1091
 source "$DOTFILES_DIR/scripts/lib/herdr-app-settings.sh"
+# shellcheck source=scripts/lib/terminfo.sh disable=SC1091
+source "$DOTFILES_DIR/scripts/lib/terminfo.sh"
 
 # Help function
 show_help() {
@@ -227,7 +229,9 @@ function install_software() {
       
       # APT package installation - split into essential and non-essential
       start_time=$(start_operation "Installing essential APT packages")
-      sudo apt -o DPkg::Lock::Timeout=600 install tmux jq ruby-dev build-essential -y
+      # kitty-terminfo and ncurses-term give SSH sessions from Kitty and Ghostty
+      # a terminfo entry; setup_software aliases xterm-ghostty where needed.
+      sudo apt -o DPkg::Lock::Timeout=600 install tmux jq ruby-dev build-essential kitty-terminfo ncurses-term -y
       log_with_timing "Installing essential APT packages" "$start_time"
       
       # Install remaining APT packages and luarocks in background
@@ -519,6 +523,10 @@ function install_software() {
     # Only essential immediate setup remains in foreground
 }
 
+codespaces_sudo() {
+    sudo -n "$@"
+}
+
 function setup_software() {
     # Final environment and shell setup (must run at the very end)
     if is_codespaces; then
@@ -538,15 +546,27 @@ function setup_software() {
       fi
     fi
 
-    # Ghostty's terminal definition must match the connecting client.
-    if ! infocmp xterm-ghostty > /dev/null 2>&1; then
-      echo "⚠️  Ghostty terminfo (xterm-ghostty) is missing on this machine." >&2
-      echo "From your local Ghostty client, install it on this host (which needs tic):" >&2
-      echo "  infocmp -x xterm-ghostty | ssh YOUR-SERVER -- tic -x -" >&2
-      echo "See https://ghostty.org/docs/help/terminfo" >&2
-    else
-      echo "✅ Ghostty terminfo already installed"
-    fi
+    # Ghostty's terminal definition must match the connecting client. Where
+    # ncurses only names it `ghostty`, add an xterm-ghostty alias; sudo -n
+    # never prompts outside Codespaces.
+    ensure_ghostty_terminfo_alias codespaces_sudo
+    case "$GHOSTTY_TERMINFO_STATUS" in
+      present)
+        echo "✅ Ghostty terminfo already installed"
+        ;;
+      aliased)
+        echo "✅ Added xterm-ghostty terminfo alias of ncurses' ghostty in $GHOSTTY_TERMINFO_DIR"
+        ;;
+      *)
+        if [ "$GHOSTTY_TERMINFO_STATUS" = failed ]; then
+          echo "⚠️  Could not add the xterm-ghostty terminfo alias in $GHOSTTY_TERMINFO_DIR." >&2
+        fi
+        echo "⚠️  Ghostty terminfo (xterm-ghostty) is missing on this machine." >&2
+        echo "From your local Ghostty client, install it on this host (which needs tic):" >&2
+        echo "  infocmp -x xterm-ghostty | ssh YOUR-SERVER -- tic -x -" >&2
+        echo "See https://ghostty.org/docs/help/terminfo" >&2
+        ;;
+    esac
 }
 
 function start_rust_background_installation() {

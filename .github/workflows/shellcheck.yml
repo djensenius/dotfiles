@@ -25,6 +25,8 @@ jobs:
         run: herdr/tests/herdr-cli-update-test.sh
       - name: 'Test Ghostty terminfo setup'
         run: bash linux/tests/ghostty-terminfo-test.sh
+      - name: 'Test Pi Ghostty terminfo alias'
+        run: bash pi/tests/install-ghostty-terminfo.sh
       - name: 'Test Linux Tree-sitter compatibility'
         run: python3 -B linux/tests/tree-sitter-compat-test.py
       - name: 'Test Linux Neovim and Herdr plugin helpers'
