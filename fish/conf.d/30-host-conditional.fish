@@ -10,14 +10,14 @@ switch $USER
             # If GOPROXY is already set (e.g., by the environment), keep it.
             set -gx GOPROXY $GOPROXY
         end
-        if set -l host_os (command uname -s); and test -n "$host_os"; and test "$host_os" != Linux
+        if command -sq uname; and set -l host_os (command uname -s); and test -n "$host_os"; and test "$host_os" != Linux
             set -gx GOBIN /Users/djensenius/go
         end
 
     case david
         # Personal user: unset to use default Go proxy behavior
         set -e GOPROXY
-        if set -l host_os (command uname -s); and test -n "$host_os"; and test "$host_os" != Linux
+        if command -sq uname; and set -l host_os (command uname -s); and test -n "$host_os"; and test "$host_os" != Linux
             set -gx GOBIN /Users/david/go
         end
 end

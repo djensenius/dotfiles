@@ -220,6 +220,37 @@ check_path 'Darwin leaves PATH unchanged' Darwin "$INITIAL_PATH" \
 check_path 'other non-Linux leaves PATH unchanged' FreeBSD "$INITIAL_PATH" \
     "GOBIN=$CASE_DIR/explicit" "GOPATH=$CASE_DIR/workspace"
 
+setup_case no-uname
+rm -- "$TEST_BIN/uname"
+mkdir -p "$HOME_DIR/go/bin" "$CASE_DIR/explicit" "$CASE_DIR/workspace/bin" "$CASE_DIR/second workspace/bin"
+gopath="$CASE_DIR/workspace:$CASE_DIR/second workspace"
+for user in fixture david djensenius; do
+    for proxy_mode in unset provided; do
+        variables=("GO_PATH_TEST_USER=$user" "GOBIN=$CASE_DIR/explicit" "GOPATH=$gopath")
+        if [ "$proxy_mode" = provided ]; then
+            variables+=(GOPROXY=fixture-proxy)
+        fi
+        case "$user:$proxy_mode" in
+            david:*|fixture:unset) expected_proxy='unset' ;;
+            djensenius:unset) expected_proxy='set:https://goproxy.githubapp.com/mod,https://proxy.golang.org/,direct' ;;
+            *) expected_proxy=set:fixture-proxy ;;
+        esac
+        # Keep a sentinel after the combined output so even stderr-only newlines
+        # cannot be stripped by command substitution.
+        output="$(
+            run_fish Linux "$INITIAL_PATH" "${variables[@]}" -c \
+                "printf 'PATH=%s\nGOBIN=%s\nGOPATH=%s\n' (string join : -- \$PATH) \"\$GOBIN\" \"\$GOPATH\"; if set -q GOPROXY; printf 'GOPROXY=set:%s\n' \"\$GOPROXY\"; else; printf 'GOPROXY=unset\n'; end" 2>&1 &&
+                printf '%s' '<end>'
+        )" || fail "$user missing uname ($proxy_mode GOPROXY): Fish failed: $output"
+        expected="$(printf 'PATH=%s\nGOBIN=%s\nGOPATH=%s\nGOPROXY=%s\n%s' \
+            "$INITIAL_PATH" "$CASE_DIR/explicit" "$gopath" "$expected_proxy" '<end>')"
+        [ "$output" = "$expected" ] ||
+            fail "$user missing uname ($proxy_mode GOPROXY): unexpected stdout or stderr: $output"
+        printf 'ok: %s missing uname with %s GOPROXY preserves PATH, Go settings and proxy semantics without stderr\n' \
+            "$user" "$proxy_mode"
+    done
+done
+
 setup_case native-os
 mkdir -p "$HOME_DIR/go/bin"
 native_uname="$(command -p -v uname)" || fail 'system uname is unavailable'

@@ -1,5 +1,5 @@
 # Expose Go-installed tools on Linux without changing existing PATH precedence.
-if test (command uname -s) = Linux
+if command -sq uname; and test (command uname -s) = Linux
     set -l go_bin
     if set -q GOBIN; and test -n "$GOBIN"
         set go_bin "$GOBIN"
