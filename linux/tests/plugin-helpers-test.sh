@@ -101,6 +101,29 @@ test_nvim_dry_run_and_arguments() {
     pass 'nvim helper dry-run executes nothing; bad arguments rejected'
 }
 
+test_nvim_warns_without_node() {
+    # A PATH with only the tools the helper and mock need, so node is absent.
+    local nonode="$tmp/bin-nonode" tool
+    mkdir -p "$nonode"
+    for tool in bash dirname env timeout; do
+        if command -v "$tool" >/dev/null 2>&1; then
+            ln -sf "$(command -v "$tool")" "$nonode/$tool"
+        fi
+    done
+    ln -sf "$tmp/bin/nvim" "$nonode/nvim"
+    PATH="$nonode" run "$repo/linux/nvim-plugins.sh"
+    [ "$status" -eq 0 ] || fail "nvim helper exited $status without node"
+    [[ $output == *"Warning: node is not on PATH; the latex Tree-sitter parser needs it"* ]] ||
+        fail 'missing node warning'
+    [ "$(cat "$log")" = $'nvim:lazy\nnvim:treesitter\nnvim:mason' ] || fail "steps skipped without node: $(cat "$log")"
+
+    printf '#!/bin/sh\n' >"$nonode/node"
+    chmod +x "$nonode/node"
+    PATH="$nonode" run "$repo/linux/nvim-plugins.sh"
+    [[ $output != *"node is not on PATH"* ]] || fail 'warned although node is on PATH'
+    pass 'nvim helper warns, but still runs every step, when node is missing'
+}
+
 # --- Herdr helper ----------------------------------------------------------
 
 new_home() {
@@ -183,6 +206,7 @@ test_herdr_dry_run() {
 test_nvim_runs_steps_in_order
 test_nvim_failure_runs_all_steps
 test_nvim_dry_run_and_arguments
+test_nvim_warns_without_node
 test_herdr_installs_plugins
 test_herdr_removes_legacy_plugin
 test_herdr_failure_reported

@@ -48,6 +48,9 @@ run_step() {
 }
 
 run_step "Lazy plugin sync" lazy "${nvim_step[@]}"
+if ! command -v node >/dev/null 2>&1; then
+    printf 'Warning: node is not on PATH; the latex Tree-sitter parser needs it and will fail to build.\n' >&2
+fi
 run_step "Tree-sitter parsers" treesitter "${treesitter_cmd[@]}"
 run_step "Mason tools" mason "${nvim_step[@]}"
 

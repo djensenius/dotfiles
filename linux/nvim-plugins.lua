@@ -45,8 +45,14 @@ local function lazy_step()
 end
 
 local function treesitter_step()
-	-- Wait until every configured parser is loadable; report any that are not.
+	-- Actively install every configured parser that is not loadable. Arborist's
+	-- own startup installs skip parsers whose lock is held (for example by a
+	-- clone left running when the Lazy step's Neovim quit) and never install
+	-- parsers on its ignore list (such as gitcommit), so retry each missing
+	-- parser once its lock is free. A failed parser is recorded, not retried.
 	local parsers = require("config.treesitter-parsers")
+	local install = require("arborist.install")
+	local building, failed = {}, {}
 	local function missing()
 		local m = {}
 		for _, lang in ipairs(parsers) do
@@ -56,10 +62,49 @@ local function treesitter_step()
 		end
 		return m
 	end
-	if not vim.wait(890000, function()
-		return #missing() == 0
-	end, 2000) then
-		error("Missing Tree-sitter parsers: " .. table.concat(missing(), " "))
+	local last_start = -math.huge
+	local function start_installs()
+		if vim.uv.now() - last_start < 2000 then
+			return
+		end
+		last_start = vim.uv.now()
+		local todo = {}
+		for _, lang in ipairs(missing()) do
+			if not building[lang] and not failed[lang] and not install.is_installing(lang) then
+				todo[#todo + 1] = lang
+				building[lang] = true
+			end
+		end
+		if #todo == 0 then
+			return
+		end
+		install.install_batch(todo, function(results)
+			for _, lang in ipairs(todo) do
+				building[lang] = nil
+				if results[lang] then
+					failed[lang] = results[lang]
+				end
+			end
+		end)
+	end
+	-- Safety net: linux/nvim-plugins.sh also wraps this step in `timeout 900`.
+	vim.wait(890000, function()
+		start_installs()
+		for _, lang in ipairs(missing()) do
+			if not failed[lang] then
+				return false
+			end
+		end
+		return true
+	end, 2000)
+	local m = missing()
+	if #m > 0 then
+		local lines = { "Missing Tree-sitter parsers: " .. table.concat(m, " ") }
+		for _, lang in ipairs(m) do
+			local reason = failed[lang] and tostring(failed[lang]):gsub("\n", " ") or "not installed before the timeout"
+			lines[#lines + 1] = "  " .. lang .. ": " .. reason
+		end
+		error(table.concat(lines, "\n"))
 	end
 end
 
