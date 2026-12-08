@@ -27,6 +27,8 @@ jobs:
         run: bash linux/tests/ghostty-terminfo-test.sh
       - name: 'Test Linux Tree-sitter compatibility'
         run: python3 -B linux/tests/tree-sitter-compat-test.py
+      - name: 'Test Linux Neovim and Herdr plugin helpers'
+        run: bash linux/tests/plugin-helpers-test.sh
       - name: 'Test macOS bootstrap'
         run: |
           mac/tests/brewfile-mise-lint.sh
