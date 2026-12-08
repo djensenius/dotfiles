@@ -29,6 +29,12 @@ jobs:
         run: python3 -B linux/tests/tree-sitter-compat-test.py
       - name: 'Test Linux Neovim and Herdr plugin helpers'
         run: bash linux/tests/plugin-helpers-test.sh
+      - name: 'Install tmux for Linux plugin tests'
+        run: sudo apt-get update && sudo apt-get install -y tmux
+      - name: 'Test Linux tmux plugin helper'
+        run: bash linux/tests/tmux-plugins-test.sh
+      - name: 'Test Linux workstation plugin setup'
+        run: python3 -B linux/tests/workstation-plugins-test.py
       - name: 'Test macOS bootstrap'
         run: |
           mac/tests/brewfile-mise-lint.sh
