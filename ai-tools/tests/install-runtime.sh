@@ -122,6 +122,12 @@ shift 2
 
 action="${1:-}"
 shift || true
+if [ "${DOTFILES_AI_TOOLS_SKIP_APERTURE:-0}" = "1" ]; then
+  [ "${MISE_AUTO_INSTALL:-}" = false ] &&
+    [ "${MISE_NOT_FOUND_AUTO_INSTALL:-}" = false ] &&
+    [ "${MISE_EXEC_AUTO_INSTALL:-}" = false ] ||
+    fail "automatic mise installation must remain disabled for $action"
+fi
 case "$action" in
   trust)
     [ "$#" -eq 1 ] &&
@@ -130,8 +136,16 @@ case "$action" in
     printf 'trust:%s\n' "$1" >> "$RUNTIME_TEST_LOG"
     ;;
   install)
-    [ "$#" -eq 7 ] && [ "$*" = "node npm go pi herdr ${RUNTIME_TEST_QMD_SOURCE:?} go:github.com/tailscale/aperture-cli/cmd/aperture" ] ||
-      fail "expected unified runtime install, got: $*"
+    if [ "${DOTFILES_AI_TOOLS_SKIP_APERTURE:-0}" = "1" ]; then
+      [ "$*" = "node npm pi herdr ${RUNTIME_TEST_QMD_SOURCE:?}" ] &&
+        [ "${MISE_AUTO_INSTALL:-}" = false ] &&
+        [ "${MISE_NOT_FOUND_AUTO_INSTALL:-}" = false ] &&
+        [ "${MISE_EXEC_AUTO_INSTALL:-}" = false ] ||
+        fail "expected runtime install without Aperture and auto-install, got: $*"
+    else
+      [ "$*" = "node npm pi herdr ${RUNTIME_TEST_QMD_SOURCE:?} go go:github.com/tailscale/aperture-cli/cmd/aperture" ] ||
+        fail "expected unified runtime install, got: $*"
+    fi
     : > "$RUNTIME_TEST_STATE/qmd-installed"
     printf 'install:%s\n' "$*" >> "$RUNTIME_TEST_LOG"
     ;;
@@ -500,6 +514,7 @@ run_installer() {
     COPILOT_HOME="$copilot_home" \
     PI_CODING_AGENT_DIR="$pi_agent_dir" \
     BIN_DIR="$root/local-bin" \
+    DOTFILES_AI_TOOLS_SKIP_APERTURE="${RUNTIME_TEST_SKIP_APERTURE:-0}" \
     RUNTIME_TEST_LOG="$root/mise.log" \
     RUNTIME_TEST_MANAGED_PACKAGE_SOURCES="$managed_package_sources" \
     RUNTIME_TEST_QMD_SOURCE="$QMD_SOURCE" \
@@ -696,7 +711,7 @@ JSON
   fi
 
   assert_count 2 "trust:$REPO_ROOT/mise/config.toml" "$log"
-  assert_count 2 "install:node npm go pi herdr $QMD_SOURCE go:github.com/tailscale/aperture-cli/cmd/aperture" "$log"
+  assert_count 2 "install:node npm pi herdr $QMD_SOURCE go go:github.com/tailscale/aperture-cli/cmd/aperture" "$log"
   assert_count 2 "reshim" "$log"
   assert_count 2 "which:qmd" "$log"
   assert_count 2 "exec:qmd --version" "$log"
@@ -1034,11 +1049,26 @@ run_qmd_version_failure() {
   [ "$status" -ne 0 ] || fail "$name unexpectedly succeeded"
   assert_contains "mock qmd version failure" "$output"
   assert_contains "mise-managed qmd is unavailable after installing $QMD_SOURCE" "$output"
-  assert_count 1 "install:node npm go pi herdr $QMD_SOURCE go:github.com/tailscale/aperture-cli/cmd/aperture" "$root/mise.log"
+  assert_count 1 "install:node npm pi herdr $QMD_SOURCE go go:github.com/tailscale/aperture-cli/cmd/aperture" "$root/mise.log"
   assert_count 1 "which:qmd" "$root/mise.log"
   assert_count 1 "exec:qmd --version" "$root/mise.log"
   assert_no_agent_stack_mutations "$name" "$root"
   assert_no_runtime_markers "$name" "$root"
+}
+
+run_skip_aperture() {
+  local root="$tmp/skip-aperture" output="$tmp/skip-aperture/install.out" status
+  setup_fixture "$root" "no" "no"
+  set +e
+  RUNTIME_TEST_SKIP_APERTURE=1 RUNTIME_TEST_QMD_VERSION_FAILURE=1 \
+    run_installer "$root" "Linux" 0 >"$output" 2>&1
+  status=$?
+  set -e
+  [ "$status" -ne 0 ] || fail "skip-aperture unexpectedly succeeded"
+  assert_contains "mise-managed qmd is unavailable after installing $QMD_SOURCE" "$output"
+  assert_count 1 "install:node npm pi herdr $QMD_SOURCE" "$root/mise.log"
+  assert_not_contains "go:github.com/tailscale/aperture-cli/cmd/aperture" "$root/mise.log"
+  printf 'PASS: skip Aperture selection and automatic installation\n'
 }
 
 run_invalid_settings_json() {
@@ -1436,6 +1466,7 @@ run_darwin_with_failing_brew_is_not_invoked
 run_darwin_no_lockf
 run_pi_list_failure
 run_qmd_version_failure
+run_skip_aperture
 run_invalid_settings_json
 run_herdr_skill_generation_failure
 run_copilot_skill_publish_failure

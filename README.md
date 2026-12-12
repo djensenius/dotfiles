@@ -359,9 +359,14 @@ The shared mise manifest (including direct `ai-tools/install.sh` and Linux
 `--agents`) installs the [Tailscale Aperture CLI](https://github.com/tailscale/aperture-cli)
 alongside Go. Minimal `--ai-sandbox --aperture` installs it using a separate
 isolated mise configuration and exposes `aperture` in `~/.local/bin`, unless
-an existing command or local entry is present, in which case it is preserved.
-An unusable existing local entry stops setup for manual resolution.
+an existing command or local entry is present. Setup preserves but does not
+execute unrecognized commands (including mise shims), and stops for manual
+inspection; remove the conflicting entry from PATH or move the local entry
+before retrying. It reuses its own previously installed local link when its
+target remains executable, without running it during setup.
 `--skip-mise`, `--skip-mise-tools`, and `--dry-run` do not install the CLI.
+With `--ai-tools`, these skip flags suppress Aperture specifically; the existing
+AI-tools installer still installs its other selected mise runtimes.
 Installation does not configure or change its endpoint; supply a reachable
 endpoint with `aperture --endpoint URL` or use an existing saved endpoint.
 For direct AI-tools setup without the shared mise config activated globally,

@@ -448,7 +448,7 @@ PRETTY_NAME="Debian Test"'
     PATH="$bin:/usr/bin:/bin:/usr/sbin:/sbin" \
         "$INSTALLER" --skip-packages --skip-links --skip-mise --skip-plugins --ai-tools --dry-run --yes >"$output" 2>&1
 
-    assert_contains "[dry-run] $REPO_ROOT/ai-tools/install.sh" "$output"
+    assert_contains "[dry-run] env DOTFILES_AI_TOOLS_SKIP_APERTURE=1 $REPO_ROOT/ai-tools/install.sh" "$output"
     assert_contains 'AI/coding-agent tooling was requested with ./install-linux --ai-tools.' "$output"
     [ ! -s "$log" ] || fail 'dry-run ai-tools path ran package-manager commands'
 }

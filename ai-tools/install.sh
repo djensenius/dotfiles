@@ -5,6 +5,7 @@
 #
 # Env:
 #   SKIP_HERDR_SKILL=1          Skip Herdr skill installation and migration.
+#   DOTFILES_AI_TOOLS_SKIP_APERTURE=1  Do not install the Aperture CLI.
 #   PI_CODING_AGENT_DIR=path    Override Pi's agent directory.
 #   COPILOT_HOME=path           Override Copilot's personal directory (~/.copilot).
 #   CLAUDE_CONFIG_DIR=path      Override Claude Code's user directory (~/.claude).
@@ -736,9 +737,16 @@ main() {
     has lockf || die "macOS lockf is required by xbuild"
   fi
 
-  log "Installing mise-managed Node, Go, Pi, Herdr, qmd, and Aperture CLI"
+  local -a mise_tools=(node npm pi herdr "$QMD_SOURCE")
+  if [ "${DOTFILES_AI_TOOLS_SKIP_APERTURE:-0}" = "1" ]; then
+    export MISE_AUTO_INSTALL=false MISE_NOT_FOUND_AUTO_INSTALL=false MISE_EXEC_AUTO_INSTALL=false
+    log "Installing mise-managed Node, Pi, Herdr, and qmd (skipping Aperture CLI)"
+  else
+    mise_tools+=(go "$APERTURE_SOURCE")
+    log "Installing mise-managed Node, Go, Pi, Herdr, qmd, and Aperture CLI"
+  fi
   "$MISE_BIN" -C "$REPO_ROOT" trust "$REPO_ROOT/mise/config.toml" >/dev/null
-  "$MISE_BIN" -C "$REPO_ROOT" install node npm go pi herdr "$QMD_SOURCE" "$APERTURE_SOURCE"
+  "$MISE_BIN" -C "$REPO_ROOT" install "${mise_tools[@]}"
   "$MISE_BIN" -C "$REPO_ROOT" reshim
   export PATH="$HOME/.local/share/mise/shims:$PATH"
   hash -r

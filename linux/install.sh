@@ -973,7 +973,9 @@ install_ai_tools() {
 
     local installer="$DOTFILES_DIR/ai-tools/install.sh"
     [ -x "$installer" ] || die "AI tools installer not executable: $installer"
-    as_user "$installer"
+    local skip_aperture=0
+    if ! $DO_MISE || ! $DO_MISE_TOOLS; then skip_aperture=1; fi
+    as_user env "DOTFILES_AI_TOOLS_SKIP_APERTURE=$skip_aperture" "$installer"
 }
 
 check_hermes_preflight() {
@@ -1696,6 +1698,24 @@ install_sandbox_mise() {
     log "Rust uses rustup proxies and respects project toolchains."
 }
 
+check_existing_sandbox_aperture() {
+    local local_bin="$HOME/.local/bin/aperture" target executable
+    if [ -e "$local_bin" ] || [ -L "$local_bin" ]; then
+        if [ -L "$local_bin" ] && [ -f "$local_bin" ] && [ -x "$local_bin" ]; then
+            target="$(readlink "$local_bin")"
+            case "$target" in
+                "$HOME"/.local/share/mise/installs/go-github-com-tailscale-aperture-cli-cmd-aperture/*/bin/aperture)
+                    [ -L "$target" ] || return 0 ;;
+            esac
+        fi
+        die "Cannot safely verify existing $local_bin without executing it; preserving it. Inspect or move it before retrying."
+    fi
+    if executable="$(command -v aperture)"; then
+        die "Cannot safely verify existing Aperture command at $executable without executing it; preserving it. Inspect it and remove it from PATH before retrying."
+    fi
+    return 1
+}
+
 check_sandbox_aperture_mise() {
     local sandbox="$HOME/.local/share/dotfiles-sandbox" config_dir system_config path
     for path in "$HOME/.local" "$HOME/.local/share" "$sandbox" "$sandbox/aperture-mise-config"; do
@@ -1718,14 +1738,8 @@ check_sandbox_aperture_mise() {
 install_sandbox_aperture() {
     $DO_MISE || { skip "Skipping Aperture CLI (--skip-mise)"; return; }
     $DO_MISE_TOOLS || { skip "Skipping Aperture CLI (--skip-mise-tools)"; return; }
-    if [ -e "$HOME/.local/bin/aperture" ] || [ -L "$HOME/.local/bin/aperture" ]; then
-        [ -f "$HOME/.local/bin/aperture" ] && [ -x "$HOME/.local/bin/aperture" ] ||
-            die "Existing ~/.local/bin/aperture is not usable; preserving it."
-        skip "Preserving existing ~/.local/bin/aperture"
-        return
-    fi
-    if have aperture; then
-        skip "Using Aperture CLI from PATH ($(command -v aperture))"
+    if check_existing_sandbox_aperture; then
+        skip "Preserving previously installed ~/.local/bin/aperture"
         return
     fi
     check_sandbox_aperture_mise
@@ -1973,6 +1987,9 @@ main() {
     if $SANDBOX_MISE && [[ "$HOME" == *:* ]]; then
         die "Sandbox mise does not support a HOME containing ':'"
     fi
+    if $AI_SANDBOX && ! $FULL_SETUP && $APERTURE && $DO_MISE && $DO_MISE_TOOLS && [[ "$HOME" == *:* ]]; then
+        die "Sandbox Aperture mise does not support a HOME containing ':'"
+    fi
     if $AI_SANDBOX; then
         $DO_AI_TOOLS && die "--ai-sandbox cannot be combined with --ai-tools; run the full stack separately"
         if [ -n "${CODESPACES:-}" ] || [ -d /workspaces/github ]; then
@@ -2048,10 +2065,7 @@ run_installation() {
             check_sandbox_mise
         fi
         if $APERTURE && ! $FULL_SETUP && $DO_MISE && $DO_MISE_TOOLS; then
-            if [ -e "$HOME/.local/bin/aperture" ] || [ -L "$HOME/.local/bin/aperture" ]; then
-                [ -f "$HOME/.local/bin/aperture" ] && [ -x "$HOME/.local/bin/aperture" ] ||
-                    die "Existing ~/.local/bin/aperture is not usable; preserving it."
-            elif ! have aperture; then
+            if ! check_existing_sandbox_aperture; then
                 check_sandbox_aperture_mise
             fi
         fi
