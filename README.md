@@ -366,7 +366,10 @@ before retrying. It reuses its own previously installed local link when its
 recorded canonical mise target and SHA-256 still match, without running it
 during setup. Links from older runs without an installation record are
 preserved but require manual inspection and moving the link aside before
-retrying; setup cannot establish their provenance safely.
+retrying; setup cannot establish their provenance safely. If mise prunes a
+recorded version, inspect and move the broken local link aside; setup can then
+reinstall while preserving the original record. A changed binary or
+conflicting record is preserved and requires manual inspection.
 `--skip-mise`, `--skip-mise-tools`, and `--dry-run` do not install the CLI.
 With `--ai-tools`, these skip flags suppress Aperture specifically; the existing
 AI-tools installer still installs its other selected mise runtimes.

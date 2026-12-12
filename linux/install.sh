@@ -1717,13 +1717,48 @@ valid_sandbox_aperture_target() {
     return 1
 }
 
+missing_sandbox_aperture_target() {
+    local target="$1" root version resolved path
+    shift
+    [[ "$target" = /* && "$target" != *$'\n'* && "$target" != *$'\r'* ]] || return 1
+    [ ! -e "$target" ] && [ ! -L "$target" ] || return 1
+    resolved="$(realpath -m -- "$target")" && [ "$resolved" = "$target" ] || return 1
+    for root in "$@"; do
+        case "$target" in
+            "$root"/go-github-com-tailscale-aperture-cli-cmd-aperture/*/bin/aperture)
+                version="${target#"$root"/go-github-com-tailscale-aperture-cli-cmd-aperture/}"
+                version="${version%/bin/aperture}"
+                [ -n "$version" ] && [[ "$version" != */* ]] || return 1
+                path="${target%/*}"
+                while [ -n "$path" ]; do
+                    [ ! -L "$path" ] || return 1
+                    if [ -e "$path" ]; then
+                        [ -d "$path" ] && [ -x "$path" ] || return 1
+                    fi
+                    path="${path%/*}"
+                done
+                return 0 ;;
+        esac
+    done
+    return 1
+}
+
 check_existing_sandbox_aperture() {
-    local local_bin="$HOME/.local/bin/aperture" record="$HOME/.local/share/dotfiles-sandbox/aperture-cli-target"
-    local executable path resolved hash size
+    local local_bin="$HOME/.local/bin/aperture" record_base="$HOME/.local/share/dotfiles-sandbox/aperture-cli-target"
+    local executable path resolved hash size record home_root depth=0
     local -a contents=()
     APERTURE_RECORDED_TARGET=""
+    APERTURE_STALE_PATHS=()
+    APERTURE_STALE_HASHES=()
+    record="$record_base"
+    home_root="$(realpath -e -- "$HOME")/.local/share/mise/installs"
     [ ! -L "$HOME/.local/bin" ] || die "Aperture executable directory is a symlink: $HOME/.local/bin"
-    if [ -e "$record" ] || [ -L "$record" ]; then
+    if [ ! -e "$local_bin" ] && [ ! -L "$local_bin" ]; then
+        if executable="$(command -v aperture)"; then
+            die "Cannot safely verify existing Aperture command at $executable without executing it; preserving it. Inspect it and remove it from PATH before retrying."
+        fi
+    fi
+    while [ -e "$record" ] || [ -L "$record" ]; do
         for path in "$HOME/.local" "$HOME/.local/share" "$HOME/.local/share/dotfiles-sandbox"; do
             [ ! -L "$path" ] && [ -d "$path" ] ||
                 die "Cannot safely inspect Aperture installation record; preserving $record."
@@ -1737,24 +1772,32 @@ check_existing_sandbox_aperture() {
         [ "${#contents[@]}" -eq 2 ] && [[ "${contents[1]}" =~ ^[0-9a-f]{64}$ ]] ||
             die "Invalid Aperture installation record: $record"
         path="${contents[0]}"
-        valid_sandbox_aperture_target "$path" "$(realpath -e -- "$HOME")/.local/share/mise/installs" /usr/local/share/mise/installs ||
+        if valid_sandbox_aperture_target "$path" "$home_root" /usr/local/share/mise/installs; then
+            hash="$(sha256sum <"$path")" || die "Cannot inspect recorded Aperture installation: $path"
+            [ "${hash%% *}" = "${contents[1]}" ] ||
+                die "Recorded Aperture installation changed; preserving $path."
+            APERTURE_RECORDED_TARGET="$path"
+            break
+        fi
+        missing_sandbox_aperture_target "$path" "$home_root" /usr/local/share/mise/installs ||
             die "Recorded Aperture installation is unavailable or unsafe: $path"
-        hash="$(sha256sum <"$path")" || die "Cannot inspect recorded Aperture installation: $path"
-        [ "${hash%% *}" = "${contents[1]}" ] ||
-            die "Recorded Aperture installation changed; preserving $path."
-        APERTURE_RECORDED_TARGET="$path"
-    fi
+        APERTURE_STALE_PATHS+=("$path")
+        APERTURE_STALE_HASHES+=("${contents[1]}")
+        depth=$((depth + 1))
+        [ "$depth" -le 100 ] || die "Too many Aperture installation records; preserving them for inspection."
+        record="$record_base.repair-$depth"
+    done
+    APERTURE_RECORD_PATH="$record"
     if [ -e "$local_bin" ] || [ -L "$local_bin" ]; then
         if [ -n "$APERTURE_RECORDED_TARGET" ] && [ -L "$local_bin" ] &&
             [ "$(readlink -- "$local_bin")" = "$APERTURE_RECORDED_TARGET" ] &&
             resolved="$(realpath -e -- "$local_bin")" && [ "$resolved" = "$APERTURE_RECORDED_TARGET" ]; then
             return 0
         fi
+        if [ -z "$APERTURE_RECORDED_TARGET" ] && [ "${#APERTURE_STALE_PATHS[@]}" -gt 0 ]; then
+            die "Recorded Aperture installation is missing; preserving existing $local_bin. Inspect or move it before retrying."
+        fi
         die "Cannot safely verify existing $local_bin against an installation record; preserving it. Inspect or move it before retrying."
-    fi
-    if [ -n "$APERTURE_RECORDED_TARGET" ]; then return 1; fi
-    if executable="$(command -v aperture)"; then
-        die "Cannot safely verify existing Aperture command at $executable without executing it; preserving it. Inspect it and remove it from PATH before retrying."
     fi
     return 1
 }
@@ -1791,12 +1834,16 @@ install_sandbox_aperture() {
         return
     fi
 
-    local mise_bin name tool_dir target hash record
+    local mise_bin name tool_dir target hash record old_record size i executable reused=false
+    local -a old_contents=()
     local config_dir="$HOME/.local/share/dotfiles-sandbox/aperture-mise-config"
     local system_config="$HOME/.local/share/dotfiles-sandbox/aperture-mise-system.toml"
     local source="go:github.com/tailscale/aperture-cli/cmd/aperture"
     local -a network_env=()
     if [ -n "$APERTURE_RECORDED_TARGET" ]; then
+        if executable="$(command -v aperture)"; then
+            die "Cannot safely verify existing Aperture command at $executable without executing it; preserving it."
+        fi
         mkdir -p "$HOME/.local/bin"
         ln -s "$APERTURE_RECORDED_TARGET" "$HOME/.local/bin/aperture" ||
             die "Cannot restore Aperture CLI link; preserving existing path"
@@ -1839,9 +1886,35 @@ install_sandbox_aperture() {
         valid_sandbox_aperture_target "$target" "$(realpath -e -- "$HOME")/.local/share/mise/installs" /usr/local/share/mise/installs ||
         die "Installed Aperture CLI has an unsafe or unexpected location: $tool_dir/bin/aperture"
     hash="$(sha256sum <"$target")" || die "Cannot inspect installed Aperture CLI: $target"
-    record="$HOME/.local/share/dotfiles-sandbox/aperture-cli-target"
-    (umask 077; set -o noclobber; printf '%s\n%s\n' "$target" "${hash%% *}" >"$record") ||
-        die "Cannot create Aperture installation record; preserving $record"
+    for i in "${!APERTURE_STALE_PATHS[@]}"; do
+        old_record="$HOME/.local/share/dotfiles-sandbox/aperture-cli-target"
+        if [ "$i" -gt 0 ]; then old_record="$old_record.repair-$i"; fi
+        [ ! -L "$old_record" ] && [ -f "$old_record" ] && [ -r "$old_record" ] ||
+            die "Aperture installation record changed; preserving $old_record."
+        size="$(stat -c '%s' -- "$old_record")" ||
+            die "Cannot inspect Aperture installation record: $old_record"
+        [[ "$size" =~ ^[0-9]+$ ]] && [ "$size" -le 8192 ] ||
+            die "Aperture installation record changed; preserving $old_record."
+        mapfile -t old_contents <"$old_record"
+        [ "${#old_contents[@]}" -eq 2 ] &&
+            [ "${old_contents[0]}" = "${APERTURE_STALE_PATHS[$i]}" ] &&
+            [ "${old_contents[1]}" = "${APERTURE_STALE_HASHES[$i]}" ] ||
+            die "Aperture installation record changed; preserving $old_record."
+        if [ "$target" = "${APERTURE_STALE_PATHS[$i]}" ]; then
+            [ "${hash%% *}" = "${APERTURE_STALE_HASHES[$i]}" ] ||
+                die "Reinstalled Aperture differs from its existing record; preserving $target and all records for inspection."
+            reused=true
+        else
+            missing_sandbox_aperture_target "${APERTURE_STALE_PATHS[$i]}" \
+                "$(realpath -e -- "$HOME")/.local/share/mise/installs" /usr/local/share/mise/installs ||
+                die "A previous Aperture installation changed; preserving ${APERTURE_STALE_PATHS[$i]}."
+        fi
+    done
+    if ! $reused; then
+        record="$APERTURE_RECORD_PATH"
+        (umask 077; set -o noclobber; printf '%s\n%s\n' "$target" "${hash%% *}" >"$record") ||
+            die "Cannot create Aperture installation record; preserving $record"
+    fi
     mkdir -p "$HOME/.local/bin"
     ln -s "$target" "$HOME/.local/bin/aperture" ||
         die "Cannot expose Aperture CLI; preserving existing path"
