@@ -23,8 +23,8 @@ PREINSTALLED_MANAGED_PACKAGE="npm:pi-web-access"
 UNMANAGED_PACKAGE_SOURCE="npm:some-local-tool"
 
 if [ "${RUNTIME_TEST_ONLY_APERTURE:-0}" = 1 ]; then
-  tmp="$REPO_ROOT/.install-runtime-aperture-$$"
-  mkdir "$tmp"
+  tmp_base="$(cd "${TMPDIR:-/tmp}" && pwd -P)"
+  tmp="$(mktemp -d "$tmp_base/install-runtime-aperture.XXXXXX")"
 else
   tmp="$(mktemp -d "${TMPDIR:-/tmp}/install-runtime.XXXXXX")"
 fi
