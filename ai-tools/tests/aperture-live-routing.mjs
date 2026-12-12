@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { spawn, spawnSync } from "node:child_process";
 import { createServer } from "node:http";
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomBytes } from "node:crypto";
@@ -20,13 +20,21 @@ for (const [name, path] of Object.entries(clients)) {
 
 if (Object.values(clients).some(Boolean)) {
   mkdirSync(scratch, { mode: 0o700 });
+  const scratchIdentity = lstatSync(scratch);
   const env = {
     HOME: scratch,
+    TMPDIR: scratch,
+    TMP: scratch,
+    TEMP: scratch,
     PATH: process.env.PATH,
     PI_CODING_AGENT_DIR: join(scratch, ".pi/agent"),
     CLAUDE_CONFIG_DIR: join(scratch, ".claude"),
-    HTTP_PROXY: "http://127.0.0.1:9",
-    HTTPS_PROXY: "http://127.0.0.1:9",
+    XDG_CONFIG_HOME: join(scratch, ".config"),
+    XDG_CACHE_HOME: join(scratch, ".cache"),
+    XDG_DATA_HOME: join(scratch, ".local/share"),
+    GIT_CEILING_DIRECTORIES: root,
+    PI_OFFLINE: "1",
+    PI_TELEMETRY: "0",
     NO_PROXY: "127.0.0.1,localhost",
     DISABLE_TELEMETRY: "1",
     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
@@ -62,9 +70,10 @@ if (Object.values(clients).some(Boolean)) {
   });
   try {
     await new Promise((ok) => server.listen(0, "127.0.0.1", ok));
+    const url = `http://127.0.0.1:${server.address().port}`;
+    Object.assign(env, { HTTP_PROXY: url, HTTPS_PROXY: url, http_proxy: url, https_proxy: url, no_proxy: env.NO_PROXY });
     const configured = spawnSync(process.execPath, [join(root, "ai-tools/bin/aperture-config.mjs"), "apply"], { env, encoding: "utf8" });
     assert.equal(configured.status, 0, configured.stderr);
-    const url = `http://127.0.0.1:${server.address().port}`;
     for (const [file, edit] of [
       [join(env.PI_CODING_AGENT_DIR, "models.json"), (v) => { v.providers["aperture-anthropic"].baseUrl = url; }],
       [join(env.CLAUDE_CONFIG_DIR, "settings.json"), (v) => { v.env.ANTHROPIC_BASE_URL = url; }],
@@ -93,12 +102,18 @@ if (Object.values(clients).some(Boolean)) {
       console.log(`PASS: ${name} sent ${model} to loopback Messages API`);
     }
     if (clients.pi) {
-      await run("pi", ["--no-session", "--no-extensions", "--no-skills", "--no-prompt-templates", "-p", "Say hello"], "openai/gpt-6.1-sol");
-      await run("pi", ["--no-session", "--no-extensions", "--no-skills", "--no-prompt-templates", "--model", "aperture-anthropic/google/gemini-4-argon", "-p", "Say hello"], "google/gemini-4-argon");
+      const piArgs = ["--no-session", "--no-extensions", "--no-skills", "--no-prompt-templates", "--no-context-files", "--no-tools", "--offline"];
+      await run("pi", [...piArgs, "-p", "Say hello"], "openai/gpt-6.1-sol");
+      await run("pi", [...piArgs, "--model", "aperture-anthropic/google/gemini-4-argon", "-p", "Say hello"], "google/gemini-4-argon");
     }
-    if (clients.claude) await run("claude", ["--print", "Say hello"], "anthropic/claude-opus-5.5");
+    if (clients.claude) await run("claude", ["--setting-sources", "user", "--strict-mcp-config", "--tools", "", "--no-session-persistence", "--print", "Say hello"], "anthropic/claude-opus-5.5");
   } finally {
     await new Promise((ok) => server.close(ok));
-    rmSync(scratch, { recursive: true, force: true });
+    const current = lstatSync(scratch, { throwIfNoEntry: false });
+    if (current && current.dev === scratchIdentity.dev && current.ino === scratchIdentity.ino) {
+      rmSync(scratch, { recursive: true });
+    } else if (current) {
+      console.error(`Not removing replaced test directory: ${scratch}`);
+    }
   }
 }

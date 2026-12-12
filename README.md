@@ -1526,7 +1526,9 @@ overridden. Aperture CLI's own launcher may reject these persistent Claude env
 entries; remove them before using that launcher's separate per-launch routing.
 `node ai-tools/tests/aperture-live-routing.mjs` optionally exercises installed
 Pi and Claude clients against an isolated loopback stub, not the live gateway;
-it reports skipped clients and does not establish tailnet compatibility.
+it uses an exclusively created worktree-local scratch directory, disables
+client tools and project context, reports skipped clients, and does not
+establish tailnet compatibility. It is not a network sandbox.
 
 The installer requires system Git 2.45.0 or newer for `--no-lazy-fetch`
 enforcement and checks it before making integration or extension changes.
