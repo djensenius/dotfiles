@@ -727,6 +727,15 @@ main() {
   local current_subagents stale_sources stale_source profile package_source extension
   local generated_copilot_skill="" preserved_copilot_skill="" legacy_pi_skill
   local manages_pi_herdr=false
+  local aperture=false aperture_active
+
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --aperture) aperture=true ;;
+      *) die "unknown argument: $1" ;;
+    esac
+    shift
+  done
 
   log "Checking prerequisites"
   require_git_version
@@ -757,6 +766,10 @@ main() {
   # Preflight before any agent settings writer, including Herdr integration.
   # Standalone defaults activation repeats this check.
   validate_copilot_settings
+  if $aperture; then
+    mise_exec node "$DIR/bin/aperture-config.mjs" check ||
+      die "Aperture configuration conflict; no routing settings were changed"
+  fi
   mise_exec npx --version >/dev/null || die "mise-managed npx is unavailable after installation"
   pi_version="$(mise_exec pi --version | head -n1)" ||
     die "mise-managed pi is unavailable after installation"
@@ -785,7 +798,18 @@ main() {
   stale_sources="$(grep -E "^npm:$SUBAGENTS_PACKAGE@|$LEGACY_SOURCE_PATTERN|^$MCP_ADAPTER_SOURCE(@|$)|^$MEMCTX_SOURCE(@|$)" <<<"$sources" || true)"
 
   log "Installing shared Pi configuration"
-  merge_json_file "$SETTINGS_FILE" "$PI_AGENT_DIR/settings.json" "settings.json"
+  if $aperture; then
+    mise_exec node "$DIR/bin/aperture-config.mjs" apply ||
+      die "failed to configure Aperture"
+  else
+    aperture_active="$(mise_exec node "$DIR/bin/aperture-config.mjs" active)"
+    if [ "$aperture_active" = yes ]; then
+      mise_exec node "$DIR/bin/aperture-config.mjs" refresh ||
+        die "failed to refresh Aperture Pi settings"
+    else
+      merge_json_file "$SETTINGS_FILE" "$PI_AGENT_DIR/settings.json" "settings.json"
+    fi
+  fi
   merge_json_file "$SUBAGENT_CONFIG_FILE" "$SUBAGENT_CONFIG_PATH" "subagent config.json"
   install_pi_mcp_config
   # Legacy-only servers still load through the adapter until its config can be

@@ -22,7 +22,12 @@ MANAGED_PACKAGE_SOURCES=(
 PREINSTALLED_MANAGED_PACKAGE="npm:pi-web-access"
 UNMANAGED_PACKAGE_SOURCE="npm:some-local-tool"
 
-tmp="$(mktemp -d "${TMPDIR:-/tmp}/install-runtime.XXXXXX")"
+if [ "${RUNTIME_TEST_ONLY_APERTURE:-0}" = 1 ]; then
+  tmp="$REPO_ROOT/.install-runtime-aperture-$$"
+  mkdir "$tmp"
+else
+  tmp="$(mktemp -d "${TMPDIR:-/tmp}/install-runtime.XXXXXX")"
+fi
 cleanup() {
   rm -rf -- "$tmp"
 }
@@ -205,6 +210,10 @@ case "$action" in
               fail "real node is unavailable for merge-json helper"
             [ "$#" -ge 3 ] || fail "unexpected merge-json arguments: $*"
             printf 'exec:node merge-json:%s\n' "$(basename "$2")" >> "$RUNTIME_TEST_LOG"
+            "$RUNTIME_TEST_REAL_NODE" "$@"
+            ;;
+          "$RUNTIME_TEST_REPO_ROOT/ai-tools/bin/aperture-config.mjs")
+            printf 'exec:node aperture-config:%s\n' "$2" >> "$RUNTIME_TEST_LOG"
             "$RUNTIME_TEST_REAL_NODE" "$@"
             ;;
           "$RUNTIME_TEST_REPO_ROOT/ai-tools/bin/migrate-mcp-adapter.mjs")
@@ -513,8 +522,11 @@ run_installer() {
     PATH="$root/system-bin:$root/common-bin" \
     COPILOT_HOME="$copilot_home" \
     PI_CODING_AGENT_DIR="$pi_agent_dir" \
+    CLAUDE_CONFIG_DIR="${RUNTIME_TEST_CLAUDE_CONFIG_DIR:-}" \
     BIN_DIR="$root/local-bin" \
     DOTFILES_AI_TOOLS_SKIP_APERTURE="${RUNTIME_TEST_SKIP_APERTURE:-0}" \
+    SKIP_HERDR_SKILL="${RUNTIME_TEST_SKIP_HERDR_SKILL:-0}" \
+    ANTHROPIC_AUTH_TOKEN="${RUNTIME_TEST_ANTHROPIC_AUTH_TOKEN:-}" \
     RUNTIME_TEST_LOG="$root/mise.log" \
     RUNTIME_TEST_MANAGED_PACKAGE_SOURCES="$managed_package_sources" \
     RUNTIME_TEST_QMD_SOURCE="$QMD_SOURCE" \
@@ -530,7 +542,7 @@ run_installer() {
     RUNTIME_TEST_UNMANAGED_PACKAGE_SOURCE="$UNMANAGED_PACKAGE_SOURCE" \
     RUNTIME_TEST_STATE="$root/state" \
     RUNTIME_TEST_UNAME="$system_name" \
-    /bin/bash "$INSTALLER"
+    /bin/bash "$INSTALLER" ${RUNTIME_TEST_INSTALLER_ARG:+"$RUNTIME_TEST_INSTALLER_ARG"}
 }
 
 assert_no_runtime_markers() {
@@ -1455,6 +1467,87 @@ JSON
   assert_not_exists "$root/local-bin/jev-route.backup.2"
   assert_contains "jev-route is linked" "$output"
 }
+
+run_aperture_routing() {
+  local root="$tmp/aperture" output="$tmp/aperture-output" case_root kind
+  setup_fixture "$root" "no" "no"
+  export RUNTIME_TEST_SKIP_HERDR_SKILL=1
+  run_installer "$root" "Linux" 0 >"$output" 2>&1 || { cat "$output"; fail "non-opt-in"; }
+  assert_json "$root/pi-agent/settings.json" 'value.defaultProvider === "github-copilot"' "normal default"
+  [ ! -e "$root/pi-agent/models.json" ] || fail "non-opt-in created models"
+  [ ! -e "$root/home/.claude/settings.json" ] || fail "non-opt-in configured Claude routing"
+  cp "$root/pi-agent/settings.json" "$root/normal-before"
+  run_installer "$root" "Linux" 0 >"$output" 2>&1 || { cat "$output"; fail "repeat non-opt-in"; }
+  cmp -s "$root/pi-agent/settings.json" "$root/normal-before" || fail "normal rerun changed Pi defaults"
+  node -e 'const fs=require("fs"), p=process.argv[1], v=JSON.parse(fs.readFileSync(p)); v.local="keep"; v.subagents.agentOverrides.worker.local="keep"; fs.writeFileSync(p, JSON.stringify(v));' "$root/pi-agent/settings.json"
+  printf '%s\n' '{"providers":{"personal":{"baseUrl":"https://example.invalid","apiKey":"private"}}}' > "$root/pi-agent/models.json"
+  mkdir -p "$root/home/.claude"
+  printf '%s\n' '{"hooks":{"PreToolUse":[{"matcher":"Moshi","hooks":[]}],"Stop":[{"hooks":[{"type":"command","command":"hindsight"}]}]},"env":{"OTHER":"keep"},"local":"keep"}' > "$root/home/.claude/settings.json"
+  export RUNTIME_TEST_INSTALLER_ARG=--aperture
+  run_installer "$root" "Linux" 0 >"$output" 2>&1 || { cat "$output"; fail "opt-in"; }
+  assert_json "$root/home/.claude/settings.json" \
+    'value.model === "anthropic/claude-opus-5.5" && value.env.ANTHROPIC_BASE_URL === "http://ai" && value.env.ANTHROPIC_AUTH_TOKEN === "-" && value.env.OTHER === "keep" && value.hooks.PreToolUse[0].matcher === "Moshi" && value.hooks.Stop[0].hooks[0].command === "hindsight" && value.local === "keep"' "Claude routing and hooks"
+  assert_json "$root/pi-agent/settings.json" \
+    'value.local === "keep" && value.subagents.agentOverrides.worker.local === "keep" && value.defaultProvider === "aperture-anthropic" && value.defaultModel === "openai/gpt-6.1-sol" && value.subagents.agentOverrides.scout.model === "aperture-anthropic/openai/gpt-6-luna" && value.subagents.agentOverrides.researcher.model === "aperture-anthropic/google/gemini-4-argon" && value.subagents.agentOverrides.worker.model === "aperture-anthropic/anthropic/claude-sonnet-5.5" && value.subagents.agentOverrides.reviewer.model === "aperture-anthropic/anthropic/claude-opus-5.5" && value.subagents.agentOverrides.oracle.model === "aperture-anthropic/openai/gpt-6.2-astra"' "Pi assignments"
+  assert_json "$root/pi-agent/models.json" \
+    'value.providers.personal.apiKey === "private" && value.providers["aperture-anthropic"].baseUrl === "http://ai" && value.providers["aperture-anthropic"].api === "anthropic-messages" && value.providers["aperture-anthropic"].models.some(m => m.id === "anthropic/claude-opus-5.5")' "Pi catalog"
+  cp "$root/pi-agent/settings.json" "$root/pi-before"
+  cp "$root/pi-agent/models.json" "$root/models-before"
+  cp "$root/home/.claude/settings.json" "$root/claude-before"
+  run_installer "$root" "Linux" 0 >"$output" 2>&1 || { cat "$output"; fail "repeat opt-in"; }
+  cmp -s "$root/pi-agent/settings.json" "$root/pi-before" || fail "Pi rerun changed"
+  cmp -s "$root/pi-agent/models.json" "$root/models-before" || fail "models rerun changed"
+  cmp -s "$root/home/.claude/settings.json" "$root/claude-before" || fail "Claude rerun changed"
+  unset RUNTIME_TEST_INSTALLER_ARG
+  run_installer "$root" "Linux" 0 >"$output" 2>&1 || { cat "$output"; fail "post-opt-in normal"; }
+  cmp -s "$root/pi-agent/settings.json" "$root/pi-before" || fail "normal run changed Pi routing"
+  cmp -s "$root/home/.claude/settings.json" "$root/claude-before" || fail "normal run changed Claude routing"
+  for kind in credential provider symlink auth environment model scope duplicate invalid helper; do
+    case_root="$tmp/conflict-$kind"
+    setup_fixture "$case_root" "no" "no"
+    mkdir -p "$case_root/pi-agent" "$case_root/home/.claude"
+    case "$kind" in
+      credential) printf '%s\n' '{"env":{"ANTHROPIC_AUTH_TOKEN":"secret"}}' > "$case_root/home/.claude/settings.json" ;;
+      provider) printf '%s\n' '{"providers":{"aperture-anthropic":{"baseUrl":"https://other"}}}' > "$case_root/pi-agent/models.json" ;;
+      symlink) printf '%s\n' '{}' > "$case_root/target"; ln -s "$case_root/target" "$case_root/pi-agent/models.json" ;;
+      auth) printf '%s\n' '{"aperture-anthropic":{"type":"api_key","key":"secret"}}' > "$case_root/pi-agent/auth.json" ;;
+      environment) export RUNTIME_TEST_ANTHROPIC_AUTH_TOKEN=secret ;;
+      model) printf '%s\n' '{"defaultProvider":"personal"}' > "$case_root/pi-agent/settings.json" ;;
+      scope) printf '%s\n' '{"enabledModels":["github-copilot/*"]}' > "$case_root/pi-agent/settings.json" ;;
+      duplicate) printf '%s\n' '{"local":"secret","local":"other"}' > "$case_root/pi-agent/settings.json" ;;
+      invalid) printf '%s\n' '{"secret":' > "$case_root/pi-agent/settings.json" ;;
+      helper) printf '%s\n' '{"apiKeyHelper":"secret"}' > "$case_root/home/.claude/settings.json" ;;
+    esac
+    if [ -e "$case_root/pi-agent/settings.json" ]; then
+      cp "$case_root/pi-agent/settings.json" "$case_root/pi-before"
+    fi
+    export RUNTIME_TEST_INSTALLER_ARG=--aperture
+    if run_installer "$case_root" "Linux" 0 >"$output" 2>&1; then fail "$kind conflict accepted"; fi
+    assert_contains "Aperture" "$output"
+    assert_not_contains "secret" "$output"
+    if [ -e "$case_root/pi-before" ]; then
+      cmp -s "$case_root/pi-agent/settings.json" "$case_root/pi-before" || fail "$kind conflict changed Pi settings"
+    else
+      [ ! -e "$case_root/pi-agent/settings.json" ] || fail "$kind conflict changed Pi settings"
+    fi
+    unset RUNTIME_TEST_ANTHROPIC_AUTH_TOKEN
+  done
+  case_root="$tmp/custom-claude"
+  setup_fixture "$case_root" "no" "no"
+  export RUNTIME_TEST_CLAUDE_CONFIG_DIR="$case_root/custom-claude"
+  run_installer "$case_root" "Linux" 0 >"$output" 2>&1 || { cat "$output"; fail "custom Claude directory"; }
+  assert_json "$case_root/custom-claude/settings.json" \
+    'value.env.ANTHROPIC_BASE_URL === "http://ai"' "custom Claude directory routing"
+  [ ! -e "$case_root/home/.claude/settings.json" ] || fail "custom Claude wrote default directory"
+  unset RUNTIME_TEST_CLAUDE_CONFIG_DIR
+  unset RUNTIME_TEST_INSTALLER_ARG RUNTIME_TEST_SKIP_HERDR_SKILL
+  printf 'aperture routing passed\n'
+}
+
+if [ "${RUNTIME_TEST_ONLY_APERTURE:-0}" = 1 ]; then
+  run_aperture_routing
+  exit 0
+fi
 
 run_success_scenario "qualifying-system-runtimes" "yes" "Linux" "no"
 run_success_scenario "absent-system-runtimes" "no" "Linux" "no"

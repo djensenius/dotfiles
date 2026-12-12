@@ -1466,6 +1466,55 @@ parent pane reports active background work through Herdr's pane status:
 ./install-agent-stack
 ```
 
+For the private Aperture gateway, explicitly opt in instead:
+
+```bash
+./ai-tools/install.sh --aperture
+```
+
+This persists Claude Code and Pi routing to `http://ai` on the **current
+tailnet**; it does not change Copilot CLI's provider or model. Pi uses the
+Anthropic Messages API via `aperture-anthropic`: its default is
+`openai/gpt-6.1-sol`, with scout `openai/gpt-6-luna`, researcher
+`google/gemini-4-argon`, worker `anthropic/claude-sonnet-5.5`, reviewer
+`anthropic/claude-opus-5.5`, and oracle `openai/gpt-6.2-astra`. Claude Code
+uses `anthropic/claude-opus-5.5`, `ANTHROPIC_BASE_URL=http://ai`, and the
+Aperture CLI Anthropic backend's `ANTHROPIC_AUTH_TOKEN=-`. Unrelated Claude
+settings and hooks are preserved.
+
+The private gateways can expose different model IDs and capabilities. The Pi
+catalog registers these requested IDs with metadata derived from the bundled
+Linux catalog; in particular that catalog spells Opus as `claude-opus-5-5`,
+while the requested ID here is `claude-opus-5.5`. Registration does not prove
+either gateway accepts it or the advertised limits. Check each tailnet's
+`http://ai/v1/models` before use; correct unsupported IDs and limits in your
+personal Pi/Claude settings after independently verifying equivalents. A later
+opt-in rerun reports conflicting edits instead of overwriting them.
+
+Connect to the intended personal or work Tailscale network and verify that
+`ai` resolves to the intended gateway before sending prompts. HTTP is not
+authenticated or encrypted by this configuration itself: Tailscale protects
+traffic only when the connection actually traverses the trusted tailnet.
+Review DNS, proxy settings and gateway access controls; never use this endpoint
+on an untrusted network. No live gateway is needed by the installer. To verify,
+inspect `~/.pi/agent/models.json`, `~/.pi/agent/settings.json`, and
+`~/.claude/settings.json`, run `pi --list-models`, then send a harmless prompt
+through Pi, a subagent and Claude Code on each tailnet. Project settings,
+environment variables, command-line flags and extensions can override personal
+settings; inspect them if the selected route differs.
+
+The opt-in refuses conflicting credentials, routes, model settings, restricted
+Pi model lists, incompatible JSON and symlinked configuration paths rather
+than replacing them. Resolve conflicts manually before retrying. Re-running
+without `--aperture` does not undo a previous opt-in; it preserves Pi routing
+and leaves Claude routing alone. To revert, manually remove the Aperture Pi
+provider and its default/subagent selections and the Claude model and two
+`ANTHROPIC_*` env entries, preserving other settings, then run the ordinary
+installer to restore Pi's Copilot defaults. Use the configured
+`PI_CODING_AGENT_DIR` and `CLAUDE_CONFIG_DIR` instead of the default paths when
+overridden. Aperture CLI's own launcher may reject these persistent Claude env
+entries; remove them before using that launcher's separate per-launch routing.
+
 The installer requires system Git 2.45.0 or newer for `--no-lazy-fetch`
 enforcement and checks it before making integration or extension changes.
 Upgrade Git with Homebrew (`brew install git`) on macOS or the operating
