@@ -82,7 +82,7 @@ if (Object.values(clients).some(Boolean)) {
       edit(value);
       writeFileSync(file, JSON.stringify(value));
     }
-    async function run(name, args, model) {
+    async function run(name, args, model, thinking = "medium") {
       requests.length = 0;
       const child = spawn(clients[name], args, { cwd: scratch, env, stdio: ["ignore", "pipe", "pipe"] });
       let output = "";
@@ -96,15 +96,34 @@ if (Object.values(clients).some(Boolean)) {
       assert.equal(status, 0, `${name} failed: ${output.slice(-3000)}`);
       const request = requests.find((entry) => entry.path?.startsWith("/v1/messages") && entry.body.model === model);
       assert.ok(request, `${name} did not send model ${model} to the loopback Messages API`);
-      if (name === "pi") assert.equal(request.headers["x-api-key"], "not-required");
+      if (name === "pi") {
+        assert.equal(request.headers["x-api-key"], "not-required");
+        if (thinking === "off") {
+          assert.equal(request.body.thinking?.type, "disabled");
+          assert.equal(request.body.output_config?.effort, undefined);
+        } else if (model.startsWith("anthropic/")) {
+          assert.equal(request.body.thinking?.type, "adaptive");
+          assert.equal(request.body.output_config?.effort, thinking);
+        } else {
+          assert.equal(request.body.thinking?.type, "enabled");
+          assert.ok(request.body.thinking.budget_tokens > 0);
+          assert.equal(request.body.output_config?.effort, undefined);
+        }
+      }
       else assert.equal(request.headers.authorization, "Bearer -");
       assert.match(output, /stub response/);
-      console.log(`PASS: ${name} sent ${model} to loopback Messages API`);
+      console.log(`PASS: ${name} sent ${model}${name === "pi" ? ` (${thinking})` : ""} to loopback Messages API`);
     }
     if (clients.pi) {
       const piArgs = ["--no-session", "--no-extensions", "--no-skills", "--no-prompt-templates", "--no-context-files", "--no-tools", "--offline"];
-      await run("pi", [...piArgs, "-p", "Say hello"], "openai/gpt-6.1-sol");
-      await run("pi", [...piArgs, "--model", "aperture-anthropic/google/gemini-4-argon", "-p", "Say hello"], "google/gemini-4-argon");
+      for (const model of [
+        "openai/gpt-6.1-sol", "openai/gpt-6-luna", "google/gemini-4-argon",
+        "anthropic/claude-sonnet-5.5", "anthropic/claude-opus-5.5", "openai/gpt-6.2-astra",
+      ]) {
+        await run("pi", [...piArgs, "--model", `aperture-anthropic/${model}`, "--thinking", "medium", "-p", "Say hello"], model);
+      }
+      await run("pi", [...piArgs, "--model", "aperture-anthropic/anthropic/claude-opus-5.5", "--thinking", "xhigh", "-p", "Say hello"], "anthropic/claude-opus-5.5", "xhigh");
+      await run("pi", [...piArgs, "--model", "aperture-anthropic/openai/gpt-6-luna", "--thinking", "off", "-p", "Say hello"], "openai/gpt-6-luna", "off");
     }
     if (clients.claude) await run("claude", ["--setting-sources", "user", "--strict-mcp-config", "--tools", "", "--no-session-persistence", "--print", "Say hello"], "anthropic/claude-opus-5.5");
   } finally {

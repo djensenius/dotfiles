@@ -21,6 +21,22 @@ const assignments = {
 };
 const defaults = JSON.parse(readFileSync(join(root, "ai-tools/settings.json"), "utf8"));
 const ids = ["openai/gpt-6.1-sol", ...Object.values(assignments)];
+const reasoningMetadata = {
+  "openai/gpt-6.1-sol": { reasoning: true, thinkingLevelMap: { off: null, minimal: null } },
+  "openai/gpt-6-luna": { reasoning: true, thinkingLevelMap: { minimal: null } },
+  "google/gemini-4-argon": { reasoning: true, thinkingLevelMap: { off: null, minimal: null } },
+  "anthropic/claude-sonnet-5.5": {
+    reasoning: true,
+    thinkingLevelMap: { off: null, minimal: null, xhigh: "xhigh", max: "max" },
+    compat: { forceAdaptiveThinking: true, supportsTemperature: false },
+  },
+  "anthropic/claude-opus-5.5": {
+    reasoning: true,
+    thinkingLevelMap: { off: null, minimal: null, xhigh: "xhigh", max: "max" },
+    compat: { forceAdaptiveThinking: true, supportsTemperature: false },
+  },
+  "openai/gpt-6.2-astra": { reasoning: true, thinkingLevelMap: { off: null, minimal: null } },
+};
 const wantedEnv = { ANTHROPIC_BASE_URL: "http://ai", ANTHROPIC_AUTH_TOKEN: "-" };
 const wantedClaudeModel = "anthropic/claude-opus-5.5";
 const snapshots = new Map();
@@ -153,13 +169,15 @@ function write(path, value) {
 function plan() {
   const catalog = JSON.parse(readFileSync(join(root, "linux/pi-aperture-models.json"), "utf8"));
   const sourceModels = catalog.providers[provider].models;
-  const models = ids.map((id) => {
+  const previousModels = ids.map((id) => {
     const source = sourceModels.find((model) => model.id === id) ||
       (id === "anthropic/claude-opus-5.5" && sourceModels.find((model) => model.id === "anthropic/claude-opus-5-5"));
     if (!source) throw new Error(`Missing model metadata for ${id}`);
     return { ...source, id };
   });
+  const models = previousModels.map((model) => ({ ...model, ...reasoningMetadata[model.id] }));
   const wantedProvider = { baseUrl: "http://ai", api: "anthropic-messages", apiKey: "not-required", models };
+  const previousProvider = { ...wantedProvider, models: previousModels };
   if (process.env["not-required"]) throw new Error("Environment overrides the Pi Aperture API key placeholder");
   for (const [key, value] of Object.entries(process.env)) {
     if (!value) continue;
@@ -179,7 +197,7 @@ function plan() {
   }
   if (provider in piAuth) throw new Error("Pi Aperture auth.json credentials override the configured provider");
   const providers = ensureObject(piModels, "providers", "Pi models providers");
-  assign(providers, provider, wantedProvider, [wantedProvider], `Pi provider ${provider}`);
+  assign(providers, provider, wantedProvider, [previousProvider, wantedProvider], `Pi provider ${provider}`);
   assign(piSettings, "defaultProvider", provider, ["github-copilot", provider], "Pi defaultProvider");
   assign(piSettings, "defaultModel", ids[0], [defaults.defaultModel, ids[0]], "Pi defaultModel");
   const agents = ensureObject(ensureObject(piSettings, "subagents", "Pi subagents"), "agentOverrides", "Pi agentOverrides");

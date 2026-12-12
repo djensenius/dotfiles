@@ -1499,6 +1499,21 @@ either gateway accepts it or the advertised limits. Check each tailnet's
 personal Pi/Claude settings after independently verifying equivalents. A later
 opt-in rerun reports conflicting edits instead of overwriting them.
 
+Pi's six selected models have reasoning enabled based on the
+[Pi 1.10.0 model catalog](https://github.com/earendil-works/pi/releases/tag/v1.10.0).
+The Claude models use adaptive thinking and effort; Pi sends Anthropic
+Messages budget-based thinking for the OpenAI and Gemini models instead.
+Their native APIs use reasoning effort or Gemini thinking levels, not
+Anthropic budgets. Anthropic Messages can encode a thinking request with
+those model IDs, but that does **not** establish that Aperture accepts or
+translates it to the native provider's equivalent. Aperture's
+[Pi integration](https://github.com/tailscale/aperture-cli/blob/47819122701b68aceaa46b8c86a6a2dccdae4648/internal/clients/pilike/extension.go)
+also notes that its model list does not report thinking capabilities. No
+gateway translation or reasoning-level equivalence has been verified here;
+requests may fail or ignore thinking. Verify each model and level on each
+gateway before relying on reasoning, and consult gateway documentation or
+operators if it does not work. The stub test checks Pi's request format only.
+
 Connect to the intended personal or work Tailscale network and verify that
 `ai` resolves to the intended gateway before sending prompts. HTTP is not
 authenticated or encrypted by this configuration itself: Tailscale protects

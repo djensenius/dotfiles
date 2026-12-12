@@ -1516,13 +1516,24 @@ NODE
     'value.local === "keep" && value.subagents.agentOverrides.worker.local === "keep" && value.defaultProvider === "aperture-anthropic" && value.defaultModel === "openai/gpt-6.1-sol" && value.subagents.agentOverrides.scout.model === "aperture-anthropic/openai/gpt-6-luna" && value.subagents.agentOverrides.researcher.model === "aperture-anthropic/google/gemini-4-argon" && value.subagents.agentOverrides.worker.model === "aperture-anthropic/anthropic/claude-sonnet-5.5" && value.subagents.agentOverrides.reviewer.model === "aperture-anthropic/anthropic/claude-opus-5.5" && value.subagents.agentOverrides.oracle.model === "aperture-anthropic/openai/gpt-6.2-astra"' "Pi assignments"
   assert_json "$root/pi-agent/models.json" \
     'value.providers.personal.apiKey === "private" && value.providers["aperture-anthropic"].baseUrl === "http://ai" && value.providers["aperture-anthropic"].api === "anthropic-messages" && value.providers["aperture-anthropic"].models.some(m => m.id === "anthropic/claude-opus-5.5")' "Pi catalog"
+  assert_json "$root/pi-agent/models.json" \
+    '(() => { const m = value.providers["aperture-anthropic"].models; return m.length === 6 && m.every(x => x.reasoning === true && x.thinkingLevelMap.minimal === null) && m.filter(x => x.id.startsWith("anthropic/")).every(x => x.thinkingLevelMap.off === null && x.thinkingLevelMap.xhigh === "xhigh" && x.thinkingLevelMap.max === "max" && x.compat.forceAdaptiveThinking === true && x.compat.supportsTemperature === false) && m.filter(x => !x.id.startsWith("anthropic/")).every(x => !x.compat && !("xhigh" in x.thinkingLevelMap)) && m.find(x => x.id === "openai/gpt-6-luna").thinkingLevelMap.off === undefined && m.filter(x => x.id !== "openai/gpt-6-luna").every(x => x.thinkingLevelMap.off === null); })()' "Pi reasoning metadata"
   cp "$root/pi-agent/settings.json" "$root/pi-before"
   cp "$root/pi-agent/models.json" "$root/models-before"
   cp "$root/home/.claude/settings.json" "$root/claude-before"
+  node -e 'const fs=require("fs"), p=process.argv[1], v=JSON.parse(fs.readFileSync(p)); for (const m of v.providers["aperture-anthropic"].models) { delete m.reasoning; delete m.thinkingLevelMap; delete m.compat; } fs.writeFileSync(p, JSON.stringify(v));' "$root/pi-agent/models.json"
+  run_installer "$root" "Linux" 0 >"$output" 2>&1 || { cat "$output"; fail "upgrade previous catalog"; }
+  cmp -s "$root/pi-agent/models.json" "$root/models-before" || fail "previous catalog not upgraded"
   run_installer "$root" "Linux" 0 >"$output" 2>&1 || { cat "$output"; fail "repeat opt-in"; }
   cmp -s "$root/pi-agent/settings.json" "$root/pi-before" || fail "Pi rerun changed"
   cmp -s "$root/pi-agent/models.json" "$root/models-before" || fail "models rerun changed"
   cmp -s "$root/home/.claude/settings.json" "$root/claude-before" || fail "Claude rerun changed"
+  node -e 'const fs=require("fs"), p=process.argv[1], v=JSON.parse(fs.readFileSync(p)); v.providers["aperture-anthropic"].models[0].reasoning=false; fs.writeFileSync(p, JSON.stringify(v));' "$root/pi-agent/models.json"
+  cp "$root/pi-agent/models.json" "$root/models-custom"
+  if run_installer "$root" "Linux" 0 >"$output" 2>&1; then fail "modified reasoning metadata accepted"; fi
+  assert_contains "Conflicting Pi provider" "$output"
+  cmp -s "$root/pi-agent/models.json" "$root/models-custom" || fail "modified reasoning metadata overwritten"
+  cp "$root/models-before" "$root/pi-agent/models.json"
   unset RUNTIME_TEST_INSTALLER_ARG
   run_installer "$root" "Linux" 0 >"$output" 2>&1 || { cat "$output"; fail "post-opt-in normal"; }
   assert_symlink_to "$REPO_ROOT/ai-tools/profiles-aperture/council-claude.md" "$root/pi-agent/agents/council-claude.md"
