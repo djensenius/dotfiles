@@ -355,6 +355,19 @@ Its mise operations ignore inherited global, system and project configuration.
 This is configuration isolation, not a security boundary: packages, binaries
 and tool storage can still be shared.
 
+The shared mise manifest (including direct `ai-tools/install.sh` and Linux
+`--agents`) installs the [Tailscale Aperture CLI](https://github.com/tailscale/aperture-cli)
+alongside Go. Minimal `--ai-sandbox --aperture` configures providers and MCP
+but does not install the Aperture CLI; install it separately if needed. Any
+previously installed sandbox CLI and its installation records are left intact.
+`--skip-mise`, `--skip-mise-tools`, and `--dry-run` do not install the CLI.
+With `--ai-tools`, these skip flags suppress Aperture specifically; the existing
+AI-tools installer still installs its other selected mise runtimes.
+Installation does not configure or change its endpoint; supply a reachable
+endpoint with `aperture --endpoint URL` or use an existing saved endpoint.
+For direct AI-tools setup without the shared mise config activated globally,
+run `mise -C /path/to/dotfiles exec -- aperture ...` from another directory.
+
 The minimal installer uses rustup proxies and preserves an existing rustup
 default. If no default exists, it may set one only when the isolated
 mise-selected version matches exactly one installed rustup toolchain; this

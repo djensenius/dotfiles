@@ -841,6 +841,26 @@ test "$(trap -p TERM)" = "$before_term"
         self.assertFalse((ROOT / "fish/conf.d/dotfiles-ai-sandbox.fish").exists())
         self.run_full("--skip-packages", "--skip-shell")
 
+    def test_full_aperture_installs_shared_mise_config(self):
+        source = "go:github.com/tailscale/aperture-cli/cmd/aperture"
+        self.mock("mise", MISE_CONFIG_MOCK + f"""if [ "$1" = --version ]; then echo "mise 2026"; exit; fi
+printf '%s\\n' "$*" >>"{self.log}"
+if [ "$1" = install ]; then
+    python3 -c 'import sys, tomllib; t = tomllib.load(open(sys.argv[1], "rb"))["tools"]; assert t["go"] == "latest"; assert t[sys.argv[2]]["depends"] == ["go"]' "$HOME/.config/mise/config.toml" {shlex.quote(source)}
+fi
+""")
+        endpoint = self.case / "aperture-config"
+        endpoint.write_text("existing endpoint\n")
+        self.env["APERTURE_CONFIG"] = str(endpoint)
+        self.run_full("--aperture", "--skip-packages", "--skip-shell")
+        self.assertEqual((self.home / ".config/mise").resolve(), ROOT / "mise")
+        self.assertEqual(self.log.read_text().count(f"install -C {self.home}\n"), 1)
+        self.assertEqual(endpoint.read_text(), "existing endpoint\n")
+        for flag in ("--skip-mise", "--skip-mise-tools"):
+            self.run_full("--aperture", "--skip-packages", "--skip-shell", flag)
+            self.assertEqual(self.log.read_text().count(f"install -C {self.home}\n"), 1)
+        self.assertEqual(endpoint.read_text(), "existing endpoint\n")
+
     def test_full_reuses_off_path_mise_and_reruns(self):
         (self.bin / "mise").unlink()
         local = self.home / ".local/bin/mise"
@@ -2604,6 +2624,53 @@ else:
         self.assertIn("cannot be safely verified", output)
         self.assertIn("Cannot verify Hermes version", output)
         self.assertFalse((self.home / ".config").exists())
+
+    def test_ai_tools_skip_mise_flags_are_forwarded(self):
+        repo = self.case / "repo"
+        (repo / "linux").mkdir(parents=True)
+        (repo / "fish").mkdir()
+        (repo / "mise").mkdir()
+        (repo / "mise/config.toml").write_text("[tools]\n")
+        shutil.copy2(ROOT / "mise/check-config.sh", repo / "mise/check-config.sh")
+        (repo / "ai-tools").mkdir()
+        (repo / "scripts/lib").mkdir(parents=True)
+        shutil.copy2(ROOT / "linux/install.sh", repo / "linux/install.sh")
+        for name in ("herdr-app-settings.sh", "terminfo.sh"):
+            shutil.copy2(ROOT / "scripts/lib" / name, repo / "scripts/lib" / name)
+        installer = repo / "ai-tools/install.sh"
+        installer.write_text('#!/bin/sh\nprintf "AI_SKIP=%s\\n" "$DOTFILES_AI_TOOLS_SKIP_APERTURE"\n')
+        installer.chmod(0o755)
+        self.env["TMPDIR"] = str(self.case)
+        command = [str(repo / "linux/install.sh"), "--skip-packages", "--skip-links",
+                   "--skip-plugins", "--ai-tools", "--yes"]
+        for flag, expected in (("--skip-mise", "1"), ("--skip-mise-tools", "1"), (None, "0")):
+            result = subprocess.run([*command, *([flag] if flag else [])],
+                                    env=self.env, cwd=repo, text=True, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn(f"AI_SKIP={expected}", result.stdout)
+
+    def test_minimal_aperture_preserves_existing_cli_state(self):
+        local = self.home / ".local/bin/aperture"
+        local.parent.mkdir(parents=True)
+        marker = self.case / "aperture-executed"
+        local.write_text(f'#!/bin/sh\necho executed >"{marker}"\n')
+        local.chmod(0o755)
+        record = self.home / ".local/share/dotfiles-sandbox/aperture-cli-target"
+        record.parent.mkdir(parents=True)
+        record.write_text("existing installation record\n")
+        endpoint = self.case / "aperture-config"
+        endpoint.write_text("existing endpoint\n")
+        self.env["APERTURE_CONFIG"] = str(endpoint)
+        result = subprocess.run(
+            [str(ROOT / "install-linux"), "--ai-sandbox", "--aperture", "--skip-packages", "--yes"],
+            env=self.env, cwd=ROOT, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse(self.log.exists())
+        self.assertFalse(marker.exists())
+        self.assertEqual(record.read_text(), "existing installation record\n")
+        self.assertEqual(endpoint.read_text(), "existing endpoint\n")
+        self.assertTrue(local.is_file())
+        self.assertTrue((self.home / ".copilot/mcp-config.json").is_file())
 
     def test_isolated_tools_and_rerun(self):
         user_config = self.home / ".config/mise/config.toml"

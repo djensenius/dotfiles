@@ -973,7 +973,9 @@ install_ai_tools() {
 
     local installer="$DOTFILES_DIR/ai-tools/install.sh"
     [ -x "$installer" ] || die "AI tools installer not executable: $installer"
-    as_user "$installer"
+    local skip_aperture=0
+    if ! $DO_MISE || ! $DO_MISE_TOOLS; then skip_aperture=1; fi
+    as_user env "DOTFILES_AI_TOOLS_SKIP_APERTURE=$skip_aperture" "$installer"
 }
 
 check_hermes_preflight() {
