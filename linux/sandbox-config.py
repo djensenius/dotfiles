@@ -3532,138 +3532,47 @@ def configuration_lock(home):
         yield
 
 
-def file_identity(path):
-    try:
-        info = path.lstat()
-    except FileNotFoundError:
-        return None
-    if not stat.S_ISREG(info.st_mode):
-        fail(f"Expected a regular file: {path}")
-    return (info.st_dev, info.st_ino, info.st_mode, info.st_size,
-            info.st_mtime_ns, info.st_ctime_ns)
-
-
-def verify_write_target(path, expected, identity):
+def write_file(path, content, expected=None):
+    ensure_private_directory(path.parent)
     safe_path(path)
+
+    def file_identity():
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            return None
+        if not stat.S_ISREG(info.st_mode):
+            fail(f"Expected a regular file: {path}")
+        return (info.st_dev, info.st_ino, info.st_mode, info.st_size,
+                info.st_mtime_ns, info.st_ctime_ns)
+
+    identity = file_identity()
     preserve_newlines = bool(expected and "\r" in expected)
-    if (file_identity(path) != identity
-            or read_file(path, preserve_newlines=preserve_newlines) != expected
-            or file_identity(path) != identity):
+    current = read_file(path, preserve_newlines=preserve_newlines)
+    if current != expected or file_identity() != identity:
         fail(f"Configuration changed during setup; refusing to overwrite {path}")
-
-
-def write_files(pending, *, validate=lambda: None, validate_path=lambda path: None):
-    """Stage every replacement and original before attempting any replacement."""
-    prepared, staged, committed = [], [], []
-    retained = set()
-
-    def stage(path, content, mode, suffix):
-        candidate = path.with_name(f".{path.name}.{os.getpid()}.{suffix}")
+    mode = stat.S_IMODE(identity[2]) if identity is not None else 0o600
+    # Create an exclusive sibling before replacement; never follow a destination link.
+    candidate = path.with_name(f".{path.name}.{os.getpid()}.new")
+    created = False
+    try:
         fd = os.open(candidate, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
-        staged.append((candidate, os.fstat(fd).st_dev, os.fstat(fd).st_ino))
-        with os.fdopen(fd, "w", encoding="utf-8", newline="") as output:
+        created = True
+        with os.fdopen(fd, "w", encoding="utf-8") as output:
             output.write(content)
             output.flush()
             os.fchmod(output.fileno(), mode)
             if stat.S_IMODE(os.fstat(output.fileno()).st_mode) != mode:
                 fail(f"Could not preserve configuration mode: {path}")
-        return candidate, file_identity(candidate), content
-
-    def verify_stage(item):
-        path, identity, content = item
         safe_path(path)
-        if (file_identity(path) != identity
-                or read_file(path, preserve_newlines=True) != content
-                or file_identity(path) != identity):
-            fail(f"Staged configuration changed during setup: {path}")
-
-    try:
-        seen = set()
-        for path, content, expected in pending:
-            if path in seen:
-                fail(f"Duplicate configuration target: {path}")
-            seen.add(path)
-            validate_path(path)
-            ensure_private_directory(path.parent)
-            safe_path(path)
-            identity = file_identity(path)
-            verify_write_target(path, expected, identity)
-            original = read_file(path, preserve_newlines=True)
-            verify_write_target(path, expected, identity)
-            mode = stat.S_IMODE(identity[2]) if identity is not None else 0o600
-            prepared.append((path, content, expected, identity, original, mode))
-
-        replacements = []
-        for path, content, expected, identity, original, mode in prepared:
-            candidate = stage(path, content, mode, "new")
-            backup = stage(path, original, mode, "rollback") if original is not None else None
-            replacements.append((path, content, expected, identity, candidate, backup))
-
-        validate()
-        for path, _, expected, identity, candidate, backup in replacements:
-            validate_path(path)
-            verify_write_target(path, expected, identity)
-            verify_stage(candidate)
-            if backup is not None:
-                verify_stage(backup)
-
-        for path, content, expected, identity, candidate, backup in replacements:
-            validate_path(path)
-            verify_write_target(path, expected, identity)
-            verify_stage(candidate)
-            candidate_identity = candidate[1]
-            os.replace(candidate[0], path)
-            # Record the rename before any operation that could fail.
-            record = [path, content, backup, candidate_identity, None]
-            committed.append(record)
-            record[4] = file_identity(path)
-            if (record[4] is None or record[4][:5] != candidate_identity[:5]
-                    or read_file(path, preserve_newlines=True) != content
-                    or file_identity(path) != record[4]):
-                fail(f"Configuration changed during setup after replacement: {path}")
-    except Exception as error:
-        unrecovered = []
-        for path, content, backup, candidate_identity, installed_identity in reversed(committed):
-            try:
-                safe_path(path)
-                current = file_identity(path)
-                if (installed_identity is None or current != installed_identity
-                        or current[:2] != candidate_identity[:2]
-                        or read_file(path, preserve_newlines=True) != content
-                        or file_identity(path) != current):
-                    raise ValueError("replacement changed")
-                if backup is None:
-                    path.unlink()
-                else:
-                    verify_stage(backup)
-                    os.replace(backup[0], path)
-            except (OSError, ValueError, UnicodeError) as recovery_error:
-                detail = f"{path} ({recovery_error})"
-                if backup is not None:
-                    retained.add(backup[0])
-                    detail += f"; original staged at {backup[0]} (verify before use)"
-                unrecovered.append(detail)
-        if unrecovered:
-            raise ValueError(f"{error}; partial recovery: could not restore "
-                             + ", ".join(unrecovered)) from error
-        raise
+        if (file_identity() != identity or read_file(path, preserve_newlines=preserve_newlines) != expected
+                or file_identity() != identity):
+            fail(f"Configuration changed during setup; refusing to overwrite {path}")
+        os.replace(candidate, path)
+        created = False
     finally:
-        for path, device, inode in staged:
-            if path in retained:
-                continue
-            try:
-                safe_path(path)
-                info = path.lstat()
-                if (info.st_dev, info.st_ino) == (device, inode):
-                    path.unlink()
-            except FileNotFoundError:
-                pass
-            except (OSError, ValueError) as error:
-                print(f"Could not remove staged configuration {path}: {error}", file=sys.stderr)
-
-
-def write_file(path, content, expected=None):
-    write_files([(path, content, expected)])
+        if created and candidate.exists():
+            candidate.unlink()
 
 
 def main():
@@ -3860,48 +3769,43 @@ def main():
                 pending.insert(0, (path, json.dumps(data, indent=2, ensure_ascii=False) + "\n", existing))
 
         if args.apply:
-            def validate_snapshots():
-                if args.aperture:
-                    check_kilo_active_org(home)
-                for path, expected in claude_snapshots:
-                    safe_path(path)
-                    if read_file(path, preserve_newlines=True) != expected:
-                        fail(f"Claude Code configuration changed during setup; refusing to write: {path}")
-                for path, expected in kilo_snapshots:
-                    safe_path(path)
-                    if read_file(path, preserve_newlines=True) != expected:
-                        fail(f"Kilo configuration changed during setup; refusing to write: {path}")
-                if args.aperture:
-                    check_opencode_agent_files(config, home)
-                for path, expected in opencode_snapshots:
-                    safe_path(path)
-                    if read_file(path, preserve_newlines=True) != expected:
-                        fail(f"OpenCode configuration changed during setup; refusing to write: {path}")
-                for path, expected in hermes_snapshots:
-                    safe_path(path)
-                    if read_file(path, preserve_newlines=True) != expected:
-                        fail(f"Hermes configuration changed during setup; refusing to write: {path}")
-                if args.aperture and selected_hermes_home(home)[0] != hermes_snapshots[-1][0].parent:
-                    fail("Hermes home changed during setup; refusing to write configuration")
-                for path, expected in pi_snapshots:
-                    try:
-                        if isinstance(expected, PiPathSnapshot):
-                            changed = pi_resource_state(path) != expected.state
-                        else:
-                            safe_path(path)
-                            changed = read_file(path, preserve_newlines=True) != expected
-                    except (OSError, RuntimeError, ValueError):
-                        fail("Cannot safely recheck Pi configuration; resolve it manually.")
-                    if changed:
-                        fail("Pi configuration changed during setup; refusing to write.")
-
-            def validate_profile(path):
+            if args.aperture:
+                check_kilo_active_org(home)
+            for path, expected in claude_snapshots:
+                safe_path(path)
+                if read_file(path, preserve_newlines=True) != expected:
+                    fail(f"Claude Code configuration changed during setup; refusing to write: {path}")
+            for path, expected in kilo_snapshots:
+                safe_path(path)
+                if read_file(path, preserve_newlines=True) != expected:
+                    fail(f"Kilo configuration changed during setup; refusing to write: {path}")
+            if args.aperture:
+                check_opencode_agent_files(config, home)
+            for path, expected in opencode_snapshots:
+                safe_path(path)
+                if read_file(path, preserve_newlines=True) != expected:
+                    fail(f"OpenCode configuration changed during setup; refusing to write: {path}")
+            for path, expected in hermes_snapshots:
+                safe_path(path)
+                if read_file(path, preserve_newlines=True) != expected:
+                    fail(f"Hermes configuration changed during setup; refusing to write: {path}")
+            if args.aperture and selected_hermes_home(home)[0] != hermes_snapshots[-1][0].parent:
+                fail("Hermes home changed during setup; refusing to write configuration")
+            for path, expected in pi_snapshots:
+                try:
+                    if isinstance(expected, PiPathSnapshot):
+                        changed = pi_resource_state(path) != expected.state
+                    else:
+                        safe_path(path)
+                        changed = read_file(path, preserve_newlines=True) != expected
+                except (OSError, RuntimeError, ValueError):
+                    fail("Cannot safely recheck Pi configuration; resolve it manually.")
+                if changed:
+                    fail("Pi configuration changed during setup; refusing to write.")
+            for path, content, expected in pending:
                 if args.fish_profile_dir is not None and path.parent == profile_dir:
                     fish_profile_directory(profile_dir)
-
-            validate_snapshots()
-            write_files(pending, validate=validate_snapshots, validate_path=validate_profile)
-            for path, _, _ in pending:
+                write_file(path, content, expected)
                 print(f"Configured {path}")
             print(
                 "Fish startup files can override the sandbox PATH. In a new Fish shell, "
