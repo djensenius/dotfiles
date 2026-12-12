@@ -1624,6 +1624,8 @@ if [ "${RUNTIME_TEST_ONLY_APERTURE:-0}" = 1 ]; then
   exit 0
 fi
 
+RUNTIME_TEST_ONLY_APERTURE=1 bash "$DIR/install-runtime.sh"
+
 run_success_scenario "qualifying-system-runtimes" "yes" "Linux" "no"
 run_success_scenario "absent-system-runtimes" "no" "Linux" "no"
 run_success_scenario "darwin-with-lockf" "no" "Darwin" "yes"
