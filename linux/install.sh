@@ -1698,229 +1698,6 @@ install_sandbox_mise() {
     log "Rust uses rustup proxies and respects project toolchains."
 }
 
-valid_sandbox_aperture_target() {
-    local target="$1" root resolved version canonical_root
-    shift
-    [[ "$target" = /* && "$target" != *$'\n'* && "$target" != *$'\r'* ]] || return 1
-    [ -f "$target" ] && [ -x "$target" ] && [ ! -L "$target" ] || return 1
-    resolved="$(realpath -e -- "$target")" && [ "$resolved" = "$target" ] || return 1
-    for root in "$@"; do
-        canonical_root="$(realpath -e -- "$root" 2>/dev/null)" || continue
-        [ "$canonical_root" = "$root" ] || continue
-        case "$target" in
-            "$root"/go-github-com-tailscale-aperture-cli-cmd-aperture/*/bin/aperture)
-                version="${target#"$root"/go-github-com-tailscale-aperture-cli-cmd-aperture/}"
-                version="${version%/bin/aperture}"
-                [ -n "$version" ] && [[ "$version" != */* ]] && return 0 ;;
-        esac
-    done
-    return 1
-}
-
-missing_sandbox_aperture_target() {
-    local target="$1" root version resolved path
-    shift
-    [[ "$target" = /* && "$target" != *$'\n'* && "$target" != *$'\r'* ]] || return 1
-    [ ! -e "$target" ] && [ ! -L "$target" ] || return 1
-    resolved="$(realpath -m -- "$target")" && [ "$resolved" = "$target" ] || return 1
-    for root in "$@"; do
-        case "$target" in
-            "$root"/go-github-com-tailscale-aperture-cli-cmd-aperture/*/bin/aperture)
-                version="${target#"$root"/go-github-com-tailscale-aperture-cli-cmd-aperture/}"
-                version="${version%/bin/aperture}"
-                [ -n "$version" ] && [[ "$version" != */* ]] || return 1
-                path="${target%/*}"
-                while [ -n "$path" ]; do
-                    [ ! -L "$path" ] || return 1
-                    if [ -e "$path" ]; then
-                        [ -d "$path" ] && [ -x "$path" ] || return 1
-                    fi
-                    path="${path%/*}"
-                done
-                return 0 ;;
-        esac
-    done
-    return 1
-}
-
-check_existing_sandbox_aperture() {
-    local local_bin="$HOME/.local/bin/aperture" record_base="$HOME/.local/share/dotfiles-sandbox/aperture-cli-target"
-    local executable path resolved hash size record home_root depth=0
-    local -a contents=()
-    APERTURE_RECORDED_TARGET=""
-    APERTURE_STALE_PATHS=()
-    APERTURE_STALE_HASHES=()
-    record="$record_base"
-    home_root="$(realpath -e -- "$HOME")/.local/share/mise/installs"
-    [ ! -L "$HOME/.local/bin" ] || die "Aperture executable directory is a symlink: $HOME/.local/bin"
-    if [ ! -e "$local_bin" ] && [ ! -L "$local_bin" ]; then
-        if executable="$(command -v aperture)"; then
-            die "Cannot safely verify existing Aperture command at $executable without executing it; preserving it. Inspect it and remove it from PATH before retrying."
-        fi
-    fi
-    while [ -e "$record" ] || [ -L "$record" ]; do
-        for path in "$HOME/.local" "$HOME/.local/share" "$HOME/.local/share/dotfiles-sandbox"; do
-            [ ! -L "$path" ] && [ -d "$path" ] ||
-                die "Cannot safely inspect Aperture installation record; preserving $record."
-        done
-        [ ! -L "$record" ] && [ -f "$record" ] && [ -r "$record" ] ||
-            die "Conflicting Aperture installation record: $record"
-        size="$(stat -c '%s' -- "$record")" || die "Cannot inspect Aperture installation record: $record"
-        [[ "$size" =~ ^[0-9]+$ ]] && [ "$size" -le 8192 ] ||
-            die "Invalid Aperture installation record: $record"
-        mapfile -t contents <"$record"
-        [ "${#contents[@]}" -eq 2 ] && [[ "${contents[1]}" =~ ^[0-9a-f]{64}$ ]] ||
-            die "Invalid Aperture installation record: $record"
-        path="${contents[0]}"
-        if valid_sandbox_aperture_target "$path" "$home_root" /usr/local/share/mise/installs; then
-            hash="$(sha256sum <"$path")" || die "Cannot inspect recorded Aperture installation: $path"
-            [ "${hash%% *}" = "${contents[1]}" ] ||
-                die "Recorded Aperture installation changed; preserving $path."
-            APERTURE_RECORDED_TARGET="$path"
-            break
-        fi
-        missing_sandbox_aperture_target "$path" "$home_root" /usr/local/share/mise/installs ||
-            die "Recorded Aperture installation is unavailable or unsafe: $path"
-        APERTURE_STALE_PATHS+=("$path")
-        APERTURE_STALE_HASHES+=("${contents[1]}")
-        depth=$((depth + 1))
-        [ "$depth" -le 100 ] || die "Too many Aperture installation records; preserving them for inspection."
-        record="$record_base.repair-$depth"
-    done
-    APERTURE_RECORD_PATH="$record"
-    if [ -e "$local_bin" ] || [ -L "$local_bin" ]; then
-        if [ -n "$APERTURE_RECORDED_TARGET" ] && [ -L "$local_bin" ] &&
-            [ "$(readlink -- "$local_bin")" = "$APERTURE_RECORDED_TARGET" ] &&
-            resolved="$(realpath -e -- "$local_bin")" && [ "$resolved" = "$APERTURE_RECORDED_TARGET" ]; then
-            return 0
-        fi
-        if [ -z "$APERTURE_RECORDED_TARGET" ] && [ "${#APERTURE_STALE_PATHS[@]}" -gt 0 ]; then
-            die "Recorded Aperture installation is missing; preserving existing $local_bin. Inspect or move it before retrying."
-        fi
-        die "Cannot safely verify existing $local_bin against an installation record; preserving it. Inspect or move it before retrying."
-    fi
-    return 1
-}
-
-check_sandbox_aperture_mise() {
-    local sandbox="$HOME/.local/share/dotfiles-sandbox" config_dir system_config path
-    for path in "$HOME/.local" "$HOME/.local/share" "$sandbox" "$sandbox/aperture-mise-config"; do
-        [ ! -L "$path" ] || die "Aperture mise path is a symlink: $path"
-        [ ! -e "$path" ] || [ -d "$path" ] || die "Aperture mise path is not a directory: $path"
-    done
-    config_dir="$sandbox/aperture-mise-config"
-    system_config="$sandbox/aperture-mise-system.toml"
-    if [ -d "$config_dir" ] && [ -n "$(ls -A "$config_dir")" ]; then
-        die "Aperture mise config directory must be empty: $config_dir"
-    fi
-    if [ -e "$system_config" ] || [ -L "$system_config" ]; then
-        if [ -L "$system_config" ] || [ ! -f "$system_config" ] ||
-            [ ! -r "$system_config" ] || [ -s "$system_config" ]; then
-            die "Conflicting Aperture mise system config: $system_config"
-        fi
-    fi
-}
-
-install_sandbox_aperture() {
-    $DO_MISE || { skip "Skipping Aperture CLI (--skip-mise)"; return; }
-    $DO_MISE_TOOLS || { skip "Skipping Aperture CLI (--skip-mise-tools)"; return; }
-    if check_existing_sandbox_aperture; then
-        skip "Preserving previously installed ~/.local/bin/aperture"
-        return
-    fi
-    check_sandbox_aperture_mise
-    if $DRY_RUN; then
-        log "[dry-run] Install Aperture CLI with isolated mise"
-        return
-    fi
-
-    local mise_bin name tool_dir target hash record old_record size i executable reused=false
-    local -a old_contents=()
-    local config_dir="$HOME/.local/share/dotfiles-sandbox/aperture-mise-config"
-    local system_config="$HOME/.local/share/dotfiles-sandbox/aperture-mise-system.toml"
-    local source="go:github.com/tailscale/aperture-cli/cmd/aperture"
-    local -a network_env=()
-    if [ -n "$APERTURE_RECORDED_TARGET" ]; then
-        if executable="$(command -v aperture)"; then
-            die "Cannot safely verify existing Aperture command at $executable without executing it; preserving it."
-        fi
-        mkdir -p "$HOME/.local/bin"
-        ln -s "$APERTURE_RECORDED_TARGET" "$HOME/.local/bin/aperture" ||
-            die "Cannot restore Aperture CLI link; preserving existing path"
-        ok "Restored Aperture CLI link"
-        return
-    fi
-    mkdir -p "$config_dir"
-    if [ ! -e "$system_config" ]; then
-        (umask 077; set -o noclobber; : >"$system_config") ||
-            die "Cannot create Aperture mise system config"
-    fi
-    for name in HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy \
-        SSL_CERT_FILE SSL_CERT_DIR CURL_CA_BUNDLE REQUESTS_CA_BUNDLE GIT_SSL_CAINFO GIT_SSL_CAPATH TMPDIR; do
-        if printenv "$name" >/dev/null; then network_env+=("$name=$(printenv "$name")"); fi
-    done
-    local -a mise_env=(env -i HOME="$HOME" PATH="$PATH" "${network_env[@]}"
-        MISE_CONFIG_DIR="$config_dir" MISE_GLOBAL_CONFIG_FILE="$LINUX_DIR/sandbox-aperture-mise.toml"
-        MISE_SYSTEM_CONFIG_FILE="$system_config" MISE_SYSTEM_CONFIG_DIR="$config_dir"
-        MISE_CEILING_PATHS="$HOME" MISE_AUTO_INSTALL=false MISE_NOT_FOUND_AUTO_INSTALL=false)
-    if have mise; then
-        mise_bin="$(command -v mise)"
-    elif [ -x "$HOME/.local/bin/mise" ]; then
-        mise_bin="$HOME/.local/bin/mise"
-    elif [ -e "$HOME/.local/bin/mise" ] || [ -L "$HOME/.local/bin/mise" ]; then
-        die "Existing ~/.local/bin/mise is not usable; preserving it."
-    else
-        have curl || die "curl is required to install mise"
-        (cd -- "$HOME" && "${mise_env[@]}" bash -o pipefail -c 'curl -fsSL https://mise.run | sh') ||
-            die "mise installer failed"
-        mise_bin="$HOME/.local/bin/mise"
-    fi
-    [ -x "$mise_bin" ] || die "Selected mise is not usable: $mise_bin"
-    (cd -- "$HOME" && "${mise_env[@]}" "$mise_bin" -C "$HOME" trust "$LINUX_DIR/sandbox-aperture-mise.toml")
-    (cd -- "$HOME" && "${mise_env[@]}" "$mise_bin" -C "$HOME" install go "$source")
-    tool_dir="$(cd -- "$HOME" && "${mise_env[@]}" "$mise_bin" -C "$HOME" where "$source")" ||
-        die "Cannot locate installed Aperture CLI"
-    target="$(realpath -e -- "$tool_dir/bin/aperture")" ||
-        die "Installed Aperture CLI is unavailable in $tool_dir/bin"
-    [ ! -L "$tool_dir/bin/aperture" ] &&
-        valid_sandbox_aperture_target "$target" "$(realpath -e -- "$HOME")/.local/share/mise/installs" /usr/local/share/mise/installs ||
-        die "Installed Aperture CLI has an unsafe or unexpected location: $tool_dir/bin/aperture"
-    hash="$(sha256sum <"$target")" || die "Cannot inspect installed Aperture CLI: $target"
-    for i in "${!APERTURE_STALE_PATHS[@]}"; do
-        old_record="$HOME/.local/share/dotfiles-sandbox/aperture-cli-target"
-        if [ "$i" -gt 0 ]; then old_record="$old_record.repair-$i"; fi
-        [ ! -L "$old_record" ] && [ -f "$old_record" ] && [ -r "$old_record" ] ||
-            die "Aperture installation record changed; preserving $old_record."
-        size="$(stat -c '%s' -- "$old_record")" ||
-            die "Cannot inspect Aperture installation record: $old_record"
-        [[ "$size" =~ ^[0-9]+$ ]] && [ "$size" -le 8192 ] ||
-            die "Aperture installation record changed; preserving $old_record."
-        mapfile -t old_contents <"$old_record"
-        [ "${#old_contents[@]}" -eq 2 ] &&
-            [ "${old_contents[0]}" = "${APERTURE_STALE_PATHS[$i]}" ] &&
-            [ "${old_contents[1]}" = "${APERTURE_STALE_HASHES[$i]}" ] ||
-            die "Aperture installation record changed; preserving $old_record."
-        if [ "$target" = "${APERTURE_STALE_PATHS[$i]}" ]; then
-            [ "${hash%% *}" = "${APERTURE_STALE_HASHES[$i]}" ] ||
-                die "Reinstalled Aperture differs from its existing record; preserving $target and all records for inspection."
-            reused=true
-        else
-            missing_sandbox_aperture_target "${APERTURE_STALE_PATHS[$i]}" \
-                "$(realpath -e -- "$HOME")/.local/share/mise/installs" /usr/local/share/mise/installs ||
-                die "A previous Aperture installation changed; preserving ${APERTURE_STALE_PATHS[$i]}."
-        fi
-    done
-    if ! $reused; then
-        record="$APERTURE_RECORD_PATH"
-        (umask 077; set -o noclobber; printf '%s\n%s\n' "$target" "${hash%% *}" >"$record") ||
-            die "Cannot create Aperture installation record; preserving $record"
-    fi
-    mkdir -p "$HOME/.local/bin"
-    ln -s "$target" "$HOME/.local/bin/aperture" ||
-        die "Cannot expose Aperture CLI; preserving existing path"
-    ok "Installed Aperture CLI"
-}
-
 check_full_fish_version() {
     local fish version major minor
     fish="$(selected_fish)"
@@ -2118,9 +1895,6 @@ main() {
     if $SANDBOX_MISE && [[ "$HOME" == *:* ]]; then
         die "Sandbox mise does not support a HOME containing ':'"
     fi
-    if $AI_SANDBOX && ! $FULL_SETUP && $APERTURE && $DO_MISE && $DO_MISE_TOOLS && [[ "$HOME" == *:* ]]; then
-        die "Sandbox Aperture mise does not support a HOME containing ':'"
-    fi
     if $AI_SANDBOX; then
         $DO_AI_TOOLS && die "--ai-sandbox cannot be combined with --ai-tools; run the full stack separately"
         if [ -n "${CODESPACES:-}" ] || [ -d /workspaces/github ]; then
@@ -2195,11 +1969,6 @@ run_installation() {
         if $SANDBOX_MISE && $DO_MISE; then
             check_sandbox_mise
         fi
-        if $APERTURE && ! $FULL_SETUP && $DO_MISE && $DO_MISE_TOOLS; then
-            if ! check_existing_sandbox_aperture; then
-                check_sandbox_aperture_mise
-            fi
-        fi
     fi
     install_packages
     if $FULL_SETUP; then
@@ -2255,9 +2024,6 @@ run_installation() {
         fi
         if $SANDBOX_MISE; then
             install_sandbox_mise
-        fi
-        if $APERTURE && ! $FULL_SETUP; then
-            install_sandbox_aperture
         fi
         step "Done"
         log "Start a new Fish shell; ~/.local/bin is added to PATH by the sandbox profile."
