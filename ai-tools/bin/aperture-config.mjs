@@ -58,20 +58,26 @@ function safePath(path) {
   }
 }
 function read(path) {
-  safePath(path);
-  let text;
-  try { text = readFileSync(path, "utf8"); }
-  catch (error) {
-    if (error.code === "ENOENT") { snapshots.set(path, null); return {}; }
-    throw error;
-  }
-  snapshots.set(path, text);
+  const snapshot = capture(path);
+  snapshots.set(path, snapshot);
+  if (snapshot === null) return {};
+  const text = snapshot.text;
   let value;
   try { value = JSON.parse(text); }
   catch { throw new Error(`Invalid JSON in ${path}; resolve it manually`); }
   if (!object(value)) throw new Error(`Expected an object in ${path}`);
   checkDuplicateKeys(text, path);
   return value;
+}
+function capture(path) {
+  safePath(path);
+  try {
+    const stat = lstatSync(path);
+    return { text: readFileSync(path, "utf8"), dev: stat.dev, ino: stat.ino, mode: stat.mode & 0o777 };
+  } catch (error) {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  }
 }
 function checkDuplicateKeys(text, path) {
   let i = 0;
@@ -117,11 +123,7 @@ function checkDuplicateKeys(text, path) {
 }
 function verifySnapshots() {
   for (const [path, original] of snapshots) {
-    safePath(path);
-    let current;
-    try { current = readFileSync(path, "utf8"); }
-    catch (error) { if (error.code === "ENOENT") current = null; else throw error; }
-    if (current !== original) throw new Error(`${path} changed during configuration; retry`);
+    if (!isDeepStrictEqual(capture(path), original)) throw new Error(`${path} changed during configuration; retry`);
   }
 }
 function ensureObject(parent, key, path) {
@@ -137,36 +139,104 @@ function assign(parent, key, desired, allowed, label) {
 }
 function merge(base, overlay) {
   for (const [key, value] of Object.entries(overlay)) {
-    if (object(value) && object(base[key])) merge(base[key], value);
-    else base[key] = structuredClone(value);
+    if (!(key in base)) base[key] = structuredClone(value);
+    else if (object(value) && object(base[key])) merge(base[key], value);
   }
   return base;
 }
-function write(path, value) {
-  verifySnapshots();
-  safePath(path);
-  const text = `${JSON.stringify(value, null, 2)}\n`;
-  try { if (readFileSync(path, "utf8") === text) return; }
-  catch (error) { if (error.code !== "ENOENT") throw error; }
+function stage(path, text, mode) {
   mkdirSync(dirname(path), { recursive: true });
-  const mode = (() => { try { return lstatSync(path).mode & 0o777; } catch (e) { if (e.code === "ENOENT") return 0o600; throw e; } })();
   const scratch = join(dirname(path), `.${basename(path)}.${randomBytes(8).toString("hex")}.tmp`);
   let fd;
+  let created = false;
   try {
     fd = openSync(scratch, "wx", mode);
+    created = true;
     writeFileSync(fd, text);
     fchmodSync(fd, mode);
     fsyncSync(fd);
     closeSync(fd);
     fd = undefined;
-    renameSync(scratch, path);
-    snapshots.set(path, text);
-  } finally {
+    return scratch;
+  } catch (error) {
     if (fd !== undefined) closeSync(fd);
-    try { unlinkSync(scratch); } catch (e) { if (e.code !== "ENOENT") throw e; }
+    if (created) {
+      try { unlinkSync(scratch); } catch (e) { if (e.code !== "ENOENT") throw e; }
+    }
+    throw error;
+  }
+}
+function writeAll(entries) {
+  const staged = [];
+  const applied = [];
+  const retained = new Set();
+  try {
+    for (const [path, value] of entries) {
+      const original = snapshots.get(path);
+      const text = `${JSON.stringify(value, null, 2)}\n`;
+      if (original?.text === text) continue;
+      safePath(path);
+      const item = { path, original, output: null, backup: null };
+      staged.push(item);
+      item.output = stage(path, text, original?.mode ?? 0o600);
+      item.outputSnapshot = capture(item.output);
+      if (original) {
+        item.backup = stage(path, original.text, original.mode);
+        item.backupSnapshot = capture(item.backup);
+      }
+    }
+    verifySnapshots();
+    for (const item of staged) {
+      if (!isDeepStrictEqual(capture(item.output), item.outputSnapshot) ||
+          (item.backup && !isDeepStrictEqual(capture(item.backup), item.backupSnapshot))) {
+        throw new Error(`Staged files for ${item.path} changed during configuration; retry`);
+      }
+    }
+    for (const item of staged) {
+      verifySnapshots();
+      if (!isDeepStrictEqual(capture(item.output), item.outputSnapshot)) {
+        throw new Error(`${item.output} changed during configuration; retry`);
+      }
+      renameSync(item.output, item.path);
+      item.output = null;
+      item.expected = item.outputSnapshot;
+      applied.push(item);
+      snapshots.set(item.path, item.expected);
+    }
+  } catch (error) {
+    const recovery = [];
+    for (const item of applied.reverse()) {
+      try {
+        if (!isDeepStrictEqual(capture(item.path), item.expected)) {
+          throw new Error("changed after installation");
+        }
+        if (item.backup) {
+          if (!isDeepStrictEqual(capture(item.backup), item.backupSnapshot)) {
+            throw new Error(`backup changed: ${item.backup}`);
+          }
+          renameSync(item.backup, item.path);
+          item.backup = null;
+        } else unlinkSync(item.path);
+      } catch (rollbackError) {
+        if (item.backup) retained.add(item.backup);
+        recovery.push(`${item.path} (${rollbackError.message}${item.backup ? `; backup to inspect: ${item.backup}` : "; originally absent"})`);
+      }
+    }
+    if (recovery.length) {
+      throw new Error(`${error.message}; manual recovery required for: ${recovery.join("; ")}`);
+    }
+    throw error;
+  } finally {
+    for (const item of staged) {
+      for (const path of [item.output, item.backup]) {
+        if (!path || retained.has(path)) continue;
+        try { unlinkSync(path); } catch (error) { if (error.code !== "ENOENT") console.error(`Aperture: could not remove staged file ${path}: ${error.message}`); }
+      }
+    }
   }
 }
 function plan() {
+  if (settingsPath === claudePath) throw new Error("Pi and Claude settings paths must be different");
   const catalog = JSON.parse(readFileSync(join(root, "linux/pi-aperture-models.json"), "utf8"));
   const sourceModels = catalog.providers[provider].models;
   const previousModels = ids.map((id) => {
@@ -238,12 +308,12 @@ try {
     delete normal.defaultModel;
     delete normal.subagents;
     merge(value, normal);
-    write(settingsPath, value);
+    writeAll([[settingsPath, value]]);
     console.log("Aperture Pi routing preserved");
   } else if (command === "check") {
     plan();
   } else if (command === "apply") {
-    for (const [path, value] of plan()) write(path, value);
+    writeAll(plan());
     console.log("Aperture routing configured for Pi and Claude Code");
   } else {
     throw new Error("usage: aperture-config.mjs check|apply|active|refresh");

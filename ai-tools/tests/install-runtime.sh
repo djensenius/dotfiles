@@ -1483,7 +1483,7 @@ run_aperture_routing() {
   cp "$root/pi-agent/settings.json" "$root/normal-before"
   run_installer "$root" "Linux" 0 >"$output" 2>&1 || { cat "$output"; fail "repeat non-opt-in"; }
   cmp -s "$root/pi-agent/settings.json" "$root/normal-before" || fail "normal rerun changed Pi defaults"
-  node -e 'const fs=require("fs"), p=process.argv[1], v=JSON.parse(fs.readFileSync(p)); v.local="keep"; v.subagents.agentOverrides.worker.local="keep"; fs.writeFileSync(p, JSON.stringify(v));' "$root/pi-agent/settings.json"
+  node -e 'const fs=require("fs"), p=process.argv[1], v=JSON.parse(fs.readFileSync(p)); v.local="keep"; v.theme="custom"; v.defaultThinkingLevel="high"; v.subagents.agentOverrides.worker.local="keep"; fs.writeFileSync(p, JSON.stringify(v));' "$root/pi-agent/settings.json"
   printf '%s\n' '{"providers":{"personal":{"baseUrl":"https://example.invalid","apiKey":"private"}}}' > "$root/pi-agent/models.json"
   mkdir -p "$root/home/.claude"
   printf '%s\n' '{"hooks":{"PreToolUse":[{"matcher":"Moshi","hooks":[]}],"Stop":[{"hooks":[{"type":"command","command":"hindsight"}]}]},"env":{"OTHER":"keep"},"local":"keep"}' > "$root/home/.claude/settings.json"
@@ -1514,6 +1514,8 @@ NODE
     'value.model === "anthropic/claude-opus-5.5" && value.env.ANTHROPIC_BASE_URL === "http://ai" && value.env.ANTHROPIC_AUTH_TOKEN === "-" && value.env.OTHER === "keep" && value.hooks.PreToolUse[0].matcher === "Moshi" && value.hooks.Stop[0].hooks[0].command === "hindsight" && value.local === "keep"' "Claude routing and hooks"
   assert_json "$root/pi-agent/settings.json" \
     'value.local === "keep" && value.subagents.agentOverrides.worker.local === "keep" && value.defaultProvider === "aperture-anthropic" && value.defaultModel === "openai/gpt-6.1-sol" && value.subagents.agentOverrides.scout.model === "aperture-anthropic/openai/gpt-6-luna" && value.subagents.agentOverrides.researcher.model === "aperture-anthropic/google/gemini-4-argon" && value.subagents.agentOverrides.worker.model === "aperture-anthropic/anthropic/claude-sonnet-5.5" && value.subagents.agentOverrides.reviewer.model === "aperture-anthropic/anthropic/claude-opus-5.5" && value.subagents.agentOverrides.oracle.model === "aperture-anthropic/openai/gpt-6.2-astra"' "Pi assignments"
+  assert_json "$root/pi-agent/settings.json" \
+    'value.theme === "custom" && value.defaultThinkingLevel === "high"' "preserved Pi preferences"
   assert_json "$root/pi-agent/models.json" \
     'value.providers.personal.apiKey === "private" && value.providers["aperture-anthropic"].baseUrl === "http://ai" && value.providers["aperture-anthropic"].api === "anthropic-messages" && value.providers["aperture-anthropic"].models.some(m => m.id === "anthropic/claude-opus-5.5")' "Pi catalog"
   assert_json "$root/pi-agent/models.json" \

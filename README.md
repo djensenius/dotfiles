@@ -1484,6 +1484,18 @@ settings and hooks are preserved. Pi's council Claude, Gemini and GPT profiles
 also use Aperture, with `anthropic/claude-opus-5.5`,
 `google/gemini-4-argon` and `openai/gpt-6.1-sol` respectively. The installer
 switches its own profile symlinks, leaving unrelated profiles alone.
+Opt-in and later refreshes preserve existing unrelated Pi settings, including
+theme and thinking level; shared defaults are added only when absent.
+
+The Pi and Claude routing files are staged and checked before installation.
+If an ordinary write fails, previously installed files are rolled back when
+unchanged. If a file changed concurrently or rollback otherwise fails, the
+error lists every path requiring manual recovery and any retained original
+backup; handle those backups as sensitive settings. This is not a multi-file
+atomic transaction: a crash or interruption may leave partial changes and
+staged files, and another writer can still race the checks and renames. Stop
+other configuration writers during installation and inspect the files after
+an interruption.
 
 The private gateways can expose different model IDs and capabilities. The Pi
 catalog registers these requested IDs with metadata derived from the bundled
