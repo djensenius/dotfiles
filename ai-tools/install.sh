@@ -960,6 +960,9 @@ main() {
   # Profiles reference extensions relative to the agent file
   # (../extensions/...), which pi-subagents resolves after splitting its
   # comma-separated lists, so any PI_CODING_AGENT_DIR works unmodified.
+  if [ "$AGENTS_DIR" -ef "$DIR/profiles" ] || [ "$AGENTS_DIR" -ef "$DIR/profiles-aperture" ]; then
+    die "Pi agents directory must not alias repository profile directories"
+  fi
   mkdir -p "$AGENTS_DIR"
   for profile in "$DIR"/profiles/*.md; do
     case "$(basename "$profile")" in
