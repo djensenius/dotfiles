@@ -5703,15 +5703,15 @@ moonshotai/kimi-k3 moonshotai/kimi-k3.1-pro
         self.assertFalse((root / "opencode.jsonc").exists())
         self.assertFalse((self.home / ".config/fish/conf.d/dotfiles-aperture.fish").exists())
 
-        real_write = module.write_file
-        def write_failure(path, content, expected=None):
-            if path == root / "opencode.jsonc":
+        real_replace = os.replace
+        def write_failure(source, target):
+            if target == root / "opencode.jsonc":
                 raise OSError("OpenCode write failed")
-            return real_write(path, content, expected)
+            return real_replace(source, target)
 
         with mock.patch.dict(os.environ, self.env, clear=True), \
              mock.patch.object(sys, "argv", ["sandbox-config.py", "--apply", "--aperture"]), \
-             mock.patch.object(module, "write_file", side_effect=write_failure):
+             mock.patch.object(module.os, "replace", side_effect=write_failure):
             with self.assertRaisesRegex(OSError, "OpenCode write failed"):
                 module.main()
         self.assertFalse((root / "opencode.jsonc").exists())
@@ -6218,16 +6218,16 @@ else:
         spec = importlib.util.spec_from_file_location("sandbox_config", CONFIG)
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
-        write_file = module.write_file
+        replace = os.replace
 
-        def fail_mcp(path, content, expected=None):
-            if path.name == "mcp-config.json":
+        def fail_mcp(source, target):
+            if target.name == "mcp-config.json":
                 raise OSError("simulated MCP write failure")
-            write_file(path, content, expected)
+            replace(source, target)
 
         with mock.patch.dict(os.environ, self.env, clear=True), \
              mock.patch.object(sys, "argv", [str(CONFIG), "--apply", "--aperture"]), \
-             mock.patch.object(module, "write_file", side_effect=fail_mcp):
+             mock.patch.object(module.os, "replace", side_effect=fail_mcp):
             with self.assertRaisesRegex(OSError, "simulated MCP write failure"):
                 module.main()
         self.assertFalse((self.home / ".config/fish/conf.d/dotfiles-aperture.fish").exists())
@@ -6420,16 +6420,16 @@ else:
         spec = importlib.util.spec_from_file_location("sandbox_config", CONFIG)
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
-        write_file = module.write_file
+        replace = os.replace
 
-        def fail_codex(path, content, expected=None):
-            if path.name == "config.toml":
+        def fail_codex(source, target):
+            if target.name == "config.toml":
                 raise OSError("simulated Codex write failure")
-            write_file(path, content, expected)
+            replace(source, target)
 
         with mock.patch.dict(os.environ, self.env, clear=True), \
              mock.patch.object(sys, "argv", [str(CONFIG), "--apply", "--aperture"]), \
-             mock.patch.object(module, "write_file", side_effect=fail_codex):
+             mock.patch.object(module.os, "replace", side_effect=fail_codex):
             with self.assertRaisesRegex(OSError, "simulated Codex write failure"):
                 module.main()
         self.assertFalse((self.home / ".config/fish/conf.d/dotfiles-aperture.fish").exists())
@@ -6778,6 +6778,203 @@ if [ "$1" = install ]; then rm "$BLOCKED/tomlkit.py"; fi''')
         self.assertEqual(candidate.read_text(), "someone else's file")
         self.assertFalse(target.exists())
 
+    def test_batch_stages_all_before_commit_and_rolls_back_late_failure(self):
+        spec = importlib.util.spec_from_file_location("sandbox_batch", CONFIG)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        first, fresh, last = (self.case / name for name in ("first", "fresh", "last"))
+        first.write_bytes(b"old\r\n")
+        first.chmod(0o640)
+        last.write_text("last old")
+        pending = [(first, "first new", "old\n"), (fresh, "fresh new", None),
+                   (last, "last new", "last old")]
+        replace = os.replace
+        calls = []
+
+        def fail_late(source, target):
+            if target == last:
+                raise OSError("late replacement failed")
+            if target in (first, fresh) and source.name.endswith(".new"):
+                calls.append(target)
+                self.assertTrue(last.with_name(f".last.{os.getpid()}.new").exists())
+            return replace(source, target)
+
+        with mock.patch.object(module.os, "replace", side_effect=fail_late):
+            with self.assertRaisesRegex(OSError, "late replacement failed"):
+                module.write_files(pending)
+        self.assertEqual(calls, [first, fresh])
+        self.assertEqual(first.read_bytes(), b"old\r\n")
+        self.assertEqual(first.stat().st_mode & 0o7777, 0o640)
+        self.assertFalse(fresh.exists())
+        self.assertEqual(last.read_text(), "last old")
+        self.assertFalse(list(self.case.glob(".*.new")))
+        self.assertFalse(list(self.case.glob(".*.rollback")))
+
+    def test_batch_staging_failure_writes_nothing(self):
+        spec = importlib.util.spec_from_file_location("sandbox_batch_stage", CONFIG)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        first, last = self.case / "first", self.case / "last"
+        first.write_text("old")
+        candidate = self.case / f".last.{os.getpid()}.new"
+        candidate.write_text("not ours")
+        with self.assertRaises(FileExistsError):
+            module.write_files([(first, "new", "old"), (last, "new", None)])
+        self.assertEqual(first.read_text(), "old")
+        self.assertFalse(last.exists())
+        self.assertEqual(candidate.read_text(), "not ours")
+        self.assertFalse((self.case / f".first.{os.getpid()}.new").exists())
+        self.assertFalse((self.case / f".first.{os.getpid()}.rollback").exists())
+
+    def test_batch_revalidates_snapshots_after_staging(self):
+        spec = importlib.util.spec_from_file_location("sandbox_batch_validate", CONFIG)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        target = self.case / "target"
+        target.write_text("original")
+
+        def changed_snapshot():
+            self.assertTrue((self.case / f".target.{os.getpid()}.new").exists())
+            self.assertEqual(target.read_text(), "original")
+            raise ValueError("snapshot changed")
+
+        with self.assertRaisesRegex(ValueError, "snapshot changed"):
+            module.write_files([(target, "new", "original")], validate=changed_snapshot)
+        self.assertEqual(target.read_text(), "original")
+        self.assertFalse((self.case / f".target.{os.getpid()}.new").exists())
+        self.assertFalse((self.case / f".target.{os.getpid()}.rollback").exists())
+
+    def test_batch_rollback_preserves_external_edit_and_reports_paths(self):
+        spec = importlib.util.spec_from_file_location("sandbox_batch_external", CONFIG)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        first, second, last = (self.case / name for name in ("first", "second", "last"))
+        first.write_text("first old")
+        second.write_text("second old")
+        replace = os.replace
+
+        def fail_late(source, target):
+            if target == last:
+                second.write_text("external edit")
+                raise OSError("late failure")
+            return replace(source, target)
+
+        with mock.patch.object(module.os, "replace", side_effect=fail_late):
+            with self.assertRaises(ValueError) as error:
+                module.write_files([(first, "first new", "first old"),
+                                    (second, "second new", "second old"),
+                                    (last, "last new", None)])
+        self.assertIn("late failure; partial recovery", str(error.exception))
+        self.assertIn(str(second), str(error.exception))
+        self.assertEqual(second.read_text(), "external edit")
+        backup = self.case / f".second.{os.getpid()}.rollback"
+        self.assertIn(str(backup), str(error.exception))
+        self.assertEqual(backup.read_text(), "second old")
+        self.assertEqual(first.read_text(), "first old")
+        self.assertFalse(last.exists())
+
+    def test_batch_rollback_does_not_remove_replaced_new_file(self):
+        spec = importlib.util.spec_from_file_location("sandbox_batch_new_external", CONFIG)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        fresh, last, external = (self.case / name for name in ("fresh", "last", "external"))
+        external.write_text("external")
+        replace = os.replace
+
+        def fail_late(source, target):
+            if target == last:
+                replace(external, fresh)
+                raise OSError("late failure")
+            return replace(source, target)
+
+        with mock.patch.object(module.os, "replace", side_effect=fail_late):
+            with self.assertRaisesRegex(ValueError, "partial recovery") as error:
+                module.write_files([(fresh, "new", None), (last, "new", None)])
+        self.assertIn(str(fresh), str(error.exception))
+        self.assertEqual(fresh.read_text(), "external")
+        self.assertFalse(last.exists())
+
+    def test_batch_detects_edit_during_rollback(self):
+        spec = importlib.util.spec_from_file_location("sandbox_batch_rollback_race", CONFIG)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        first, second, last = (self.case / name for name in ("first", "second", "last"))
+        first.write_text("first old")
+        second.write_text("second old")
+        replace = os.replace
+
+        def intervene(source, target):
+            if target == last:
+                raise OSError("late failure")
+            if target == second and source.name.endswith(".rollback"):
+                first.write_text("external during rollback")
+            return replace(source, target)
+
+        with mock.patch.object(module.os, "replace", side_effect=intervene):
+            with self.assertRaisesRegex(ValueError, "partial recovery") as error:
+                module.write_files([(first, "first new", "first old"),
+                                    (second, "second new", "second old"),
+                                    (last, "last new", None)])
+        self.assertIn(str(first), str(error.exception))
+        self.assertEqual(first.read_text(), "external during rollback")
+        self.assertEqual(second.read_text(), "second old")
+        self.assertEqual((self.case / f".first.{os.getpid()}.rollback").read_text(), "first old")
+
+    def test_apply_rolls_back_after_late_profile_failure(self):
+        spec = importlib.util.spec_from_file_location("sandbox_apply_rollback", CONFIG)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        copilot = self.home / ".copilot/mcp-config.json"
+        copilot.parent.mkdir()
+        copilot.write_text('{"mcpServers": {}}\n')
+        copilot.chmod(0o640)
+        profile = self.home / ".config/fish/conf.d/dotfiles-aperture.fish"
+        replace = os.replace
+        replacements = []
+
+        def fail_profile(source, target):
+            if target == profile:
+                raise OSError("late profile failure")
+            if source.name.endswith(".new"):
+                replacements.append(target)
+            return replace(source, target)
+
+        with mock.patch.dict(os.environ, self.env, clear=True), \
+             mock.patch.object(sys, "argv", [str(CONFIG), "--apply", "--aperture"]), \
+             mock.patch.object(module.os, "replace", side_effect=fail_profile):
+            with self.assertRaisesRegex(OSError, "late profile failure"):
+                module.main()
+        self.assertIn(copilot, replacements)
+        self.assertEqual(copilot.read_text(), '{"mcpServers": {}}\n')
+        self.assertEqual(copilot.stat().st_mode & 0o7777, 0o640)
+        for path in replacements:
+            if path != copilot:
+                self.assertFalse(path.exists(), str(path))
+        self.assertFalse(profile.exists())
+
+    def test_batch_reports_rollback_write_failure_and_keeps_backup(self):
+        spec = importlib.util.spec_from_file_location("sandbox_batch_restore", CONFIG)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        first, last = self.case / "first", self.case / "last"
+        first.write_text("original")
+        replace = os.replace
+
+        def fail_replace(source, target):
+            if target == last or source.name.endswith(".rollback"):
+                raise OSError("injected replace failure")
+            return replace(source, target)
+
+        with mock.patch.object(module.os, "replace", side_effect=fail_replace):
+            with self.assertRaises(ValueError) as error:
+                module.write_files([(first, "new", "original"), (last, "new", None)])
+        backup = self.case / f".first.{os.getpid()}.rollback"
+        self.assertIn("partial recovery", str(error.exception))
+        self.assertIn(str(first), str(error.exception))
+        self.assertIn(str(backup), str(error.exception))
+        self.assertEqual(first.read_text(), "new")
+        self.assertEqual(backup.read_text(), "original")
+
     def test_write_aborts_after_intervening_change(self):
         sys.dont_write_bytecode = True
         spec = importlib.util.spec_from_file_location("sandbox_config", CONFIG)
@@ -6892,13 +7089,17 @@ if [ "$1" = install ]; then rm "$BLOCKED/tomlkit.py"; fi''')
                 replacement = self.case / "other-file"
                 if change == "replacement":
                     replacement.write_text("original")
+                edited = False
 
                 def edit_after_check(*args, **kwargs):
+                    nonlocal edited
                     fd = original_open(*args, **kwargs)
-                    if change == "replacement":
-                        os.replace(replacement, target)
-                    else:
-                        target.write_text("concurrent edit")
+                    if not edited:
+                        edited = True
+                        if change == "replacement":
+                            os.replace(replacement, target)
+                        else:
+                            target.write_text("concurrent edit")
                     return fd
 
                 with mock.patch.object(module.os, "open", side_effect=edit_after_check):

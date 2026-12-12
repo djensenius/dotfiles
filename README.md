@@ -774,7 +774,12 @@ sandbox lock coordinates only other sandbox runs using the same `HOME`.
 Setup rechecks file contents and identity immediately before an atomic replace,
 but a non-cooperating writer can still change a file between that check and
 the replace, and its changes can be lost. Atomic replacement is not a
-conditional compare-and-swap.
+conditional compare-and-swap. Setup stages all configuration replacements first
+and, on a normal write failure, attempts to restore earlier files only if they
+still match its writes. An incomplete rollback reports affected paths and any
+retained original backup; inspect these before retrying. This is not a
+multi-file transaction: concurrent writers can race the checks, and a crash or
+interruption can leave partial changes or staged files requiring manual recovery.
 
 Start a new Fish shell (`fish`) to load the profiles, or source the installed
 `dotfiles-ai-sandbox.fish` and `dotfiles-aperture.fish` (if opted in) from
