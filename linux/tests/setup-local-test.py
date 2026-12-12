@@ -2630,6 +2630,8 @@ case "$*" in *" where {source}") printf '%s\\n' {shlex.quote(str(tool))};; esac
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         link = self.home / ".local/bin/aperture"
         self.assertEqual(link.resolve(), binary)
+        record = self.home / ".local/share/dotfiles-sandbox/aperture-cli-target"
+        self.assertEqual(record.read_text(), f"{binary}\n{hashlib.sha256(binary.read_bytes()).hexdigest()}\n")
         self.assertEqual(subprocess.check_output([str(link)], text=True).strip(), "aperture-test")
         log = self.log.read_text()
         self.assertEqual(log.count(f"install go {source}"), 1)
@@ -2640,6 +2642,115 @@ case "$*" in *" where {source}") printf '%s\\n' {shlex.quote(str(tool))};; esac
         self.assertNotIn("MISE_ENV=", log)
         self.assertEqual(endpoint.read_text(), "existing endpoint\n")
         self.assertFalse((self.home / ".config/mise").exists())
+        link.unlink()
+        result = subprocess.run(command, env=self.env, cwd=ROOT, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(link.resolve(), binary)
+        self.assertEqual(self.log.read_text().count(f"install go {source}"), 1)
+
+    def test_aperture_cli_global_mise_location_reruns(self):
+        repo = self.case / "repo"
+        shutil.copytree(ROOT / "linux", repo / "linux")
+        shutil.copytree(ROOT / "scripts/lib", repo / "scripts/lib")
+        (repo / "fish").mkdir()
+        global_root = self.case / "usr/local/share/mise/installs"
+        tool = global_root / "go-github-com-tailscale-aperture-cli-cmd-aperture/0.1.5"
+        (tool / "bin").mkdir(parents=True)
+        binary = tool / "bin/aperture"
+        binary.write_text("#!/bin/sh\nexit 0\n")
+        binary.chmod(0o755)
+        installer = repo / "linux/install.sh"
+        source_text = installer.read_text()
+        self.assertEqual(source_text.count("/usr/local/share/mise/installs"), 2)
+        installer.write_text(source_text.replace("/usr/local/share/mise/installs", str(global_root)))
+        source = "go:github.com/tailscale/aperture-cli/cmd/aperture"
+        self.mock("mise", f"""printf 'CALL %s\\n' "$*" >>"{self.log}"
+case "$*" in *" where {source}") printf '%s\\n' {shlex.quote(str(tool))};; esac
+""")
+        command = [str(installer), "--ai-sandbox", "--aperture", "--skip-packages", "--yes"]
+        for _ in range(2):
+            result = subprocess.run(command, env=self.env, cwd=repo, text=True, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((self.home / ".local/bin/aperture").resolve(), binary)
+        record = self.home / ".local/share/dotfiles-sandbox/aperture-cli-target"
+        self.assertEqual(record.read_text(), f"{binary}\n{hashlib.sha256(binary.read_bytes()).hexdigest()}\n")
+        self.assertEqual(self.log.read_text().count(f"install go {source}"), 1)
+
+    def test_aperture_cli_unrecorded_and_tampered_targets_are_preserved(self):
+        root = self.home / ".local/share/mise/installs/go-github-com-tailscale-aperture-cli-cmd-aperture"
+        binary = root / "0.1.5/bin/aperture"
+        binary.parent.mkdir(parents=True)
+        marker = self.case / "untrusted-executed"
+        binary.write_text(f'#!/bin/sh\necho executed >"{marker}"\n')
+        binary.chmod(0o755)
+        digest = hashlib.sha256(binary.read_bytes()).hexdigest()
+        local = self.home / ".local/bin/aperture"
+        local.parent.mkdir(parents=True)
+        local.symlink_to(binary)
+        record = self.home / ".local/share/dotfiles-sandbox/aperture-cli-target"
+        command = [str(ROOT / "install-linux"), "--ai-sandbox", "--aperture", "--skip-packages", "--yes"]
+        for case in ("unrecorded", "dotdot", "symlink-parent", "changed-content", "record-symlink"):
+            with self.subTest(case=case):
+                if record.exists() or record.is_symlink():
+                    record.unlink()
+                local.unlink()
+                if case == "unrecorded":
+                    local.symlink_to(binary)
+                elif case == "dotdot":
+                    target = f"{root}/0.1.5/bin/../bin/aperture"
+                    record.parent.mkdir(parents=True, exist_ok=True)
+                    record.write_text(f"{target}\n{digest}\n")
+                    local.symlink_to(target)
+                elif case == "symlink-parent":
+                    version_link = root / "aliased"
+                    version_link.symlink_to(binary.parent.parent)
+                    target = version_link / "bin/aperture"
+                    record.parent.mkdir(parents=True, exist_ok=True)
+                    record.write_text(f"{target}\n{digest}\n")
+                    local.symlink_to(target)
+                elif case == "changed-content":
+                    record.parent.mkdir(parents=True, exist_ok=True)
+                    record.write_text(f"{binary}\n{'0' * 64}\n")
+                    local.symlink_to(binary)
+                else:
+                    external = self.case / "user-record"
+                    external.write_text(f"{binary}\n{digest}\n")
+                    record.parent.mkdir(parents=True, exist_ok=True)
+                    record.symlink_to(external)
+                    local.symlink_to(binary)
+                before = os.readlink(local)
+                result = subprocess.run(command, env=self.env, cwd=ROOT, text=True, capture_output=True)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(os.readlink(local), before)
+                self.assertFalse(marker.exists())
+                self.assertFalse(self.log.exists())
+                self.assertFalse((self.home / ".config").exists())
+
+    def test_aperture_cli_rejects_symlinked_mise_install_root(self):
+        outside = self.case / "other-installs"
+        binary = outside / "go-github-com-tailscale-aperture-cli-cmd-aperture/0.1.5/bin/aperture"
+        binary.parent.mkdir(parents=True)
+        marker = self.case / "untrusted-executed"
+        binary.write_text(f'#!/bin/sh\necho executed >"{marker}"\n')
+        binary.chmod(0o755)
+        root = self.home / ".local/share/mise/installs"
+        root.parent.mkdir(parents=True)
+        root.symlink_to(outside, target_is_directory=True)
+        local = self.home / ".local/bin/aperture"
+        local.parent.mkdir(parents=True)
+        local.symlink_to(binary)
+        record = self.home / ".local/share/dotfiles-sandbox/aperture-cli-target"
+        record.parent.mkdir(parents=True)
+        record.write_text(f"{binary}\n{hashlib.sha256(binary.read_bytes()).hexdigest()}\n")
+        result = subprocess.run(
+            [str(ROOT / "install-linux"), "--ai-sandbox", "--aperture", "--skip-packages", "--yes"],
+            env=self.env, cwd=ROOT, text=True, capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Recorded Aperture installation is unavailable or unsafe", result.stdout + result.stderr)
+        self.assertEqual(os.readlink(local), str(binary))
+        self.assertTrue(root.is_symlink())
+        self.assertFalse(marker.exists())
+        self.assertFalse(self.log.exists())
 
     def test_aperture_cli_skip_and_existing_command(self):
         command = [str(ROOT / "install-linux"), "--ai-sandbox", "--aperture",
@@ -2786,6 +2897,9 @@ case "$*" in *" where {source}") printf '%s\\n' {shlex.quote(str(tool))};; esac
         local = self.home / ".local/bin/aperture"
         local.parent.mkdir(parents=True)
         local.symlink_to(binary)
+        record = self.home / ".local/share/dotfiles-sandbox/aperture-cli-target"
+        record.parent.mkdir(parents=True)
+        record.write_text(f"{binary}\n{hashlib.sha256(binary.read_bytes()).hexdigest()}\n")
         user_config = self.home / ".config/mise/config.toml"
         user_config.parent.mkdir(parents=True)
         user_config.write_text('[tools]\nruby = "latest"\n')

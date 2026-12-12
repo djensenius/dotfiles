@@ -363,7 +363,10 @@ an existing command or local entry is present. Setup preserves but does not
 execute unrecognized commands (including mise shims), and stops for manual
 inspection; remove the conflicting entry from PATH or move the local entry
 before retrying. It reuses its own previously installed local link when its
-target remains executable, without running it during setup.
+recorded canonical mise target and SHA-256 still match, without running it
+during setup. Links from older runs without an installation record are
+preserved but require manual inspection and moving the link aside before
+retrying; setup cannot establish their provenance safely.
 `--skip-mise`, `--skip-mise-tools`, and `--dry-run` do not install the CLI.
 With `--ai-tools`, these skip flags suppress Aperture specifically; the existing
 AI-tools installer still installs its other selected mise runtimes.
