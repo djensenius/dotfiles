@@ -964,8 +964,9 @@ main() {
   for profile in "$DIR"/profiles/*.md; do
     case "$(basename "$profile")" in
       council-claude.md|council-gemini.md|council-gpt.md)
-        local alternate="$DIR/profiles-aperture/$(basename "$profile")"
-        local destination="$AGENTS_DIR/$(basename "$profile")"
+        local alternate destination
+        alternate="$DIR/profiles-aperture/$(basename "$profile")"
+        destination="$AGENTS_DIR/$(basename "$profile")"
         if [ "$aperture_active" = yes ]; then
           if [ -L "$destination" ] && [ "$destination" -ef "$profile" ]; then
             rm "$destination"

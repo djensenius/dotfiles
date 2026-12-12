@@ -114,6 +114,52 @@ try {
     console.log("PASS: conflicting routing fails before changing files");
   }
   {
+    const conflicts = [
+      { agentOverridesByProvider: { "aperture-anthropic": { worker: { model: "github-copilot/claude-sonnet-5.5" } } } },
+      { agentOverridesByProvider: { "aperture-anthropic": { "council-gpt": { model: false } } } },
+      { agentOverrides: { "council-claude": { model: "github-copilot/claude-opus-5.5" } } },
+      { modelScope: { enforce: true, strict: true, allow: ["github-copilot/*"] } },
+      { modelScope: { enforce: true, strict: true, allow: ["aperture-anthropic/*"], agents: { worker: { allow: ["github-copilot/*"] } } } },
+      { modelScope: { enforce: true, strict: true, agents: { worker: { allow: ["aperture-anthropic/*"] }, " worker ": { allow: ["github-copilot/*"] } } } },
+      { modelScope: { enforce: true, strict: false, agents: { "council-gpt": { strict: true, allow: ["github-copilot/*"] } } } },
+      { modelScope: { enforce: true, strict: true, allow: ["inherit", "scoped"] } },
+      { modelScope: { enforce: true, allow: [] } },
+    ];
+    for (const [index, subagents] of conflicts.entries()) {
+      const { paths, run } = fixture(`routing-conflict-${index}`, { subagents });
+      const before = contents(paths);
+      for (const command of ["check", "apply"]) {
+        const result = run(command);
+        assert.notEqual(result.status, 0, `${command}: ${index}`);
+        assert.match(result.stderr, /Pi/);
+        assert.deepEqual(contents(paths), before);
+        for (const path of Object.values(paths)) noScratchFiles(path);
+      }
+    }
+    console.log("PASS: conflicting role overrides and enforced scopes fail without writes");
+  }
+  {
+    const compatible = [
+      { agentOverridesByProvider: { "github-copilot": { worker: { model: "github-copilot/example" } }, "aperture-anthropic": { worker: { model: "aperture-anthropic/anthropic/claude-sonnet-5.5", thinking: "high" } } } },
+      { agentOverrides: { "council-gpt": { model: "aperture-anthropic/openai/gpt-6.1-sol" } } },
+      { modelScope: { enforce: true, strict: true, allow: ["APERTURE-ANTHROPIC/*"], agents: { worker: { allow: ["aperture-anthropic/anthropic/claude-*.5"] } } } },
+      { modelScope: { enforce: true, strict: false, allow: ["github-copilot/*"] } },
+      { modelScope: { enforce: true, strict: true, agents: { unrelated: { allow: ["github-copilot/*"] }, worker: { enforce: false, allow: ["github-copilot/*"] } } } },
+      { modelScope: { enforce: true, strict: true, allow: ["scoped", "aperture-anthropic/*"] } },
+    ];
+    for (const [index, subagents] of compatible.entries()) {
+      const { paths, run } = fixture(`routing-compatible-${index}`, { subagents });
+      const before = contents(paths);
+      assert.equal(run("check").status, 0, `check: ${index}`);
+      assert.deepEqual(contents(paths), before);
+      assert.equal(run("apply").status, 0, `apply: ${index}`);
+      const result = json(paths.settings).subagents;
+      if (subagents.modelScope) assert.deepEqual(result.modelScope, subagents.modelScope);
+      if (subagents.agentOverridesByProvider) assert.deepEqual(result.agentOverridesByProvider, subagents.agentOverridesByProvider);
+    }
+    console.log("PASS: compatible overrides and supported scopes are preserved");
+  }
+  {
     const { paths, run } = fixture("rollback");
     const before = contents(paths);
     const result = run("apply", { inject: true });

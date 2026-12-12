@@ -1535,7 +1535,15 @@ settings; inspect them if the selected route differs.
 
 The opt-in refuses conflicting credentials, routes, model settings, restricted
 Pi model lists, incompatible JSON and symlinked configuration paths rather
-than replacing them. In particular, back up `~/.claude/settings.json` and
+than replacing them. It also checks user `subagents.agentOverrides` for council
+models and `agentOverridesByProvider.aperture-anthropic` for all managed roles:
+provider-specific overrides take precedence over ordinary role overrides and
+profile frontmatter. A strict enforced `subagents.modelScope` must statically
+allow every selected role model in both its global and applicable per-agent
+lists. Dynamic `inherit` and `scoped` entries alone cannot guarantee this at
+every launch. Adjust conflicting overrides or scope policies yourself; setup
+never changes the policy. Project settings and per-run selections can still
+override user routing. In particular, back up `~/.claude/settings.json` and
 remove or migrate conflicting `env.ANTHROPIC_MODEL`,
 `env.ANTHROPIC_DEFAULT_*`, `env.ANTHROPIC_API_KEY`,
 `env.ANTHROPIC_AUTH_TOKEN`, `env.ANTHROPIC_BASE_URL`, `apiKeyHelper`, and

@@ -1541,7 +1541,7 @@ NODE
   assert_symlink_to "$REPO_ROOT/ai-tools/profiles-aperture/council-claude.md" "$root/pi-agent/agents/council-claude.md"
   cmp -s "$root/pi-agent/settings.json" "$root/pi-before" || fail "normal run changed Pi routing"
   cmp -s "$root/home/.claude/settings.json" "$root/claude-before" || fail "normal run changed Claude routing"
-  for kind in credential claude-model claude-default provider symlink auth environment model scope duplicate invalid helper; do
+  for kind in credential claude-model claude-default provider symlink auth environment model scope role-override council-override subagent-scope duplicate invalid helper; do
     case_root="$tmp/conflict-$kind"
     setup_fixture "$case_root" "no" "no"
     mkdir -p "$case_root/pi-agent" "$case_root/home/.claude"
@@ -1555,6 +1555,9 @@ NODE
       environment) export RUNTIME_TEST_ANTHROPIC_AUTH_TOKEN=secret ;;
       model) printf '%s\n' '{"defaultProvider":"personal"}' > "$case_root/pi-agent/settings.json" ;;
       scope) printf '%s\n' '{"enabledModels":["github-copilot/*"]}' > "$case_root/pi-agent/settings.json" ;;
+      role-override) printf '%s\n' '{"subagents":{"agentOverridesByProvider":{"aperture-anthropic":{"worker":{"model":"github-copilot/example"}}}}}' > "$case_root/pi-agent/settings.json" ;;
+      council-override) printf '%s\n' '{"subagents":{"agentOverrides":{"council-gpt":{"model":"github-copilot/example"}}}}' > "$case_root/pi-agent/settings.json" ;;
+      subagent-scope) printf '%s\n' '{"subagents":{"modelScope":{"enforce":true,"strict":true,"allow":["github-copilot/*"]}}}' > "$case_root/pi-agent/settings.json" ;;
       duplicate) printf '%s\n' '{"local":"secret","local":"other"}' > "$case_root/pi-agent/settings.json" ;;
       invalid) printf '%s\n' '{"secret":' > "$case_root/pi-agent/settings.json" ;;
       helper) printf '%s\n' '{"apiKeyHelper":"secret"}' > "$case_root/home/.claude/settings.json" ;;
@@ -1565,6 +1568,7 @@ NODE
     if [ -e "$case_root/home/.claude/settings.json" ]; then
       cp "$case_root/home/.claude/settings.json" "$case_root/claude-before"
     fi
+    [ ! -e "$case_root/pi-agent/models.json" ] || cp -L "$case_root/pi-agent/models.json" "$case_root/models-before"
     export RUNTIME_TEST_INSTALLER_ARG=--aperture
     if run_installer "$case_root" "Linux" 0 >"$output" 2>&1; then fail "$kind conflict accepted"; fi
     assert_contains "Aperture" "$output"
@@ -1579,7 +1583,15 @@ NODE
     fi
     if [ -e "$case_root/claude-before" ]; then
       cmp -s "$case_root/home/.claude/settings.json" "$case_root/claude-before" || fail "$kind conflict changed Claude settings"
+    else
+      [ ! -e "$case_root/home/.claude/settings.json" ] || fail "$kind conflict created Claude settings"
     fi
+    if [ -e "$case_root/models-before" ]; then
+      cmp -s "$case_root/pi-agent/models.json" "$case_root/models-before" || fail "$kind conflict changed Pi models"
+    else
+      [ ! -e "$case_root/pi-agent/models.json" ] || fail "$kind conflict created Pi models"
+    fi
+    [ ! -e "$case_root/pi-agent/agents" ] || fail "$kind conflict installed agent profiles"
     unset RUNTIME_TEST_ANTHROPIC_AUTH_TOKEN
   done
   node -e 'const fs=require("fs"), p=process.argv[1], v=JSON.parse(fs.readFileSync(p)); delete v.defaultProvider; fs.writeFileSync(p, JSON.stringify(v));' "$root/pi-agent/settings.json"

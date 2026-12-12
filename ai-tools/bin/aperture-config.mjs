@@ -19,6 +19,11 @@ const assignments = {
   reviewer: "anthropic/claude-opus-5.5",
   oracle: "openai/gpt-6.2-astra",
 };
+const councilAssignments = {
+  "council-claude": "anthropic/claude-opus-5.5",
+  "council-gemini": "google/gemini-4-argon",
+  "council-gpt": "openai/gpt-6.1-sol",
+};
 const defaults = JSON.parse(readFileSync(join(root, "ai-tools/settings.json"), "utf8"));
 const ids = ["openai/gpt-6.1-sol", ...Object.values(assignments)];
 const reasoningMetadata = {
@@ -144,6 +149,70 @@ function merge(base, overlay) {
   }
   return base;
 }
+
+function checkSubagentRouting(subagents) {
+  const targets = { ...assignments, ...councilAssignments };
+  const ordinary = subagents.agentOverrides === undefined ? {} : subagents.agentOverrides;
+  const byProvider = subagents.agentOverridesByProvider === undefined ? {} : subagents.agentOverridesByProvider;
+  if (!object(ordinary) || !object(byProvider)) throw new Error("Conflicting Pi subagent overrides");
+  for (const [name, id] of Object.entries(targets)) {
+    const expected = `${provider}/${id}`;
+    const override = ordinary[name];
+    if (override !== undefined && !object(override)) throw new Error(`Conflicting Pi agent ${name} override`);
+    if (name in councilAssignments && override && "model" in override && override.model !== expected) {
+      throw new Error(`Conflicting Pi agentOverrides.${name}.model; resolve it manually`);
+    }
+    const scoped = byProvider[provider];
+    if (scoped !== undefined && !object(scoped)) throw new Error(`Conflicting Pi agentOverridesByProvider.${provider}`);
+    const entry = scoped?.[name];
+    if (entry !== undefined && !object(entry)) throw new Error(`Conflicting Pi provider override for ${name}`);
+    if (entry && "model" in entry && entry.model !== expected) {
+      throw new Error(`Conflicting Pi agentOverridesByProvider.${provider}.${name}.model; resolve it manually`);
+    }
+  }
+
+  const scope = subagents.modelScope;
+  if (scope === undefined) return;
+  const validateRule = (rule, label) => {
+    if (!object(rule)) throw new Error(`Invalid Pi ${label}`);
+    for (const key of ["enforce", "strict"]) {
+      if (key in rule && typeof rule[key] !== "boolean") throw new Error(`Invalid Pi ${label}.${key}`);
+    }
+    if ("allow" in rule && (!Array.isArray(rule.allow) || rule.allow.some((p) => typeof p !== "string") || !rule.allow.some((p) => p.trim()))) {
+      throw new Error(`Invalid Pi ${label}.allow`);
+    }
+  };
+  validateRule(scope, "modelScope");
+  if ("agents" in scope && !object(scope.agents)) throw new Error("Invalid Pi modelScope.agents");
+  const agentRules = new Map();
+  for (const [name, rule] of Object.entries(scope.agents ?? {})) {
+    if (!name.trim() || (object(rule) && "agents" in rule)) throw new Error("Invalid Pi modelScope.agents");
+    validateRule(rule, `modelScope.agents.${name}`);
+    agentRules.set(name.trim(), rule);
+  }
+  if (scope.enforce === true && !scope.allow && ![...agentRules.values()].some((rule) => rule.allow)) {
+    throw new Error("Invalid Pi modelScope: enforcement requires an allow list");
+  }
+  // Match pi-subagents' scope glob rules; reserved patterns depend on the live session.
+  const permits = (rule, model) => rule.allow.some((pattern) => {
+    const trimmed = pattern.trim();
+    if (!trimmed || trimmed === "inherit" || trimmed === "scoped") return false;
+    const escaped = trimmed.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*");
+    return new RegExp(`^${escaped}$`, "i").test(model);
+  });
+  for (const [name, id] of Object.entries(targets)) {
+    const model = `${provider}/${id}`;
+    const agentRule = agentRules.get(name);
+    for (const [rule, label, enforce, strict] of [
+      [scope, "modelScope", scope.enforce, scope.strict],
+      [agentRule, `modelScope.agents.${name}`, agentRule?.enforce ?? scope.enforce, agentRule?.strict ?? scope.strict],
+    ]) {
+      if (rule?.allow && enforce === true && strict === true && !permits(rule, model)) {
+        throw new Error(`Pi ${label} may reject the Aperture model for ${name}; resolve it manually`);
+      }
+    }
+  }
+}
 function stage(path, text, mode) {
   mkdirSync(dirname(path), { recursive: true });
   const scratch = join(dirname(path), `.${basename(path)}.${randomBytes(8).toString("hex")}.tmp`);
@@ -266,6 +335,8 @@ function plan() {
     throw new Error("Pi enabledModels may restrict Aperture models; resolve it manually");
   }
   if (provider in piAuth) throw new Error("Pi Aperture auth.json credentials override the configured provider");
+  if ("subagents" in piSettings && !object(piSettings.subagents)) throw new Error("Conflicting Pi subagents");
+  checkSubagentRouting(piSettings.subagents ?? {});
   const providers = ensureObject(piModels, "providers", "Pi models providers");
   assign(providers, provider, wantedProvider, [previousProvider, wantedProvider], `Pi provider ${provider}`);
   assign(piSettings, "defaultProvider", provider, ["github-copilot", provider], "Pi defaultProvider");
