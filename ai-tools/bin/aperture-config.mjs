@@ -188,16 +188,16 @@ function plan() {
     const old = defaults.subagents.agentOverrides[agent].model;
     assign(config, "model", `${provider}/${id}`, [old, `${provider}/${id}`], `Pi ${agent} model`);
   }
-  if ("apiKeyHelper" in claudeSettings) throw new Error("Claude apiKeyHelper may override Aperture authentication");
+  if ("apiKeyHelper" in claudeSettings) throw new Error("Claude apiKeyHelper may override Aperture authentication; back up and remove it from Claude settings before retrying");
   const env = ensureObject(claudeSettings, "env", "Claude env");
   for (const key of Object.keys(env)) {
     if (key in wantedEnv) continue;
     if (key.startsWith("ANTHROPIC_") || /^CLAUDE_CODE_USE_(BEDROCK|VERTEX|FOUNDRY|MANTLE)$/.test(key)) {
-      throw new Error(`Claude env ${key} can override Aperture routing or credentials`);
+      throw new Error(`Claude env ${key} can override Aperture routing or credentials; back up and remove it from Claude settings before retrying`);
     }
   }
-  for (const [key, value] of Object.entries(wantedEnv)) assign(env, key, value, [value], `Claude env ${key}`);
-  assign(claudeSettings, "model", wantedClaudeModel, [wantedClaudeModel], "Claude model");
+  for (const [key, value] of Object.entries(wantedEnv)) assign(env, key, value, [value], `Claude env ${key} (back up and remove the old value before retrying)`);
+  assign(claudeSettings, "model", wantedClaudeModel, [wantedClaudeModel], "Claude model (back up and remove the old value before retrying)");
   const normal = structuredClone(defaults);
   delete normal.defaultProvider;
   delete normal.defaultModel;

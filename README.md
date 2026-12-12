@@ -1480,7 +1480,10 @@ Anthropic Messages API via `aperture-anthropic`: its default is
 `anthropic/claude-opus-5.5`, and oracle `openai/gpt-6.2-astra`. Claude Code
 uses `anthropic/claude-opus-5.5`, `ANTHROPIC_BASE_URL=http://ai`, and the
 Aperture CLI Anthropic backend's `ANTHROPIC_AUTH_TOKEN=-`. Unrelated Claude
-settings and hooks are preserved.
+settings and hooks are preserved. Pi's council Claude, Gemini and GPT profiles
+also use Aperture, with `anthropic/claude-opus-5.5`,
+`google/gemini-4-argon` and `openai/gpt-6.1-sol` respectively. The installer
+switches its own profile symlinks, leaving unrelated profiles alone.
 
 The private gateways can expose different model IDs and capabilities. The Pi
 catalog registers these requested IDs with metadata derived from the bundled
@@ -1505,7 +1508,14 @@ settings; inspect them if the selected route differs.
 
 The opt-in refuses conflicting credentials, routes, model settings, restricted
 Pi model lists, incompatible JSON and symlinked configuration paths rather
-than replacing them. Resolve conflicts manually before retrying. Re-running
+than replacing them. In particular, back up `~/.claude/settings.json` and
+remove or migrate conflicting `env.ANTHROPIC_MODEL`,
+`env.ANTHROPIC_DEFAULT_*`, `env.ANTHROPIC_API_KEY`,
+`env.ANTHROPIC_AUTH_TOKEN`, `env.ANTHROPIC_BASE_URL`, `apiKeyHelper`, and
+top-level `model` entries before retrying; retain any credentials securely for
+use outside Aperture. Also unset conflicting inherited `ANTHROPIC_*` and
+`CLAUDE_CODE_USE_*` variables in the installer environment. The installer
+reports the conflicting key without printing its value. Re-running
 without `--aperture` does not undo a previous opt-in; it preserves Pi routing
 and leaves Claude routing alone. To revert, manually remove the Aperture Pi
 provider and its default/subagent selections and the Claude model and two
@@ -1514,6 +1524,9 @@ installer to restore Pi's Copilot defaults. Use the configured
 `PI_CODING_AGENT_DIR` and `CLAUDE_CONFIG_DIR` instead of the default paths when
 overridden. Aperture CLI's own launcher may reject these persistent Claude env
 entries; remove them before using that launcher's separate per-launch routing.
+`node ai-tools/tests/aperture-live-routing.mjs` optionally exercises installed
+Pi and Claude clients against an isolated loopback stub, not the live gateway;
+it reports skipped clients and does not establish tailnet compatibility.
 
 The installer requires system Git 2.45.0 or newer for `--no-lazy-fetch`
 enforcement and checks it before making integration or extension changes.

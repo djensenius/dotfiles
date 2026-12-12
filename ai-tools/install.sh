@@ -801,6 +801,7 @@ main() {
   if $aperture; then
     mise_exec node "$DIR/bin/aperture-config.mjs" apply ||
       die "failed to configure Aperture"
+    aperture_active=yes
   else
     aperture_active="$(mise_exec node "$DIR/bin/aperture-config.mjs" active)"
     if [ "$aperture_active" = yes ]; then
@@ -961,6 +962,20 @@ main() {
   # comma-separated lists, so any PI_CODING_AGENT_DIR works unmodified.
   mkdir -p "$AGENTS_DIR"
   for profile in "$DIR"/profiles/*.md; do
+    case "$(basename "$profile")" in
+      council-claude.md|council-gemini.md|council-gpt.md)
+        local alternate="$DIR/profiles-aperture/$(basename "$profile")"
+        local destination="$AGENTS_DIR/$(basename "$profile")"
+        if [ "$aperture_active" = yes ]; then
+          if [ -L "$destination" ] && [ "$destination" -ef "$profile" ]; then
+            rm "$destination"
+          fi
+          profile="$alternate"
+        elif [ -L "$destination" ] && [ "$destination" -ef "$alternate" ]; then
+          rm "$destination"
+        fi
+        ;;
+    esac
     link_file "$profile" "$AGENTS_DIR/$(basename "$profile")"
   done
   for profile in reviewer.md worker.md; do

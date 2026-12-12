@@ -1469,11 +1469,15 @@ JSON
 }
 
 run_aperture_routing() {
-  local root="$tmp/aperture" output="$tmp/aperture-output" case_root kind
+  local root="$tmp/aperture" output="$tmp/aperture-output" case_root kind profile
   setup_fixture "$root" "no" "no"
   export RUNTIME_TEST_SKIP_HERDR_SKILL=1
   run_installer "$root" "Linux" 0 >"$output" 2>&1 || { cat "$output"; fail "non-opt-in"; }
   assert_json "$root/pi-agent/settings.json" 'value.defaultProvider === "github-copilot"' "normal default"
+  for profile in council-claude council-gemini council-gpt; do
+    assert_symlink_to "$REPO_ROOT/ai-tools/profiles/$profile.md" "$root/pi-agent/agents/$profile.md"
+  done
+  printf 'personal profile\n' > "$root/pi-agent/agents/personal.md"
   [ ! -e "$root/pi-agent/models.json" ] || fail "non-opt-in created models"
   [ ! -e "$root/home/.claude/settings.json" ] || fail "non-opt-in configured Claude routing"
   cp "$root/pi-agent/settings.json" "$root/normal-before"
@@ -1485,6 +1489,27 @@ run_aperture_routing() {
   printf '%s\n' '{"hooks":{"PreToolUse":[{"matcher":"Moshi","hooks":[]}],"Stop":[{"hooks":[{"type":"command","command":"hindsight"}]}]},"env":{"OTHER":"keep"},"local":"keep"}' > "$root/home/.claude/settings.json"
   export RUNTIME_TEST_INSTALLER_ARG=--aperture
   run_installer "$root" "Linux" 0 >"$output" 2>&1 || { cat "$output"; fail "opt-in"; }
+  for profile in council-claude council-gemini council-gpt; do
+    assert_symlink_to "$REPO_ROOT/ai-tools/profiles-aperture/$profile.md" "$root/pi-agent/agents/$profile.md"
+    [ ! -e "$root/pi-agent/agents/$profile.md.backup" ] || fail "repo-owned profile backed up during opt-in"
+  done
+  node - "$REPO_ROOT/ai-tools" <<'NODE'
+const fs = require("fs"), path = require("path"), root = process.argv[2];
+for (const [name, oldModel, newModel] of [
+  ["claude", "claude-opus-5.5", "anthropic/claude-opus-5.5"],
+  ["gemini", "gemini-4-argon", "google/gemini-4-argon"],
+  ["gpt", "gpt-6.1-sol", "openai/gpt-6.1-sol"],
+]) {
+  const file = `council-${name}.md`;
+  const original = fs.readFileSync(path.join(root, "profiles", file), "utf8");
+  const alternate = fs.readFileSync(path.join(root, "profiles-aperture", file), "utf8");
+  if (alternate !== original.replaceAll(`github-copilot/${oldModel}`, `aperture-anthropic/${newModel}`)) process.exit(1);
+}
+NODE
+  assert_contains 'model: aperture-anthropic/anthropic/claude-opus-5.5' "$root/pi-agent/agents/council-claude.md"
+  assert_contains 'model: aperture-anthropic/google/gemini-4-argon' "$root/pi-agent/agents/council-gemini.md"
+  assert_contains 'model: aperture-anthropic/openai/gpt-6.1-sol' "$root/pi-agent/agents/council-gpt.md"
+  assert_contains 'personal profile' "$root/pi-agent/agents/personal.md"
   assert_json "$root/home/.claude/settings.json" \
     'value.model === "anthropic/claude-opus-5.5" && value.env.ANTHROPIC_BASE_URL === "http://ai" && value.env.ANTHROPIC_AUTH_TOKEN === "-" && value.env.OTHER === "keep" && value.hooks.PreToolUse[0].matcher === "Moshi" && value.hooks.Stop[0].hooks[0].command === "hindsight" && value.local === "keep"' "Claude routing and hooks"
   assert_json "$root/pi-agent/settings.json" \
@@ -1500,14 +1525,17 @@ run_aperture_routing() {
   cmp -s "$root/home/.claude/settings.json" "$root/claude-before" || fail "Claude rerun changed"
   unset RUNTIME_TEST_INSTALLER_ARG
   run_installer "$root" "Linux" 0 >"$output" 2>&1 || { cat "$output"; fail "post-opt-in normal"; }
+  assert_symlink_to "$REPO_ROOT/ai-tools/profiles-aperture/council-claude.md" "$root/pi-agent/agents/council-claude.md"
   cmp -s "$root/pi-agent/settings.json" "$root/pi-before" || fail "normal run changed Pi routing"
   cmp -s "$root/home/.claude/settings.json" "$root/claude-before" || fail "normal run changed Claude routing"
-  for kind in credential provider symlink auth environment model scope duplicate invalid helper; do
+  for kind in credential claude-model claude-default provider symlink auth environment model scope duplicate invalid helper; do
     case_root="$tmp/conflict-$kind"
     setup_fixture "$case_root" "no" "no"
     mkdir -p "$case_root/pi-agent" "$case_root/home/.claude"
     case "$kind" in
       credential) printf '%s\n' '{"env":{"ANTHROPIC_AUTH_TOKEN":"secret"}}' > "$case_root/home/.claude/settings.json" ;;
+      claude-model) printf '%s\n' '{"env":{"ANTHROPIC_MODEL":"secret"}}' > "$case_root/home/.claude/settings.json" ;;
+      claude-default) printf '%s\n' '{"env":{"ANTHROPIC_DEFAULT_SONNET_MODEL":"secret"}}' > "$case_root/home/.claude/settings.json" ;;
       provider) printf '%s\n' '{"providers":{"aperture-anthropic":{"baseUrl":"https://other"}}}' > "$case_root/pi-agent/models.json" ;;
       symlink) printf '%s\n' '{}' > "$case_root/target"; ln -s "$case_root/target" "$case_root/pi-agent/models.json" ;;
       auth) printf '%s\n' '{"aperture-anthropic":{"type":"api_key","key":"secret"}}' > "$case_root/pi-agent/auth.json" ;;
@@ -1521,19 +1549,41 @@ run_aperture_routing() {
     if [ -e "$case_root/pi-agent/settings.json" ]; then
       cp "$case_root/pi-agent/settings.json" "$case_root/pi-before"
     fi
+    if [ -e "$case_root/home/.claude/settings.json" ]; then
+      cp "$case_root/home/.claude/settings.json" "$case_root/claude-before"
+    fi
     export RUNTIME_TEST_INSTALLER_ARG=--aperture
     if run_installer "$case_root" "Linux" 0 >"$output" 2>&1; then fail "$kind conflict accepted"; fi
     assert_contains "Aperture" "$output"
     assert_not_contains "secret" "$output"
+    case "$kind" in credential|claude-model|claude-default|helper)
+      assert_contains "back up and remove" "$output" ;;
+    esac
     if [ -e "$case_root/pi-before" ]; then
       cmp -s "$case_root/pi-agent/settings.json" "$case_root/pi-before" || fail "$kind conflict changed Pi settings"
     else
       [ ! -e "$case_root/pi-agent/settings.json" ] || fail "$kind conflict changed Pi settings"
     fi
+    if [ -e "$case_root/claude-before" ]; then
+      cmp -s "$case_root/home/.claude/settings.json" "$case_root/claude-before" || fail "$kind conflict changed Claude settings"
+    fi
     unset RUNTIME_TEST_ANTHROPIC_AUTH_TOKEN
   done
+  node -e 'const fs=require("fs"), p=process.argv[1], v=JSON.parse(fs.readFileSync(p)); delete v.defaultProvider; fs.writeFileSync(p, JSON.stringify(v));' "$root/pi-agent/settings.json"
+  unset RUNTIME_TEST_INSTALLER_ARG
+  run_installer "$root" "Linux" 0 >"$output" 2>&1 || { cat "$output"; fail "revert profile routing"; }
+  for profile in council-claude council-gemini council-gpt; do
+    assert_symlink_to "$REPO_ROOT/ai-tools/profiles/$profile.md" "$root/pi-agent/agents/$profile.md"
+    [ ! -e "$root/pi-agent/agents/$profile.md.backup" ] || fail "repo-owned profile backed up during revert"
+  done
+  assert_contains 'personal profile' "$root/pi-agent/agents/personal.md"
+  rm "$root/pi-agent/agents/council-gpt.md"
+  printf 'custom council profile\n' > "$root/pi-agent/agents/council-gpt.md"
+  run_installer "$root" "Linux" 0 >"$output" 2>&1 || { cat "$output"; fail "custom profile backup"; }
+  assert_contains 'custom council profile' "$root/pi-agent/agents/council-gpt.md.backup"
   case_root="$tmp/custom-claude"
   setup_fixture "$case_root" "no" "no"
+  export RUNTIME_TEST_INSTALLER_ARG=--aperture
   export RUNTIME_TEST_CLAUDE_CONFIG_DIR="$case_root/custom-claude"
   run_installer "$case_root" "Linux" 0 >"$output" 2>&1 || { cat "$output"; fail "custom Claude directory"; }
   assert_json "$case_root/custom-claude/settings.json" \
