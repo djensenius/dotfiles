@@ -1,8 +1,8 @@
 ---
 name: council-gemini
-description: Read-only fresh-context council advisor (github-copilot/gemini-3.8-flash) for bounded decisions
+description: Read-only fresh-context council advisor (github-copilot/gemini-4-argon) for bounded decisions
 tools: read, grep, find, ls
-model: github-copilot/gemini-3.8-flash
+model: github-copilot/gemini-4-argon
 thinking: high
 systemPromptMode: replace
 inheritProjectContext: true

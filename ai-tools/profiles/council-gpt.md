@@ -1,8 +1,8 @@
 ---
 name: council-gpt
-description: Read-only fresh-context council advisor (github-copilot/gpt-5.5) for bounded decisions
+description: Read-only fresh-context council advisor (github-copilot/gpt-6.1-sol) for bounded decisions
 tools: read, grep, find, ls
-model: github-copilot/gpt-5.5
+model: github-copilot/gpt-6.1-sol
 thinking: high
 systemPromptMode: replace
 inheritProjectContext: true
