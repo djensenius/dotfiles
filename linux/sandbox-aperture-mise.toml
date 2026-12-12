@@ -1,0 +1,7 @@
+[tools]
+go = "latest"
+"go:github.com/tailscale/aperture-cli/cmd/aperture" = { version = "latest", depends = ["go"] }
+
+[settings]
+auto_install = false
+not_found_auto_install = false

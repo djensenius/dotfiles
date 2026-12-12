@@ -51,6 +51,7 @@ MCP_ADAPTER_SOURCE="npm:pi-mcp-adapter"
 MEMCTX_SOURCE="npm:pi-memctx"
 PI_HERDR_SOURCE="npm:@narumitw/pi-herdr"
 QMD_SOURCE="npm:@tobilu/qmd"
+APERTURE_SOURCE="go:github.com/tailscale/aperture-cli/cmd/aperture"
 # The previous stack used maxedapps/pi-subagents-herdr, which is incompatible
 # with Herdr 0.9.1 (agent.start requires kind + pane). It is removed on upgrade.
 LEGACY_SOURCE_PATTERN='^(npm:@maxedapps/pi-subagents-herdr|git:github\.com/maxedapps/pi-subagents-herdr)(@|$)'
@@ -735,9 +736,9 @@ main() {
     has lockf || die "macOS lockf is required by xbuild"
   fi
 
-  log "Installing mise-managed Node, Pi, Herdr, and qmd"
+  log "Installing mise-managed Node, Go, Pi, Herdr, qmd, and Aperture CLI"
   "$MISE_BIN" -C "$REPO_ROOT" trust "$REPO_ROOT/mise/config.toml" >/dev/null
-  "$MISE_BIN" -C "$REPO_ROOT" install node npm pi herdr "$QMD_SOURCE"
+  "$MISE_BIN" -C "$REPO_ROOT" install node npm go pi herdr "$QMD_SOURCE" "$APERTURE_SOURCE"
   "$MISE_BIN" -C "$REPO_ROOT" reshim
   export PATH="$HOME/.local/share/mise/shims:$PATH"
   hash -r

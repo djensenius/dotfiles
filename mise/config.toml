@@ -64,6 +64,7 @@ tree-sitter = { version = "latest", os = ["linux"], depends = ["rust"], postinst
 
 ## Go packages
 "go:github.com/Gelio/go-global-update" = "latest"
+"go:github.com/tailscale/aperture-cli/cmd/aperture" = { version = "latest", depends = ["go"] }
 
 ## Ruby gems
 "gem:rubocop" = "latest"

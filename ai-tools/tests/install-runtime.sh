@@ -130,7 +130,7 @@ case "$action" in
     printf 'trust:%s\n' "$1" >> "$RUNTIME_TEST_LOG"
     ;;
   install)
-    [ "$#" -eq 5 ] && [ "$*" = "node npm pi herdr ${RUNTIME_TEST_QMD_SOURCE:?}" ] ||
+    [ "$#" -eq 7 ] && [ "$*" = "node npm go pi herdr ${RUNTIME_TEST_QMD_SOURCE:?} go:github.com/tailscale/aperture-cli/cmd/aperture" ] ||
       fail "expected unified runtime install, got: $*"
     : > "$RUNTIME_TEST_STATE/qmd-installed"
     printf 'install:%s\n' "$*" >> "$RUNTIME_TEST_LOG"
@@ -696,7 +696,7 @@ JSON
   fi
 
   assert_count 2 "trust:$REPO_ROOT/mise/config.toml" "$log"
-  assert_count 2 "install:node npm pi herdr $QMD_SOURCE" "$log"
+  assert_count 2 "install:node npm go pi herdr $QMD_SOURCE go:github.com/tailscale/aperture-cli/cmd/aperture" "$log"
   assert_count 2 "reshim" "$log"
   assert_count 2 "which:qmd" "$log"
   assert_count 2 "exec:qmd --version" "$log"
@@ -1034,7 +1034,7 @@ run_qmd_version_failure() {
   [ "$status" -ne 0 ] || fail "$name unexpectedly succeeded"
   assert_contains "mock qmd version failure" "$output"
   assert_contains "mise-managed qmd is unavailable after installing $QMD_SOURCE" "$output"
-  assert_count 1 "install:node npm pi herdr $QMD_SOURCE" "$root/mise.log"
+  assert_count 1 "install:node npm go pi herdr $QMD_SOURCE go:github.com/tailscale/aperture-cli/cmd/aperture" "$root/mise.log"
   assert_count 1 "which:qmd" "$root/mise.log"
   assert_count 1 "exec:qmd --version" "$root/mise.log"
   assert_no_agent_stack_mutations "$name" "$root"

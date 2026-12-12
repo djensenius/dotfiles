@@ -1696,6 +1696,86 @@ install_sandbox_mise() {
     log "Rust uses rustup proxies and respects project toolchains."
 }
 
+check_sandbox_aperture_mise() {
+    local sandbox="$HOME/.local/share/dotfiles-sandbox" config_dir system_config path
+    for path in "$HOME/.local" "$HOME/.local/share" "$sandbox" "$sandbox/aperture-mise-config"; do
+        [ ! -L "$path" ] || die "Aperture mise path is a symlink: $path"
+        [ ! -e "$path" ] || [ -d "$path" ] || die "Aperture mise path is not a directory: $path"
+    done
+    config_dir="$sandbox/aperture-mise-config"
+    system_config="$sandbox/aperture-mise-system.toml"
+    if [ -d "$config_dir" ] && [ -n "$(ls -A "$config_dir")" ]; then
+        die "Aperture mise config directory must be empty: $config_dir"
+    fi
+    if [ -e "$system_config" ] || [ -L "$system_config" ]; then
+        if [ -L "$system_config" ] || [ ! -f "$system_config" ] ||
+            [ ! -r "$system_config" ] || [ -s "$system_config" ]; then
+            die "Conflicting Aperture mise system config: $system_config"
+        fi
+    fi
+}
+
+install_sandbox_aperture() {
+    $DO_MISE || { skip "Skipping Aperture CLI (--skip-mise)"; return; }
+    $DO_MISE_TOOLS || { skip "Skipping Aperture CLI (--skip-mise-tools)"; return; }
+    if [ -e "$HOME/.local/bin/aperture" ] || [ -L "$HOME/.local/bin/aperture" ]; then
+        [ -f "$HOME/.local/bin/aperture" ] && [ -x "$HOME/.local/bin/aperture" ] ||
+            die "Existing ~/.local/bin/aperture is not usable; preserving it."
+        skip "Preserving existing ~/.local/bin/aperture"
+        return
+    fi
+    if have aperture; then
+        skip "Using Aperture CLI from PATH ($(command -v aperture))"
+        return
+    fi
+    check_sandbox_aperture_mise
+    if $DRY_RUN; then
+        log "[dry-run] Install Aperture CLI with isolated mise"
+        return
+    fi
+
+    local mise_bin name tool_dir
+    local config_dir="$HOME/.local/share/dotfiles-sandbox/aperture-mise-config"
+    local system_config="$HOME/.local/share/dotfiles-sandbox/aperture-mise-system.toml"
+    local source="go:github.com/tailscale/aperture-cli/cmd/aperture"
+    local -a network_env=()
+    mkdir -p "$config_dir"
+    if [ ! -e "$system_config" ]; then
+        (umask 077; set -o noclobber; : >"$system_config") ||
+            die "Cannot create Aperture mise system config"
+    fi
+    for name in HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy \
+        SSL_CERT_FILE SSL_CERT_DIR CURL_CA_BUNDLE REQUESTS_CA_BUNDLE GIT_SSL_CAINFO GIT_SSL_CAPATH TMPDIR; do
+        if printenv "$name" >/dev/null; then network_env+=("$name=$(printenv "$name")"); fi
+    done
+    local -a mise_env=(env -i HOME="$HOME" PATH="$PATH" "${network_env[@]}"
+        MISE_CONFIG_DIR="$config_dir" MISE_GLOBAL_CONFIG_FILE="$LINUX_DIR/sandbox-aperture-mise.toml"
+        MISE_SYSTEM_CONFIG_FILE="$system_config" MISE_SYSTEM_CONFIG_DIR="$config_dir"
+        MISE_CEILING_PATHS="$HOME" MISE_AUTO_INSTALL=false MISE_NOT_FOUND_AUTO_INSTALL=false)
+    if have mise; then
+        mise_bin="$(command -v mise)"
+    elif [ -x "$HOME/.local/bin/mise" ]; then
+        mise_bin="$HOME/.local/bin/mise"
+    elif [ -e "$HOME/.local/bin/mise" ] || [ -L "$HOME/.local/bin/mise" ]; then
+        die "Existing ~/.local/bin/mise is not usable; preserving it."
+    else
+        have curl || die "curl is required to install mise"
+        (cd -- "$HOME" && "${mise_env[@]}" bash -o pipefail -c 'curl -fsSL https://mise.run | sh') ||
+            die "mise installer failed"
+        mise_bin="$HOME/.local/bin/mise"
+    fi
+    [ -x "$mise_bin" ] || die "Selected mise is not usable: $mise_bin"
+    (cd -- "$HOME" && "${mise_env[@]}" "$mise_bin" -C "$HOME" trust "$LINUX_DIR/sandbox-aperture-mise.toml")
+    (cd -- "$HOME" && "${mise_env[@]}" "$mise_bin" -C "$HOME" install go "$source")
+    tool_dir="$(cd -- "$HOME" && "${mise_env[@]}" "$mise_bin" -C "$HOME" where "$source")" ||
+        die "Cannot locate installed Aperture CLI"
+    [ -x "$tool_dir/bin/aperture" ] || die "Installed Aperture CLI is unavailable in $tool_dir/bin"
+    mkdir -p "$HOME/.local/bin"
+    ln -s "$tool_dir/bin/aperture" "$HOME/.local/bin/aperture" ||
+        die "Cannot expose Aperture CLI; preserving existing path"
+    ok "Installed Aperture CLI"
+}
+
 check_full_fish_version() {
     local fish version major minor
     fish="$(selected_fish)"
@@ -1967,6 +2047,14 @@ run_installation() {
         if $SANDBOX_MISE && $DO_MISE; then
             check_sandbox_mise
         fi
+        if $APERTURE && ! $FULL_SETUP && $DO_MISE && $DO_MISE_TOOLS; then
+            if [ -e "$HOME/.local/bin/aperture" ] || [ -L "$HOME/.local/bin/aperture" ]; then
+                [ -f "$HOME/.local/bin/aperture" ] && [ -x "$HOME/.local/bin/aperture" ] ||
+                    die "Existing ~/.local/bin/aperture is not usable; preserving it."
+            elif ! have aperture; then
+                check_sandbox_aperture_mise
+            fi
+        fi
     fi
     install_packages
     if $FULL_SETUP; then
@@ -2022,6 +2110,9 @@ run_installation() {
         fi
         if $SANDBOX_MISE; then
             install_sandbox_mise
+        fi
+        if $APERTURE && ! $FULL_SETUP; then
+            install_sandbox_aperture
         fi
         step "Done"
         log "Start a new Fish shell; ~/.local/bin is added to PATH by the sandbox profile."

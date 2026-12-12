@@ -2605,7 +2605,100 @@ else:
         self.assertIn("Cannot verify Hermes version", output)
         self.assertFalse((self.home / ".config").exists())
 
+    def test_aperture_cli_isolated_install_and_rerun(self):
+        source = "go:github.com/tailscale/aperture-cli/cmd/aperture"
+        tool = self.case / "installed-aperture"
+        (tool / "bin").mkdir(parents=True)
+        binary = tool / "bin/aperture"
+        binary.write_text("#!/bin/sh\necho aperture-test\n")
+        binary.chmod(0o755)
+        self.mock("mise", f"""env | sort >>"{self.log}"
+printf 'CALL %s\\n' "$*" >>"{self.log}"
+case "$*" in *" where {source}") printf '%s\\n' {shlex.quote(str(tool))};; esac
+""")
+        self.env.update(MISE_CONFIG_DIR="/hostile-config",
+                        MISE_GLOBAL_CONFIG_FILE="/hostile-global",
+                        MISE_SYSTEM_CONFIG_DIR="/hostile-system")
+        endpoint = self.case / "aperture-config"
+        endpoint.write_text("existing endpoint\n")
+        self.env["APERTURE_CONFIG"] = str(endpoint)
+        command = [str(ROOT / "install-linux"), "--ai-sandbox", "--aperture",
+                   "--skip-packages", "--yes"]
+        for _ in range(2):
+            result = subprocess.run(command, env=self.env, cwd=ROOT, text=True, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        link = self.home / ".local/bin/aperture"
+        self.assertEqual(link.resolve(), binary)
+        self.assertEqual(subprocess.check_output([str(link)], text=True).strip(), "aperture-test")
+        log = self.log.read_text()
+        self.assertEqual(log.count(f"install go {source}"), 1)
+        self.assertIn(f"MISE_GLOBAL_CONFIG_FILE={ROOT}/linux/sandbox-aperture-mise.toml\n", log)
+        self.assertIn(f"MISE_CONFIG_DIR={self.home}/.local/share/dotfiles-sandbox/aperture-mise-config\n", log)
+        self.assertIn("MISE_AUTO_INSTALL=false\n", log)
+        self.assertIn(f"MISE_SYSTEM_CONFIG_FILE={self.home}/.local/share/dotfiles-sandbox/aperture-mise-system.toml\n", log)
+        self.assertNotIn("MISE_ENV=", log)
+        self.assertEqual(endpoint.read_text(), "existing endpoint\n")
+        self.assertFalse((self.home / ".config/mise").exists())
+
+    def test_aperture_cli_skip_and_existing_command(self):
+        command = [str(ROOT / "install-linux"), "--ai-sandbox", "--aperture",
+                   "--skip-packages", "--yes"]
+        for flag in ("--skip-mise", "--skip-mise-tools", "--dry-run"):
+            result = subprocess.run([*command, flag], env=self.env, cwd=ROOT,
+                                    text=True, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertFalse(self.log.exists())
+            self.assertFalse((self.home / ".local/bin/aperture").exists())
+        self.mock("aperture", 'echo user-owned')
+        result = subprocess.run(command, env=self.env, cwd=ROOT, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Using Aperture CLI from PATH", result.stdout)
+        self.assertFalse(self.log.exists())
+
+    def test_aperture_cli_with_sandbox_mise(self):
+        source = "go:github.com/tailscale/aperture-cli/cmd/aperture"
+        tool = self.case / "installed-aperture"
+        (tool / "bin").mkdir(parents=True)
+        binary = tool / "bin/aperture"
+        binary.write_text("#!/bin/sh\nexit 0\n")
+        binary.chmod(0o755)
+        self.mock("mise", f"""if [ "$1" = --version ]; then echo "mise 2026"; exit; fi
+printf '%s\\n' "$*" >>"{self.log}"
+case "$*" in *" where {source}") printf '%s\\n' {shlex.quote(str(tool))};; esac
+""")
+        self.run_setup("--aperture", "--skip-packages")
+        self.assertEqual((self.home / ".local/bin/aperture").resolve(), binary)
+        self.assertIn(f"install go {source}", self.log.read_text())
+        self.assertTrue((self.home / ".local/share/dotfiles-sandbox/mise.toml").is_symlink())
+
+    def test_aperture_cli_preserves_dangling_local_entry(self):
+        local = self.home / ".local/bin/aperture"
+        local.parent.mkdir(parents=True)
+        local.symlink_to("user-target")
+        result = subprocess.run(
+            [str(ROOT / "install-linux"), "--ai-sandbox", "--aperture", "--skip-packages", "--yes"],
+            env=self.env, cwd=ROOT, text=True, capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Existing ~/.local/bin/aperture is not usable", result.stdout + result.stderr)
+        self.assertEqual(os.readlink(local), "user-target")
+        self.assertFalse((self.home / ".config").exists())
+        self.assertFalse(self.log.exists())
+
+    def test_aperture_cli_conflicting_mise_config_stops_before_changes(self):
+        config = self.home / ".local/share/dotfiles-sandbox/aperture-mise-system.toml"
+        config.parent.mkdir(parents=True)
+        config.write_text("user config\n")
+        result = subprocess.run(
+            [str(ROOT / "install-linux"), "--ai-sandbox", "--aperture", "--skip-packages", "--yes"],
+            env=self.env, cwd=ROOT, text=True, capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Conflicting Aperture mise system config", result.stdout + result.stderr)
+        self.assertEqual(config.read_text(), "user config\n")
+        self.assertFalse((self.home / ".config").exists())
+        self.assertFalse(self.log.exists())
+
     def test_isolated_tools_and_rerun(self):
+        self.mock("aperture", 'echo existing-aperture')
         user_config = self.home / ".config/mise/config.toml"
         user_config.parent.mkdir(parents=True)
         user_config.write_text('[tools]\nruby = "latest"\n')
