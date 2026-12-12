@@ -606,7 +606,7 @@ assert_shared_config() {
     'value.defaultProvider === "github-copilot" && value.defaultModel === "gpt-6.1-sol" && value.defaultThinkingLevel === "medium" && value.theme === "system" && value.tuiMode === "fullscreen" && value.quietStartup === "header"' \
     "$name settings merge did not apply shared top-level values"
   assert_json "$agent_dir/settings.json" \
-    'value.subagents.localSetting === "preserved" && value.subagents.agentOverrides.worker.model === "github-copilot/gpt-5.5" && value.subagents.agentOverrides.scout.model === "github-copilot/gpt-5.4-mini" && value.subagents.agentOverrides.researcher.model === "github-copilot/gemini-3.8-flash" && value.subagents.agentOverrides.reviewer.model === "github-copilot/claude-opus-5.5" && value.subagents.agentOverrides.oracle.model === "github-copilot/claude-opus-5.5" && value.subagents.agentOverrides.localOnly.description === "preserved"' \
+    'value.subagents.localSetting === "preserved" && value.subagents.agentOverrides.worker.model === "github-copilot/claude-sonnet-5.5" && value.subagents.agentOverrides.scout.model === "github-copilot/gpt-6-luna" && value.subagents.agentOverrides.researcher.model === "github-copilot/gemini-4-argon" && value.subagents.agentOverrides.reviewer.model === "github-copilot/claude-opus-5.5" && value.subagents.agentOverrides.oracle.model === "github-copilot/gpt-6.2-astra" && value.subagents.agentOverrides.localOnly.description === "preserved"' \
     "$name settings merge did not preserve or override nested subagent values"
   assert_json "$agent_dir/extensions/subagent/config.json" \
     'value.fleetView === true && value.asyncWidget === false && value.authorityPolicy.inspectorOpen === "auto" && value.authorityPolicy.projectOpen === "confirm"' \

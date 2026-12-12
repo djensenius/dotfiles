@@ -1782,11 +1782,15 @@ also sets these builtin subagent model overrides:
 
 | Agent | Model |
 | --- | --- |
-| `scout` | `github-copilot/gpt-5.4-mini` |
-| `researcher` | `github-copilot/gemini-3.8-flash` |
-| `worker` | `github-copilot/gpt-5.5` |
+| `scout` | `github-copilot/gpt-6-luna` |
+| `researcher` | `github-copilot/gemini-4-argon` |
+| `worker` | `github-copilot/claude-sonnet-5.5` |
 | `reviewer` | `github-copilot/claude-opus-5.5` |
-| `oracle` | `github-copilot/claude-opus-5.5` |
+| `oracle` | `github-copilot/gpt-6.2-astra` |
+
+Re-run `./ai-tools/install.sh` to merge these settings into Pi's user
+configuration; models are selected at runtime and do not require separate
+model-package installation.
 
 The installer also installs `npm:@tobilu/qmd` through mise so the
 `pi-memory` `memory_search` command has its qmd CLI dependency. Like Pi and
