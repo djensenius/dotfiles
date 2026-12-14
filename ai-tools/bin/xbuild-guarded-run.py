@@ -150,6 +150,19 @@ class GuardedRun:
     # Signals are reported through a nonblocking pipe watched by kqueue, so
     # they are never lost between spawning a child and recording its pid.
     def install_signals(self):
+        # Precondition for every child we start: our own SIGCHLD must not be
+        # ignored. An inherited SIG_IGN (or SA_NOCLDWAIT) makes the kernel reap
+        # children at exit, so their status is lost, subprocess reports 0, and
+        # their pids stop being reserved. SIG_DFL keeps them waitable until we
+        # decide. Only this process' own disposition is changed, and SIGCHLD is
+        # deliberately not one of HANDLED_SIGNALS (a child exit is no abort).
+        try:
+            signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+            if signal.getsignal(signal.SIGCHLD) != signal.SIG_DFL:
+                raise OSError("SIGCHLD disposition did not change")
+        except (OSError, ValueError, RuntimeError):
+            raise Finish("error", EXIT_ERROR,
+                         "cannot make child exit statuses waitable") from None
         signal.set_wakeup_fd(self.wake_write, warn_on_full_buffer=False)
         for number in HANDLED_SIGNALS:
             self.old_handlers[number] = signal.signal(number, lambda *_: None)
@@ -255,11 +268,25 @@ class GuardedRun:
         """True once the child exited; it stays unreaped (pid reserved) until reap()."""
         return pid in self.exited
 
-    def reap(self, child):
-        """Collect a child's status. Callers only wait after has_exited() or a SIGKILL."""
-        status = child.wait()
+    def reap(self, child, needs_status=True):
+        """Collect a child's status. Callers only wait after has_exited() or a SIGKILL.
+
+        waitpid is called directly: Popen.wait() reports 0 when the child was
+        already reaped elsewhere (ECHILD), which would turn a lost status into
+        success. A status that matters fails closed instead.
+        """
+        try:
+            _, raw = os.waitpid(child.pid, 0)
+        except ChildProcessError:
+            self.exited.discard(child.pid)
+            if needs_status:
+                raise Finish("error", EXIT_ERROR,
+                             "a child's exit status was lost (reaped elsewhere)") from None
+            child.returncode = 0
+            return 0
         self.exited.discard(child.pid)
-        return status
+        child.returncode = os.waitstatus_to_exitcode(raw)
+        return child.returncode
 
     def wait_until(self, condition, deadline, mode="run"):
         """Block event-driven; return ok, timeout, signal or integrity.
@@ -309,7 +336,7 @@ class GuardedRun:
                 if self.wait_until(lambda: self.has_exited(child.pid),
                                    time.monotonic() + self.grace, mode="grace") != "ok":
                     child.kill()
-                self.reap(child)
+                self.reap(child, needs_status=False)
                 self.finish_for(outcome, queue=True)
             return self.reap(child)
         except Finish:
@@ -427,7 +454,7 @@ class GuardedRun:
         leader_gone = self.wait_until(lambda: self.has_exited(child.pid),
                                       time.monotonic() + self.grace, mode="final") == "ok"
         if leader_gone:
-            self.reap(child)
+            self.reap(child, needs_status=False)
         # Only now watch the lifeline: edge-triggered, so an early EOF from a
         # leader that closed it cannot spin the earlier waits.
         self.kq.control([select.kevent(
