@@ -350,6 +350,19 @@ class GuardedRun:
                 self.watch_exit(child.pid)
                 outcome = self.wait_until(
                     lambda: self.has_exited(child.pid), time.monotonic() + self.max_run)
+                if outcome == "ok":
+                    # The leader has exited but is NOT reaped yet, so its pid still
+                    # reserves the group. Decide on everything queued at this
+                    # boundary first: a lost lock vnode (even if the name was
+                    # restored) or a signal must not become a success, and any
+                    # residual workers must be cancelled while killpg is safe.
+                    # Integrity outranks a signal, as in wait_until.
+                    self.pump(0)
+                    self.note_integrity()
+                    if self.integrity_error:
+                        outcome = "integrity"
+                    elif self.signals:
+                        outcome = "signal"
                 if outcome != "ok":
                     self.abort(child, life_read, outcome)
                     self.finish_for(outcome, queue=False)
@@ -361,14 +374,15 @@ class GuardedRun:
                 if child.returncode is None:
                     self.abort(child, life_read, "error")
                 raise
-            # Consume lock events queued before the exit became visible; a
-            # lost vnode is fatal even if the name has since been restored.
+            # Reaped: from here only the result can change, never the group.
             self.pump(0)
             self.note_integrity()
-            problem = self.integrity_error or self.identity_problem()
-            if problem:
+            if self.integrity_error:
                 raise Finish("integrity-abort", EXIT_INTEGRITY,
-                             f"{problem} while the command ran; its result is not trustworthy")
+                             f"{self.integrity_error} while the command ran; "
+                             "its result is not trustworthy")
+            if self.signals:
+                self.finish_for("signal", queue=False)
             if not self.lifeline_closed(life_read):
                 log("warning: processes started by the command are still running and may "
                     "keep the build lock held until they exit (they are left alone)")
