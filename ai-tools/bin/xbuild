@@ -132,7 +132,9 @@ on_signal() {
   }
   if [ -n "$work_pid" ]; then
     # Only the work's own process group; never this script's or the caller's.
+    # CONT makes sure a stopped work group can act on the signal.
     kill -s "$1" -- "-$work_pid" 2>/dev/null
+    kill -s CONT -- "-$work_pid" 2>/dev/null
   else
     pending_signals="$pending_signals $1"
   fi
@@ -144,15 +146,83 @@ install_signal_traps() {
 }
 
 # Run one command as supervised work; its status is left in work_status.
-# Without a terminal on stdin, job control gives it its own process group with
-# default signal dispositions (bash would otherwise make a plain background
-# job ignore INT/QUIT), and `wait` lets a trap forward each signal at once.
-# `<&0` keeps the caller's stdin. With a terminal stdin the command stays a
-# foreground job, as before: Ctrl-C reaches it through the terminal's group,
-# but bash defers our traps until it exits, so a TERM/HUP sent only to this
-# script's pid is acted on after the work finishes.
+#
+# With a terminal on stdin the command stays a foreground job: Ctrl-C reaches
+# it through the terminal's group, but bash defers our traps until it exits,
+# so a TERM/HUP sent only to this script's pid is acted on after the work
+# finishes. Without one (agents, CI, pipes) the work is a job with its own
+# process group (job control: default signal dispositions, since bash would
+# otherwise make a plain background job ignore INT/QUIT), `<&0` keeps the
+# caller's stdin, and `wait` lets a trap forward each signal at once.
+#
+# That group is separate from the caller's, so a SIGKILL of this script (or of
+# the caller's whole group, as `timeout -k` and agent harnesses do) could not
+# reach it. A watchdog in the work's own group covers that: only this script
+# holds the writer of a private FIFO, so when it dies for any reason the
+# watchdog sees EOF and SIGKILLs its own group, which is the work's group and
+# never the caller's. Because a wrong `kill -KILL 0` would be catastrophic the
+# watchdog first proves that it is in a group led by its parent (the work
+# leader, which replaces the subshell by exec), and the work is not started
+# until the watchdog reports that it is armed.
+# shellcheck disable=SC2016 # runs under /bin/sh -c, not here
+guard_watchdog='
+trap "" INT TERM HUP
+exec 9>&- 8>&-
+fifo=$1
+ready=$2
+leader=$PPID
+exec >/dev/null 2>&1
+set -- $(/bin/ps -o pgid= -p $$)
+if [ "$1" != "$leader" ]; then
+  echo failed >"$ready"
+  exit 70
+fi
+exec <"$fifo"
+echo armed >"$ready"
+/bin/cat >/dev/null
+kill -KILL 0
+'
+guard_dir=""
+
+guard_close() {
+  exec 8>&-
+}
+
+guard_cleanup() {
+  guard_close
+  [ -z "$guard_dir" ] || /bin/rm -rf "$guard_dir"
+  guard_dir=""
+}
+
+# True while bash still has the work as a job (state, not a bare pid probe).
+work_job_alive() {
+  local jobs_list
+  jobs_list="$(jobs -p)"
+  case "
+$jobs_list
+" in
+    *"
+$work_pid
+"*) return 0 ;;
+  esac
+  return 1
+}
+
+# True if the work leader is stopped (SIGSTOP/SIGTTIN/SIGTTOU). Bash 3.2 `wait`
+# never reports a stop; bash >= 5 returns early for it.
+work_job_stopped() {
+  local state
+  state="$(/bin/ps -o stat= -p "$work_pid" 2>/dev/null)"
+  case "$state" in
+    T*) return 0 ;;
+  esac
+  return 1
+}
+
 work_status=0
+work_cancelled=""
 run_work() {
+  work_cancelled=""
   if [ -n "$signal_status" ]; then
     work_status=0
     return
@@ -163,25 +233,69 @@ run_work() {
     work_status=$?
     return
   fi
+  guard_dir="$(/usr/bin/mktemp -d "${TMPDIR:-/tmp}/xbuild-guard.XXXXXX")" || guard_dir=""
+  if [ -z "$guard_dir" ] || ! /usr/bin/mkfifo "$guard_dir/w" "$guard_dir/r"; then
+    echo "xbuild: cannot create the work guard; not starting the work" >&2
+    guard_cleanup
+    work_status=125
+    work_cancelled=1
+    return
+  fi
+  exec 8<>"$guard_dir/w"
   set -m
   # The subshell resets our traps and execs in place, so work_pid is the tool.
   # A bare `"$@" &` would let a signal sent right after the fork hit the
   # forked shell (still holding our trap handlers) and be lost at exec.
-  ( trap - INT TERM HUP; exec "$@" ) <&0 &
+  # It never holds the FIFO writer (fd 8), and removes the guard files once
+  # both ends are open, so nothing is left behind even if this script dies.
+  (
+    exec 8>&-
+    trap - INT TERM HUP
+    exec 6<>"$guard_dir/r"
+    /bin/sh -c "$guard_watchdog" xbuild-watchdog "$guard_dir/w" "$guard_dir/r" &
+    watchdog=$!
+    ack=""
+    read -r -t 10 -u 6 ack
+    if [ "$ack" != armed ]; then
+      echo "xbuild: could not arm the work watchdog; not starting the work" >&2
+      kill -KILL "$watchdog" 2>/dev/null
+      exit 125
+    fi
+    exec 6>&-
+    /bin/rm -rf "$guard_dir"
+    exec "$@"
+  ) <&0 &
   work_pid=$!
-  local pending
+  local pending stopped_work=""
   for pending in $pending_signals; do
     kill -s "$pending" -- "-$work_pid" 2>/dev/null
+    kill -s CONT -- "-$work_pid" 2>/dev/null
   done
   pending_signals=""
   while :; do
     wait "$work_pid"
     work_status=$?
-    # A forwarded signal makes wait return early; keep waiting for the child.
-    kill -0 "$work_pid" 2>/dev/null || break
+    work_job_alive || break
+    # Still ours: a forwarded signal made wait return early, or (bash >= 5)
+    # the work was stopped. Never spin on a stopped job: cancel it instead.
+    if [ -z "$stopped_work" ] && work_job_stopped; then
+      stopped_work=1
+      echo "xbuild: the work was stopped (SIGSTOP/SIGTTIN/SIGTTOU); cancelling it" >&2
+      guard_close
+    fi
   done
   set +m
   work_pid=""
+  # The subshell removes the guard files once armed; leftovers mean it never was.
+  [ ! -e "$guard_dir/r" ] || work_cancelled=1
+  # Normal end: closing the writer lets the watchdog cancel anything the work
+  # left behind in its own group (and itself); detached processes and anything
+  # outside that group are never touched.
+  guard_cleanup
+  if [ -n "$stopped_work" ]; then
+    work_status=125
+    work_cancelled=1
+  fi
 }
 
 finish_if_signaled() {
@@ -218,6 +332,7 @@ if [ "$is_cleanup" = 1 ]; then
   run_work python3 "$source_dir/xbuild-cleanup-derived-data.py" "${@:2}"
   rc=$work_status
   finish_if_signaled
+  [ -z "$work_cancelled" ] || exit "$rc"
   if ! lock_identity_ok; then
     echo "xbuild: build lock path changed during cleanup; the result is not trustworthy" >&2
     [ "$rc" -ne 0 ] && exit "$rc"
@@ -229,6 +344,8 @@ fi
 run_work xcodebuild "${args[@]}"
 rc=$work_status
 finish_if_signaled
+# Cancelled or never started: no result to trust and no simulator cleanup.
+[ -z "$work_cancelled" ] || exit "$rc"
 
 if ! lock_identity_ok; then
   echo "xbuild: build lock path changed during the build; the result is not trustworthy" >&2
@@ -239,6 +356,12 @@ fi
 finish_if_signaled
 if [ "$is_test" = 1 ] && [ "${XBUILD_KEEP_SIMS:-0}" != "1" ]; then
   xcrun simctl shutdown all >/dev/null 2>&1 || true
+  # Bash defers traps while xcrun runs; a signal that arrived meanwhile must
+  # not turn into a plain success.
+  if [ -n "$signal_status" ]; then
+    echo "xbuild: interrupted by SIG$signal_name during simulator shutdown" >&2
+    exit "$signal_status"
+  fi
 fi
 
 exit "$rc"

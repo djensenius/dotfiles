@@ -240,7 +240,11 @@ class GuardedRun:
 
     @staticmethod
     def has_exited(pid):
-        """Peek at a child's exit without reaping it, keeping its pid reserved."""
+        """Peek at a child's exit without reaping it, keeping its pid reserved.
+
+        Every wait re-evaluates this after each wake-up, so it never depends on
+        whether the NOTE_EXIT event or the zombie became visible first.
+        """
         return os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
 
     def wait_until(self, condition, deadline, mode="run"):
