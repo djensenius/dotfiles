@@ -1374,6 +1374,23 @@ if "kqueue-error" in hooks:
     select.kqueue = broken_kqueue
 if "lockf-missing" in hooks:
     module.LOCKF = "/nonexistent/lockf"
+original_abort = module.GuardedRun.abort
+
+
+def abort(self, child, life_read, outcome):
+    if "queued-second" in hooks and not state.get("second_sent"):
+        state["second_sent"] = True
+        # A second, distinguishable owner signal is delivered AND drained before
+        # the abort starts (no reliance on coalescing or timing).
+        os.kill(os.getpid(), signal.SIGINT)
+        select.select([self.wake_read], [], [], 5)
+        self.pump(0)
+        if len(self.signals) < (2 if outcome == "signal" else 1):
+            os._exit(99)
+    return original_abort(self, child, life_read, outcome)
+
+
+module.GuardedRun.abort = abort
 module.subprocess.Popen = RecordingPopen
 module.GuardedRun.run_command = run_command
 module.GuardedRun.reap = reap
@@ -1434,6 +1451,107 @@ class GuardedRunExitBoundaryTests(unittest.TestCase):
     def lock_free_within(self, seconds):
         return subprocess.run([LOCKF, "-k", "-s", "-t", str(seconds), str(self.lock),
                                "/usr/bin/true"]).returncode == 0
+
+    def popen_boundary(self, hooks, script, options):
+        self.pids = self.base / "children.pids"
+        replacement = self.base / "replacement"
+        replacement.write_text("replacement")
+        process = subprocess.Popen(
+            [sys.executable, "-B", "-c", BOUNDARY_DRIVER, str(BIN / "xbuild-guarded-run.py"),
+             "--lock", str(self.lock), *options, "--", "/bin/bash", "-c", script],
+            cwd=self.base, text=True, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, preexec_fn=default_interrupt_signals,
+            env={"PATH": "/usr/bin:/bin", "HOME": str(self.base),
+                 "BOUNDARY_HOOKS": ",".join(hooks), "BOUNDARY_LOCK": str(self.lock),
+                 "BOUNDARY_REPLACEMENT": str(replacement), "BOUNDARY_PIDS": str(self.pids)})
+        self.addCleanup(lambda: (process.kill() if process.poll() is None else None,
+                                 process.communicate()))
+        return process
+
+    def stubborn_script(self, ready):
+        # Ignores TERM and INT; only SIGKILL or a normal exit ends it.
+        program = self.base / f"stubborn-{ready.name}.py"
+        program.write_text(
+            "import pathlib, signal, sys, time\n"
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            "signal.signal(signal.SIGINT, signal.SIG_IGN)\n"
+            f"pathlib.Path({str(ready)!r}).touch()\n"
+            "time.sleep(60)\n")
+        return f"exec {sys.executable} {program} {self.cookie}"
+
+    def wait_ready(self, ready, process):
+        deadline = time.monotonic() + 10
+        while not ready.exists():
+            if process.poll() is not None:
+                self.fail(f"exited early: {process.communicate()}")
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.005)
+
+    def assert_prompt_escalation(self, process, expected, result, started):
+        _, error = process.communicate(timeout=5)  # the configured grace is 30 s
+        self.assertEqual(process.returncode, expected, error)
+        self.assertIn(f"result={result} exit={expected}", error)
+        self.assertLess(time.monotonic() - started, 5)
+        self.children_gone()
+        self.assertTrue(self.lock_free_within(10))
+        self.assertIsNone(self.sentinel.poll())
+
+    def test_a_second_signal_delivered_before_the_abort_escalates_at_once(self):
+        ready = self.base / "ready"
+        process = self.popen_boundary(
+            ["queued-second"], self.stubborn_script(ready),
+            ["--max-wait", "5", "--max-run", "60", "--grace", "30"])
+        self.wait_ready(ready, process)
+        started = time.monotonic()
+        process.send_signal(signal.SIGTERM)  # the initiating signal: result 128+15
+        self.assert_prompt_escalation(process, 143, "signal", started)
+
+    def test_queued_owner_signal_survives_an_integrity_or_timeout_abort(self):
+        for label, options, expected, result in (
+                ("integrity", ["--max-wait", "5", "--max-run", "60", "--grace", "30"], 70,
+                 "integrity-abort"),
+                ("timeout", ["--max-wait", "5", "--max-run", "0.5", "--grace", "30"], 124,
+                 "run-timeout")):
+            with self.subTest(label=label):
+                ready = self.base / f"ready-{label}"
+                process = self.popen_boundary(["queued-second"], self.stubborn_script(ready),
+                                              options)
+                self.wait_ready(ready, process)
+                started = time.monotonic()
+                if label == "integrity":
+                    os.rename(self.base / "replacement", self.lock)
+                self.assert_prompt_escalation(process, expected, result, started)
+                if label == "integrity":
+                    self.lock.unlink()
+
+    def test_a_single_initial_signal_still_grants_the_command_its_grace(self):
+        ready, termed, release = (self.base / "ready", self.base / "termed",
+                                  self.base / "release")
+        done = self.base / "exited-normally"
+        program = self.base / "graceful.py"
+        program.write_text(
+            "import pathlib, signal, sys, time\n"
+            "def handler(*_):\n"
+            f"    pathlib.Path({str(termed)!r}).touch()\n"
+            f"    while not pathlib.Path({str(release)!r}).exists():\n"
+            "        time.sleep(0.01)\n"
+            f"    pathlib.Path({str(done)!r}).touch()\n"
+            "    sys.exit(0)\n"
+            "signal.signal(signal.SIGTERM, handler)\n"
+            f"pathlib.Path({str(ready)!r}).touch()\n"
+            "time.sleep(60)\n")
+        script = f"exec {sys.executable} {program} {self.cookie}"
+        process = self.popen_boundary([], script, ["--max-wait", "5", "--max-run", "60",
+                                                    "--grace", "30"])
+        self.wait_ready(ready, process)
+        process.send_signal(signal.SIGTERM)
+        self.wait_ready(termed, process)  # the command saw the forwarded TERM: abort is in grace
+        self.assertIsNone(process.poll())  # not mistaken for an escalation
+        release.touch()
+        _, error = process.communicate(timeout=10)
+        self.assertEqual(process.returncode, 143, error)
+        self.assertTrue(done.exists())  # it exited by itself, was never SIGKILLed
+        self.assertIn("result=signal exit=143", error)
 
     def assert_group_cancelled(self, worker):
         # The runner settled before returning; these only verify its effects.

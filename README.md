@@ -2195,7 +2195,9 @@ While queued **and** while the command runs, deletion, rename, revocation,
 replacement or symlinking of the lock file or a rename/deletion of its
 directory is fatal. The runner then signals only the command's process group:
 the received SIGINT/SIGTERM/SIGHUP is forwarded as is (SIGTERM for lock loss
-or an expired `--max-run`); a further signal skips the remaining grace; when the
+or an expired `--max-run`); a further signal skips the remaining grace (also one already delivered before
+the abort began; the initiating signal alone does not, and queued signals are kept
+for integrity, timeout and error aborts too); when the
 command exits or `--grace` expires the runner sends SIGKILL to the group, waits
 for the command to be reaped and for the group's lifeline pipe to close, and
 only then releases the lock. The runner never recreates or unlinks the lock.
