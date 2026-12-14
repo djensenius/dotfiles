@@ -2058,8 +2058,8 @@ xbuild cleanup-derived-data --delete    # revalidates and removes eligible entri
 ```
 
 Cleanup requires `python3` 3.11+ on `PATH` with symlink-safe standard-library
-filesystem support; this dependency is checked only for cleanup, not builds or
-non-macOS installations. It scans direct children of
+filesystem support; this dependency is checked only for cleanup and `xbuild run`, not
+ordinary builds or non-macOS installations. It scans direct children of
 `~/Library/Developer/Xcode/DerivedData`, or the explicit
 `XBUILD_DERIVED_DATA_ROOT` when set. It never removes the root or a workspace.
 Only XML/binary `info.plist` files with an absolute `WorkspacePath` identifying a
@@ -2090,7 +2090,73 @@ Selection and deletion hold the **same native `xbuild` lock** as builds
 (`${TMPDIR:-/tmp}/xbuild-${USER}.lock`), and cleanup invokes neither `xcodebuild`
 nor simulator shutdown. The lock only coordinates callers using the same user
 and `TMPDIR`; Xcode's GUI, direct builds, and other processes do not honor it.
-Stop those writers before cleanup. Metadata, workspace state, identity, age, and
+Stop those writers before cleanup.
+
+##### Shared lock rules and `xbuild run`
+
+The lock is one persistent file, `${TMPDIR:-/tmp}/xbuild-${USER}.lock`, locked
+with BSD `flock(2)` semantics. Ordinary `xbuild` opens it on descriptor 9 and runs
+`lockf 9`; descriptor mode implies `-k`, so the file is kept. Any other
+cooperating caller that locks it **by pathname** must use
+`lockf -k "${TMPDIR:-/tmp}/xbuild-${USER}.lock" COMMAND...`. Without `-k`, `lockf`
+unlinks the file on exit even while others hold or wait on the old inode, and a
+later caller then locks a new inode and overlaps. Nobody may unlink, rename or
+replace the file as cleanup or retry.
+
+Ordinary `xbuild` (no Python needed) now checks, after acquiring the lock and
+again after the command, that descriptor 9 and the lock pathname are the same
+regular, non-symlink file (opened without truncation, not through a symlink). A
+mismatch prints an error, exits nonzero (the command's own nonzero status when it
+has one), and skips simulator shutdown, so a changed lock is never reported as a
+clean success. These are point checks at admission and completion; they do not
+prove the lock was intact in between.
+
+For a long guarded batch, use the explicit mode, which needs `python3` 3.11+ and
+macOS kqueue (a missing prerequisite fails before any work; ordinary builds are
+unaffected):
+
+```bash
+xbuild run --max-wait 4500 --max-run 7200 [--grace 10] -- COMMAND [ARGS...]
+```
+
+It uses the same path and the same native descriptor lock (it runs
+`/usr/bin/lockf` on a descriptor it opened without truncation or symlink
+following), then runs `COMMAND` directly (no shell, exact arguments, no default
+`-derivedDataPath`/worker arguments, never simulator shutdown) in its own
+session/process group. `--max-wait` (queue budget, `0` = one immediate attempt)
+and `--max-run` (command budget) are required, finite, and at most 7 days;
+`--grace` (default 10, at most 300) is the TERM-to-KILL delay. Waiting is
+event-driven by kqueue (lock-file and directory vnode events, child exit,
+signals, deadlines), with no polling.
+
+While queued **and** while the command runs, deletion, rename, revocation,
+replacement or symlinking of the lock pathname is fatal: the runner stops the
+command's process group (TERM, then KILL after `--grace`), waits for it, and
+only then releases the lock. SIGINT/SIGTERM/SIGHUP and an expired `--max-run`
+use the same cleanup, and only the command's own group is signalled. The
+runner never recreates or unlinks the lock. The final stderr line is always
+`xbuild-run: result=<name> exit=<n>`; use it to classify, since a command may
+legitimately exit with the same number:
+
+| result | exit | meaning |
+| --- | --- | --- |
+| `command-exit` / `command-signal` | the command's status / 128+signal | normal completion (the lock identity is checked again afterwards) |
+| `queue-timeout` | 75 | `--max-wait` expired; the command never started |
+| `run-timeout` | 124 | `--max-run` expired; the command group was stopped |
+| `integrity-abort` | 70 | lock path lost or replaced; never reported as success |
+| `signal` | 128+signal | the runner was signalled; the command group was stopped |
+| `spawn-failed` | 126/127 | command not executable / not found (checked before queueing too) |
+| `error` | 1 | other failure; usage errors exit 2 before any work |
+
+Limits: the command inherits the lock descriptor and a private lifeline pipe,
+so if the runner is killed with SIGKILL the lock stays held while its tree runs.
+Processes the command moves to a new session/group (or daemons it leaves
+behind) are outside the owned group; if they still hold the lifeline after
+cleanup the runner says so. After a normal exit the command's leftover
+background processes are not killed. Same-user processes that mutate an ancestor
+directory of the lock, or non-cooperating tools, can still defeat an advisory
+lock. Inside `xbuild run`, `XBUILD_RUN_ACTIVE=1` is set and nested `xbuild`
+calls fail fast instead of deadlocking on the held lock. Metadata, workspace state, identity, age, and
 relevant removal checks are repeated before deletion, and descriptor-relative
 removal does not follow symlinks. Recursive deletion is not transactional:
 permission or filesystem changes, or other races after preflight, can still cause

@@ -55,11 +55,11 @@ if [ -n "${XBUILD_RUN_ACTIVE:-}" ]; then
 fi
 
 if [ "${1:-}" = run ]; then
-  command -v python3 >/dev/null 2>&1 &&
-    python3 -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2>/dev/null || {
+  if ! command -v python3 >/dev/null 2>&1 ||
+    ! python3 -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2>/dev/null; then
     echo "xbuild: 'xbuild run' requires Python 3.11+ (python3 on PATH)" >&2
     exit 1
-  }
+  fi
   helper_dir="$(resolve_source_dir)" || exit 1
   exec python3 "$helper_dir/xbuild-guarded-run.py" --lock "$LOCK" "${@:2}"
 fi

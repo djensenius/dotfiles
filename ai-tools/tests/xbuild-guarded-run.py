@@ -292,9 +292,7 @@ class GuardedRunTests(unittest.TestCase):
         self.assertFalse((self.jobs / "xcodebuild.argv").exists())
         gate.touch()
         self.assertEqual(self.finish(holder)[0], 0)
-        self.wait_for(self.jobs / "queued.ready", queued)
-        self.assertIsNone(build.poll())
-        self.assertFalse((self.jobs / "xcodebuild.argv").exists())
+        # Either waiter may win the released lock; both must then complete.
         self.release("queued")
         self.assertEqual(self.finish(queued)[0], 0)
         self.assertEqual(self.finish(build)[0], 0)
