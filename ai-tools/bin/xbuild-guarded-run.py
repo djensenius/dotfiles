@@ -300,17 +300,26 @@ class GuardedRun:
             [LOCKF, *arguments, str(self.fd)], pass_fds=(self.fd,), stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL, start_new_session=True,
         )
-        self.watch_exit(child.pid)
-        outcome = self.wait_until(lambda: self.has_exited(child.pid), deadline)
-        if outcome != "ok":
-            # lockf is our own child, blocked only in flock(2): stop and reap it.
-            child.terminate()
-            if self.wait_until(lambda: self.has_exited(child.pid),
-                               time.monotonic() + self.grace, mode="grace") != "ok":
+        try:
+            self.watch_exit(child.pid)
+            outcome = self.wait_until(lambda: self.has_exited(child.pid), deadline)
+            if outcome != "ok":
+                # lockf is our own child, blocked only in flock(2): stop and reap it.
+                child.terminate()
+                if self.wait_until(lambda: self.has_exited(child.pid),
+                                   time.monotonic() + self.grace, mode="grace") != "ok":
+                    child.kill()
+                self.reap(child)
+                self.finish_for(outcome, queue=True)
+            return self.reap(child)
+        except Finish:
+            raise
+        except BaseException:
+            # An unexpected supervisor error must not leave a native lock wait behind.
+            if child.returncode is None:
                 child.kill()
-            self.reap(child)
-            self.finish_for(outcome, queue=True)
-        return self.reap(child)
+                child.wait()
+            raise
 
     def acquire(self):
         deadline = time.monotonic() + self.max_wait
@@ -344,9 +353,9 @@ class GuardedRun:
             os.close(life_write)
             code = EXIT_NOT_FOUND if isinstance(error, FileNotFoundError) else EXIT_NOT_EXECUTABLE
             raise Finish("spawn-failed", code, f"cannot start command: {error.strerror}") from None
-        os.close(life_write)
         try:
             try:
+                os.close(life_write)
                 self.watch_exit(child.pid)
                 outcome = self.wait_until(
                     lambda: self.has_exited(child.pid), time.monotonic() + self.max_run)
@@ -374,18 +383,22 @@ class GuardedRun:
                 if child.returncode is None:
                     self.abort(child, life_read, "error")
                 raise
-            # Reaped: from here only the result can change, never the group.
+            # The pre-reap decision above is the completion commit point. Events
+            # seen from here arrived AFTER the command exited: they still fail
+            # the result (never a false success), but the leader is reaped, so
+            # its group id is no longer reserved and the group is never
+            # signalled. Leftovers are always reported first, then left alone.
             self.pump(0)
             self.note_integrity()
-            if self.integrity_error:
-                raise Finish("integrity-abort", EXIT_INTEGRITY,
-                             f"{self.integrity_error} while the command ran; "
-                             "its result is not trustworthy")
-            if self.signals:
-                self.finish_for("signal", queue=False)
             if not self.lifeline_closed(life_read):
                 log("warning: processes started by the command are still running and may "
                     "keep the build lock held until they exit (they are left alone)")
+            if self.integrity_error:
+                raise Finish("integrity-abort", EXIT_INTEGRITY,
+                             f"{self.integrity_error} after the command exited; its result "
+                             "is not trusted and leftover processes were not stopped")
+            if self.signals:
+                self.finish_for("signal", queue=False)
         finally:
             os.close(life_read)
         if status < 0:
@@ -445,32 +458,49 @@ class GuardedRun:
         self.kq.close()
 
 
+def emit(result, code, detail=None):
+    """Every controlled return of the runner ends with this result line."""
+    log(f"result={result} exit={code}" + (f" detail={detail}" if detail else ""))
+    return code
+
+
 def main(argv):
-    options, command = parse(argv)
+    try:
+        options, command = parse(argv)  # never touches the lock
+    except SystemExit as stop:
+        return emit("usage", stop.code if isinstance(stop.code, int) else EXIT_USAGE)
     if sys.version_info < (3, 11) or sys.platform != "darwin" or not hasattr(select, "kqueue"):
         log("`xbuild run` requires Python 3.11+ on macOS with kqueue")
-        return EXIT_ERROR
+        return emit("error", EXIT_ERROR)
     if not os.access(LOCKF, os.X_OK):
         log(f"{LOCKF} is required")
-        return EXIT_ERROR
+        return emit("error", EXIT_ERROR)
     unavailable = command_available(command)
     if unavailable:
         log("command not found or not executable")
-        return unavailable
-    run = GuardedRun(options.lock, options.max_wait, options.max_run, options.grace)
+        return emit("spawn-failed", unavailable)
+    run = None
     result, code, detail = "error", EXIT_ERROR, None
     try:
+        run = GuardedRun(options.lock, options.max_wait, options.max_run, options.grace)
         run.install_signals()
         run.open_lock()
         run.acquire()
         run.run_command(command)
     except Finish as finish:
         result, code, detail = finish.result, finish.code, finish.detail
+    except KeyboardInterrupt:
+        # Only possible before the signal handlers exist, so no work is running.
+        result, code, detail = "signal", 130, "SIGINT"
+    except Exception as error:
+        # Class name only: messages may contain paths or arguments. Children
+        # started by acquire()/run_command() were stopped and reaped there.
+        detail = f"unexpected {type(error).__name__}"
     finally:
         # The lock is released here, after the command tree has been reaped.
-        run.close()
-    log(f"result={result} exit={code}" + (f" detail={detail}" if detail else ""))
-    return code
+        if run is not None:
+            run.close()
+    return emit(result, code, detail)
 
 
 if __name__ == "__main__":
