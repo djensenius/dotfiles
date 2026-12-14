@@ -139,6 +139,9 @@ class GuardedRun:
         self.wake_read, self.wake_write = os.pipe()
         os.set_blocking(self.wake_read, False)
         os.set_blocking(self.wake_write, False)
+        # Children whose exit was observed but that are not reaped yet, so
+        # their pids stay reserved. Fed only by kqueue (no waitid/polling).
+        self.exited = set()
         self.signals = []
         self.first_signal = None
         self.integrity_error = None
@@ -220,6 +223,8 @@ class GuardedRun:
         for event in self.kq.control(None, 16, timeout):
             if event.filter == select.KQ_FILTER_READ and event.ident == self.wake_read:
                 self.drain_signals()
+            elif event.filter == select.KQ_FILTER_PROC:
+                self.exited.add(event.ident)
             elif event.filter == select.KQ_FILTER_VNODE:
                 # Losing the file or its directory is fatal even if the name
                 # is later restored: another holder could have entered meanwhile.
@@ -230,22 +235,31 @@ class GuardedRun:
                 self.note_integrity()
 
     def watch_exit(self, pid):
-        """Register for a child's exit; an already-exited child needs no event."""
+        """Register for the exit of our own, not yet reaped child.
+
+        kqueue refuses to register a process that already exited (ESRCH). Since
+        this child is unreaped, its pid cannot have been reused, so ESRCH means
+        "already exited": record it instead of waiting for an event that will
+        never come. Together with the NOTE_EXIT event this closes the
+        fast-exit race without os.waitid, which Darwin CPython 3.11 lacks.
+        """
+        self.exited.discard(pid)
         try:
             self.kq.control([select.kevent(
                 pid, select.KQ_FILTER_PROC, select.KQ_EV_ADD | select.KQ_EV_ONESHOT,
                 select.KQ_NOTE_EXIT)], 0, 0)
         except ProcessLookupError:
-            pass
+            self.exited.add(pid)
 
-    @staticmethod
-    def has_exited(pid):
-        """Peek at a child's exit without reaping it, keeping its pid reserved.
+    def has_exited(self, pid):
+        """True once the child exited; it stays unreaped (pid reserved) until reap()."""
+        return pid in self.exited
 
-        Every wait re-evaluates this after each wake-up, so it never depends on
-        whether the NOTE_EXIT event or the zombie became visible first.
-        """
-        return os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+    def reap(self, child):
+        """Collect a child's status. Callers only wait after has_exited() or a SIGKILL."""
+        status = child.wait()
+        self.exited.discard(child.pid)
+        return status
 
     def wait_until(self, condition, deadline, mode="run"):
         """Block event-driven; return ok, timeout, signal or integrity.
@@ -294,9 +308,9 @@ class GuardedRun:
             if self.wait_until(lambda: self.has_exited(child.pid),
                                time.monotonic() + self.grace, mode="grace") != "ok":
                 child.kill()
-            child.wait()
+            self.reap(child)
             self.finish_for(outcome, queue=True)
-        return child.wait()
+        return self.reap(child)
 
     def acquire(self):
         deadline = time.monotonic() + self.max_wait
@@ -339,7 +353,7 @@ class GuardedRun:
                 if outcome != "ok":
                     self.abort(child, life_read, outcome)
                     self.finish_for(outcome, queue=False)
-                status = child.wait()
+                status = self.reap(child)
             except Finish:
                 raise
             except BaseException:
@@ -386,7 +400,7 @@ class GuardedRun:
         leader_gone = self.wait_until(lambda: self.has_exited(child.pid),
                                       time.monotonic() + self.grace, mode="final") == "ok"
         if leader_gone:
-            child.wait()
+            self.reap(child)
         # Only now watch the lifeline: edge-triggered, so an early EOF from a
         # leader that closed it cannot spin the earlier waits.
         self.kq.control([select.kevent(
