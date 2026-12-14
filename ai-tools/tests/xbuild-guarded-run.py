@@ -1294,6 +1294,131 @@ class GuardedRunWithoutWaitidTests(unittest.TestCase):
         self.assertIsNone(self.sentinel.poll())
 
 
+# Test-only hooks around the normal-exit boundary. The driver wraps the helper's
+# has_exited(): the first time the command's exit becomes visible (the leader is
+# still unreaped) it queues the requested events, exactly in the window between
+# the exit being noticed and the final decision.
+BOUNDARY_DRIVER = """
+import importlib.util, os, select, signal, sys
+helper, hooks = sys.argv[1], os.environ["BOUNDARY_HOOKS"].split(",")
+spec = importlib.util.spec_from_file_location("xbuild_guarded_run", helper)
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+original_has_exited = module.GuardedRun.has_exited
+original_run_command = module.GuardedRun.run_command
+state = {"in_command": False, "fired": False}
+
+def run_command(self, command):
+    state["in_command"] = True
+    return original_run_command(self, command)
+
+def has_exited(self, pid):
+    result = original_has_exited(self, pid)
+    if result and state["in_command"] and not state["fired"]:
+        state["fired"] = True
+        lock = os.environ["BOUNDARY_LOCK"]
+        if "signal" in hooks:
+            os.kill(os.getpid(), signal.SIGTERM)
+            # Wait until the C-level handler has queued the signal for the loop.
+            select.select([self.wake_read], [], [], 5)
+        if "replace" in hooks:
+            os.rename(os.environ["BOUNDARY_REPLACEMENT"], lock)
+        if "delete" in hooks:
+            os.unlink(lock)
+    return result
+
+module.GuardedRun.run_command = run_command
+module.GuardedRun.has_exited = has_exited
+sys.exit(module.main(sys.argv[2:]))
+"""
+
+
+@unittest.skipUnless(sys.platform == "darwin", "native lockf and kqueue tests require macOS")
+class GuardedRunExitBoundaryTests(unittest.TestCase):
+    """Events queued exactly when the command's exit becomes visible."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="xbuild-boundary-test-")
+        self.addCleanup(temporary.cleanup)
+        self.base = Path(temporary.name).resolve()
+        self.lock = self.base / "boundary.lock"
+        self.cookie = f"xbuild-boundary-{uuid.uuid4().hex}"
+        self.sentinel = subprocess.Popen(["/bin/sleep", "60"], start_new_session=True)
+        self.addCleanup(lambda: (self.sentinel.kill(), self.sentinel.wait()))
+        self.addCleanup(self.kill_owned)
+
+    def kill_owned(self):
+        for pid, _, command in GuardedRunTests.process_table():
+            if self.cookie in command:  # private per-test marker, never a bare pid
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+
+    def run_boundary(self, hooks):
+        worker_pid = self.base / "worker.pid"
+        replacement = self.base / "replacement"
+        replacement.write_text("replacement")
+        # The leader exits at once and leaves a worker holding the group, the
+        # inherited lock descriptor and the supervisor's lifeline.
+        script = (f"{sys.executable} -c 'import time; time.sleep(60)' {self.cookie} "
+                  f">/dev/null 2>&1 & echo $! > {worker_pid}")
+        process = subprocess.run(
+            [sys.executable, "-B", "-c", BOUNDARY_DRIVER, str(BIN / "xbuild-guarded-run.py"),
+             "--lock", str(self.lock), "--max-wait", "5", "--max-run", "30", "--grace", "2",
+             "--", "/bin/bash", "-c", script],
+            cwd=self.base, text=True, capture_output=True, timeout=60, stdin=subprocess.DEVNULL,
+            preexec_fn=default_interrupt_signals,
+            env={"PATH": "/usr/bin:/bin", "HOME": str(self.base),
+                 "BOUNDARY_HOOKS": ",".join(hooks), "BOUNDARY_LOCK": str(self.lock),
+                 "BOUNDARY_REPLACEMENT": str(replacement)})
+        return process, int(worker_pid.read_text())
+
+    def assert_group_cancelled(self, worker):
+        # The runner settled before returning; these only verify its effects.
+        self.assertTrue(process_gone(worker))
+        self.assertIsNone(self.sentinel.poll())
+
+    def test_signal_queued_at_the_exit_boundary_is_never_success(self):
+        process, worker = self.run_boundary(["signal"])
+        self.assertEqual(process.returncode, 143, process.stderr)
+        self.assertIn("result=signal exit=143", process.stderr)
+        self.assertNotIn("command-exit", process.stderr)
+        self.assert_group_cancelled(worker)
+        self.assertEqual(subprocess.run(
+            [LOCKF, "-k", "-s", "-t", "10", str(self.lock), "/usr/bin/true"]).returncode, 0)
+
+    def test_lock_loss_at_the_exit_boundary_cancels_the_owned_group(self):
+        for hook in ("replace", "delete"):
+            with self.subTest(hook=hook):
+                if self.lock.exists():
+                    self.lock.unlink()
+                process, worker = self.run_boundary([hook])
+                self.assertEqual(process.returncode, 70, process.stderr)
+                self.assertIn("result=integrity-abort exit=70", process.stderr)
+                self.assertNotIn("command-exit", process.stderr)
+                self.assert_group_cancelled(worker)
+                if hook == "delete":
+                    self.assertFalse(self.lock.exists())  # never recreated
+                else:
+                    self.assertEqual(self.lock.read_text(), "replacement")
+
+    def test_integrity_outranks_a_signal_at_the_exit_boundary(self):
+        process, worker = self.run_boundary(["signal", "replace"])
+        self.assertEqual(process.returncode, 70, process.stderr)
+        self.assertIn("result=integrity-abort", process.stderr)
+        self.assert_group_cancelled(worker)
+
+    def test_clean_exit_boundary_is_unchanged(self):
+        process, worker = self.run_boundary([])
+        self.assertEqual(process.returncode, 0, process.stderr)
+        self.assertIn("result=command-exit exit=0", process.stderr)
+        # No abort: the leftover is only reported and left alone.
+        self.assertIn("may keep the build lock held", process.stderr)
+        self.assertFalse(process_gone(worker))
+        self.kill_owned()
+
+
 BASH5 = "/opt/homebrew/bin/bash"
 
 
