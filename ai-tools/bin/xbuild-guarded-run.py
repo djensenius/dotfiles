@@ -312,6 +312,17 @@ class GuardedRun:
                 return "timeout"
             self.pump(remaining)
 
+    def begin_abort(self, outcome):
+        """Drain what was already delivered, then consume only the initiating signal.
+
+        Any further owner signal delivered before the abort starts stays queued
+        and escalates the grace wait at once; for integrity/timeout/error aborts
+        every queued owner signal is kept. first_signal still decides 128+N.
+        """
+        self.pump(0)
+        if outcome == "signal" and self.signals:
+            self.signals.pop(0)
+
     def finish_for(self, outcome, queue):
         if outcome == "integrity":
             raise Finish("integrity-abort", EXIT_INTEGRITY, self.integrity_error)
@@ -332,6 +343,7 @@ class GuardedRun:
             outcome = self.wait_until(lambda: self.has_exited(child.pid), deadline)
             if outcome != "ok":
                 # lockf is our own child, blocked only in flock(2): stop and reap it.
+                self.begin_abort(outcome)
                 child.terminate()
                 if self.wait_until(lambda: self.has_exited(child.pid),
                                    time.monotonic() + self.grace, mode="grace") != "ok":
@@ -446,7 +458,7 @@ class GuardedRun:
         pgid = child.pid  # session leader, so its pid is the group id
         first = self.first_signal if outcome == "signal" else signal.SIGTERM
         # The unreaped leader keeps pgid reserved, so killpg cannot hit a reused id.
-        self.signals.clear()
+        self.begin_abort(outcome)
         self.send_group(pgid, first)
         self.wait_until(lambda: self.has_exited(child.pid),
                         time.monotonic() + self.grace, mode="grace")
