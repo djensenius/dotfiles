@@ -137,7 +137,9 @@ it is not a second task source.
 - The shared lock file is persistent. Any `lockf` on it by pathname must use
   `-k`; never unlink, rename or replace it. For a guarded batch use
   `xbuild run --max-wait S --max-run S -- COMMAND ...` (Python 3.11+), not an
-  outer `lockf`; a nonzero lock-identity result is a failure, not a retry cue.
+  outer `lockf`; `run` supervises lock identity for the command's lifetime,
+  ordinary `xbuild` only point-checks it. A nonzero lock-identity result or a
+  signal abort is a failure, not a retry cue.
 - On shared hosts, use `XBUILD_KEEP_SIMS=1`: the shipped wrapper otherwise
   shuts down all simulators, not just owned ones. Leave others' resources alone.
 - While iterating, run only the affected tests (`-only-testing`); run the full

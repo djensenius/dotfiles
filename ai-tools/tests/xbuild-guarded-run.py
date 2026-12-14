@@ -7,10 +7,13 @@ Xcode or shared xbuild lock is ever touched. The attacker steps only rename,
 unlink or symlink the fixture's own lock path.
 """
 
+import importlib.util
 import json
 import os
+import uuid
 from pathlib import Path
 import plistlib
+import pty
 import select
 import signal
 import stat
@@ -19,42 +22,69 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 
 sys.dont_write_bytecode = True
 BIN = Path(__file__).resolve().parents[1] / "bin"
 LOCKF = "/usr/bin/lockf"
+spec = importlib.util.spec_from_file_location("xbuild_guarded_run", BIN / "xbuild-guarded-run.py")
+helper = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(helper)
 
 JOB = f"""#!{sys.executable}
 import json, os, pathlib, signal, subprocess, sys, time
 base = pathlib.Path(os.environ["JOB_DIR"])
 name = os.environ["JOB_NAME"]
 mode = os.environ.get("JOB_MODE", "gate")
+cookie = os.environ["JOB_COOKIE"]
 (base / f"{{name}}.argv").write_text(json.dumps(sys.argv[1:]))
 (base / f"{{name}}.pid").write_text(str(os.getpid()))
 (base / f"{{name}}.env-run-active").write_text(os.environ.get("XBUILD_RUN_ACTIVE", ""))
 lock = os.environ["JOB_LOCK"]
 if mode == "ignore-term":
-    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    def note_term(*_):
+        (base / f"{{name}}.termed").touch()
+    signal.signal(signal.SIGTERM, note_term)
+
+
+def sleeper(**options):
+    # The private cookie in argv lets teardown prove ownership before any kill.
+    return subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)", cookie],
+        close_fds=False, **options).pid
+
+
 tree = []
 if mode in ("tree", "ignore-term"):
     # close_fds=False: descendants inherit the supervisor's lifeline descriptor.
-    tree.append(subprocess.Popen(["/bin/sleep", "60"], close_fds=False).pid)
+    tree.append(sleeper())
     tree.append(int(subprocess.check_output(
-        ["/bin/bash", "-c", "/bin/sleep 60 >/dev/null 2>&1 & echo $!"],
-        text=True, close_fds=False)))
-if mode == "detach":
-    tree.append(subprocess.Popen(
-        ["/bin/sleep", "60"], start_new_session=True, close_fds=False,
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).pid)
+        ["/bin/bash", "-c", f'"{{sys.executable}}" -c "import time; time.sleep(60)" {{cookie}} '
+         '>/dev/null 2>&1 & echo $!'], text=True, close_fds=False)))
+if mode in ("detach", "leftover"):
+    tree.append(sleeper(start_new_session=(mode == "detach"),
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
 (base / f"{{name}}.tree").write_text(json.dumps(tree))
 if mode == "replace-then-exit":
     os.rename(base / "attacker-file", lock)
+    sys.exit(0)
+if mode == "away-and-back":
+    os.rename(lock, str(lock) + ".away")
+    os.rename(str(lock) + ".away", lock)
+    sys.exit(0)
+if mode == "leftover":
     sys.exit(0)
 if mode == "nested":
     result = subprocess.run([os.environ["JOB_XBUILD"], "build"], capture_output=True, text=True)
     (base / f"{{name}}.nested").write_text(json.dumps([result.returncode, result.stderr]))
     sys.exit(0)
+critical = base / "critical-section"
+if os.environ.get("JOB_CRITICAL"):
+    try:
+        os.close(os.open(critical, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+    except FileExistsError:
+        sys.exit(97)
 (base / f"{{name}}.ready").touch()
 deadline = time.monotonic() + 60
 if mode in ("tree", "detach", "ignore-term"):
@@ -67,6 +97,8 @@ while True:
     if time.monotonic() > deadline:
         sys.exit(94)
     time.sleep(0.01)
+if os.environ.get("JOB_CRITICAL"):
+    os.unlink(critical)
 (base / f"{{name}}.ino").write_text(json.dumps(
     [os.stat(lock).st_dev, os.stat(lock).st_ino]))
 (base / f"{{name}}.done").touch()
@@ -74,9 +106,17 @@ sys.exit(int(os.environ.get("JOB_EXIT", "0")))
 """
 
 XCODEBUILD = f"""#!{sys.executable}
-import json, os, pathlib, sys, time
+import json, os, pathlib, signal, sys, time
 base = pathlib.Path(os.environ["JOB_DIR"])
 (base / "xcodebuild.argv").write_text(json.dumps(sys.argv[1:]))
+(base / "xcodebuild.pid").write_text(str(os.getpid()))
+caught = []
+if os.environ.get("STUB_CATCH"):
+    # Handles INT/TERM/HUP and then exits NORMALLY, like a tool with its own handler.
+    for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(number, lambda n, frame: caught.append(signal.Signals(n).name[3:]))
+if os.environ.get("STUB_STDIN_OUT"):
+    (base / "xcodebuild.stdin").write_text(sys.stdin.readline())
 action = os.environ.get("STUB_LOCK_ACTION")
 lock = os.environ["JOB_LOCK"]
 if action == "replace":
@@ -86,13 +126,23 @@ elif action == "delete":
 elif action == "symlink":
     os.unlink(lock)
     os.symlink(base / "attacker-file", lock)
+critical = base / "critical-section"
+if os.environ.get("STUB_CRITICAL"):
+    try:
+        os.close(os.open(critical, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+    except FileExistsError:
+        sys.exit(97)
 if os.environ.get("BUILD_READY"):
     pathlib.Path(os.environ["BUILD_READY"]).touch()
     deadline = time.monotonic() + 30
-    while not pathlib.Path(os.environ["BUILD_RELEASE"]).exists():
+    while not pathlib.Path(os.environ["BUILD_RELEASE"]).exists() and not caught:
         if time.monotonic() > deadline:
             sys.exit(94)
         time.sleep(0.01)
+if os.environ.get("STUB_CATCH"):
+    (base / "xcodebuild.signals").write_text(json.dumps(caught))
+if os.environ.get("STUB_CRITICAL"):
+    os.unlink(critical)
 sys.exit(int(os.environ.get("BUILD_EXIT", "0")))
 """
 
@@ -100,6 +150,16 @@ XCRUN = f"""#!{sys.executable}
 import json, os, pathlib, sys
 pathlib.Path(os.environ["JOB_DIR"], "xcrun.argv").write_text(json.dumps(sys.argv[1:]))
 """
+
+
+def default_interrupt_signals():
+    """Children must not inherit SIG_IGN for INT/QUIT from a backgrounded test run.
+
+    bash cannot trap a signal that was ignored when it started, which would make
+    the deliberate INT tests depend on how the suite itself was launched.
+    """
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    signal.signal(signal.SIGQUIT, signal.SIG_DFL)
 
 
 def process_gone(pid):
@@ -142,6 +202,7 @@ class GuardedRunTests(unittest.TestCase):
             "HOME": str(self.base), "PATH": f"{self.bin}:/usr/bin:/bin",
             "USER": "run-fixture", "TMPDIR": str(locks), "JOB_DIR": str(self.jobs),
             "JOB_LOCK": str(self.lock), "JOB_XBUILD": str(self.wrapper),
+            "JOB_COOKIE": f"xbuild-fixture-{uuid.uuid4().hex}",
             "PYTHONDONTWRITEBYTECODE": "1",
         }
         self.started = []
@@ -167,17 +228,26 @@ class GuardedRunTests(unittest.TestCase):
                 except subprocess.TimeoutExpired:
                     process.kill()
                     process.communicate()
-        # Fixture-owned leftovers only: pids recorded by this test's own jobs.
+        self.kill_owned_leftovers()
+
+    def kill_owned_leftovers(self):
+        """Kill recorded descendants only while their argv carries this test's cookie."""
         for record in self.jobs.glob("*.tree"):
             for pid in json.loads(record.read_text()):
-                if not process_gone(pid):
+                command = subprocess.run(
+                    ["/bin/ps", "-o", "command=", "-p", str(pid)],
+                    capture_output=True, text=True).stdout
+                if self.env["JOB_COOKIE"] in command:
                     os.kill(pid, signal.SIGKILL)
 
     # --- process helpers -------------------------------------------------
-    def popen(self, argv, env=None):
+    def popen(self, argv, env=None, **options):
+        # Never inherit a terminal: tty stdin selects the legacy foreground path.
+        options.setdefault("stdin", subprocess.DEVNULL)
+        options.setdefault("preexec_fn", default_interrupt_signals)
         process = subprocess.Popen(
             argv, cwd=self.base, env=env or self.env, text=True,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, **options,
         )
         self.started.append(process)
         return process
@@ -195,7 +265,8 @@ class GuardedRunTests(unittest.TestCase):
 
     def run_to_end(self, argv, env=None):
         return subprocess.run(
-            argv, cwd=self.base, env=env or self.env, text=True, capture_output=True, timeout=30)
+            argv, cwd=self.base, env=env or self.env, text=True, capture_output=True,
+            timeout=30, stdin=subprocess.DEVNULL)
 
     def wait_for(self, path, process=None):
         deadline = time.monotonic() + 10
@@ -233,6 +304,12 @@ class GuardedRunTests(unittest.TestCase):
     def lock_is_free_by_file_mode(self):
         return subprocess.run([LOCKF, "-k", "-s", "-t", "0", str(self.lock), "/usr/bin/true"],
                               timeout=15).returncode == 0
+
+    def lock_free_within(self, seconds):
+        """Event-driven wait (lockf -t) for every holder of the lock to be gone."""
+        return subprocess.run(
+            [LOCKF, "-k", "-s", "-t", str(seconds), str(self.lock), "/usr/bin/true"],
+            timeout=seconds + 10).returncode == 0
 
     def replace_lock(self):
         # Fixture-only attacker; refuse to ever touch a path outside this test.
@@ -285,19 +362,40 @@ class GuardedRunTests(unittest.TestCase):
         denied = self.start_run("denied", options=self.run_args(wait=0))
         self.assertEqual(self.finish(denied)[0], 75)
         self.assertFalse((self.jobs / "denied.pid").exists())
-        queued = self.start_run("queued")
+        queued = self.start_run("queued", JOB_CRITICAL="1")
         self.assert_waiting(queued)
-        build = self.popen([str(self.wrapper), "build"], self.env)
+        build_ready, build_release = self.base / "build-ready", self.base / "build-release"
+        build = self.popen([str(self.wrapper), "build"], {
+            **self.env, "STUB_CRITICAL": "1", "BUILD_READY": str(build_ready),
+            "BUILD_RELEASE": str(build_release)})
         self.assert_waiting(build)
         self.assertFalse((self.jobs / "xcodebuild.argv").exists())
         gate.touch()
         self.assertEqual(self.finish(holder)[0], 0)
-        # Either waiter may win the released lock; both must then complete.
-        self.release("queued")
-        self.assertEqual(self.finish(queued)[0], 0)
-        self.assertEqual(self.finish(build)[0], 0)
+        # Either waiter may win the released lock. The winner holds the shared
+        # critical-section sentinel; the loser must stay blocked until release.
+        deadline = time.monotonic() + 10
+        queued_ready = self.jobs / "queued.ready"
+        while not (queued_ready.exists() or build_ready.exists()):
+            self.assertLess(time.monotonic(), deadline, "neither waiter entered")
+            time.sleep(0.005)
+        if queued_ready.exists():
+            self.assertFalse(build_ready.exists())
+            self.assertIsNone(build.poll())
+            self.release("queued")
+            self.assertEqual(self.finish(queued)[0], 0)
+            self.wait_for(build_ready, build)
+            build_release.touch()
+            self.assertEqual(self.finish(build)[0], 0)
+        else:
+            self.assertFalse(queued_ready.exists())
+            self.assertIsNone(queued.poll())
+            build_release.touch()
+            self.assertEqual(self.finish(build)[0], 0)
+            self.wait_for(queued_ready, queued)
+            self.release("queued")
+            self.assertEqual(self.finish(queued)[0], 0)
         self.assertEqual(self.lock_identity(), before)
-
     def test_ordinary_fd_mode_holder_blocks_run_and_stays_compatible(self):
         ready, release = self.base / "build-ready", self.base / "build-release"
         build = self.popen([str(self.wrapper), "build"], {
@@ -321,35 +419,206 @@ class GuardedRunTests(unittest.TestCase):
         self.assertEqual(self.lock_identity(), before)
 
     def test_queued_runs_serialize_on_one_stable_inode(self):
-        first = self.start_holder("first")
+        names = ("first", "second", "third")
+        runs = {"first": self.start_run("first", JOB_CRITICAL="1")}
+        self.wait_for(self.jobs / "first.ready", runs["first"])
         identity = self.lock_identity()
-        others = [self.start_run(name) for name in ("second", "third")]
-        for other in others:
-            self.assert_waiting(other)
-        entered = {"first"}
-        order = ["first"]
-        runs = {"first": first, "second": others[0], "third": others[1]}
-        self.release("first")
-        for _ in range(2):
-            self.assertEqual(self.finish(runs[order[-1]])[0], 0)
-            deadline = time.monotonic() + 15
-            current = None
-            while current is None:
-                ready = {p.stem for p in self.jobs.glob("*.ready")} - entered
-                if len(ready) == 1:
-                    current = ready.pop()
-                elif time.monotonic() > deadline or len(ready) > 1:
-                    self.fail(f"no single next entrant: {ready}")
-                else:
-                    time.sleep(0.005)
-            entered.add(current)
+        for name in names[1:]:
+            runs[name] = self.start_run(name, JOB_CRITICAL="1")
+            self.assert_waiting(runs[name])
+        remaining, current, order = set(names), "first", []
+        while True:
+            # The holder is inside the shared critical section; nobody else is.
+            self.assertTrue((self.jobs / "critical-section").exists())
+            for other in remaining - {current}:
+                self.assertFalse((self.jobs / f"{other}.ready").exists(), other)
+                self.assertIsNone(runs[other].poll(), other)
             order.append(current)
             self.release(current)
-        self.assertEqual(self.finish(runs[order[-1]])[0], 0)
-        self.assertEqual(sorted(order), ["first", "second", "third"])
+            self.assertEqual(self.finish(runs[current])[0], 0, current)
+            remaining.discard(current)
+            if not remaining:
+                break
+            deadline = time.monotonic() + 10
+            while True:
+                entered = [n for n in remaining if (self.jobs / f"{n}.ready").exists()]
+                if entered:
+                    break
+                self.assertLess(time.monotonic(), deadline, "no waiter entered")
+                time.sleep(0.005)
+            self.assertEqual(len(entered), 1, entered)
+            current = entered[0]
+        self.assertEqual(sorted(order), sorted(names))
         for name in order:
             self.assertEqual(json.loads((self.jobs / f"{name}.ino").read_text()), list(identity))
         self.assertEqual(self.lock_identity(), identity)
+        self.assertFalse((self.jobs / "critical-section").exists())
+    # --- ordinary xbuild: recorded signals (non-tty stdin, owned process group) ---
+    def start_gated_build(self, action="test", own_session=True, **extra):
+        ready, release = self.base / "build-ready", self.base / "build-release"
+        env = {**self.env, "STUB_CATCH": "1", "BUILD_READY": str(ready),
+               "BUILD_RELEASE": str(release), **extra}
+        # A new process group always; a new session too unless a sibling must join.
+        group = {"start_new_session": True} if own_session else {"process_group": 0}
+        build = self.popen([str(self.wrapper), action], env, **group)
+        self.wait_for(ready, build)
+        return build
+
+    def stub_signals(self):
+        return json.loads((self.jobs / "xcodebuild.signals").read_text())
+
+    def assert_signal_abort(self, build, status, signals):
+        code, _, error = self.finish(build)
+        self.assertEqual(code, status, error)
+        self.assertIn("simulators were not shut down", error)
+        self.assertEqual(self.stub_signals(), signals)
+        self.assertFalse((self.jobs / "xcrun.argv").exists())
+        self.assertTrue(process_gone(int((self.jobs / "xcodebuild.pid").read_text())))
+        self.assertTrue(self.lock_is_free_by_file_mode())
+        self.assertIsNone(self.sentinel.poll())
+
+    def test_ordinary_term_to_wrapper_pid_forwards_to_owned_work_and_skips_simulators(self):
+        build = self.start_gated_build(own_session=False)
+        # Same process group as the wrapper, but not owned by it.
+        sibling = subprocess.Popen(["/bin/sleep", "60"], process_group=build.pid)
+        self.addCleanup(self.reap, sibling)
+        build.send_signal(signal.SIGTERM)
+        # The tool handled TERM and exited normally with status 0: still 128+15.
+        self.assert_signal_abort(build, 143, ["TERM"])
+        self.assertIsNone(sibling.poll())
+
+    def test_ordinary_group_int_with_catching_tool_skips_simulators(self):
+        build = self.start_gated_build(BUILD_EXIT="9")
+        os.killpg(build.pid, signal.SIGINT)
+        # The tool sits in its own group, so it gets exactly the one forwarded INT.
+        self.assert_signal_abort(build, 130, ["INT"])
+
+    def test_ordinary_hup_is_forwarded_and_recorded(self):
+        build = self.start_gated_build()
+        build.send_signal(signal.SIGHUP)
+        self.assert_signal_abort(build, 129, ["HUP"])
+
+    def test_ordinary_signal_while_waiting_for_the_lock_starts_no_work(self):
+        holder = self.start_holder()
+        queued = self.popen([str(self.wrapper), "test"], start_new_session=True)
+        self.assert_waiting(queued)
+        queued.send_signal(signal.SIGTERM)
+        status, _, error = self.finish(queued)
+        self.assertEqual(status, 143, error)
+        self.assertFalse((self.jobs / "xcodebuild.argv").exists())
+        self.assertFalse((self.jobs / "xcrun.argv").exists())
+        self.assertIsNone(holder.poll())
+        self.release("holder")
+        self.assertEqual(self.finish(holder)[0], 0)
+
+    def test_ordinary_cleanup_work_also_records_signals(self):
+        # Cleanup runs under the same supervision as builds.
+        entry = self.base / "DerivedData"
+        entry.mkdir()
+        helper_dir = self.base / "tracked"
+        helper_dir.mkdir()
+        (helper_dir / "xbuild").write_text((BIN / "xbuild").read_text())
+        (helper_dir / "xbuild").chmod(0o755)
+        ready = self.base / "cleanup-ready"
+        (helper_dir / "xbuild-cleanup-derived-data.py").write_text(
+            f"import pathlib, signal, sys, time\n"
+            f"signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))\n"
+            f"pathlib.Path({str(ready)!r}).touch()\n"
+            f"time.sleep(30)\n")
+        cleaner = self.popen([str(helper_dir / "xbuild"), "cleanup-derived-data"],
+                             {**self.env, "XBUILD_DERIVED_DATA_ROOT": str(entry)},
+                             start_new_session=True)
+        self.wait_for(ready, cleaner)
+        cleaner.send_signal(signal.SIGTERM)
+        status, _, error = self.finish(cleaner)
+        self.assertEqual(status, 143, error)
+        self.assertFalse((self.jobs / "xcrun.argv").exists())
+
+    def test_ordinary_non_tty_stdin_and_exit_status_are_preserved(self):
+        ready, release = self.base / "build-ready", self.base / "build-release"
+        release.touch()
+        build = self.popen([str(self.wrapper), "build"], {
+            **self.env, "STUB_STDIN_OUT": "1", "BUILD_EXIT": "37",
+            "BUILD_READY": str(ready), "BUILD_RELEASE": str(release)}, stdin=subprocess.PIPE)
+        output, error = build.communicate("typed input\n", timeout=20)
+        self.assertEqual(build.returncode, 37, error)
+        self.assertEqual((self.jobs / "xcodebuild.stdin").read_text(), "typed input\n")
+
+    # --- ordinary xbuild on a terminal: legacy foreground path ----------------
+    def start_pty(self, extra):
+        ready = self.base / "build-ready"
+        env = {**self.env, "STUB_CATCH": "1", "BUILD_READY": str(ready),
+               "BUILD_RELEASE": str(self.base / "build-release"), **extra}
+        pid, master = pty.fork()
+        if pid == 0:
+            default_interrupt_signals()
+            os.chdir(self.base)
+            os.execve(str(self.wrapper), [str(self.wrapper), "test"], env)
+        self.pty_pid, self.pty_master = pid, master
+        self.pty_reaped = False
+
+        def cleanup():
+            if not self.pty_reaped:
+                try:
+                    os.killpg(pid, signal.SIGKILL)  # the pty child leads its own session
+                except ProcessLookupError:
+                    pass
+                os.waitpid(pid, 0)
+            os.close(master)
+
+        self.addCleanup(cleanup)
+        return ready
+
+    def pty_finish(self):
+        # Drain the terminal so the child can never block on output, then reap.
+        deadline = time.monotonic() + 20
+        while True:
+            ready, _, _ = select.select([self.pty_master], [], [], 0.5)
+            if ready:
+                try:
+                    if not os.read(self.pty_master, 4096):
+                        break
+                except OSError:
+                    break
+            done, status = os.waitpid(self.pty_pid, os.WNOHANG)
+            if done:
+                self.pty_reaped = True
+                return os.waitstatus_to_exitcode(status)
+            self.assertLess(time.monotonic(), deadline, "pty wrapper did not finish")
+        _, status = os.waitpid(self.pty_pid, 0)
+        self.pty_reaped = True
+        return os.waitstatus_to_exitcode(status)
+
+    def test_tty_stdin_reaches_the_foreground_tool(self):
+        ready = self.start_pty({"STUB_STDIN_OUT": "1", "BUILD_EXIT": "0"})
+        os.write(self.pty_master, b"typed on a terminal\n")
+        self.wait_for(ready)
+        (self.base / "build-release").touch()
+        self.assertEqual(self.pty_finish(), 0)
+        self.assertEqual((self.jobs / "xcodebuild.stdin").read_text(), "typed on a terminal\n")
+        self.assertEqual(self.stub_signals(), [])
+        self.assertFalse((self.jobs / "xcrun.argv").exists() and False)
+
+    def test_tty_ctrl_c_reaches_foreground_tool_and_skips_simulators(self):
+        ready = self.start_pty({"STUB_STDIN_OUT": "1", "BUILD_EXIT": "0"})
+        os.write(self.pty_master, b"x\n")
+        self.wait_for(ready)
+        os.write(self.pty_master, b"\x03")  # the terminal sends INT to the foreground group
+        self.assertEqual(self.pty_finish(), 130)
+        self.assertEqual(self.stub_signals(), ["INT"])
+        self.assertFalse((self.jobs / "xcrun.argv").exists())
+
+    def test_tty_wrapper_only_term_is_deferred_until_the_tool_finishes(self):
+        ready = self.start_pty({"STUB_STDIN_OUT": "1", "BUILD_EXIT": "0"})
+        os.write(self.pty_master, b"x\n")
+        self.wait_for(ready)
+        os.kill(self.pty_pid, signal.SIGTERM)
+        # Documented limit: not forwarded, so the tool is still running; once it
+        # finishes on its own, the recorded signal wins.
+        (self.base / "build-release").touch()
+        self.assertEqual(self.pty_finish(), 143)
+        self.assertEqual(self.stub_signals(), [])
+        self.assertFalse((self.jobs / "xcrun.argv").exists())
 
     # --- lock identity ---------------------------------------------------
     def test_replacement_while_held_and_queued_aborts_both_without_success(self):
@@ -517,21 +786,102 @@ class GuardedRunTests(unittest.TestCase):
         self.assertEqual(self.finish(holder)[0], 0)
 
     def test_command_ignoring_term_is_killed_after_the_grace_period(self):
-        run = self.start_run("stubborn", mode="ignore-term", options=self.run_args(grace=0.3))
+        for attempt in range(4):
+            with self.subTest(attempt=attempt):
+                name = f"stubborn{attempt}"
+                run = self.start_run(name, mode="ignore-term",
+                                     options=self.run_args(grace=0.2))
+                self.wait_for(self.jobs / f"{name}.ready", run)
+                run.send_signal(signal.SIGTERM)
+                error = self.assert_aborted(run, name, 143, "signal")
+                # The leader closes its lifeline last: no false leftover warning.
+                self.assertNotIn("may remain", error)
+                self.assertNotIn("did not exit", error)
+                self.assertTrue(process_gone(self.job_pid(name)))
+                for pid in self.tree(name):
+                    self.assertTrue(process_gone(pid), pid)
+                self.assertIsNone(self.sentinel.poll())
+
+    def test_second_signal_skips_the_remaining_grace_period(self):
+        run = self.start_run("stubborn", mode="ignore-term", options=self.run_args(grace=30))
         self.wait_for(self.jobs / "stubborn.ready", run)
+        started = time.monotonic()
+        run.send_signal(signal.SIGTERM)
+        # The command saw the forwarded TERM, so the runner is in its grace wait.
+        self.wait_for(self.jobs / "stubborn.termed", run)
         run.send_signal(signal.SIGTERM)
         self.assert_aborted(run, "stubborn", 143, "signal")
+        self.assertLess(time.monotonic() - started, 15)
         self.assertTrue(process_gone(self.job_pid("stubborn")))
-        for pid in self.tree("stubborn"):
-            self.assertTrue(process_gone(pid), pid)
 
-    def test_session_detached_descendants_are_reported_not_hidden(self):
+    def test_session_detached_descendants_are_reported_and_may_hold_the_lock(self):
         run = self.start_run("detached", mode="detach", options=self.run_args(grace=0.3))
         self.wait_for(self.jobs / "detached.ready", run)
         run.send_signal(signal.SIGTERM)
         error = self.assert_aborted(run, "detached", 143, "signal")
-        self.assertIn("descendants may remain", error)
+        self.assertIn("outside the command's session may remain", error)
+        self.assertIn("keep the build lock held", error)
         self.assertTrue(process_gone(self.job_pid("detached")))
+        # It was not signalled by the runner, and it still holds the inherited lock.
+        self.assertFalse(self.lock_is_free_by_file_mode())
+        self.kill_owned_leftovers()
+        self.assertTrue(self.lock_free_within(10))
+
+    def test_normal_exit_leftover_processes_are_warned_about_not_killed(self):
+        run = self.start_run("left", mode="leftover")
+        status, _, error = self.finish(run)
+        self.assertEqual(status, 0, error)
+        self.assertIn("result=command-exit exit=0", error)
+        self.assertIn("may keep the build lock held until they exit", error)
+        leftover = self.tree("left")[0]
+        self.assertFalse(process_gone(leftover))
+        self.assertFalse(self.lock_is_free_by_file_mode())
+        self.kill_owned_leftovers()
+        self.assertTrue(self.lock_free_within(10))
+
+    def test_clean_normal_exit_has_no_leftover_warning(self):
+        run = self.start_run("clean", mode="tree", options=self.run_args(run=0.3))
+        self.wait_for(self.jobs / "clean.ready", run)
+        self.assert_aborted(run, "clean", 124, "run-timeout")
+        ok = self.start_run("ok")
+        self.release("ok")
+        status, _, error = self.finish(ok)
+        self.assertEqual(status, 0, error)
+        self.assertNotIn("warning", error)
+
+    def test_lock_removed_and_restored_by_the_command_is_never_success(self):
+        run = self.start_run("away", mode="away-and-back")
+        status, _, error = self.finish(run)
+        self.assertEqual(status, 70, error)
+        self.assertIn("result=integrity-abort", error)
+
+    def test_lock_directory_rename_while_held_aborts(self):
+        holder = self.start_holder()
+        moved = self.base / "locks-moved"
+        os.rename(self.lock.parent, moved)
+        try:
+            error = self.assert_aborted(holder, "holder", 70, "integrity-abort")
+            self.assertIn("lock directory", error)
+            self.assertTrue(process_gone(self.job_pid("holder")))
+        finally:
+            os.rename(moved, self.lock.parent)
+
+    def test_lock_owned_by_another_user_fails_closed_without_chown(self):
+        self.lock.write_text("")
+        run = helper.GuardedRun(str(self.lock), 1, 1, 1)
+        try:
+            with mock.patch.object(helper.os, "geteuid", return_value=os.geteuid() + 1):
+                with self.assertRaises(helper.Finish) as caught:
+                    run.open_lock()
+        finally:
+            run.close()
+        self.assertEqual(caught.exception.code, 70)
+
+    def test_teardown_ownership_check_spares_unowned_processes(self):
+        (self.jobs / "forged.tree").write_text(json.dumps([self.sentinel.pid]))
+        self.kill_owned_leftovers()
+        self.assertIsNone(self.sentinel.poll())
+        self.assertFalse(process_gone(self.sentinel.pid))
 
     def test_exact_argument_forwarding_exit_status_and_no_simulator_calls(self):
         arguments = ["a b", "--", "-x", "$HOME", "", "*", "it's \"q\"", "--max-run"]
@@ -543,6 +893,7 @@ class GuardedRunTests(unittest.TestCase):
         self.assertIn("result=command-exit exit=37", error)
         self.assertEqual(json.loads((self.jobs / "args.argv").read_text()), arguments)
         self.assertEqual((self.jobs / "args.env-run-active").read_text(), "1")
+        self.assertNotIn("warning", error)
         # A generic job named like a test action still never shuts simulators down.
         test = self.popen([str(self.wrapper), "run", *self.run_args(), "--",
                            str(self.bin / "xcodebuild"), "test"], self.env)

@@ -12,7 +12,9 @@
 #     -- COMMAND [ARGS...]
 #
 # `run` holds the same lock around one generic command with finite budgets and
-# lock-identity supervision; unlike ordinary builds it needs Python 3.11+.
+# lock-identity supervision for its whole lifetime; unlike ordinary builds it
+# needs Python 3.11+. Ordinary builds only check identity at admission and
+# completion, and record INT/TERM/HUP (see run_work below).
 # Any other process that locks this file by pathname with lockf MUST use -k and
 # must never unlink or replace it; fd-mode lockf (used below) implies -k.
 #
@@ -105,55 +107,138 @@ command -v lockf >/dev/null 2>&1 || {
   exit 1
 }
 
-(
-  # Never open through a symlink by name, and never truncate the shared file.
-  if [ -L "$LOCK" ]; then
-    echo "xbuild: refusing a symlinked build lock path" >&2
+# Never open through a symlink by name, and never truncate the shared file.
+if [ -L "$LOCK" ]; then
+  echo "xbuild: refusing a symlinked build lock path" >&2
+  exit 1
+fi
+exec 9<>"$LOCK" || exit 1
+
+# INT/TERM/HUP are recorded once work (a lock wait or the build) may run. A
+# recorded signal always skips simulator shutdown and exits 128+N once that
+# work, this script's only child, has settled, even if it handled the signal
+# and exited normally. Before then the default action applies, which is safe
+# because no work exists yet. With a terminal on stdin the lock wait keeps the
+# default action too, so a wrapper-only TERM still ends it immediately.
+signal_name=""
+signal_status=""
+work_pid=""
+pending_signals=""
+# shellcheck disable=SC2329 # invoked indirectly by the traps below
+on_signal() {
+  [ -n "$signal_status" ] || {
+    signal_name="$1"
+    signal_status=$((128 + $2))
+  }
+  if [ -n "$work_pid" ]; then
+    # Only the work's own process group; never this script's or the caller's.
+    kill -s "$1" -- "-$work_pid" 2>/dev/null
+  else
+    pending_signals="$pending_signals $1"
+  fi
+}
+install_signal_traps() {
+  trap 'on_signal INT 2' INT
+  trap 'on_signal TERM 15' TERM
+  trap 'on_signal HUP 1' HUP
+}
+
+# Run one command as supervised work; its status is left in work_status.
+# Without a terminal on stdin, job control gives it its own process group with
+# default signal dispositions (bash would otherwise make a plain background
+# job ignore INT/QUIT), and `wait` lets a trap forward each signal at once.
+# `<&0` keeps the caller's stdin. With a terminal stdin the command stays a
+# foreground job, as before: Ctrl-C reaches it through the terminal's group,
+# but bash defers our traps until it exits, so a TERM/HUP sent only to this
+# script's pid is acted on after the work finishes.
+work_status=0
+run_work() {
+  if [ -n "$signal_status" ]; then
+    work_status=0
+    return
+  fi
+  # A missing tool keeps the shell's own "command not found" report and 127.
+  if [ -t 0 ] || ! command -v "$1" >/dev/null 2>&1; then
+    "$@"
+    work_status=$?
+    return
+  fi
+  set -m
+  # The subshell resets our traps and execs in place, so work_pid is the tool.
+  # A bare `"$@" &` would let a signal sent right after the fork hit the
+  # forked shell (still holding our trap handlers) and be lost at exec.
+  ( trap - INT TERM HUP; exec "$@" ) <&0 &
+  work_pid=$!
+  local pending
+  for pending in $pending_signals; do
+    kill -s "$pending" -- "-$work_pid" 2>/dev/null
+  done
+  pending_signals=""
+  while :; do
+    wait "$work_pid"
+    work_status=$?
+    # A forwarded signal makes wait return early; keep waiting for the child.
+    kill -0 "$work_pid" 2>/dev/null || break
+  done
+  set +m
+  work_pid=""
+}
+
+finish_if_signaled() {
+  if [ -n "$signal_status" ]; then
+    echo "xbuild: interrupted by SIG$signal_name; simulators were not shut down" >&2
+    exit "$signal_status"
+  fi
+}
+
+[ -t 0 ] || install_signal_traps
+if ! lockf -s -t 0 9; then
+  echo "xbuild: another build is running; waiting for the lock..." >&2
+  run_work lockf 9
+  finish_if_signaled
+  if [ "$work_status" -ne 0 ]; then
+    echo "xbuild: failed to acquire the build lock" >&2
     exit 1
   fi
-  exec 9<>"$LOCK" || exit 1
-  if ! lockf -s -t 0 9; then
-    echo "xbuild: another build is running; waiting for the lock..." >&2
-    if ! lockf 9; then
-      echo "xbuild: failed to acquire the build lock" >&2
-      exit 1
-    fi
-  fi
+fi
+install_signal_traps
 
-  lock_identity_ok || {
-    echo "xbuild: build lock path is missing, replaced or not a regular file; refusing to run" >&2
+lock_identity_ok || {
+  echo "xbuild: build lock path is missing, replaced or not a regular file; refusing to run" >&2
+  exit 1
+}
+
+if [ "$is_cleanup" = 1 ]; then
+  command -v python3 >/dev/null 2>&1 || {
+    echo "xbuild: cleanup requires Python 3.11+ (python3 on PATH)" >&2
     exit 1
   }
-
-  if [ "$is_cleanup" = 1 ]; then
-    command -v python3 >/dev/null 2>&1 || {
-      echo "xbuild: cleanup requires Python 3.11+ (python3 on PATH)" >&2
-      exit 1
-    }
-    # The installer links xbuild; locate the helper beside the tracked script.
-    source_dir="$(resolve_source_dir)" || exit 1
-    python3 "$source_dir/xbuild-cleanup-derived-data.py" "${@:2}"
-    rc=$?
-    if ! lock_identity_ok; then
-      echo "xbuild: build lock path changed during cleanup; the result is not trustworthy" >&2
-      [ "$rc" -ne 0 ] && exit "$rc"
-      exit 1
-    fi
-    exit "$rc"
-  fi
-
-  xcodebuild "${args[@]}"
-  rc=$?
-
+  # The installer links xbuild; locate the helper beside the tracked script.
+  source_dir="$(resolve_source_dir)" || exit 1
+  run_work python3 "$source_dir/xbuild-cleanup-derived-data.py" "${@:2}"
+  rc=$work_status
+  finish_if_signaled
   if ! lock_identity_ok; then
-    echo "xbuild: build lock path changed during the build; the result is not trustworthy" >&2
+    echo "xbuild: build lock path changed during cleanup; the result is not trustworthy" >&2
     [ "$rc" -ne 0 ] && exit "$rc"
     exit 1
   fi
-
-  if [ "$is_test" = 1 ] && [ "${XBUILD_KEEP_SIMS:-0}" != "1" ]; then
-    xcrun simctl shutdown all >/dev/null 2>&1 || true
-  fi
-
   exit "$rc"
-)
+fi
+
+run_work xcodebuild "${args[@]}"
+rc=$work_status
+finish_if_signaled
+
+if ! lock_identity_ok; then
+  echo "xbuild: build lock path changed during the build; the result is not trustworthy" >&2
+  [ "$rc" -ne 0 ] && exit "$rc"
+  exit 1
+fi
+
+finish_if_signaled
+if [ "$is_test" = 1 ] && [ "${XBUILD_KEEP_SIMS:-0}" != "1" ]; then
+  xcrun simctl shutdown all >/dev/null 2>&1 || true
+fi
+
+exit "$rc"

@@ -2090,7 +2090,11 @@ Selection and deletion hold the **same native `xbuild` lock** as builds
 (`${TMPDIR:-/tmp}/xbuild-${USER}.lock`), and cleanup invokes neither `xcodebuild`
 nor simulator shutdown. The lock only coordinates callers using the same user
 and `TMPDIR`; Xcode's GUI, direct builds, and other processes do not honor it.
-Stop those writers before cleanup.
+Stop those writers before cleanup. Metadata, workspace state, identity, age, and
+relevant removal checks are repeated before deletion, and descriptor-relative
+removal does not follow symlinks. Recursive deletion is not transactional:
+permission or filesystem changes, or other races after preflight, can still cause
+partial deletion before an error.
 
 ##### Shared lock rules and `xbuild run`
 
@@ -2103,17 +2107,45 @@ unlinks the file on exit even while others hold or wait on the old inode, and a
 later caller then locks a new inode and overlaps. Nobody may unlink, rename or
 replace the file as cleanup or retry.
 
-Ordinary `xbuild` (no Python needed) now checks, after acquiring the lock and
-again after the command, that descriptor 9 and the lock pathname are the same
-regular, non-symlink file (opened without truncation, not through a symlink). A
-mismatch prints an error, exits nonzero (the command's own nonzero status when it
-has one), and skips simulator shutdown, so a changed lock is never reported as a
-clean success. These are point checks at admission and completion; they do not
-prove the lock was intact in between.
+There are two levels of protection; do not conflate them:
 
-For a long guarded batch, use the explicit mode, which needs `python3` 3.11+ and
-macOS kqueue (a missing prerequisite fails before any work; ordinary builds are
-unaffected):
+| | Ordinary `xbuild ARGS` / `cleanup-derived-data` ("legacy") | `xbuild run ... -- COMMAND` ("strict") |
+| --- | --- | --- |
+| Needs | bash, `/usr/bin/stat`, `lockf` (no Python) | Python 3.11+, macOS kqueue |
+| Lock identity | **point checks** after acquiring the lock and after the command | **lifetime supervision** while queued and running, plus the same point checks |
+| On a mismatch | error, nonzero exit, no simulator shutdown (cannot stop work already running) | stops the command's own process group, exit 70 |
+| Budgets | none (waits indefinitely, as before) | required finite `--max-wait`/`--max-run` |
+| Ownership check | any regular file reachable through the path | must also be owned by the current user |
+
+**Legacy checks.** Ordinary `xbuild` opens the lock with `9<>` (never truncating
+it) after refusing a path that is already a symlink. That check is not atomic
+with the open, so a symlink swapped in between is followed by the open; the
+post-acquisition check then refuses to run because the path is a symlink or no
+longer names descriptor 9's file. After acquiring the lock and again after the
+command it checks that descriptor 9 and the pathname are the same regular,
+non-symlink file. A mismatch prints an error, exits nonzero (the command's own
+nonzero status when it has one) and skips simulator shutdown, so a changed lock
+is never reported as a clean success. These checks do not prove the lock stayed
+intact in between. Signals: from the moment the lock is held (and, without a
+terminal on stdin, while waiting for it), SIGINT/SIGTERM/SIGHUP are recorded.
+A recorded signal always means no simulator shutdown and exit `128+N` once the
+work has settled, even if the tool handled the signal and exited normally. When
+stdin is **not** a terminal (agents, CI, pipes) the work runs as its own job
+(own process group, default signal dispositions, caller's stdin kept) and each
+signal is forwarded at once to that group only, never to the wrapper's or the
+caller's group, and reaped before exiting. When stdin **is** a terminal the work
+stays a legacy foreground job: Ctrl-C reaches it through the terminal as
+before, but bash defers the wrapper's traps until the work exits, so a
+TERM/HUP sent only to the wrapper's pid is acted on after the work finishes
+(it is not forwarded promptly), and a wrapper-only TERM while queued behind
+another build ends the wrapper immediately with the default action. A signal
+that kills the wrapper with SIGKILL cannot be handled, and a SIGINT that was
+already ignored when the wrapper started (for example a background job in a
+non-interactive shell) stays ignored, as bash cannot trap it.
+
+**Strict mode.** For a long guarded batch use the explicit mode, which needs
+`python3` 3.11+ and macOS kqueue (a missing prerequisite fails before any work;
+ordinary builds are unaffected):
 
 ```bash
 xbuild run --max-wait 4500 --max-run 7200 [--grace 10] -- COMMAND [ARGS...]
@@ -2125,16 +2157,20 @@ following), then runs `COMMAND` directly (no shell, exact arguments, no default
 `-derivedDataPath`/worker arguments, never simulator shutdown) in its own
 session/process group. `--max-wait` (queue budget, `0` = one immediate attempt)
 and `--max-run` (command budget) are required, finite, and at most 7 days;
-`--grace` (default 10, at most 300) is the TERM-to-KILL delay. Waiting is
-event-driven by kqueue (lock-file and directory vnode events, child exit,
-signals, deadlines), with no polling.
+`--grace` (default 10, at most 300) is the time given to the command after the
+first signal. Waiting is event-driven by kqueue (lock-file and directory vnode
+events, child exit, signals, deadlines), with no polling.
 
 While queued **and** while the command runs, deletion, rename, revocation,
-replacement or symlinking of the lock pathname is fatal: the runner stops the
-command's process group (TERM, then KILL after `--grace`), waits for it, and
-only then releases the lock. SIGINT/SIGTERM/SIGHUP and an expired `--max-run`
-use the same cleanup, and only the command's own group is signalled. The
-runner never recreates or unlinks the lock. The final stderr line is always
+replacement or symlinking of the lock file or a rename/deletion of its
+directory is fatal. The runner then signals only the command's process group:
+the received SIGINT/SIGTERM/SIGHUP is forwarded as is (SIGTERM for lock loss
+or an expired `--max-run`); a further signal skips the remaining grace; when the
+command exits or `--grace` expires the runner sends SIGKILL to the group, waits
+for the command to be reaped and for the group's lifeline pipe to close, and
+only then releases the lock. A normal exit also re-checks queued lock events
+and the pathname, so a lost lock is never reported as success. The runner never
+recreates or unlinks the lock. The final stderr line is always
 `xbuild-run: result=<name> exit=<n>`; use it to classify, since a command may
 legitimately exit with the same number:
 
@@ -2151,16 +2187,19 @@ legitimately exit with the same number:
 Limits: the command inherits the lock descriptor and a private lifeline pipe,
 so if the runner is killed with SIGKILL the lock stays held while its tree runs.
 Processes the command moves to a new session/group (or daemons it leaves
-behind) are outside the owned group; if they still hold the lifeline after
-cleanup the runner says so. After a normal exit the command's leftover
-background processes are not killed. Same-user processes that mutate an ancestor
-directory of the lock, or non-cooperating tools, can still defeat an advisory
-lock. Inside `xbuild run`, `XBUILD_RUN_ACTIVE=1` is set and nested `xbuild`
-calls fail fast instead of deadlocking on the held lock. Metadata, workspace state, identity, age, and
-relevant removal checks are repeated before deletion, and descriptor-relative
-removal does not follow symlinks. Recursive deletion is not transactional:
-permission or filesystem changes, or other races after preflight, can still cause
-partial deletion before an error.
+behind) are outside the owned group and are never signalled. After a normal exit
+the command's leftover background processes are not killed; if any still hold the
+lifeline the runner warns that **the build lock may stay held until they exit**,
+and it gives the same warning after an abort when processes remain. Descendants
+that closed the lifeline are killed with the group but cannot be confirmed gone.
+Same-user processes that mutate an ancestor directory of the lock, or
+non-cooperating tools, can still defeat an advisory lock. Inside `xbuild run`,
+`XBUILD_RUN_ACTIVE=1` is set; any `xbuild` invocation that sees it refuses with
+exit 1 instead of deadlocking on the held lock. This is an anti-nesting refusal
+only: it never skips or proves anything about the lock. Because the marker is
+inherited, a long-lived service started inside a batch (for example a tmux
+server or agent) keeps it and will refuse `xbuild` later; start such services
+outside the batch or unset the variable for them.
 
 #### Plugin prerequisites
 
