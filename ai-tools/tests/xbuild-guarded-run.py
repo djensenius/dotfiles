@@ -597,7 +597,9 @@ class GuardedRunTests(unittest.TestCase):
         self.assertEqual(self.pty_finish(), 0)
         self.assertEqual((self.jobs / "xcodebuild.stdin").read_text(), "typed on a terminal\n")
         self.assertEqual(self.stub_signals(), [])
-        self.assertFalse((self.jobs / "xcrun.argv").exists() and False)
+        # No signal was recorded, so the normal successful-test policy still runs.
+        self.assertEqual(json.loads((self.jobs / "xcrun.argv").read_text()),
+                         ["simctl", "shutdown", "all"])
 
     def test_tty_ctrl_c_reaches_foreground_tool_and_skips_simulators(self):
         ready = self.start_pty({"STUB_STDIN_OUT": "1", "BUILD_EXIT": "0"})
