@@ -222,6 +222,9 @@ class GuardedRunTests(unittest.TestCase):
             "JOB_COOKIE": f"xbuild-fixture-{uuid.uuid4().hex}",
             "PYTHONDONTWRITEBYTECODE": "1",
         }
+        if "PYTHONPATH" in os.environ:
+            # Lets a run emulate an older interpreter (sitecustomize) end to end.
+            self.env["PYTHONPATH"] = os.environ["PYTHONPATH"]
         self.started = []
         self.addCleanup(self.stop_everything)
         # A bystander that no guarded run owns; it must survive every abort.
@@ -1165,6 +1168,130 @@ class GuardedRunTests(unittest.TestCase):
         self.assertEqual(self.lock.read_text(), "existing contents")
         self.assertEqual(self.lock.stat().st_ino, before.st_ino)
         self.assertTrue(stat.S_ISREG(self.lock.stat().st_mode))
+
+
+# Darwin CPython 3.11 (the documented minimum) has no os.waitid; the helper must
+# not touch it or its constants. The driver removes them before the helper is
+# even loaded, then runs the real CLI exactly as `xbuild run` does.
+NO_WAITID_DRIVER = """
+import os, runpy, sys
+for name in ("waitid", "waitid_result", "P_PID", "P_PGID", "P_ALL",
+             "WEXITED", "WNOWAIT", "WSTOPPED"):
+    if hasattr(os, name):
+        delattr(os, name)
+assert not hasattr(os, "waitid") and not hasattr(os, "WNOWAIT")
+helper = sys.argv[1]
+sys.argv = [helper] + sys.argv[2:]
+runpy.run_path(helper, run_name="__main__")
+"""
+
+
+@unittest.skipUnless(sys.platform == "darwin", "native lockf and kqueue tests require macOS")
+class GuardedRunWithoutWaitidTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="xbuild-nowaitid-test-")
+        self.addCleanup(temporary.cleanup)
+        self.base = Path(temporary.name).resolve()
+        self.lock = self.base / "no-waitid.lock"
+        self.cookie = f"xbuild-nowaitid-{uuid.uuid4().hex}"
+        self.started = []
+        self.addCleanup(self.cleanup_owned)
+        self.sentinel = subprocess.Popen(["/bin/sleep", "60"], start_new_session=True)
+        self.addCleanup(lambda: (self.sentinel.kill(), self.sentinel.wait()))
+
+    def cleanup_owned(self):
+        for process in self.started:
+            if process.poll() is None:
+                process.kill()
+            process.communicate()
+        for pid, _, command in GuardedRunTests.process_table():
+            if self.cookie in command:  # private per-test marker, never a bare pid
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+
+    def argv(self, command, wait="5", run="10", grace="2"):
+        return [sys.executable, "-B", "-c", NO_WAITID_DRIVER, str(BIN / "xbuild-guarded-run.py"),
+                "--lock", str(self.lock), "--max-wait", wait, "--max-run", run,
+                "--grace", grace, "--", *command]
+
+    def start(self, command, **options):
+        process = subprocess.Popen(
+            self.argv(command, **options), cwd=self.base, text=True, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, preexec_fn=default_interrupt_signals,
+            env={"PATH": "/usr/bin:/bin", "HOME": str(self.base)})
+        self.started.append(process)
+        return process
+
+    def run_helper(self, command, **options):
+        process = self.start(command, **options)
+        _, error = process.communicate(timeout=30)
+        return process.returncode, error
+
+    def test_immediate_success_and_exit_status_without_waitid(self):
+        for _ in range(25):  # includes children that exit before kqueue registration
+            status, error = self.run_helper(["/usr/bin/true"])
+            self.assertEqual(status, 0, error)
+            self.assertIn("result=command-exit exit=0", error)
+        status, error = self.run_helper(["/bin/bash", "-c", "exit 7"])
+        self.assertEqual(status, 7, error)
+        status, error = self.run_helper(["/bin/bash", "-c", "kill -KILL $$"])
+        self.assertEqual(status, 137, error)
+        self.assertIn("result=command-signal", error)
+
+    def test_run_timeout_cancels_the_owned_group_without_waitid(self):
+        pidfile = self.base / "sleeper.pid"
+        script = (f"{sys.executable} -c 'import time; time.sleep(60)' {self.cookie} & "
+                  f"echo $! > {pidfile}; wait")
+        status, error = self.run_helper(["/bin/bash", "-c", script], run="0.5", grace="2")
+        self.assertEqual(status, 124, error)
+        self.assertIn("result=run-timeout exit=124", error)
+        self.assertNotIn("may remain", error)
+        sleeper = int(pidfile.read_text())
+        self.assertTrue(process_gone(sleeper))
+        self.assertEqual(subprocess.run(
+            [LOCKF, "-k", "-s", "-t", "10", str(self.lock), "/usr/bin/true"]).returncode, 0)
+        self.assertIsNone(self.sentinel.poll())
+
+    def test_queue_timeout_and_signal_cancel_without_waitid(self):
+        gate, ready = self.base / "gate", self.base / "ready"
+        holder = self.start(["/bin/bash", "-c", f"touch {ready}; while [ ! -e {gate} ]; do "
+                             f"/bin/sleep 0.05; done; : {self.cookie}"], wait="5", run="30")
+        deadline = time.monotonic() + 10
+        while not ready.exists():
+            if holder.poll() is not None:
+                self.fail(f"holder exited early ({holder.returncode}): {holder.communicate()}")
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.01)
+        status, error = self.run_helper(["/usr/bin/true"], wait="0.3")
+        self.assertEqual(status, 75, error)
+        self.assertIn("result=queue-timeout", error)
+        queued = self.start(["/usr/bin/true"], wait="30")
+        self.assertIn("waiting for the lock", queued.stderr.readline())
+        queued.send_signal(signal.SIGTERM)
+        _, error = queued.communicate(timeout=20)
+        self.assertEqual(queued.returncode, 143, error)
+        self.assertIn("result=signal exit=143", error)
+        # Cancelling a running command: SIGTERM stops the owned group.
+        gate.touch()
+        _, error = holder.communicate(timeout=20)
+        self.assertEqual(holder.returncode, 0, error)
+        running_ready = self.base / "running-ready"
+        running = self.start(["/bin/bash", "-c", f"touch {running_ready}; /bin/sleep 60 "
+                              f"{''} & wait; : {self.cookie}"], run="30")
+        deadline = time.monotonic() + 10
+        while not running_ready.exists():
+            if running.poll() is not None:
+                self.fail(f"running exited early ({running.returncode}): {running.communicate()}")
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.01)
+        running.send_signal(signal.SIGTERM)
+        _, error = running.communicate(timeout=20)
+        self.assertEqual(running.returncode, 143, error)
+        self.assertIn("result=signal exit=143", error)
+        self.assertNotIn("may remain", error)
+        self.assertIsNone(self.sentinel.poll())
 
 
 BASH5 = "/opt/homebrew/bin/bash"
