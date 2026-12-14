@@ -1,0 +1,427 @@
+#!/usr/bin/env python3
+"""Run one command under the shared xbuild lock with lifetime supervision.
+
+Started by `xbuild run [options] -- COMMAND [ARGS...]`; it is not a replacement
+for ordinary `xbuild <xcodebuild args>`, which needs no Python. Requires
+Python 3.11+ and macOS kqueue; a missing prerequisite fails before any work.
+
+Protocol
+  1. Open the shared lock path without truncation or symlink-following and
+     record its device/inode.
+  2. Register kqueue vnode notifications for the lock file and its directory
+     BEFORE acquisition.
+  3. Run /usr/bin/lockf in descriptor-only mode (implies -k) on that
+     descriptor, then keep the descriptor held. This is the same BSD lock
+     domain as the shell wrapper's `lockf 9`.
+  4. Run the command in its own session/process group, inherited lock
+     descriptor included, and abort with TERM, then KILL, then reap if the
+     lock pathname is deleted/renamed/replaced/symlinked, a signal arrives, or
+     the finite run budget expires.
+
+Nothing here unlinks, recreates or retries the shared lock file, runs
+simulator tools, or prints the command's arguments or environment.
+"""
+
+import argparse
+import math
+import os
+import select
+import signal
+import stat
+import subprocess
+import sys
+import time
+
+LOCKF = "/usr/bin/lockf"
+MAX_SECONDS = 7 * 24 * 3600
+DEFAULT_GRACE_SECONDS = 10.0
+MAX_GRACE_SECONDS = 300.0
+HANDLED_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+
+EXIT_ERROR = 1
+EXIT_USAGE = 2
+EXIT_INTEGRITY = 70
+EXIT_QUEUE_TIMEOUT = 75
+EXIT_RUN_TIMEOUT = 124
+EXIT_NOT_EXECUTABLE = 126
+EXIT_NOT_FOUND = 127
+
+
+def log(message):
+    print(f"xbuild-run: {message}", file=sys.stderr, flush=True)
+
+
+class Finish(Exception):
+    """Unwinds to main() with the already-classified result."""
+
+    def __init__(self, result, code, detail=None):
+        super().__init__(result)
+        self.result = result
+        self.code = code
+        self.detail = detail
+
+
+def seconds(text, *, maximum, allow_zero=False):
+    try:
+        value = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError("must be a number of seconds") from None
+    if not math.isfinite(value) or value > maximum or value < 0 or (value == 0 and not allow_zero):
+        low = "0" if allow_zero else "greater than 0"
+        raise argparse.ArgumentTypeError(f"must be {low} and at most {maximum:g}")
+    return value
+
+
+def parse(argv):
+    if "--" not in argv:
+        raise SystemExit(usage_error("missing `--` before the command"))
+    split = argv.index("--")
+    options, command = argv[:split], argv[split + 1:]
+    parser = argparse.ArgumentParser(
+        prog="xbuild run", allow_abbrev=False, add_help=False,
+        usage="xbuild run --max-wait SECONDS --max-run SECONDS [--grace SECONDS] -- COMMAND [ARGS...]",
+    )
+    parser.add_argument("--lock", required=True)
+    parser.add_argument("--max-wait", required=True,
+                        type=lambda t: seconds(t, maximum=MAX_SECONDS, allow_zero=True))
+    parser.add_argument("--max-run", required=True,
+                        type=lambda t: seconds(t, maximum=MAX_SECONDS))
+    parser.add_argument("--grace", default=DEFAULT_GRACE_SECONDS,
+                        type=lambda t: seconds(t, maximum=MAX_GRACE_SECONDS))
+    try:
+        parsed = parser.parse_args(options)
+    except SystemExit:
+        raise SystemExit(EXIT_USAGE) from None
+    if not command or not command[0]:
+        raise SystemExit(usage_error("missing command after `--`"))
+    if not os.path.isabs(parsed.lock) or "\0" in parsed.lock:
+        raise SystemExit(usage_error("--lock must be an absolute path"))
+    if any("\0" in part for part in command):
+        raise SystemExit(usage_error("command contains a NUL byte"))
+    return parsed, command
+
+
+def usage_error(message):
+    print(f"xbuild run: {message}\n"
+          "usage: xbuild run --max-wait SECONDS --max-run SECONDS [--grace SECONDS] "
+          "-- COMMAND [ARGS...]", file=sys.stderr)
+    return EXIT_USAGE
+
+
+def command_available(command):
+    """Best-effort pre-check so an unusable command never waits in the queue."""
+    name = command[0]
+    if "/" in name:
+        candidates = [name]
+    else:
+        candidates = [os.path.join(part or ".", name) for part in os.get_exec_path()]
+    found = False
+    for candidate in candidates:
+        if os.path.isfile(candidate):
+            found = True
+            if os.access(candidate, os.X_OK):
+                return None
+    return EXIT_NOT_EXECUTABLE if found else EXIT_NOT_FOUND
+
+
+class GuardedRun:
+    def __init__(self, lock_path, max_wait, max_run, grace):
+        self.lock_path = lock_path
+        self.max_wait = max_wait
+        self.max_run = max_run
+        self.grace = grace
+        self.fd = None
+        self.directory_fd = None
+        self.identity = None
+        self.kq = select.kqueue()
+        self.wake_read, self.wake_write = os.pipe()
+        os.set_blocking(self.wake_read, False)
+        os.set_blocking(self.wake_write, False)
+        self.signals = []
+        self.first_signal = None
+        self.integrity_error = None
+        self.old_handlers = {}
+
+    # Signals are reported through a nonblocking pipe watched by kqueue, so
+    # they are never lost between spawning a child and recording its pid.
+    def install_signals(self):
+        signal.set_wakeup_fd(self.wake_write, warn_on_full_buffer=False)
+        for number in HANDLED_SIGNALS:
+            self.old_handlers[number] = signal.signal(number, lambda *_: None)
+        self.kq.control([select.kevent(
+            self.wake_read, select.KQ_FILTER_READ, select.KQ_EV_ADD)], 0, 0)
+
+    def open_lock(self):
+        flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+        try:
+            self.fd = os.open(self.lock_path, flags, 0o666)
+            info = os.fstat(self.fd)
+        except OSError as error:
+            raise Finish("error", EXIT_ERROR, f"cannot open lock: {error.strerror}") from None
+        os.set_blocking(self.fd, True)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink < 1:
+            raise Finish("integrity-abort", EXIT_INTEGRITY,
+                         "lock path is not a regular file owned by this user")
+        self.identity = (info.st_dev, info.st_ino)
+        problem = self.identity_problem()
+        if problem:
+            raise Finish("integrity-abort", EXIT_INTEGRITY, problem)
+        directory = os.path.dirname(self.lock_path)
+        try:
+            self.directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        except OSError as error:
+            raise Finish("error", EXIT_ERROR, f"cannot watch lock directory: {error.strerror}") from None
+        clear = select.KQ_EV_ADD | select.KQ_EV_CLEAR
+        file_notes = (select.KQ_NOTE_DELETE | select.KQ_NOTE_RENAME | select.KQ_NOTE_REVOKE
+                      | select.KQ_NOTE_LINK | select.KQ_NOTE_ATTRIB)
+        directory_notes = select.KQ_NOTE_DELETE | select.KQ_NOTE_RENAME | select.KQ_NOTE_WRITE
+        self.kq.control([
+            select.kevent(self.fd, select.KQ_FILTER_VNODE, clear, file_notes),
+            select.kevent(self.directory_fd, select.KQ_FILTER_VNODE, clear, directory_notes),
+        ], 0, 0)
+        problem = self.identity_problem()
+        if problem:
+            raise Finish("integrity-abort", EXIT_INTEGRITY, problem)
+
+    def identity_problem(self):
+        """Return why the lock pathname no longer names our descriptor, or None."""
+        try:
+            named = os.lstat(self.lock_path)
+            held = os.fstat(self.fd)
+        except FileNotFoundError:
+            return "lock path no longer exists"
+        except OSError as error:
+            return f"cannot inspect lock path: {error.strerror}"
+        if stat.S_ISLNK(named.st_mode):
+            return "lock path became a symbolic link"
+        if not stat.S_ISREG(named.st_mode) or (named.st_dev, named.st_ino) != self.identity:
+            return "lock path now names a different file"
+        if (held.st_dev, held.st_ino) != self.identity or held.st_nlink < 1:
+            return "lock file was unlinked"
+        return None
+
+    def note_integrity(self):
+        if self.integrity_error is None:
+            self.integrity_error = self.identity_problem()
+
+    def drain_signals(self):
+        try:
+            data = os.read(self.wake_read, 64)
+        except BlockingIOError:
+            return
+        self.signals.extend(data)
+        if self.first_signal is None and data:
+            self.first_signal = data[0]
+
+    def pump(self, timeout):
+        """One kqueue wait; records signals and lock-identity loss."""
+        for event in self.kq.control(None, 16, timeout):
+            if event.filter == select.KQ_FILTER_READ and event.ident == self.wake_read:
+                self.drain_signals()
+            elif event.filter == select.KQ_FILTER_VNODE:
+                # Losing the file or its directory is fatal even if the name
+                # is later restored: another holder could have entered meanwhile.
+                lost = select.KQ_NOTE_DELETE | select.KQ_NOTE_RENAME | select.KQ_NOTE_REVOKE
+                if event.fflags & lost and self.integrity_error is None:
+                    what = "lock file" if event.ident == self.fd else "lock directory"
+                    self.integrity_error = f"{what} was deleted, renamed or revoked"
+                self.note_integrity()
+
+    def watch_exit(self, pid):
+        """Register for a child's exit; an already-exited child needs no event."""
+        try:
+            self.kq.control([select.kevent(
+                pid, select.KQ_FILTER_PROC, select.KQ_EV_ADD | select.KQ_EV_ONESHOT,
+                select.KQ_NOTE_EXIT)], 0, 0)
+        except ProcessLookupError:
+            pass
+
+    @staticmethod
+    def has_exited(pid):
+        """Peek at a child's exit without reaping it, keeping its pid reserved."""
+        return os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+
+    def wait_until(self, condition, deadline, aborting=False):
+        """Block event-driven; return ok, timeout, signal or integrity."""
+        while True:
+            if aborting:
+                if self.signals:
+                    self.signals.clear()
+                    return "signal"
+            else:
+                if self.integrity_error:
+                    return "integrity"
+                if self.signals:
+                    return "signal"
+            if condition():
+                return "ok"
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return "timeout"
+            self.pump(remaining)
+
+    def finish_for(self, outcome, queue):
+        if outcome == "integrity":
+            raise Finish("integrity-abort", EXIT_INTEGRITY, self.integrity_error)
+        if outcome == "signal":
+            number = self.first_signal
+            raise Finish("signal", 128 + number, signal.Signals(number).name)
+        raise Finish("queue-timeout" if queue else "run-timeout",
+                     EXIT_QUEUE_TIMEOUT if queue else EXIT_RUN_TIMEOUT)
+
+    def lockf(self, arguments, deadline):
+        """Run descriptor-mode lockf; return its status once it has exited."""
+        child = subprocess.Popen(
+            [LOCKF, *arguments, str(self.fd)], pass_fds=(self.fd,), stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, start_new_session=True,
+        )
+        self.watch_exit(child.pid)
+        outcome = self.wait_until(lambda: self.has_exited(child.pid), deadline)
+        if outcome != "ok":
+            # lockf is our own child, blocked only in flock(2): stop and reap it.
+            child.terminate()
+            if self.wait_until(lambda: self.has_exited(child.pid),
+                               time.monotonic() + self.grace, aborting=True) != "ok":
+                child.kill()
+            child.wait()
+            self.finish_for(outcome, queue=True)
+        return child.wait()
+
+    def acquire(self):
+        deadline = time.monotonic() + self.max_wait
+        # The immediate attempt is not limited by a zero queue budget.
+        status = self.lockf(["-s", "-t", "0"], time.monotonic() + self.grace)
+        if status == 75:
+            log("another build is running; waiting for the lock...")
+            if time.monotonic() >= deadline:
+                raise Finish("queue-timeout", EXIT_QUEUE_TIMEOUT)
+            status = self.lockf(["-s"], deadline)
+        if status != 0:
+            raise Finish("error", EXIT_ERROR, f"lockf failed with status {status}")
+        self.pump(0)
+        self.note_integrity()
+        if self.integrity_error:
+            raise Finish("integrity-abort", EXIT_INTEGRITY, self.integrity_error)
+        if self.signals:
+            self.finish_for("signal", queue=True)
+
+    def run_command(self, command):
+        life_read, life_write = os.pipe()
+        os.set_blocking(life_read, False)
+        env = dict(os.environ, XBUILD_RUN_ACTIVE="1")
+        try:
+            # The command keeps the lock descriptor: if this supervisor is
+            # killed without cleanup, the lock stays held while the tree runs.
+            child = subprocess.Popen(
+                command, pass_fds=(self.fd, life_write), start_new_session=True, env=env)
+        except OSError as error:
+            os.close(life_read)
+            os.close(life_write)
+            code = EXIT_NOT_FOUND if isinstance(error, FileNotFoundError) else EXIT_NOT_EXECUTABLE
+            raise Finish("spawn-failed", code, f"cannot start command: {error.strerror}") from None
+        os.close(life_write)
+        try:
+            try:
+                self.watch_exit(child.pid)
+                outcome = self.wait_until(
+                    lambda: self.has_exited(child.pid), time.monotonic() + self.max_run)
+                if outcome != "ok":
+                    self.abort(child, life_read, outcome)
+                    self.finish_for(outcome, queue=False)
+                status = child.wait()
+            except Finish:
+                raise
+            except BaseException:
+                # An unexpected supervisor error must not orphan the command.
+                if child.returncode is None:
+                    self.abort(child, life_read, "error")
+                raise
+        finally:
+            os.close(life_read)
+        problem = self.identity_problem()
+        if problem:
+            raise Finish("integrity-abort", EXIT_INTEGRITY,
+                         f"{problem} while the command ran; its result is not trustworthy")
+        if status < 0:
+            raise Finish("command-signal", 128 - status, signal.Signals(-status).name)
+        raise Finish("command-exit", status)
+
+    def lifeline_closed(self, life_read):
+        while True:
+            try:
+                data = os.read(life_read, 4096)
+            except BlockingIOError:
+                return False
+            if not data:
+                return True
+
+    def abort(self, child, life_read, outcome):
+        """Stop only the command's own session, then reap it before releasing."""
+        pgid = child.pid  # session leader, so its pid is the group id
+        first = self.first_signal if outcome == "signal" else signal.SIGTERM
+        # The unreaped leader keeps pgid reserved, so killpg cannot hit a reused id.
+        self.signals.clear()
+        self.send_group(pgid, first)
+        self.life_watch(life_read)
+        self.wait_until(lambda: self.has_exited(child.pid),
+                        time.monotonic() + self.grace, aborting=True)
+        self.send_group(pgid, signal.SIGKILL)
+        closed = self.wait_until(lambda: self.lifeline_closed(life_read),
+                                 time.monotonic() + self.grace, aborting=True)
+        exited = self.has_exited(child.pid)
+        if exited:
+            child.wait()
+        if not exited or closed != "ok":
+            log("some descendants may remain after abort (detached from the command's session)")
+
+    def life_watch(self, life_read):
+        self.kq.control([select.kevent(
+            life_read, select.KQ_FILTER_READ, select.KQ_EV_ADD)], 0, 0)
+
+    @staticmethod
+    def send_group(pgid, number):
+        try:
+            os.killpg(pgid, number)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+    def close(self):
+        for descriptor in (self.fd, self.directory_fd, self.wake_read, self.wake_write):
+            if descriptor is not None:
+                try:
+                    os.close(descriptor)
+                except OSError:
+                    pass
+        self.kq.close()
+
+
+def main(argv):
+    options, command = parse(argv)
+    if sys.version_info < (3, 11) or sys.platform != "darwin" or not hasattr(select, "kqueue"):
+        log("`xbuild run` requires Python 3.11+ on macOS with kqueue")
+        return EXIT_ERROR
+    if not os.access(LOCKF, os.X_OK):
+        log(f"{LOCKF} is required")
+        return EXIT_ERROR
+    unavailable = command_available(command)
+    if unavailable:
+        log("command not found or not executable")
+        return unavailable
+    run = GuardedRun(options.lock, options.max_wait, options.max_run, options.grace)
+    result, code, detail = "error", EXIT_ERROR, None
+    try:
+        run.install_signals()
+        run.open_lock()
+        run.acquire()
+        run.run_command(command)
+    except Finish as finish:
+        result, code, detail = finish.result, finish.code, finish.detail
+    finally:
+        # The lock is released here, after the command tree has been reaped.
+        run.close()
+    log(f"result={result} exit={code}" + (f" detail={detail}" if detail else ""))
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

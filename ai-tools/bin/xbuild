@@ -8,6 +8,13 @@
 # Usage:
 #   xbuild <any xcodebuild arguments>
 #   xbuild cleanup-derived-data [--dry-run|--delete]
+#   xbuild run --max-wait SECONDS --max-run SECONDS [--grace SECONDS] \
+#     -- COMMAND [ARGS...]
+#
+# `run` holds the same lock around one generic command with finite budgets and
+# lock-identity supervision; unlike ordinary builds it needs Python 3.11+.
+# Any other process that locks this file by pathname with lockf MUST use -k and
+# must never unlink or replace it; fd-mode lockf (used below) implies -k.
 #
 # Env:
 #   XBUILD_DERIVED_DATA_ROOT  Base directory for per-checkout DerivedData/cleanup.
@@ -15,7 +22,48 @@
 #   XBUILD_KEEP_SIMS=1        Do not shut down simulators after tests.
 set -uo pipefail
 
+# Locate the tracked script's directory through installed symlink chains,
+# including intermediate links with relative targets.
+resolve_source_dir() {
+  local source_path="${BASH_SOURCE[0]}" source_dir
+  while [ -L "$source_path" ]; do
+    source_dir="$(cd -P "$(dirname "$source_path")" && pwd)" || return 1
+    source_path="$(readlink "$source_path")" || return 1
+    case "$source_path" in
+      /*) ;;
+      *) source_path="$source_dir/$source_path" ;;
+    esac
+  done
+  (cd -P "$(dirname "$source_path")" && pwd)
+}
+
+# Descriptor 9 must name the same regular file as the lock pathname. Point
+# checks (admission and completion) catch deletion, replacement and symlinks;
+# `xbuild run` additionally supervises identity while it holds the lock.
+lock_identity_ok() {
+  local held named
+  [ ! -L "$LOCK" ] && [ -f "$LOCK" ] || return 1
+  held="$(/usr/bin/stat -f '%d:%i' <&9 2>/dev/null)" || return 1
+  named="$(/usr/bin/stat -f '%d:%i' "$LOCK" 2>/dev/null)" || return 1
+  [ -n "$held" ] && [ "$held" = "$named" ]
+}
+
 LOCK="${TMPDIR:-/tmp}/xbuild-${USER:-$(id -un)}.lock"
+if [ -n "${XBUILD_RUN_ACTIVE:-}" ]; then
+  echo "xbuild: refusing nested use inside 'xbuild run' (it would wait on its own lock); run the tool directly" >&2
+  exit 1
+fi
+
+if [ "${1:-}" = run ]; then
+  command -v python3 >/dev/null 2>&1 &&
+    python3 -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2>/dev/null || {
+    echo "xbuild: 'xbuild run' requires Python 3.11+ (python3 on PATH)" >&2
+    exit 1
+  }
+  helper_dir="$(resolve_source_dir)" || exit 1
+  exec python3 "$helper_dir/xbuild-guarded-run.py" --lock "$LOCK" "${@:2}"
+fi
+
 args=("$@")
 is_cleanup=0
 if [ "${1:-}" = cleanup-derived-data ]; then
@@ -58,6 +106,12 @@ command -v lockf >/dev/null 2>&1 || {
 }
 
 (
+  # Never open through a symlink by name, and never truncate the shared file.
+  if [ -L "$LOCK" ]; then
+    echo "xbuild: refusing a symlinked build lock path" >&2
+    exit 1
+  fi
+  exec 9<>"$LOCK" || exit 1
   if ! lockf -s -t 0 9; then
     echo "xbuild: another build is running; waiting for the lock..." >&2
     if ! lockf 9; then
@@ -66,33 +120,40 @@ command -v lockf >/dev/null 2>&1 || {
     fi
   fi
 
+  lock_identity_ok || {
+    echo "xbuild: build lock path is missing, replaced or not a regular file; refusing to run" >&2
+    exit 1
+  }
+
   if [ "$is_cleanup" = 1 ]; then
     command -v python3 >/dev/null 2>&1 || {
       echo "xbuild: cleanup requires Python 3.11+ (python3 on PATH)" >&2
       exit 1
     }
-    # The installer links xbuild; locate the helper beside the tracked script,
-    # including when an intermediate link uses a relative target.
-    source_path="${BASH_SOURCE[0]}"
-    while [ -L "$source_path" ]; do
-      source_dir="$(cd -P "$(dirname "$source_path")" && pwd)" || exit 1
-      source_path="$(readlink "$source_path")" || exit 1
-      case "$source_path" in
-        /*) ;;
-        *) source_path="$source_dir/$source_path" ;;
-      esac
-    done
-    source_dir="$(cd -P "$(dirname "$source_path")" && pwd)" || exit 1
+    # The installer links xbuild; locate the helper beside the tracked script.
+    source_dir="$(resolve_source_dir)" || exit 1
     python3 "$source_dir/xbuild-cleanup-derived-data.py" "${@:2}"
-    exit "$?"
+    rc=$?
+    if ! lock_identity_ok; then
+      echo "xbuild: build lock path changed during cleanup; the result is not trustworthy" >&2
+      [ "$rc" -ne 0 ] && exit "$rc"
+      exit 1
+    fi
+    exit "$rc"
   fi
 
   xcodebuild "${args[@]}"
   rc=$?
+
+  if ! lock_identity_ok; then
+    echo "xbuild: build lock path changed during the build; the result is not trustworthy" >&2
+    [ "$rc" -ne 0 ] && exit "$rc"
+    exit 1
+  fi
 
   if [ "$is_test" = 1 ] && [ "${XBUILD_KEEP_SIMS:-0}" != "1" ]; then
     xcrun simctl shutdown all >/dev/null 2>&1 || true
   fi
 
   exit "$rc"
-) 9>"$LOCK"
+)
