@@ -77,6 +77,8 @@ def parse(argv):
         raise SystemExit(usage_error("missing `--` before the command"))
     split = argv.index("--")
     options, command = argv[:split], argv[split + 1:]
+    if sum(item == "--lock" or item.startswith("--lock=") for item in options) != 1:
+        raise SystemExit(usage_error("exactly one --lock PATH is required (xbuild supplies it; never pass your own)"))
     parser = argparse.ArgumentParser(
         prog="xbuild run", allow_abbrev=False, add_help=False,
         usage="xbuild run --max-wait SECONDS --max-run SECONDS [--grace SECONDS] -- COMMAND [ARGS...]",
