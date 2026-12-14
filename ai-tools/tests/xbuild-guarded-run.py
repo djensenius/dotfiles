@@ -115,6 +115,16 @@ if os.environ.get("STUB_CATCH"):
     # Handles INT/TERM/HUP and then exits NORMALLY, like a tool with its own handler.
     for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(number, lambda n, frame: caught.append(signal.Signals(n).name[3:]))
+if os.environ.get("STUB_IGNORE_TERM"):
+    # Survives forwarded INT/TERM/HUP (only recording them), like a stubborn tool.
+    for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(number, lambda n, frame: (base / f"xcodebuild.seen-{{signal.Signals(n).name}}").touch())
+if os.environ.get("STUB_BACKGROUND"):
+    import subprocess
+    leftover = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)", os.environ["JOB_COOKIE"]],
+        close_fds=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    (base / "xcodebuild.leftover").write_text(str(leftover.pid))
 if os.environ.get("STUB_STDIN_OUT"):
     (base / "xcodebuild.stdin").write_text(sys.stdin.readline())
 action = os.environ.get("STUB_LOCK_ACTION")
@@ -147,8 +157,13 @@ sys.exit(int(os.environ.get("BUILD_EXIT", "0")))
 """
 
 XCRUN = f"""#!{sys.executable}
-import json, os, pathlib, sys
+import json, os, pathlib, sys, time
 pathlib.Path(os.environ["JOB_DIR"], "xcrun.argv").write_text(json.dumps(sys.argv[1:]))
+if os.environ.get("XCRUN_READY"):
+    pathlib.Path(os.environ["XCRUN_READY"]).touch()
+    deadline = time.monotonic() + 30
+    while not pathlib.Path(os.environ["XCRUN_RELEASE"]).exists() and time.monotonic() < deadline:
+        time.sleep(0.01)
 """
 
 
@@ -172,6 +187,8 @@ def process_gone(pid):
 
 @unittest.skipUnless(sys.platform == "darwin", "native lockf and kqueue tests require macOS")
 class GuardedRunTests(unittest.TestCase):
+    BASH = "/bin/bash"  # the system bash 3.2; see GuardedRunBash5Tests
+
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix="xbuild-run-test-")
         self.addCleanup(temporary.cleanup)
@@ -186,7 +203,7 @@ class GuardedRunTests(unittest.TestCase):
             (self.bin / name).write_text(source)
             (self.bin / name).chmod(0o755)
         for name, target in (
-            ("python3", sys.executable), ("bash", "/bin/bash"), ("lockf", LOCKF),
+            ("python3", sys.executable), ("bash", self.BASH), ("lockf", LOCKF),
         ):
             (self.bin / name).symlink_to(target)
         self.job = self.jobs / "job.py"
@@ -231,14 +248,31 @@ class GuardedRunTests(unittest.TestCase):
         self.kill_owned_leftovers()
 
     def kill_owned_leftovers(self):
-        """Kill recorded descendants only while their argv carries this test's cookie."""
-        for record in self.jobs.glob("*.tree"):
-            for pid in json.loads(record.read_text()):
-                command = subprocess.run(
-                    ["/bin/ps", "-o", "command=", "-p", str(pid)],
-                    capture_output=True, text=True).stdout
-                if self.env["JOB_COOKIE"] in command:
+        """Kill only processes carrying this test's private markers.
+
+        Ownership is the per-test cookie in argv (stub tools, sleepers) or the
+        watchdog marker together with this test's private directory; recorded
+        pids alone are never trusted because they could be reused.
+        """
+        cookie, private = self.env["JOB_COOKIE"], str(self.base)
+        for pid, _, command in self.process_table():
+            ours = cookie in command or ("xbuild-watchdog" in command and private in command)
+            if ours and pid != os.getpid():
+                try:
                     os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+
+    @staticmethod
+    def process_table():
+        output = subprocess.run(["/bin/ps", "-A", "-o", "pid=,pgid=,command="],
+                                capture_output=True, text=True).stdout
+        rows = []
+        for line in output.splitlines():
+            fields = line.split(None, 2)
+            if len(fields) == 3 and fields[0].isdigit() and fields[1].isdigit():
+                rows.append((int(fields[0]), int(fields[1]), fields[2]))
+        return rows
 
     # --- process helpers -------------------------------------------------
     def popen(self, argv, env=None, **options):
@@ -543,6 +577,153 @@ class GuardedRunTests(unittest.TestCase):
         output, error = build.communicate("typed input\n", timeout=20)
         self.assertEqual(build.returncode, 37, error)
         self.assertEqual((self.jobs / "xcodebuild.stdin").read_text(), "typed input\n")
+
+    # --- ordinary xbuild: wrapper-death watchdog in the owned work group ---------
+    def cookie_args(self):
+        return ["-xbuildFixtureCookie", self.env["JOB_COOKIE"]]
+
+    def watchdogs(self):
+        private = str(self.base)
+        return [(pid, pgid) for pid, pgid, command in self.process_table()
+                if "xbuild-watchdog" in command and private in command]
+
+    def group_members(self, pgid):
+        return [pid for pid, group, _ in self.process_table() if group == pgid]
+
+    def wait_group_empty(self, pgid):
+        # Verification only: the runner under test already settled before this.
+        deadline = time.monotonic() + 10
+        while self.group_members(pgid):
+            self.assertLess(time.monotonic(), deadline, f"group {pgid} still has members")
+            time.sleep(0.01)
+
+    def start_stubborn_build(self, **extra):
+        ready, release = self.base / "build-ready", self.base / "build-release"
+        env = {**self.env, "STUB_IGNORE_TERM": "1", "BUILD_READY": str(ready),
+               "BUILD_RELEASE": str(release), **extra}
+        build = self.popen([str(self.wrapper), "test", *self.cookie_args()], env,
+                           start_new_session=True)
+        self.wait_for(ready, build)
+        stub = int((self.jobs / "xcodebuild.pid").read_text())
+        return build, stub, os.getpgid(stub)
+
+    def assert_work_cancelled_after_wrapper_death(self, build, stub, group):
+        # Both stdout and stderr reach EOF: nothing still holds the caller's pipes.
+        build.communicate(timeout=20)
+        self.assertEqual(build.returncode, -signal.SIGKILL)
+        self.wait_group_empty(group)
+        self.assertTrue(process_gone(stub))
+        self.assertEqual(self.watchdogs(), [])
+        self.assertTrue(self.lock_free_within(10))
+        self.assertFalse((self.jobs / "xcrun.argv").exists())
+        self.assertIsNone(self.sentinel.poll())
+
+    def test_watchdog_lives_in_the_work_group_never_the_callers(self):
+        build, stub, group = self.start_stubborn_build()
+        watchdogs = self.watchdogs()
+        self.assertEqual(len(watchdogs), 1)
+        self.assertEqual(watchdogs[0][1], group)
+        self.assertNotEqual(group, build.pid)
+        self.assertNotEqual(group, os.getpgrp())
+        self.assertEqual(os.getpgid(build.pid), build.pid)
+        # Normal completion: the watchdog cancels itself with the group.
+        (self.base / "build-release").touch()
+        self.assertEqual(self.finish(build)[0], 0)
+        self.wait_group_empty(group)
+
+    def test_group_sigkill_of_the_wrapper_cancels_only_the_work_group(self):
+        build, stub, group = self.start_stubborn_build()
+        # A forwarded TERM is ignored by the command and must not disarm the watchdog.
+        build.send_signal(signal.SIGTERM)
+        self.wait_for(self.jobs / "xcodebuild.seen-SIGTERM", build)
+        self.assertEqual(len(self.watchdogs()), 1)
+        self.assertIsNone(build.poll())
+        os.killpg(build.pid, signal.SIGKILL)  # the caller's group; the work is in another
+        self.assert_work_cancelled_after_wrapper_death(build, stub, group)
+
+    def test_sigkill_of_the_wrapper_pid_cancels_the_work_group(self):
+        build, stub, group = self.start_stubborn_build()
+        os.kill(build.pid, signal.SIGKILL)
+        self.assert_work_cancelled_after_wrapper_death(build, stub, group)
+
+    def test_group_sigkill_of_a_queued_wrapper_cancels_its_lock_wait(self):
+        holder = self.start_holder()
+        queued = self.popen([str(self.wrapper), "test", *self.cookie_args()],
+                            start_new_session=True)
+        self.assert_waiting(queued)
+        # The message precedes the guarded lock wait; wait until it is armed.
+        deadline = time.monotonic() + 10
+        while not self.watchdogs():
+            self.assertLess(time.monotonic(), deadline, "no watchdog for the lock wait")
+            time.sleep(0.005)
+        watchdogs = self.watchdogs()
+        self.assertEqual(len(watchdogs), 1)
+        group = watchdogs[0][1]
+        os.killpg(queued.pid, signal.SIGKILL)
+        # Before the watchdog this blocked until the holder finished.
+        queued.communicate(timeout=20)
+        self.assertEqual(queued.returncode, -signal.SIGKILL)
+        self.wait_group_empty(group)
+        self.assertEqual(self.watchdogs(), [])
+        self.assertIsNone(holder.poll())
+        self.assertFalse((self.jobs / "xcodebuild.argv").exists())
+        self.assertFalse((self.jobs / "xcrun.argv").exists())
+        self.release("holder")
+        self.assertEqual(self.finish(holder)[0], 0)
+
+    def test_normal_completion_cancels_background_children_of_the_work_group(self):
+        result = self.run_to_end([str(self.wrapper), "test", *self.cookie_args()],
+                                 {**self.env, "STUB_BACKGROUND": "1"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        leftover = int((self.jobs / "xcodebuild.leftover").read_text())
+        # The leftover inherited the lock descriptor; its cancellation frees the lock.
+        self.assertTrue(self.lock_free_within(10))
+        self.assertTrue(process_gone(leftover))
+        self.assertEqual(self.watchdogs(), [])
+        self.assertEqual(json.loads((self.jobs / "xcrun.argv").read_text()),
+                         ["simctl", "shutdown", "all"])
+        self.assertIsNone(self.sentinel.poll())
+
+    def test_guard_setup_failure_starts_no_work_and_skips_simulators(self):
+        self.assertEqual(self.run_to_end([str(self.wrapper), "build"]).returncode, 0)
+        (self.jobs / "xcodebuild.argv").unlink()
+        os.chmod(self.lock.parent, 0o500)  # the lock exists, but no guard files can be made
+        try:
+            result = self.run_to_end([str(self.wrapper), "test"])
+        finally:
+            os.chmod(self.lock.parent, 0o700)
+        self.assertEqual(result.returncode, 125, result.stderr)
+        self.assertIn("cannot create the work guard", result.stderr)
+        self.assertFalse((self.jobs / "xcodebuild.argv").exists())
+        self.assertFalse((self.jobs / "xcrun.argv").exists())
+
+    def test_stopped_work_never_spins_and_settles_after_a_signal(self):
+        build = self.start_gated_build()
+        stub = int((self.jobs / "xcodebuild.pid").read_text())
+        os.kill(stub, signal.SIGSTOP)  # only the leader; the watchdog keeps running
+        build.send_signal(signal.SIGTERM)
+        # Bash 3.2 cannot see the stop: the signal is forwarded (with SIGCONT).
+        # Bash >= 5 notices the stop and cancels the work; both settle at once.
+        status, _, error = self.finish(build)
+        self.assertIn(status, (143, 125), error)
+        if status == 125:
+            self.assertIn("was stopped", error)
+        self.assertTrue(process_gone(stub))
+        self.assertEqual(self.watchdogs(), [])
+        self.assertTrue(self.lock_free_within(10))
+        self.assertFalse((self.jobs / "xcrun.argv").exists())
+
+    def test_signal_during_simulator_shutdown_is_not_reported_as_success(self):
+        ready, release = self.base / "xcrun-ready", self.base / "xcrun-release"
+        build = self.popen([str(self.wrapper), "test"], {
+            **self.env, "XCRUN_READY": str(ready), "XCRUN_RELEASE": str(release)},
+            start_new_session=True)
+        self.wait_for(ready, build)
+        build.send_signal(signal.SIGTERM)
+        release.touch()
+        status, _, error = self.finish(build)
+        self.assertEqual(status, 143, error)
+        self.assertIn("during simulator shutdown", error)
 
     # --- ordinary xbuild on a terminal: legacy foreground path ----------------
     def start_pty(self, extra):
@@ -984,6 +1165,36 @@ class GuardedRunTests(unittest.TestCase):
         self.assertEqual(self.lock.read_text(), "existing contents")
         self.assertEqual(self.lock.stat().st_ino, before.st_ino)
         self.assertTrue(stat.S_ISREG(self.lock.stat().st_mode))
+
+
+BASH5 = "/opt/homebrew/bin/bash"
+
+
+@unittest.skipUnless(os.access(BASH5, os.X_OK), "no existing bash 5 installed")
+class GuardedRunBash5Tests(GuardedRunTests):
+    """The ordinary-wrapper tests again, with a newer bash first on PATH."""
+
+    BASH = BASH5
+
+    def setUp(self):
+        if not any(key in self._testMethodName for key in (
+                "ordinary", "tty", "watchdog", "stopped", "sigkill", "guard_setup",
+                "simulator", "normal_completion")):
+            self.skipTest("helper-only test; bash independent")
+        super().setUp()
+
+    def test_bash5_cancels_stopped_work_without_any_signal_to_the_wrapper(self):
+        # Bash >= 5 `wait` reports a stop; the wrapper must cancel, not spin.
+        build = self.start_gated_build()
+        stub = int((self.jobs / "xcodebuild.pid").read_text())
+        os.kill(stub, signal.SIGSTOP)
+        status, _, error = self.finish(build)
+        self.assertEqual(status, 125, error)
+        self.assertIn("was stopped", error)
+        self.assertTrue(process_gone(stub))
+        self.assertEqual(self.watchdogs(), [])
+        self.assertTrue(self.lock_free_within(10))
+        self.assertFalse((self.jobs / "xcrun.argv").exists())
 
 
 if __name__ == "__main__":

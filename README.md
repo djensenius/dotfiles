@@ -2143,6 +2143,33 @@ that kills the wrapper with SIGKILL cannot be handled, and a SIGINT that was
 already ignored when the wrapper started (for example a background job in a
 non-interactive shell) stays ignored, as bash cannot trap it.
 
+*Wrapper death (non-tty path).* Because the work has its own process group, a
+SIGKILL of the wrapper or of the caller's whole group (`timeout -k`, agent
+harnesses) would not reach it. A small watchdog therefore runs **inside the work's
+own group**: only the wrapper holds the writer of a private FIFO (under
+`${TMPDIR:-/tmp}/xbuild-guard.*`, unlinked as soon as it is armed), so when the
+wrapper dies for any reason the watchdog sees EOF and SIGKILLs its own group,
+which is the work's group and never the caller's or a terminal's (before arming
+it checks that its group is led by its parent, and the work does not start
+until it reports armed; otherwise nothing is run, exit 125). The work's
+stdout/stderr and the lock descriptor are released with it; a command that
+ignores TERM is still cancelled. The same guard covers the wait for the lock.
+The watchdog ignores the forwarded INT/TERM/HUP. It is a blocking read, not
+polling, and uses only system utilities (`/usr/bin/mktemp`, `mkfifo`, `/bin/sh`,
+`ps`, `cat`, `rm`). After a normal exit the wrapper closes the writer, so
+**background children the command left in its own work group are cancelled**
+(processes that detached into another group/session are never touched, and are
+the only thing that can still hold the lock). Forwarded signals are followed by
+SIGCONT to that group so a stopped work group can act on them. Bash 3.2's `wait`
+does not report a stopped job, so work stopped by someone else simply waits as it
+always did unless signalled; bash 5 reports the stop and the wrapper cancels
+the work (exit 125, no simulator shutdown) instead of spinning. Limits: the
+terminal path has no watchdog (its group is the terminal's, so a group kill
+already reaches it); a wrapper killed in the microseconds before the guard is
+armed can leave an idle helper or a small private temp directory; if the whole
+work group, watchdog included, is SIGSTOPped and the wrapper then dies, nothing
+can cancel it until it is continued.
+
 **Strict mode.** For a long guarded batch use the explicit mode, which needs
 `python3` 3.11+ and macOS kqueue (a missing prerequisite fails before any work;
 ordinary builds are unaffected):
