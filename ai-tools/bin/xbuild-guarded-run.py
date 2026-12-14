@@ -243,17 +243,22 @@ class GuardedRun:
         """Peek at a child's exit without reaping it, keeping its pid reserved."""
         return os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
 
-    def wait_until(self, condition, deadline, aborting=False):
-        """Block event-driven; return ok, timeout, signal or integrity."""
+    def wait_until(self, condition, deadline, mode="run"):
+        """Block event-driven; return ok, timeout, signal or integrity.
+
+        run: signals and lock-identity loss end the wait (and the work).
+        grace: already aborting; a further signal ends the wait (escalation).
+        final: already killed; nothing interrupts the bounded wait.
+        """
         while True:
-            if aborting:
-                if self.signals:
-                    self.signals.clear()
-                    return "signal"
-            else:
+            if mode == "run":
                 if self.integrity_error:
                     return "integrity"
                 if self.signals:
+                    return "signal"
+            elif self.signals:
+                self.signals.clear()
+                if mode == "grace":
                     return "signal"
             if condition():
                 return "ok"
@@ -283,7 +288,7 @@ class GuardedRun:
             # lockf is our own child, blocked only in flock(2): stop and reap it.
             child.terminate()
             if self.wait_until(lambda: self.has_exited(child.pid),
-                               time.monotonic() + self.grace, aborting=True) != "ok":
+                               time.monotonic() + self.grace, mode="grace") != "ok":
                 child.kill()
             child.wait()
             self.finish_for(outcome, queue=True)
@@ -338,12 +343,19 @@ class GuardedRun:
                 if child.returncode is None:
                     self.abort(child, life_read, "error")
                 raise
+            # Consume lock events queued before the exit became visible; a
+            # lost vnode is fatal even if the name has since been restored.
+            self.pump(0)
+            self.note_integrity()
+            problem = self.integrity_error or self.identity_problem()
+            if problem:
+                raise Finish("integrity-abort", EXIT_INTEGRITY,
+                             f"{problem} while the command ran; its result is not trustworthy")
+            if not self.lifeline_closed(life_read):
+                log("warning: processes started by the command are still running and may "
+                    "keep the build lock held until they exit (they are left alone)")
         finally:
             os.close(life_read)
-        problem = self.identity_problem()
-        if problem:
-            raise Finish("integrity-abort", EXIT_INTEGRITY,
-                         f"{problem} while the command ran; its result is not trustworthy")
         if status < 0:
             raise Finish("command-signal", 128 - status, signal.Signals(-status).name)
         raise Finish("command-exit", status)
@@ -364,21 +376,25 @@ class GuardedRun:
         # The unreaped leader keeps pgid reserved, so killpg cannot hit a reused id.
         self.signals.clear()
         self.send_group(pgid, first)
-        self.life_watch(life_read)
         self.wait_until(lambda: self.has_exited(child.pid),
-                        time.monotonic() + self.grace, aborting=True)
+                        time.monotonic() + self.grace, mode="grace")
         self.send_group(pgid, signal.SIGKILL)
-        closed = self.wait_until(lambda: self.lifeline_closed(life_read),
-                                 time.monotonic() + self.grace, aborting=True)
-        exited = self.has_exited(child.pid)
-        if exited:
+        leader_gone = self.wait_until(lambda: self.has_exited(child.pid),
+                                      time.monotonic() + self.grace, mode="final") == "ok"
+        if leader_gone:
             child.wait()
-        if not exited or closed != "ok":
-            log("some descendants may remain after abort (detached from the command's session)")
-
-    def life_watch(self, life_read):
+        # Only now watch the lifeline: edge-triggered, so an early EOF from a
+        # leader that closed it cannot spin the earlier waits.
         self.kq.control([select.kevent(
-            life_read, select.KQ_FILTER_READ, select.KQ_EV_ADD)], 0, 0)
+            life_read, select.KQ_FILTER_READ, select.KQ_EV_ADD | select.KQ_EV_CLEAR)], 0, 0)
+        holders_gone = self.wait_until(lambda: self.lifeline_closed(life_read),
+                                       time.monotonic() + self.grace, mode="final") == "ok"
+        if not leader_gone:
+            log("the command did not exit after SIGKILL; it was not reaped and may keep "
+                "the build lock held")
+        elif not holders_gone:
+            log("processes outside the command's session may remain and may keep the build "
+                "lock held until they exit (they are left alone)")
 
     @staticmethod
     def send_group(pgid, number):
