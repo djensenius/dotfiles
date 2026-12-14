@@ -313,13 +313,14 @@ class GuardedRun:
             self.pump(remaining)
 
     def begin_abort(self, outcome):
-        """Drain what was already delivered, then consume only the initiating signal.
+        """Consume only the initiating signal; keep everything else queued.
 
-        Any further owner signal delivered before the abort starts stays queued
-        and escalates the grace wait at once; for integrity/timeout/error aborts
-        every queued owner signal is kept. first_signal still decides 128+N.
+        Pure bookkeeping (no I/O before the first signal to the command). Owner
+        signals that were recorded stay in self.signals; bytes still pending in
+        the level-triggered wake pipe are drained by the grace wait itself, so
+        either kind escalates it at once. Integrity/timeout/error aborts drop
+        nothing. first_signal still decides 128+N.
         """
-        self.pump(0)
         if outcome == "signal" and self.signals:
             self.signals.pop(0)
 

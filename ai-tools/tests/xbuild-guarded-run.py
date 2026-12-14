@@ -1378,6 +1378,13 @@ original_abort = module.GuardedRun.abort
 
 
 def abort(self, child, life_read, outcome):
+    if "pending-second" in hooks and not state.get("second_sent"):
+        state["second_sent"] = True
+        # Delivered (the wake pipe is readable) but deliberately NOT drained.
+        os.kill(os.getpid(), signal.SIGINT)
+        select.select([self.wake_read], [], [], 5)
+        if len(self.signals) != (1 if outcome == "signal" else 0):
+            os._exit(99)
     if "queued-second" in hooks and not state.get("second_sent"):
         state["second_sent"] = True
         # A second, distinguishable owner signal is delivered AND drained before
@@ -1505,6 +1512,35 @@ class GuardedRunExitBoundaryTests(unittest.TestCase):
         started = time.monotonic()
         process.send_signal(signal.SIGTERM)  # the initiating signal: result 128+15
         self.assert_prompt_escalation(process, 143, "signal", started)
+
+    def test_a_delivered_but_undrained_second_signal_escalates_without_a_pre_pump(self):
+        for label, expected, result in (("signal", 143, "signal"),
+                                        ("integrity", 70, "integrity-abort")):
+            with self.subTest(label=label):
+                ready = self.base / f"ready-pending-{label}"
+                process = self.popen_boundary(
+                    ["pending-second"], self.stubborn_script(ready),
+                    ["--max-wait", "5", "--max-run", "60", "--grace", "30"])
+                self.wait_ready(ready, process)
+                started = time.monotonic()
+                if label == "integrity":
+                    (self.base / "replacement").write_text("replacement")
+                    os.rename(self.base / "replacement", self.lock)
+                else:
+                    process.send_signal(signal.SIGTERM)
+                self.assert_prompt_escalation(process, expected, result, started)
+                if self.lock.exists():
+                    self.lock.unlink()
+
+    def test_preparing_an_abort_is_pure_bookkeeping(self):
+        run = helper.GuardedRun.__new__(helper.GuardedRun)  # no descriptors needed
+        run.pump = lambda *_: self.fail("begin_abort must not do I/O")
+        run.signals = [signal.SIGTERM, signal.SIGINT]
+        run.begin_abort("signal")
+        self.assertEqual(run.signals, [signal.SIGINT])  # only the initiator consumed
+        run.begin_abort("integrity")
+        run.begin_abort("timeout")
+        self.assertEqual(run.signals, [signal.SIGINT])  # nothing dropped
 
     def test_queued_owner_signal_survives_an_integrity_or_timeout_abort(self):
         for label, options, expected, result in (
