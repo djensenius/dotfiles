@@ -1196,6 +1196,24 @@ class GuardedRunBash5Tests(GuardedRunTests):
         self.assertTrue(self.lock_free_within(10))
         self.assertFalse((self.jobs / "xcrun.argv").exists())
 
+    def test_bash5_cancels_a_wholly_stopped_work_group_including_the_watchdog(self):
+        # SIGSTOP of the whole group also stops the watchdog, so the wrapper must
+        # SIGKILL its own (un-reaped, reserved) group itself instead of spinning.
+        build = self.start_gated_build()
+        stub = int((self.jobs / "xcodebuild.pid").read_text())
+        group = os.getpgid(stub)
+        self.assertNotEqual(group, build.pid)
+        os.killpg(group, signal.SIGSTOP)
+        status, _, error = self.finish(build)
+        self.assertEqual(status, 125, error)
+        self.assertIn("was stopped", error)
+        self.wait_group_empty(group)
+        self.assertTrue(process_gone(stub))
+        self.assertEqual(self.watchdogs(), [])
+        self.assertTrue(self.lock_free_within(10))
+        self.assertFalse((self.jobs / "xcrun.argv").exists())
+        self.assertIsNone(self.sentinel.poll())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

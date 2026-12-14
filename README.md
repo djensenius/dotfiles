@@ -2163,7 +2163,10 @@ the only thing that can still hold the lock). Forwarded signals are followed by
 SIGCONT to that group so a stopped work group can act on them. Bash 3.2's `wait`
 does not report a stopped job, so work stopped by someone else simply waits as it
 always did unless signalled; bash 5 reports the stop and the wrapper cancels
-the work (exit 125, no simulator shutdown) instead of spinning. Limits: the
+the work (exit 125, no simulator shutdown) instead of spinning, killing its
+own group directly because a wholly stopped group also stops the watchdog. File
+descriptors 6, 8 and 9 are reserved by the wrapper (guard handshake, FIFO
+writer, lock); callers must not pass their own descriptors 6 or 8 to the build. Limits: the
 terminal path has no watchdog (its group is the terminal's, so a group kill
 already reaches it); a wrapper killed in the microseconds before the guard is
 armed can leave an idle helper or a small private temp directory; if the whole

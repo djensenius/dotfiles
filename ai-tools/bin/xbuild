@@ -163,7 +163,10 @@ install_signal_traps() {
 # never the caller's. Because a wrong `kill -KILL 0` would be catastrophic the
 # watchdog first proves that it is in a group led by its parent (the work
 # leader, which replaces the subshell by exec), and the work is not started
-# until the watchdog reports that it is armed.
+# until the watchdog reports that it is armed. After a normal exit the closed
+# writer also cancels anything the work left behind in that same group (never
+# other groups). File descriptors 6, 8 and 9 are reserved for this wrapper (guard
+# handshake, FIFO writer, lock): the work never inherits 6 or 8 from the caller.
 # shellcheck disable=SC2016 # runs under /bin/sh -c, not here
 guard_watchdog='
 trap "" INT TERM HUP
@@ -282,6 +285,10 @@ run_work() {
       stopped_work=1
       echo "xbuild: the work was stopped (SIGSTOP/SIGTTIN/SIGTTOU); cancelling it" >&2
       guard_close
+      # A wholly stopped group also stops the watchdog, and bash >= 5 `wait`
+      # returns at once for a stopped job. Kill the group directly while its
+      # unreaped leader still reserves the id; then wait normally (it is dead).
+      kill -s KILL -- "-$work_pid" 2>/dev/null
     fi
   done
   set +m
