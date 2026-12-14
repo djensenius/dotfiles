@@ -1344,8 +1344,8 @@ def has_exited(self, pid):
     return result
 
 
-def reap(self, child):
-    status = original_reap(self, child)
+def reap(self, child, *args, **kwargs):
+    status = original_reap(self, child, *args, **kwargs)
     late = [h[5:] for h in hooks if h.startswith("late-")]
     if late and state["in_command"] and not state["late_fired"]:
         state["late_fired"] = True
@@ -1584,6 +1584,175 @@ class GuardedRunExitBoundaryTests(unittest.TestCase):
         self.assertIn("may keep the build lock held", process.stderr)
         self.assertFalse(process_gone(worker))
         self.kill_owned()
+
+
+# A caller may start the runner with SIGCHLD ignored (inherited disposition). The
+# driver does that in ITS OWN process only, before the helper is even loaded;
+# the unittest process itself is never changed.
+SIGCHLD_DRIVER = """
+import errno, importlib.util, os, signal, sys
+signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+assert signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN
+mode = os.environ.get("CHLD_MODE", "")
+spec = importlib.util.spec_from_file_location("xbuild_guarded_run", sys.argv[1])
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+if mode.startswith("lose-"):
+    # Simulate a foreign reaper: the real child is collected, then ECHILD is
+    # reported for the Nth blocking waitpid (1 = lock attempt, 2 = command).
+    target = 1 if mode == "lose-lock-status" else 2
+    calls = {"count": 0}
+    original_waitpid = os.waitpid
+
+    def waitpid(pid, flags, *rest):
+        result = original_waitpid(pid, flags, *rest)
+        if flags == 0:
+            calls["count"] += 1
+            if calls["count"] == target:
+                raise ChildProcessError(errno.ECHILD, "lost")
+        return result
+    os.waitpid = waitpid
+if mode == "chld-stuck":
+    original_signal = signal.signal
+
+    def refuse(number, handler):
+        if number == signal.SIGCHLD:
+            raise OSError(errno.EPERM, "refused")
+        return original_signal(number, handler)
+    module.signal.signal = refuse
+sys.exit(module.main(sys.argv[2:]))
+"""
+
+
+@unittest.skipUnless(sys.platform == "darwin", "native lockf and kqueue tests require macOS")
+class GuardedRunInheritedSigchldTests(unittest.TestCase):
+    """The runner started with SIGCHLD ignored must still see real child statuses."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="xbuild-sigchld-test-")
+        self.addCleanup(temporary.cleanup)
+        self.base = Path(temporary.name).resolve()
+        self.lock = self.base / "sigchld.lock"
+        self.marker = self.base / "command-ran"
+        self.cookie = f"xbuild-sigchld-{uuid.uuid4().hex}"
+        self.started = []
+        self.addCleanup(self.cleanup_owned)
+        self.sentinel = subprocess.Popen(["/bin/sleep", "60"], start_new_session=True)
+        self.addCleanup(lambda: (self.sentinel.kill(), self.sentinel.wait()))
+
+    def cleanup_owned(self):
+        for process in self.started:
+            if process.poll() is None:
+                process.kill()
+            process.communicate()
+        for pid, _, command in GuardedRunTests.process_table():
+            if self.cookie in command:  # private per-test marker, never a bare pid
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+
+    def start(self, command, mode="", wait="5", run="20", grace="2"):
+        process = subprocess.Popen(
+            [sys.executable, "-B", "-c", SIGCHLD_DRIVER, str(BIN / "xbuild-guarded-run.py"),
+             "--lock", str(self.lock), "--max-wait", wait, "--max-run", run, "--grace", grace,
+             "--", *command],
+            cwd=self.base, text=True, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, preexec_fn=default_interrupt_signals,
+            env={"PATH": "/usr/bin:/bin", "HOME": str(self.base), "CHLD_MODE": mode})
+        self.started.append(process)
+        return process
+
+    def run_driver(self, command, **options):
+        process = self.start(command, **options)
+        _, error = process.communicate(timeout=30)
+        return process.returncode, error
+
+    def start_holder(self):
+        ready, gate = self.base / "holder-ready", self.base / "holder-gate"
+        holder = subprocess.Popen([
+            LOCKF, "-k", str(self.lock), sys.executable, "-c",
+            "import pathlib, time\n"
+            f"pathlib.Path({str(ready)!r}).touch()\n"
+            "deadline = time.monotonic() + 30\n"
+            f"while not pathlib.Path({str(gate)!r}).exists() and time.monotonic() < deadline:\n"
+            "    time.sleep(0.01)\n", self.cookie])
+        self.started.append(holder)
+        deadline = time.monotonic() + 10
+        while not ready.exists():
+            self.assertLess(time.monotonic(), deadline, "holder never started")
+            time.sleep(0.005)
+        return holder, gate
+
+    def test_command_status_is_preserved_under_an_inherited_ignored_sigchld(self):
+        status, error = self.run_driver(["/bin/bash", "-c", "exit 37"])
+        self.assertEqual(status, 37, error)
+        self.assertIn("result=command-exit exit=37", error)
+        status, error = self.run_driver(["/bin/bash", "-c", "kill -KILL $$"])
+        self.assertEqual(status, 137, error)
+        self.assertIn("result=command-signal exit=137", error)
+        status, error = self.run_driver(["/usr/bin/true"])
+        self.assertEqual(status, 0, error)
+
+    def test_a_held_lock_is_never_mistaken_for_acquired(self):
+        holder, gate = self.start_holder()
+        for wait in ("0", "0.3"):
+            status, error = self.run_driver(["/usr/bin/touch", str(self.marker)], wait=wait)
+            self.assertEqual(status, 75, error)
+            self.assertIn("result=queue-timeout exit=75", error)
+            self.assertFalse(self.marker.exists())  # the command never ran
+            self.assertIsNone(holder.poll())
+        gate.touch()
+        holder.wait(timeout=20)
+        status, error = self.run_driver(["/usr/bin/touch", str(self.marker)])
+        self.assertEqual(status, 0, error)
+        self.assertTrue(self.marker.exists())
+
+    def test_timeout_and_cancel_still_stop_only_the_owned_group(self):
+        pidfile = self.base / "worker.pid"
+        script = (f"{sys.executable} -c 'import time; time.sleep(60)' {self.cookie} & "
+                  f"echo $! > {pidfile}; wait")
+        status, error = self.run_driver(["/bin/bash", "-c", script], run="0.5")
+        self.assertEqual(status, 124, error)
+        self.assertIn("result=run-timeout exit=124", error)
+        self.assertNotIn("may remain", error)
+        self.assertTrue(process_gone(int(pidfile.read_text())))
+        self.assertEqual(subprocess.run(
+            [LOCKF, "-k", "-s", "-t", "10", str(self.lock), "/usr/bin/true"]).returncode, 0)
+        ready = self.base / "ready"
+        running = self.start(["/bin/bash", "-c", f"touch {ready}; {script}"], run="30")
+        deadline = time.monotonic() + 10
+        while not ready.exists() or not pidfile.read_text().strip():
+            if running.poll() is not None:
+                self.fail(f"exited early: {running.communicate()}")
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.01)
+        running.send_signal(signal.SIGTERM)
+        _, error = running.communicate(timeout=20)
+        self.assertEqual(running.returncode, 143, error)
+        self.assertIn("result=signal exit=143", error)
+        self.assertTrue(process_gone(int(pidfile.read_text())))
+        self.assertIsNone(self.sentinel.poll())
+
+    def test_a_status_lost_later_fails_closed_instead_of_reporting_success(self):
+        for mode, label in (("lose-lock-status", "lock attempt"), ("lose-command-status", "command")):
+            with self.subTest(mode=mode):
+                if self.marker.exists():
+                    self.marker.unlink()
+                status, error = self.run_driver(["/usr/bin/touch", str(self.marker)], mode=mode)
+                self.assertEqual(status, 1, error)
+                self.assertIn("result=error exit=1", error)
+                self.assertIn("exit status was lost", error)
+                self.assertEqual(self.marker.exists(), mode == "lose-command-status", label)
+
+    def test_failure_to_make_children_waitable_stops_before_any_work(self):
+        status, error = self.run_driver(["/usr/bin/touch", str(self.marker)], mode="chld-stuck")
+        self.assertEqual(status, 1, error)
+        self.assertIn("cannot make child exit statuses waitable", error)
+        self.assertEqual(error.strip().splitlines()[-1].split(" detail=")[0],
+                         "xbuild-run: result=error exit=1")
+        self.assertFalse(self.marker.exists())
+        self.assertFalse(self.lock.exists())  # the lock was never opened
 
 
 BASH5 = "/opt/homebrew/bin/bash"

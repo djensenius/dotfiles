@@ -2237,6 +2237,14 @@ result footer, so **a missing result line means failure**:
 | `usage` | 2 | invalid options or arguments; nothing was opened or run |
 | `error` | 1 | missing prerequisite or other failure (an unexpected internal error adds `detail=unexpected <ExceptionClass>`); children started by the runner are stopped first |
 
+Precondition: the runner sets its own SIGCHLD disposition to the default before
+it starts anything, because a SIGCHLD that is ignored when the runner starts
+(inherited from the caller) makes the kernel reap children on exit, which would
+turn a failed lock attempt or command into status 0 and release their pids from
+reservation. It fails closed (exit 1, no lock opened, no work) if it cannot do
+that, and also if a child's status is ever found already collected elsewhere.
+This changes only the runner's own process state.
+
 Limits: the command inherits the lock descriptor and a private lifeline pipe,
 so if the runner is killed with SIGKILL the lock stays held while its tree runs.
 Processes the command moves to a new session/group (or daemons it leaves
