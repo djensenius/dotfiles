@@ -2113,7 +2113,7 @@ There are two levels of protection; do not conflate them:
 | --- | --- | --- |
 | Needs | bash, `/usr/bin/stat`, `lockf` (no Python) | Python 3.11+, macOS kqueue |
 | Lock identity | **point checks** after acquiring the lock and after the command | **lifetime supervision** while queued and running, plus the same point checks |
-| On a mismatch | error, nonzero exit, no simulator shutdown (cannot stop work already running) | stops the command's own process group, exit 70 |
+| On a mismatch | error, nonzero exit, no simulator shutdown (cannot stop work already running) | stops the command's own process group, exit 70 (see the completion boundary below for events after the command exited) |
 | Budgets | none (waits indefinitely, as before) | required finite `--max-wait`/`--max-run` |
 | Ownership check | any regular file reachable through the path | must also be owned by the current user |
 
@@ -2198,21 +2198,42 @@ the received SIGINT/SIGTERM/SIGHUP is forwarded as is (SIGTERM for lock loss
 or an expired `--max-run`); a further signal skips the remaining grace; when the
 command exits or `--grace` expires the runner sends SIGKILL to the group, waits
 for the command to be reaped and for the group's lifeline pipe to close, and
-only then releases the lock. A normal exit also re-checks queued lock events
-and the pathname, so a lost lock is never reported as success. The runner never
-recreates or unlinks the lock. The final stderr line is always
-`xbuild-run: result=<name> exit=<n>`; use it to classify, since a command may
-legitimately exit with the same number:
+only then releases the lock. The runner never recreates or unlinks the lock.
+
+*Completion boundary.* When the command exits, its leader is still unreaped
+(so its process-group id stays reserved) while the runner drains queued signal
+and lock events. That check is the commit point: a signal or lock loss queued by
+then is handled as above, including killing leftover workers in the owned group
+(they are signalled and then SIGKILLed at once, with no grace, because the
+leader is already gone), and **integrity outranks a signal** when both are
+queued (exit 70). After the leader is reaped the group id is no longer
+reserved, so the runner never signals the group again: an event that is first
+seen after that point still fails the result (exit 70, or 128+signal) and
+never becomes a success, but the detail says it arrived *after the command
+exited*, leftover background processes are reported first and left alone, and
+the lock may stay held until they exit. An event arriving after the runner's
+last check cannot be observed and does not change the reported result.
+
+Every exit of the runner itself ends with the stderr line
+`xbuild-run: result=<name> exit=<n>`, including usage errors, missing
+prerequisites, command pre-checks and unexpected internal errors (only the
+exception class name is shown, never arguments, paths or messages); use it to
+classify, since a command may legitimately exit with the same number. Refusals
+by the `xbuild` wrapper before the runner starts (no Python 3.11+, nested use)
+print only an `xbuild:` message, and a runner killed by SIGKILL, or by a signal
+before its handlers exist, prints nothing, so **a missing result line means
+failure**:
 
 | result | exit | meaning |
 | --- | --- | --- |
-| `command-exit` / `command-signal` | the command's status / 128+signal | normal completion (the lock identity is checked again afterwards) |
+| `command-exit` / `command-signal` | the command's status / 128+signal | normal completion (queued events and the lock path are checked before and after reaping) |
 | `queue-timeout` | 75 | `--max-wait` expired; the command never started |
 | `run-timeout` | 124 | `--max-run` expired; the command group was stopped |
-| `integrity-abort` | 70 | lock path lost or replaced; never reported as success |
-| `signal` | 128+signal | the runner was signalled; the command group was stopped |
+| `integrity-abort` | 70 | lock path lost or replaced; never reported as success. The group was stopped unless the detail says the loss was seen after the command exited |
+| `signal` | 128+signal | the runner was signalled; the command group was stopped, unless the signal was first seen after the leader was reaped (leftovers are then warned about and left alone) |
 | `spawn-failed` | 126/127 | command not executable / not found (checked before queueing too) |
-| `error` | 1 | other failure; usage errors exit 2 before any work |
+| `usage` | 2 | invalid options or arguments; nothing was opened or run |
+| `error` | 1 | missing prerequisite or other failure (an unexpected internal error adds `detail=unexpected <ExceptionClass>`); children started by the runner are stopped first |
 
 Limits: the command inherits the lock descriptor and a private lifeline pipe,
 so if the runner is killed with SIGKILL the lock stays held while its tree runs.

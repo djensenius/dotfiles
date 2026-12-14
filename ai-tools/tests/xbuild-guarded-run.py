@@ -1119,15 +1119,22 @@ class GuardedRunTests(unittest.TestCase):
                 result = self.run_to_end(
                     [str(self.wrapper), "run", *arguments], self.job_env("invalid"))
                 self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertEqual(result.stderr.strip().splitlines()[-1],
+                                 "xbuild-run: result=usage exit=2")
                 self.assertFalse(self.lock.exists())
                 self.assertFalse((self.jobs / "invalid.pid").exists())
         missing = self.run_to_end(
             [str(self.wrapper), "run", *good, "--", str(self.base / "absent")])
         self.assertEqual(missing.returncode, 127, missing.stderr)
+        self.assertEqual(missing.stderr.strip().splitlines()[-1],
+                         "xbuild-run: result=spawn-failed exit=127")
+        self.assertNotIn(str(self.base / "absent"), missing.stderr)
         plain = self.base / "plain"
         plain.write_text("not executable")
-        self.assertEqual(self.run_to_end(
-            [str(self.wrapper), "run", *good, "--", str(plain)]).returncode, 126)
+        not_executable = self.run_to_end([str(self.wrapper), "run", *good, "--", str(plain)])
+        self.assertEqual(not_executable.returncode, 126)
+        self.assertEqual(not_executable.stderr.strip().splitlines()[-1],
+                         "xbuild-run: result=spawn-failed exit=126")
         self.assertFalse(self.lock.exists())
         # Direct helper use needs an absolute, explicit lock path.
         helper = BIN / "xbuild-guarded-run.py"
@@ -1299,35 +1306,78 @@ class GuardedRunWithoutWaitidTests(unittest.TestCase):
 # still unreaped) it queues the requested events, exactly in the window between
 # the exit being noticed and the final decision.
 BOUNDARY_DRIVER = """
-import importlib.util, os, select, signal, sys
-helper, hooks = sys.argv[1], os.environ["BOUNDARY_HOOKS"].split(",")
+import errno, importlib.util, os, select, signal, subprocess, sys
+helper, hooks = sys.argv[1], [h for h in os.environ["BOUNDARY_HOOKS"].split(",") if h]
 spec = importlib.util.spec_from_file_location("xbuild_guarded_run", helper)
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
+state = {"in_command": False, "fired": False, "late_fired": False, "watches": 0}
 original_has_exited = module.GuardedRun.has_exited
 original_run_command = module.GuardedRun.run_command
-state = {"in_command": False, "fired": False}
+original_reap = module.GuardedRun.reap
+original_watch_exit = module.GuardedRun.watch_exit
+
+
+def fire(run, names):
+    lock = os.environ["BOUNDARY_LOCK"]
+    if "signal" in names:
+        os.kill(os.getpid(), signal.SIGTERM)
+        # Wait until the C-level handler has queued the signal for the loop.
+        select.select([run.wake_read], [], [], 5)
+    if "replace" in names:
+        os.rename(os.environ["BOUNDARY_REPLACEMENT"], lock)
+    if "delete" in names:
+        os.unlink(lock)
+
 
 def run_command(self, command):
     state["in_command"] = True
     return original_run_command(self, command)
 
+
 def has_exited(self, pid):
     result = original_has_exited(self, pid)
-    if result and state["in_command"] and not state["fired"]:
+    early = [h for h in hooks if h in ("signal", "replace", "delete")]
+    if early and result and state["in_command"] and not state["fired"]:
         state["fired"] = True
-        lock = os.environ["BOUNDARY_LOCK"]
-        if "signal" in hooks:
-            os.kill(os.getpid(), signal.SIGTERM)
-            # Wait until the C-level handler has queued the signal for the loop.
-            select.select([self.wake_read], [], [], 5)
-        if "replace" in hooks:
-            os.rename(os.environ["BOUNDARY_REPLACEMENT"], lock)
-        if "delete" in hooks:
-            os.unlink(lock)
+        fire(self, early)  # leader exited, still unreaped: before the commit point
     return result
 
+
+def reap(self, child):
+    status = original_reap(self, child)
+    late = [h[5:] for h in hooks if h.startswith("late-")]
+    if late and state["in_command"] and not state["late_fired"]:
+        state["late_fired"] = True
+        fire(self, late)  # after the leader was reaped: after the commit point
+    return status
+
+
+def watch_exit(self, pid):
+    state["watches"] += 1
+    for hook in hooks:
+        if hook.startswith("raise-watch-") and state["watches"] == int(hook.rsplit("-", 1)[1]):
+            raise RuntimeError("secret-argument")
+    return original_watch_exit(self, pid)
+
+
+class RecordingPopen(subprocess.Popen):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        with open(os.environ["BOUNDARY_PIDS"], "a") as record:
+            record.write(f"{self.pid}\\n")
+
+
+if "kqueue-error" in hooks:
+    def broken_kqueue():
+        raise OSError(errno.EMFILE, "secret-argument")
+    select.kqueue = broken_kqueue
+if "lockf-missing" in hooks:
+    module.LOCKF = "/nonexistent/lockf"
+module.subprocess.Popen = RecordingPopen
 module.GuardedRun.run_command = run_command
+module.GuardedRun.reap = reap
+module.GuardedRun.watch_exit = watch_exit
 module.GuardedRun.has_exited = has_exited
 sys.exit(module.main(sys.argv[2:]))
 """
@@ -1355,24 +1405,35 @@ class GuardedRunExitBoundaryTests(unittest.TestCase):
                 except ProcessLookupError:
                     pass
 
-    def run_boundary(self, hooks):
+    def run_boundary(self, hooks, leftover=True, script=None, options=None):
         worker_pid = self.base / "worker.pid"
+        self.pids = self.base / "children.pids"
         replacement = self.base / "replacement"
         replacement.write_text("replacement")
-        # The leader exits at once and leaves a worker holding the group, the
-        # inherited lock descriptor and the supervisor's lifeline.
-        script = (f"{sys.executable} -c 'import time; time.sleep(60)' {self.cookie} "
-                  f">/dev/null 2>&1 & echo $! > {worker_pid}")
+        # The leader exits at once and, unless told otherwise, leaves a worker
+        # holding the group, the inherited lock descriptor and the lifeline.
+        if script is None:
+            script = (f"{sys.executable} -c 'import time; time.sleep(60)' {self.cookie} "
+                      f">/dev/null 2>&1 & echo $! > {worker_pid}") if leftover else "exit 0"
         process = subprocess.run(
             [sys.executable, "-B", "-c", BOUNDARY_DRIVER, str(BIN / "xbuild-guarded-run.py"),
-             "--lock", str(self.lock), "--max-wait", "5", "--max-run", "30", "--grace", "2",
+             "--lock", str(self.lock), *(options or ["--max-wait", "5", "--max-run", "30",
+                                                      "--grace", "2"]),
              "--", "/bin/bash", "-c", script],
             cwd=self.base, text=True, capture_output=True, timeout=60, stdin=subprocess.DEVNULL,
             preexec_fn=default_interrupt_signals,
             env={"PATH": "/usr/bin:/bin", "HOME": str(self.base),
                  "BOUNDARY_HOOKS": ",".join(hooks), "BOUNDARY_LOCK": str(self.lock),
-                 "BOUNDARY_REPLACEMENT": str(replacement)})
-        return process, int(worker_pid.read_text())
+                 "BOUNDARY_REPLACEMENT": str(replacement), "BOUNDARY_PIDS": str(self.pids)})
+        return process, (int(worker_pid.read_text()) if worker_pid.exists() else None)
+
+    def lock_is_held(self):
+        return subprocess.run([LOCKF, "-k", "-s", "-t", "0", str(self.lock), "/usr/bin/true"]
+                              ).returncode == 75
+
+    def lock_free_within(self, seconds):
+        return subprocess.run([LOCKF, "-k", "-s", "-t", str(seconds), str(self.lock),
+                               "/usr/bin/true"]).returncode == 0
 
     def assert_group_cancelled(self, worker):
         # The runner settled before returning; these only verify its effects.
@@ -1408,6 +1469,112 @@ class GuardedRunExitBoundaryTests(unittest.TestCase):
         self.assertEqual(process.returncode, 70, process.stderr)
         self.assertIn("result=integrity-abort", process.stderr)
         self.assert_group_cancelled(worker)
+
+    # --- after the commit point (leader already reaped): never a kill ----------
+    def assert_leftover_left_alone(self, process, worker):
+        self.assertIn("may keep the build lock held until they exit", process.stderr)
+        self.assertFalse(process_gone(worker))  # alive: its group id is no longer reserved
+        self.assertTrue(self.lock_is_held())
+        self.assertIsNone(self.sentinel.poll())
+        self.kill_owned()  # only this test's cookie-marked worker
+        self.assertTrue(self.lock_free_within(10))
+
+    def test_late_signal_after_the_commit_point_fails_but_leaves_leftovers_alone(self):
+        process, worker = self.run_boundary(["late-signal"])
+        self.assertEqual(process.returncode, 143, process.stderr)
+        self.assertIn("result=signal exit=143", process.stderr)
+        self.assertNotIn("command-exit", process.stderr)
+        self.assert_leftover_left_alone(process, worker)
+
+    def test_late_lock_loss_after_the_commit_point_fails_and_warns(self):
+        for hook in ("late-replace", "late-delete"):
+            with self.subTest(hook=hook):
+                if self.lock.exists():
+                    self.lock.unlink()
+                process, worker = self.run_boundary([hook])
+                self.assertEqual(process.returncode, 70, process.stderr)
+                self.assertIn("result=integrity-abort exit=70", process.stderr)
+                self.assertIn("after the command exited", process.stderr)
+                self.assertNotIn("while the command ran", process.stderr)
+                if hook == "late-delete":
+                    self.assertFalse(self.lock.exists())  # never recreated
+                    self.assertIn("may keep the build lock held", process.stderr)
+                    self.assertFalse(process_gone(worker))
+                    self.assertIsNone(self.sentinel.poll())
+                    self.kill_owned()
+                else:
+                    # The worker still holds the (old, unlinked-by-rename) inode.
+                    self.assert_late_replace(process, worker)
+
+    def assert_late_replace(self, process, worker):
+        self.assertIn("may keep the build lock held until they exit", process.stderr)
+        self.assertFalse(process_gone(worker))
+        self.assertEqual(self.lock.read_text(), "replacement")
+        self.assertIsNone(self.sentinel.poll())
+        self.kill_owned()
+
+    def test_late_signal_without_leftovers_has_no_false_warning(self):
+        process, _ = self.run_boundary(["late-signal"], leftover=False)
+        self.assertEqual(process.returncode, 143, process.stderr)
+        self.assertIn("result=signal exit=143", process.stderr)
+        self.assertNotIn("warning", process.stderr)
+        self.assertTrue(self.lock_free_within(10))
+
+    # --- every controlled return ends with the result line ----------------------
+    def last_line(self, process):
+        return process.stderr.strip().splitlines()[-1]
+
+    def children_gone(self):
+        self.assertTrue(self.pids.exists())
+        for pid in self.pids.read_text().split():
+            self.assertTrue(process_gone(int(pid)), pid)
+
+    def test_prerequisite_and_construction_failures_end_with_a_result_line(self):
+        for hook, detail in (("lockf-missing", "result=error exit=1"),
+                             ("kqueue-error", "result=error exit=1 detail=unexpected OSError")):
+            with self.subTest(hook=hook):
+                process, _ = self.run_boundary([hook])
+                self.assertEqual(process.returncode, 1, process.stderr)
+                self.assertEqual(self.last_line(process), f"xbuild-run: {detail}")
+                self.assertNotIn("secret-argument", process.stderr)
+                self.assertNotIn("Traceback", process.stderr)
+                self.assertFalse(self.lock.exists())  # nothing opened the lock
+
+    def test_unexpected_error_while_waiting_for_the_lock_stops_the_native_wait(self):
+        holder_ready, holder_gate = self.base / "held", self.base / "gate"
+        holder = subprocess.Popen([
+            LOCKF, "-k", str(self.lock), sys.executable, "-c",
+            "import pathlib, time\n"
+            f"pathlib.Path({str(holder_ready)!r}).touch()\n"
+            "deadline = time.monotonic() + 30\n"
+            f"while not pathlib.Path({str(holder_gate)!r}).exists() and time.monotonic() < deadline:\n"
+            "    time.sleep(0.01)\n", self.cookie])
+        self.addCleanup(lambda: (holder_gate.touch(), holder.wait(timeout=20)))
+        deadline = time.monotonic() + 10
+        while not holder_ready.exists():
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.005)
+        # The second watched child is the blocking lockf; its supervision fails.
+        process, _ = self.run_boundary(["raise-watch-2"], options=[
+            "--max-wait", "20", "--max-run", "30", "--grace", "2"])
+        self.assertEqual(process.returncode, 1, process.stderr)
+        self.assertEqual(self.last_line(process),
+                         "xbuild-run: result=error exit=1 detail=unexpected RuntimeError")
+        self.assertNotIn("secret-argument", process.stderr)
+        self.children_gone()  # no orphaned native lock wait
+        self.assertIsNone(holder.poll())
+
+    def test_unexpected_error_while_the_command_runs_stops_its_group(self):
+        marker = self.base / "started"
+        script = f"touch {marker}; exec {sys.executable} -c 'import time; time.sleep(60)' {self.cookie}"
+        process, _ = self.run_boundary(["raise-watch-2"], script=script)
+        self.assertEqual(process.returncode, 1, process.stderr)
+        self.assertEqual(self.last_line(process),
+                         "xbuild-run: result=error exit=1 detail=unexpected RuntimeError")
+        self.assertNotIn("secret-argument", process.stderr)
+        self.children_gone()
+        self.assertTrue(self.lock_free_within(10))
+        self.assertIsNone(self.sentinel.poll())
 
     def test_clean_exit_boundary_is_unchanged(self):
         process, worker = self.run_boundary([])
