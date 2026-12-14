@@ -2209,9 +2209,11 @@ leader is already gone), and **integrity outranks a signal** when both are
 queued (exit 70). After the leader is reaped the group id is no longer
 reserved, so the runner never signals the group again: an event that is first
 seen after that point still fails the result (exit 70, or 128+signal) and
-never becomes a success, but the detail says it arrived *after the command
-exited*, leftover background processes are reported first and left alone, and
-the lock may stay held until they exit. An event arriving after the runner's
+never becomes a success, leftover background processes are reported first and
+left alone, and the lock may stay held until they exit. For a late lock loss the
+result detail also says it was seen *after the command exited*; a late signal
+keeps the plain signal detail (for example `SIGTERM`), and the exit status and
+the leftover warning are what identify it. An event arriving after the runner's
 last check cannot be observed and does not change the reported result.
 
 Every exit of the runner itself ends with the stderr line
@@ -2220,9 +2222,9 @@ prerequisites, command pre-checks and unexpected internal errors (only the
 exception class name is shown, never arguments, paths or messages); use it to
 classify, since a command may legitimately exit with the same number. Refusals
 by the `xbuild` wrapper before the runner starts (no Python 3.11+, nested use)
-print only an `xbuild:` message, and a runner killed by SIGKILL, or by a signal
-before its handlers exist, prints nothing, so **a missing result line means
-failure**:
+print only an `xbuild:` message, and a runner killed by SIGKILL, or hit by a
+signal before its handlers exist (Python may then print a traceback), prints no
+result footer, so **a missing result line means failure**:
 
 | result | exit | meaning |
 | --- | --- | --- |
