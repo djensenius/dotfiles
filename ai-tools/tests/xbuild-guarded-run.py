@@ -1143,6 +1143,58 @@ class GuardedRunTests(unittest.TestCase):
         self.assertEqual(relative.returncode, 2, relative.stderr)
         self.assertFalse((self.base / "relative.lock").exists())
 
+    def test_command_precheck_classifies_existing_unusable_objects_as_126(self):
+        directory = self.base / "tools"
+        directory.mkdir()
+        plain = self.base / "plain-file"
+        plain.write_text("not executable")
+        good = self.base / "good-tool"
+        good.write_text("#!/bin/sh\n")
+        good.chmod(0o755)
+        link = self.base / "link-to-good"
+        link.symlink_to(good)
+        dangling = self.base / "dangling"
+        dangling.symlink_to(self.base / "nowhere")
+        fifo = self.base / "fifo"
+        os.mkfifo(fifo)  # only stat'ed, never opened
+        locked = self.base / "locked"
+        locked.mkdir()
+        (locked / "tool").write_text("x")
+        first, second = self.base / "path-one", self.base / "path-two"
+        for folder in (first, second):
+            folder.mkdir()
+        (first / "same-name").mkdir()  # a directory earlier on PATH
+        (second / "same-name").write_text("#!/bin/sh\n")
+        (second / "same-name").chmod(0o755)
+        (first / "only-dir").mkdir()
+        cases = (
+            ([str(directory)], 126), ([str(plain)], 126), ([str(fifo)], 126),
+            ([str(good)], None), ([str(link)], None),
+            ([str(self.base / "missing")], 127), ([str(dangling)], 127),
+            ([str(plain / "child")], 127),  # a path component that is not a directory
+        )
+        for command, expected in cases:
+            with self.subTest(command=command[0]):
+                self.assertEqual(helper.command_available(command), expected)
+        with mock.patch.dict(os.environ, {"PATH": f"{first}:{second}"}):
+            self.assertIsNone(helper.command_available(["same-name"]))  # later valid exec wins
+            self.assertEqual(helper.command_available(["only-dir"]), 126)
+            self.assertEqual(helper.command_available(["absent-everywhere"]), 127)
+        if os.geteuid() != 0:  # root ignores directory permissions
+            os.chmod(locked, 0)  # no search permission: cannot be inspected, but it exists
+            try:
+                self.assertEqual(helper.command_available([str(locked / "tool")]), 126)
+            finally:
+                os.chmod(locked, 0o700)
+
+    def test_directory_command_fails_before_the_queue_with_126(self):
+        result = self.run_to_end(
+            [str(self.wrapper), "run", *self.run_args(), "--", str(self.jobs)])
+        self.assertEqual(result.returncode, 126, result.stderr)
+        self.assertEqual(result.stderr.strip().splitlines()[-1],
+                         "xbuild-run: result=spawn-failed exit=126")
+        self.assertFalse(self.lock.exists())
+
     def test_run_needs_python_but_ordinary_builds_do_not(self):
         (self.bin / "python3").unlink()
         env = {**self.env, "PATH": str(self.bin)}

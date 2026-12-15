@@ -111,7 +111,15 @@ def usage_error(message):
 
 
 def command_available(command):
-    """Best-effort pre-check so an unusable command never waits in the queue."""
+    """Best-effort pre-check so an unusable command never waits in the queue.
+
+    Returns None when some candidate is a regular executable file; otherwise
+    126 if a candidate exists but cannot be run (directory, other object, no
+    execute permission, access denied) and 127 only when nothing exists (ENOENT,
+    a dangling symlink, or a non-directory path component). Candidates are only
+    stat'ed (never opened or executed), and an unusable PATH entry never hides a
+    later valid executable.
+    """
     name = command[0]
     if "/" in name:
         candidates = [name]
@@ -119,10 +127,16 @@ def command_available(command):
         candidates = [os.path.join(part or ".", name) for part in os.get_exec_path()]
     found = False
     for candidate in candidates:
-        if os.path.isfile(candidate):
-            found = True
-            if os.access(candidate, os.X_OK):
-                return None
+        try:
+            info = os.stat(candidate)  # follows symlinks
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError:
+            found = True  # exists or cannot be inspected: permission, symlink loop...
+            continue
+        found = True
+        if stat.S_ISREG(info.st_mode) and os.access(candidate, os.X_OK):
+            return None
     return EXIT_NOT_EXECUTABLE if found else EXIT_NOT_FOUND
 
 
