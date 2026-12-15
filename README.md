@@ -2058,8 +2058,8 @@ xbuild cleanup-derived-data --delete    # revalidates and removes eligible entri
 ```
 
 Cleanup requires `python3` 3.11+ on `PATH` with symlink-safe standard-library
-filesystem support; this dependency is checked only for cleanup, not builds or
-non-macOS installations. It scans direct children of
+filesystem support; this dependency is checked only for cleanup and `xbuild run`, not
+ordinary builds or non-macOS installations. It scans direct children of
 `~/Library/Developer/Xcode/DerivedData`, or the explicit
 `XBUILD_DERIVED_DATA_ROOT` when set. It never removes the root or a workspace.
 Only XML/binary `info.plist` files with an absolute `WorkspacePath` identifying a
@@ -2095,6 +2095,193 @@ relevant removal checks are repeated before deletion, and descriptor-relative
 removal does not follow symlinks. Recursive deletion is not transactional:
 permission or filesystem changes, or other races after preflight, can still cause
 partial deletion before an error.
+
+##### Shared lock rules and `xbuild run`
+
+The lock is one persistent file, `${TMPDIR:-/tmp}/xbuild-${USER}.lock`, locked
+with BSD `flock(2)` semantics. Ordinary `xbuild` opens it on descriptor 9 and runs
+`lockf 9`; descriptor mode implies `-k`, so the file is kept. Any other
+cooperating caller that locks it **by pathname** must use
+`lockf -k "${TMPDIR:-/tmp}/xbuild-${USER}.lock" COMMAND...`. Without `-k`, `lockf`
+unlinks the file on exit even while others hold or wait on the old inode, and a
+later caller then locks a new inode and overlaps. Nobody may unlink, rename or
+replace the file as cleanup or retry.
+
+There are two levels of protection; do not conflate them:
+
+| | Ordinary `xbuild ARGS` / `cleanup-derived-data` ("legacy") | `xbuild run ... -- COMMAND` ("strict") |
+| --- | --- | --- |
+| Needs | bash, `/usr/bin/stat`, `lockf` (no Python) | Python 3.11+, macOS kqueue |
+| Lock identity | **point checks** after acquiring the lock and after the command | **lifetime supervision** while queued and running, plus the same point checks |
+| On a mismatch | error, nonzero exit, no simulator shutdown (cannot stop work already running) | stops the command's own process group, exit 70 (see the completion boundary below for events after the command exited) |
+| Budgets | none (waits indefinitely, as before) | required finite `--max-wait`/`--max-run` |
+| Ownership check | any regular file reachable through the path | must also be owned by the current user |
+
+**Legacy checks.** Ordinary `xbuild` opens the lock with `9<>` (never truncating
+it) after refusing a path that is already a symlink. That check is not atomic
+with the open, so a symlink swapped in between is followed by the open; the
+post-acquisition check then refuses to run because the path is a symlink or no
+longer names descriptor 9's file. After acquiring the lock and again after the
+command it checks that descriptor 9 and the pathname are the same regular,
+non-symlink file. A mismatch prints an error, exits nonzero (the command's own
+nonzero status when it has one) and skips simulator shutdown, so a changed lock
+is never reported as a clean success. These checks do not prove the lock stayed
+intact in between. Signals: from the moment the lock is held (and, without a
+terminal on stdin, while waiting for it), SIGINT/SIGTERM/SIGHUP are recorded.
+A recorded signal always means no simulator shutdown and exit `128+N` once the
+work has settled, even if the tool handled the signal and exited normally. When
+stdin is **not** a terminal (agents, CI, pipes) the work runs as its own job
+(own process group, default signal dispositions, caller's stdin kept) and each
+signal is forwarded at once to that group only, never to the wrapper's or the
+caller's group, and reaped before exiting. When stdin **is** a terminal the work
+stays a legacy foreground job: Ctrl-C reaches it through the terminal as
+before, but bash defers the wrapper's traps until the work exits, so a
+TERM/HUP sent only to the wrapper's pid is acted on after the work finishes
+(it is not forwarded promptly), and a wrapper-only TERM while queued behind
+another build ends the wrapper immediately with the default action. A signal
+that kills the wrapper with SIGKILL cannot be handled, and a SIGINT that was
+already ignored when the wrapper started (for example a background job in a
+non-interactive shell) stays ignored, as bash cannot trap it.
+
+*Wrapper death (non-tty path).* Because the work has its own process group, a
+SIGKILL of the wrapper or of the caller's whole group (`timeout -k`, agent
+harnesses) would not reach it. A small watchdog therefore runs **inside the work's
+own group**: only the wrapper holds the writer of a private FIFO (under
+`${TMPDIR:-/tmp}/xbuild-guard.*`, unlinked as soon as it is armed), so when the
+wrapper dies for any reason the watchdog sees EOF and SIGKILLs its own group,
+which is the work's group and never the caller's or a terminal's (before arming
+it checks that its group is led by its parent, and the work does not start
+until it reports armed; otherwise nothing is run, exit 125). The work's
+stdout/stderr and the lock descriptor are released with it; a command that
+ignores TERM is still cancelled. The same guard covers the wait for the lock.
+The watchdog ignores the forwarded INT/TERM/HUP. It is a blocking read, not
+polling, and uses only system utilities (`/usr/bin/mktemp`, `mkfifo`, `/bin/sh`,
+`ps`, `cat`, `rm`). After a normal exit the wrapper closes the writer, so
+**background children the command left in its own work group are cancelled**
+(processes that detached into another group/session are never touched, and are
+the only thing that can still hold the lock). Forwarded signals are followed by
+SIGCONT to that group so a stopped work group can act on them. Bash 3.2's `wait`
+does not report a stopped job, so work stopped by someone else simply waits as it
+always did unless signalled; bash 5 reports the stop and the wrapper cancels
+the work (exit 125, no simulator shutdown) instead of spinning, killing its
+own group directly because a wholly stopped group also stops the watchdog. File
+descriptors 6, 8 and 9 are reserved by the wrapper (guard handshake, FIFO
+writer, lock); callers must not pass their own descriptors 6 or 8 to the build. Limits: the
+terminal path has no watchdog (its group is the terminal's, so a group kill
+already reaches it); a wrapper killed in the microseconds before the guard is
+armed can leave an idle helper or a small private temp directory; if the whole
+work group, watchdog included, is SIGSTOPped and the wrapper then dies, nothing
+can cancel it until it is continued.
+
+**Strict mode.** For a long guarded batch use the explicit mode, which needs
+`python3` 3.11+ and macOS kqueue (a missing prerequisite fails before any work;
+ordinary builds are unaffected):
+
+```bash
+xbuild run --max-wait 4500 --max-run 7200 [--grace 10] -- COMMAND [ARGS...]
+```
+
+It uses the same path and the same native descriptor lock (it runs
+`/usr/bin/lockf` on a descriptor it opened without truncation or symlink
+following), then runs `COMMAND` directly (no shell, exact arguments, no default
+`-derivedDataPath`/worker arguments, never simulator shutdown) in its own
+session/process group. `--max-wait` (queue budget, `0` = one immediate attempt)
+and `--max-run` (command budget) are required, finite, and at most 7 days;
+`--grace` (default 10, at most 300) is the time given to the command after the
+first signal. Waiting is event-driven by kqueue (lock-file and directory vnode
+events, child exit, signals, deadlines), with no polling.
+
+A signal mask survives exec, so the runner unblocks SIGINT/SIGTERM/SIGHUP itself
+once its handlers exist: an owner signal that was blocked or already pending when
+it started cancels the run before the command starts (128+signal), and it fails
+closed (exit 1) if the mask cannot be changed. The command inherits that
+unblocked mask. A signal that arrives after the runner's last observation is not
+guaranteed to be seen (see Limits).
+
+While queued **and** while the command runs, deletion, rename, revocation,
+replacement or symlinking of the lock file or a rename/deletion of its
+directory is fatal. The runner then signals only the command's process group:
+the received SIGINT/SIGTERM/SIGHUP is forwarded as is (SIGTERM for lock loss
+or an expired `--max-run`); a further signal skips the remaining grace (also one already delivered before
+the abort began; the initiating signal alone does not, and queued signals are kept
+for integrity, timeout and error aborts too); when the
+command exits or `--grace` expires the runner sends SIGKILL to the group, waits
+for the command to be reaped and for the group's lifeline pipe to close, and
+only then releases the lock. The runner never recreates or unlinks the lock.
+
+*Completion boundary.* When the command exits, its leader is still unreaped
+(so its process-group id stays reserved) while the runner drains queued signal
+and lock events. That check is the commit point: a signal or lock loss queued by
+then is handled as above, including killing leftover workers in the owned group
+(they are signalled and then SIGKILLed at once, with no grace, because the
+leader is already gone), and **integrity outranks a signal** when both are
+queued (exit 70). After the leader is reaped the group id is no longer
+reserved, so the runner never signals the group again: an event that is first
+seen after that point still fails the result (exit 70, or 128+signal) and
+never becomes a success, leftover background processes are reported first and
+left alone, and the lock may stay held until they exit. For a late lock loss the
+result detail also says it was seen *after the command exited*; a late signal
+keeps the plain signal detail (for example `SIGTERM`), and the exit status and
+the leftover warning are what identify it. An event arriving after the runner's
+last check cannot be observed and does not change the reported result.
+
+Every exit of the runner itself ends with the stderr line
+`xbuild-run: result=<name> exit=<n>`, including usage errors, missing
+prerequisites, command pre-checks and unexpected internal errors (only the
+exception class name is shown, never arguments, paths or messages); use it to
+classify, since a command may legitimately exit with the same number. Refusals
+by the `xbuild` wrapper before the runner starts (no Python 3.11+, nested use)
+print only an `xbuild:` message, and a runner killed by SIGKILL, or hit by a
+signal before its handlers exist (Python may then print a traceback), prints no
+result footer, so **a missing result line means failure**:
+
+| result | exit | meaning |
+| --- | --- | --- |
+| `command-exit` / `command-signal` | the command's status / 128+signal | normal completion (queued events and the lock path are checked before and after reaping) |
+| `queue-timeout` | 75 | `--max-wait` expired; the command never started |
+| `run-timeout` | 124 | `--max-run` expired; the command group was stopped |
+| `integrity-abort` | 70 | lock path lost or replaced; never reported as success. The group was stopped unless the detail says the loss was seen after the command exited |
+| `signal` | 128+signal | the runner was signalled; the command group was stopped, unless the signal was first seen after the leader was reaped (leftovers are then warned about and left alone) |
+| `spawn-failed` | 126/127 | command not executable / not found (checked before queueing too) |
+| `usage` | 2 | invalid options or arguments; nothing was opened or run |
+| `error` | 1 | missing prerequisite or other failure (an unexpected internal error adds `detail=unexpected <ExceptionClass>`); children started by the runner are stopped first |
+
+Precondition: the runner sets its own SIGCHLD disposition to the default before
+it starts anything, because a SIGCHLD that is ignored when the runner starts
+(inherited from the caller) makes the kernel reap children on exit, which would
+turn a failed lock attempt or command into status 0 and release their pids from
+reservation. It fails closed (exit 1, no lock opened, no work) if it cannot do
+that, and also if a child's status is ever found already collected elsewhere.
+This changes only the runner's own process state.
+
+If the runner's own event monitoring (kqueue wait) fails while a command is
+active, the runner stops using it: it SIGKILLs the still-owned process group
+before collecting the leader (so the group id is still reserved), waits for the
+leader with a single blocking wait bounded by `--grace` (an interval timer, no
+polling), warns with the exception class only, and keeps the original
+classification (otherwise `error`). Afterwards one nonblocking look at the
+lifeline pipe reports whether processes holding the command's descriptors
+remain (group members still exiting, or processes outside the command's session,
+which are never signalled). If the leader was already collected, its group can
+no longer be signalled safely and leftovers are only reported; a process the
+kernel cannot kill (uninterruptible) can still keep the lock.
+
+Limits: the command inherits the lock descriptor and a private lifeline pipe,
+so if the runner is killed with SIGKILL the lock stays held while its tree runs.
+Processes the command moves to a new session/group (or daemons it leaves
+behind) are outside the owned group and are never signalled. After a normal exit
+the command's leftover background processes are not killed; if any still hold the
+lifeline the runner warns that **the build lock may stay held until they exit**,
+and it gives the same warning after an abort when processes remain. Descendants
+that closed the lifeline are killed with the group but cannot be confirmed gone.
+Same-user processes that mutate an ancestor directory of the lock, or
+non-cooperating tools, can still defeat an advisory lock. Inside `xbuild run`,
+`XBUILD_RUN_ACTIVE=1` is set; any `xbuild` invocation that sees it refuses with
+exit 1 instead of deadlocking on the held lock. This is an anti-nesting refusal
+only: it never skips or proves anything about the lock. Because the marker is
+inherited, a long-lived service started inside a batch (for example a tmux
+server or agent) keeps it and will refuse `xbuild` later; start such services
+outside the batch or unset the variable for them.
 
 #### Plugin prerequisites
 

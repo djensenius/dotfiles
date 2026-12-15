@@ -8,6 +8,15 @@
 # Usage:
 #   xbuild <any xcodebuild arguments>
 #   xbuild cleanup-derived-data [--dry-run|--delete]
+#   xbuild run --max-wait SECONDS --max-run SECONDS [--grace SECONDS] \
+#     -- COMMAND [ARGS...]
+#
+# `run` holds the same lock around one generic command with finite budgets and
+# lock-identity supervision for its whole lifetime; unlike ordinary builds it
+# needs Python 3.11+. Ordinary builds only check identity at admission and
+# completion, and record INT/TERM/HUP (see run_work below).
+# Any other process that locks this file by pathname with lockf MUST use -k and
+# must never unlink or replace it; fd-mode lockf (used below) implies -k.
 #
 # Env:
 #   XBUILD_DERIVED_DATA_ROOT  Base directory for per-checkout DerivedData/cleanup.
@@ -15,7 +24,48 @@
 #   XBUILD_KEEP_SIMS=1        Do not shut down simulators after tests.
 set -uo pipefail
 
+# Locate the tracked script's directory through installed symlink chains,
+# including intermediate links with relative targets.
+resolve_source_dir() {
+  local source_path="${BASH_SOURCE[0]}" source_dir
+  while [ -L "$source_path" ]; do
+    source_dir="$(cd -P "$(dirname "$source_path")" && pwd)" || return 1
+    source_path="$(readlink "$source_path")" || return 1
+    case "$source_path" in
+      /*) ;;
+      *) source_path="$source_dir/$source_path" ;;
+    esac
+  done
+  (cd -P "$(dirname "$source_path")" && pwd)
+}
+
+# Descriptor 9 must name the same regular file as the lock pathname. Point
+# checks (admission and completion) catch deletion, replacement and symlinks;
+# `xbuild run` additionally supervises identity while it holds the lock.
+lock_identity_ok() {
+  local held named
+  [ ! -L "$LOCK" ] && [ -f "$LOCK" ] || return 1
+  held="$(/usr/bin/stat -f '%d:%i' <&9 2>/dev/null)" || return 1
+  named="$(/usr/bin/stat -f '%d:%i' "$LOCK" 2>/dev/null)" || return 1
+  [ -n "$held" ] && [ "$held" = "$named" ]
+}
+
 LOCK="${TMPDIR:-/tmp}/xbuild-${USER:-$(id -un)}.lock"
+if [ -n "${XBUILD_RUN_ACTIVE:-}" ]; then
+  echo "xbuild: refusing nested use inside 'xbuild run' (it would wait on its own lock); run the tool directly" >&2
+  exit 1
+fi
+
+if [ "${1:-}" = run ]; then
+  if ! command -v python3 >/dev/null 2>&1 ||
+    ! python3 -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2>/dev/null; then
+    echo "xbuild: 'xbuild run' requires Python 3.11+ (python3 on PATH)" >&2
+    exit 1
+  fi
+  helper_dir="$(resolve_source_dir)" || exit 1
+  exec python3 "$helper_dir/xbuild-guarded-run.py" --lock "$LOCK" "${@:2}"
+fi
+
 args=("$@")
 is_cleanup=0
 if [ "${1:-}" = cleanup-derived-data ]; then
@@ -57,42 +107,268 @@ command -v lockf >/dev/null 2>&1 || {
   exit 1
 }
 
-(
-  if ! lockf -s -t 0 9; then
-    echo "xbuild: another build is running; waiting for the lock..." >&2
-    if ! lockf 9; then
-      echo "xbuild: failed to acquire the build lock" >&2
-      exit 1
+# Never open through a symlink by name, and never truncate the shared file.
+if [ -L "$LOCK" ]; then
+  echo "xbuild: refusing a symlinked build lock path" >&2
+  exit 1
+fi
+exec 9<>"$LOCK" || exit 1
+
+# INT/TERM/HUP are recorded once work (a lock wait or the build) may run. A
+# recorded signal always skips simulator shutdown and exits 128+N once that
+# work, this script's only child, has settled, even if it handled the signal
+# and exited normally. Before then the default action applies, which is safe
+# because no work exists yet. With a terminal on stdin the lock wait keeps the
+# default action too, so a wrapper-only TERM still ends it immediately.
+signal_name=""
+signal_status=""
+work_pid=""
+pending_signals=""
+# shellcheck disable=SC2329 # invoked indirectly by the traps below
+on_signal() {
+  [ -n "$signal_status" ] || {
+    signal_name="$1"
+    signal_status=$((128 + $2))
+  }
+  if [ -n "$work_pid" ]; then
+    # Only the work's own process group; never this script's or the caller's.
+    # CONT makes sure a stopped work group can act on the signal.
+    kill -s "$1" -- "-$work_pid" 2>/dev/null
+    kill -s CONT -- "-$work_pid" 2>/dev/null
+  else
+    pending_signals="$pending_signals $1"
+  fi
+}
+install_signal_traps() {
+  trap 'on_signal INT 2' INT
+  trap 'on_signal TERM 15' TERM
+  trap 'on_signal HUP 1' HUP
+}
+
+# Run one command as supervised work; its status is left in work_status.
+#
+# With a terminal on stdin the command stays a foreground job: Ctrl-C reaches
+# it through the terminal's group, but bash defers our traps until it exits,
+# so a TERM/HUP sent only to this script's pid is acted on after the work
+# finishes. Without one (agents, CI, pipes) the work is a job with its own
+# process group (job control: default signal dispositions, since bash would
+# otherwise make a plain background job ignore INT/QUIT), `<&0` keeps the
+# caller's stdin, and `wait` lets a trap forward each signal at once.
+#
+# That group is separate from the caller's, so a SIGKILL of this script (or of
+# the caller's whole group, as `timeout -k` and agent harnesses do) could not
+# reach it. A watchdog in the work's own group covers that: only this script
+# holds the writer of a private FIFO, so when it dies for any reason the
+# watchdog sees EOF and SIGKILLs its own group, which is the work's group and
+# never the caller's. Because a wrong `kill -KILL 0` would be catastrophic the
+# watchdog first proves that it is in a group led by its parent (the work
+# leader, which replaces the subshell by exec), and the work is not started
+# until the watchdog reports that it is armed. After a normal exit the closed
+# writer also cancels anything the work left behind in that same group (never
+# other groups). File descriptors 6, 8 and 9 are reserved for this wrapper (guard
+# handshake, FIFO writer, lock): the work never inherits 6 or 8 from the caller.
+# shellcheck disable=SC2016 # runs under /bin/sh -c, not here
+guard_watchdog='
+trap "" INT TERM HUP
+exec 9>&- 8>&-
+fifo=$1
+ready=$2
+leader=$PPID
+exec >/dev/null 2>&1
+set -- $(/bin/ps -o pgid= -p $$)
+if [ "$1" != "$leader" ]; then
+  echo failed >"$ready"
+  exit 70
+fi
+exec <"$fifo"
+echo armed >"$ready"
+/bin/cat >/dev/null
+kill -KILL 0
+'
+guard_dir=""
+
+guard_close() {
+  exec 8>&-
+}
+
+guard_cleanup() {
+  guard_close
+  [ -z "$guard_dir" ] || /bin/rm -rf "$guard_dir"
+  guard_dir=""
+}
+
+# True while bash still has the work as a job (state, not a bare pid probe).
+work_job_alive() {
+  local jobs_list
+  jobs_list="$(jobs -p)"
+  case "
+$jobs_list
+" in
+    *"
+$work_pid
+"*) return 0 ;;
+  esac
+  return 1
+}
+
+# True if the work leader is stopped (SIGSTOP/SIGTTIN/SIGTTOU). Bash 3.2 `wait`
+# never reports a stop; bash >= 5 returns early for it.
+work_job_stopped() {
+  local state
+  state="$(/bin/ps -o stat= -p "$work_pid" 2>/dev/null)"
+  case "$state" in
+    T*) return 0 ;;
+  esac
+  return 1
+}
+
+work_status=0
+work_cancelled=""
+run_work() {
+  work_cancelled=""
+  if [ -n "$signal_status" ]; then
+    work_status=0
+    return
+  fi
+  # A missing tool keeps the shell's own "command not found" report and 127.
+  if [ -t 0 ] || ! command -v "$1" >/dev/null 2>&1; then
+    "$@"
+    work_status=$?
+    return
+  fi
+  guard_dir="$(/usr/bin/mktemp -d "${TMPDIR:-/tmp}/xbuild-guard.XXXXXX")" || guard_dir=""
+  if [ -z "$guard_dir" ] || ! /usr/bin/mkfifo "$guard_dir/w" "$guard_dir/r"; then
+    echo "xbuild: cannot create the work guard; not starting the work" >&2
+    guard_cleanup
+    work_status=125
+    work_cancelled=1
+    return
+  fi
+  exec 8<>"$guard_dir/w"
+  set -m
+  # The subshell resets our traps and execs in place, so work_pid is the tool.
+  # A bare `"$@" &` would let a signal sent right after the fork hit the
+  # forked shell (still holding our trap handlers) and be lost at exec.
+  # It never holds the FIFO writer (fd 8), and removes the guard files once
+  # both ends are open, so nothing is left behind even if this script dies.
+  (
+    exec 8>&-
+    trap - INT TERM HUP
+    exec 6<>"$guard_dir/r"
+    /bin/sh -c "$guard_watchdog" xbuild-watchdog "$guard_dir/w" "$guard_dir/r" &
+    watchdog=$!
+    ack=""
+    read -r -t 10 -u 6 ack
+    if [ "$ack" != armed ]; then
+      echo "xbuild: could not arm the work watchdog; not starting the work" >&2
+      kill -KILL "$watchdog" 2>/dev/null
+      exit 125
     fi
+    exec 6>&-
+    /bin/rm -rf "$guard_dir"
+    exec "$@"
+  ) <&0 &
+  work_pid=$!
+  local pending stopped_work=""
+  for pending in $pending_signals; do
+    kill -s "$pending" -- "-$work_pid" 2>/dev/null
+    kill -s CONT -- "-$work_pid" 2>/dev/null
+  done
+  pending_signals=""
+  while :; do
+    wait "$work_pid"
+    work_status=$?
+    work_job_alive || break
+    # Still ours: a forwarded signal made wait return early, or (bash >= 5)
+    # the work was stopped. Never spin on a stopped job: cancel it instead.
+    if [ -z "$stopped_work" ] && work_job_stopped; then
+      stopped_work=1
+      echo "xbuild: the work was stopped (SIGSTOP/SIGTTIN/SIGTTOU); cancelling it" >&2
+      guard_close
+      # A wholly stopped group also stops the watchdog, and bash >= 5 `wait`
+      # returns at once for a stopped job. Kill the group directly while its
+      # unreaped leader still reserves the id; then wait normally (it is dead).
+      kill -s KILL -- "-$work_pid" 2>/dev/null
+    fi
+  done
+  set +m
+  work_pid=""
+  # The subshell removes the guard files once armed; leftovers mean it never was.
+  [ ! -e "$guard_dir/r" ] || work_cancelled=1
+  # Normal end: closing the writer lets the watchdog cancel anything the work
+  # left behind in its own group (and itself); detached processes and anything
+  # outside that group are never touched.
+  guard_cleanup
+  if [ -n "$stopped_work" ]; then
+    work_status=125
+    work_cancelled=1
   fi
+}
 
-  if [ "$is_cleanup" = 1 ]; then
-    command -v python3 >/dev/null 2>&1 || {
-      echo "xbuild: cleanup requires Python 3.11+ (python3 on PATH)" >&2
-      exit 1
-    }
-    # The installer links xbuild; locate the helper beside the tracked script,
-    # including when an intermediate link uses a relative target.
-    source_path="${BASH_SOURCE[0]}"
-    while [ -L "$source_path" ]; do
-      source_dir="$(cd -P "$(dirname "$source_path")" && pwd)" || exit 1
-      source_path="$(readlink "$source_path")" || exit 1
-      case "$source_path" in
-        /*) ;;
-        *) source_path="$source_dir/$source_path" ;;
-      esac
-    done
-    source_dir="$(cd -P "$(dirname "$source_path")" && pwd)" || exit 1
-    python3 "$source_dir/xbuild-cleanup-derived-data.py" "${@:2}"
-    exit "$?"
+finish_if_signaled() {
+  if [ -n "$signal_status" ]; then
+    echo "xbuild: interrupted by SIG$signal_name; simulators were not shut down" >&2
+    exit "$signal_status"
   fi
+}
 
-  xcodebuild "${args[@]}"
-  rc=$?
-
-  if [ "$is_test" = 1 ] && [ "${XBUILD_KEEP_SIMS:-0}" != "1" ]; then
-    xcrun simctl shutdown all >/dev/null 2>&1 || true
+[ -t 0 ] || install_signal_traps
+if ! lockf -s -t 0 9; then
+  echo "xbuild: another build is running; waiting for the lock..." >&2
+  run_work lockf 9
+  finish_if_signaled
+  if [ "$work_status" -ne 0 ]; then
+    echo "xbuild: failed to acquire the build lock" >&2
+    exit 1
   fi
+fi
+install_signal_traps
 
+lock_identity_ok || {
+  echo "xbuild: build lock path is missing, replaced or not a regular file; refusing to run" >&2
+  exit 1
+}
+
+if [ "$is_cleanup" = 1 ]; then
+  command -v python3 >/dev/null 2>&1 || {
+    echo "xbuild: cleanup requires Python 3.11+ (python3 on PATH)" >&2
+    exit 1
+  }
+  # The installer links xbuild; locate the helper beside the tracked script.
+  source_dir="$(resolve_source_dir)" || exit 1
+  run_work python3 "$source_dir/xbuild-cleanup-derived-data.py" "${@:2}"
+  rc=$work_status
+  finish_if_signaled
+  [ -z "$work_cancelled" ] || exit "$rc"
+  if ! lock_identity_ok; then
+    echo "xbuild: build lock path changed during cleanup; the result is not trustworthy" >&2
+    [ "$rc" -ne 0 ] && exit "$rc"
+    exit 1
+  fi
   exit "$rc"
-) 9>"$LOCK"
+fi
+
+run_work xcodebuild "${args[@]}"
+rc=$work_status
+finish_if_signaled
+# Cancelled or never started: no result to trust and no simulator cleanup.
+[ -z "$work_cancelled" ] || exit "$rc"
+
+if ! lock_identity_ok; then
+  echo "xbuild: build lock path changed during the build; the result is not trustworthy" >&2
+  [ "$rc" -ne 0 ] && exit "$rc"
+  exit 1
+fi
+
+finish_if_signaled
+if [ "$is_test" = 1 ] && [ "${XBUILD_KEEP_SIMS:-0}" != "1" ]; then
+  xcrun simctl shutdown all >/dev/null 2>&1 || true
+  # Bash defers traps while xcrun runs; a signal that arrived meanwhile must
+  # not turn into a plain success.
+  if [ -n "$signal_status" ]; then
+    echo "xbuild: interrupted by SIG$signal_name during simulator shutdown" >&2
+    exit "$signal_status"
+  fi
+fi
+
+exit "$rc"
