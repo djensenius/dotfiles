@@ -501,7 +501,7 @@ class GuardedRun:
             # without it. The original outcome stays the reported result.
             log(f"warning: event monitoring failed ({type(error).__name__}); "
                 "stopping the command group directly")
-            self.emergency_stop(child)
+            self.emergency_stop(child, life_read)
             return
         if not leader_gone:
             log("the command did not exit after SIGKILL; it was not reaped and may keep "
@@ -510,7 +510,7 @@ class GuardedRun:
             log("processes outside the command's session may remain and may keep the build "
                 "lock held until they exit (they are left alone)")
 
-    def emergency_stop(self, child):
+    def emergency_stop(self, child, life_read=None):
         """SIGKILL the still-owned group and collect its leader without the monitor.
 
         Used only after the kqueue/pump/wait machinery failed. It needs nothing
@@ -519,23 +519,45 @@ class GuardedRun:
         interval timer (no polling, no new process). If the leader is already
         reaped the group id is no longer ours, so nothing is signalled. A process
         the kernel cannot kill (uninterruptible sleep) or one that left the
-        group cannot be dealt with here and is only reported.
+        group cannot be dealt with here and is only reported; the lifeline pipe
+        (a plain nonblocking read, not the monitor) tells whether any holder
+        of the command's descriptors is left.
         """
         self.emergency_done = True
-        if child.returncode is not None:
+        if child.returncode is None:
+            self.send_group(child.pid, signal.SIGKILL)
+            self.collect_without_monitor(child)
+        elif life_read is None:
             log("the command was already collected, so its group can no longer be signalled "
                 "safely; leftover processes may keep the build lock held")
-            return
-        self.send_group(child.pid, signal.SIGKILL)
+        if child.returncode is not None and life_read is not None:
+            try:
+                closed = self.lifeline_closed(life_read)
+            except OSError:
+                closed = True  # cannot tell: say nothing untrue
+            if not closed:
+                log("processes holding the command's descriptors remain (group members "
+                    "still exiting, or processes outside the command's session); they were "
+                    "not signalled and may keep the build lock held")
+
+    def collect_without_monitor(self, child):
+        """Collect the killed leader with one blocking waitpid bounded by SIGALRM."""
+        armed = False
 
         def expire(*_):
-            raise EmergencyTimeout
+            if armed:  # a stale inherited alarm delivered earlier is ignored
+                raise EmergencyTimeout
 
         signal.set_wakeup_fd(-1)  # the monitor is gone; nothing reads the wake pipe now
-        previous_mask = signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGALRM})
+        previous_mask = signal.pthread_sigmask(signal.SIG_BLOCK, set())
+        # The handler goes in BEFORE SIGALRM is unblocked, so an alarm that was
+        # blocked and already pending when we were started cannot kill us with the
+        # inherited default action; it is delivered here and ignored (not armed).
         previous = signal.signal(signal.SIGALRM, expire)
         try:
             try:
+                signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGALRM})
+                armed = True
                 signal.setitimer(signal.ITIMER_REAL, self.grace)
                 try:
                     _, raw = os.waitpid(child.pid, 0)
@@ -550,6 +572,7 @@ class GuardedRun:
                 child.returncode = 0
                 log("the command's exit status was lost; its group was killed")
         finally:
+            armed = False
             signal.signal(signal.SIGALRM, previous)
             signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
         if child.returncode is None:

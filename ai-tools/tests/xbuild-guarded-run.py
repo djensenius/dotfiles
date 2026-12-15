@@ -1491,6 +1491,7 @@ class GuardedRunExitBoundaryTests(unittest.TestCase):
         self.sentinel = subprocess.Popen(["/bin/sleep", "60"], start_new_session=True)
         self.addCleanup(lambda: (self.sentinel.kill(), self.sentinel.wait()))
         self.addCleanup(self.kill_owned)
+        self.seen_workers = set()
 
     def kill_owned(self):
         for pid, _, command in GuardedRunTests.process_table():
@@ -1575,20 +1576,34 @@ class GuardedRunExitBoundaryTests(unittest.TestCase):
         self.assertTrue(self.lock_free_within(10))
         self.assertIsNone(self.sentinel.poll())
 
-    def worker_and_stubborn_leader(self, ready):
-        # The worker records its pid only after it ignores TERM/INT, and the leader
-        # signals readiness only after that, so nothing can be killed by an early TERM.
-        worker, pidfile = self.base / "worker.py", self.base / "worker.pid"
+    def worker_and_stubborn_leader(self, ready, detached=False):
+        # Files are unique per ready label, so a later subtest can never read an
+        # earlier worker's pid. The worker records its pid only after it ignores
+        # TERM/INT (and, when detached, after it left the command's session); the
+        # leader signals readiness only after that, so nothing is killed by an
+        # early TERM and the pid in the file is always this run's worker.
+        worker = self.base / f"worker-{ready.name}.py"
+        pidfile = self.base / f"worker-{ready.name}.pid"
+        self.assertFalse(pidfile.exists())
         worker.write_text("import os, signal, time\n"
-                          "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                          + ("os.setsid()\n" if detached else "")
+                          + "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
                           "signal.signal(signal.SIGINT, signal.SIG_IGN)\n"
-                          f"open({str(pidfile)!r}, 'w').write(str(os.getpid()))\n"
+                          f"open({str(pidfile)!r} + '.tmp', 'w').write(str(os.getpid()))\n"
+                          f"os.rename({str(pidfile)!r} + '.tmp', {str(pidfile)!r})\n"
                           "time.sleep(60)\n")
         return (f"{sys.executable} {worker} {self.cookie} >/dev/null 2>&1 & "
                 f"while [ ! -s {pidfile} ]; do /bin/sleep 0.01; done; "
                 + self.stubborn_script(ready)), pidfile
 
-    def assert_emergency_cleanup(self, process, pidfile, expected, result):
+    def current_worker(self, pidfile):
+        """The pid of this run's worker, never one seen before."""
+        pid = int(pidfile.read_text())
+        self.assertNotIn(pid, self.seen_workers)
+        self.seen_workers.add(pid)
+        return pid
+
+    def assert_emergency_cleanup(self, process, worker, expected, result):
         _, error = process.communicate(timeout=15)
         self.assertEqual(process.returncode, expected, error)
         self.assertEqual(error.strip().splitlines()[-1].split(" detail=")[0],
@@ -1597,10 +1612,11 @@ class GuardedRunExitBoundaryTests(unittest.TestCase):
         self.assertNotIn("command-exit", error)
         self.assertNotIn("Traceback", error)
         self.assertNotIn("secret-argument", error)
-        self.assertTrue(process_gone(int(pidfile.read_text())))  # the TERM-ignoring worker
+        self.assertTrue(process_gone(worker))  # this run's TERM-ignoring worker
         self.children_gone()  # the leader (and any lockf) of this run
         self.assertTrue(self.lock_free_within(10))
         self.assertIsNone(self.sentinel.poll())
+        return error
 
     def test_persistent_monitor_failure_in_a_normal_run_still_kills_the_group(self):
         ready = self.base / "ready"
@@ -1608,13 +1624,20 @@ class GuardedRunExitBoundaryTests(unittest.TestCase):
         process = self.popen_boundary(
             ["break-pump"], script, ["--max-wait", "5", "--max-run", "60", "--grace", "2"],
             ready=ready)
-        self.assert_emergency_cleanup(process, pidfile, 1, "error")
+        self.wait_ready(ready, process)
+        worker = self.current_worker(pidfile)
+        self.assert_emergency_cleanup(process, worker, 1, "error")
 
     def test_persistent_monitor_failure_during_the_grace_wait_keeps_the_classification(self):
+        # Test-only timeout profile: 3 s, not 0.5 s. The budget starts at spawn and
+        # two cold Python starts (worker, then leader) must fit before readiness; a
+        # shorter budget made the run time out before ready (diagnosed setup flake).
+        # It is not a production budget change and the persistent-failure assertions
+        # are unchanged.
         for label, options, expected, result in (
                 ("owner-signal", ["--max-wait", "5", "--max-run", "60", "--grace", "2"],
                  143, "signal"),
-                ("timeout", ["--max-wait", "5", "--max-run", "0.5", "--grace", "2"],
+                ("timeout", ["--max-wait", "5", "--max-run", "3", "--grace", "2"],
                  124, "run-timeout")):
             with self.subTest(label=label):
                 ready = self.base / f"ready-{label}"
@@ -1622,9 +1645,31 @@ class GuardedRunExitBoundaryTests(unittest.TestCase):
                 process = self.popen_boundary(["break-pump-in-grace"], script, options,
                                               ready=ready)
                 self.wait_ready(ready, process)
+                worker = self.current_worker(pidfile)
                 if label == "owner-signal":
                     process.send_signal(signal.SIGTERM)
-                self.assert_emergency_cleanup(process, pidfile, expected, result)
+                self.assert_emergency_cleanup(process, worker, expected, result)
+
+    def test_a_holder_outside_the_command_session_is_reported_and_left_alone(self):
+        ready = self.base / "ready-outside"
+        script, pidfile = self.worker_and_stubborn_leader(ready, detached=True)
+        process = self.popen_boundary(
+            ["break-pump"], script, ["--max-wait", "5", "--max-run", "60", "--grace", "2"],
+            ready=ready)
+        self.wait_ready(ready, process)
+        holder = self.current_worker(pidfile)
+        _, error = process.communicate(timeout=15)
+        self.assertEqual(process.returncode, 1, error)
+        self.assertEqual(error.strip().splitlines()[-1], "xbuild-run: result=error exit=1 "
+                         "detail=unexpected RuntimeError")
+        self.assertIn("event monitoring failed (RuntimeError)", error)
+        self.assertIn("processes holding the command's descriptors remain", error)
+        self.assertNotIn("Traceback", error)
+        self.assertNotIn("secret-argument", error)
+        self.children_gone()  # the owned leader was killed and collected
+        self.assertFalse(process_gone(holder))  # the outside holder is never signalled
+        self.assertTrue(self.lock_is_held())  # so the report was truthful
+        self.assertIsNone(self.sentinel.poll())  # teardown kills it by cookie only
 
     def test_a_second_signal_delivered_before_the_abort_escalates_at_once(self):
         ready = self.base / "ready"
@@ -1901,6 +1946,34 @@ sys.exit(module.main(sys.argv[2:]))
 """
 
 
+PENDING_ALARM_CHILD = r"""
+import importlib.util, json, signal, subprocess, sys, time
+spec = importlib.util.spec_from_file_location("xbuild_guarded_run", sys.argv[1])
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+leader = subprocess.Popen(["/bin/sleep", "60"], start_new_session=True)
+run = module.GuardedRun("/unused", 1, 1, 0.3)
+try:
+    signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGALRM})
+    signal.raise_signal(signal.SIGALRM)  # pending; default action would terminate us
+    assert signal.SIGALRM in signal.sigpending()
+    if sys.argv[2] == "survives":
+        run.send_group = lambda *_: None  # the leader outlives the group kill
+    started = time.monotonic()
+    run.emergency_stop(leader)
+    print(json.dumps({
+        "returncode": leader.returncode, "seconds": time.monotonic() - started,
+        "itimer": list(signal.getitimer(signal.ITIMER_REAL)),
+        "handler": signal.getsignal(signal.SIGALRM).name,
+        "blocked_again": signal.SIGALRM in signal.pthread_sigmask(signal.SIG_BLOCK, set()),
+        "pending_left": signal.SIGALRM in signal.sigpending()}))
+finally:
+    leader.kill()
+    leader.wait()
+    run.close()
+"""
+
+
 @unittest.skipUnless(sys.platform == "darwin", "native lockf and kqueue tests require macOS")
 class GuardedRunEmergencyStopTests(unittest.TestCase):
     """The monitor-independent stop, driven directly on private children."""
@@ -1932,14 +2005,23 @@ class GuardedRunEmergencyStopTests(unittest.TestCase):
         self.assertEqual(self.emergency_stop(process), "")
         self.assertEqual(process.returncode, -signal.SIGKILL)
 
-    def test_it_still_bounds_the_wait_when_the_caller_had_blocked_sigalrm(self):
-        process = self.child()
-        signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGALRM})
-        self.addCleanup(signal.pthread_sigmask, signal.SIG_UNBLOCK, {signal.SIGALRM})
-        with mock.patch.object(helper.GuardedRun, "send_group"):  # nothing dies
-            self.assertIn("did not exit after SIGKILL", self.emergency_stop(process))
-        self.assertIsNone(process.returncode)
-        self.assertIn(signal.SIGALRM, signal.pthread_sigmask(signal.SIG_BLOCK, set()))
+    def test_a_blocked_and_already_pending_sigalrm_is_neither_fatal_nor_unbounded(self):
+        # Always a private child process: it blocks SIGALRM, leaves one pending
+        # (as an inherited exec state could), and keeps the default disposition.
+        for label, survives in (("collects", False), ("bounded", True)):
+            with self.subTest(label=label):
+                process = subprocess.run(
+                    [sys.executable, "-B", "-c", PENDING_ALARM_CHILD, str(BIN / "xbuild-guarded-run.py"),
+                     "survives" if survives else "dies"],
+                    capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
+                self.assertEqual(process.returncode, 0, process.stderr)
+                report = json.loads(process.stdout)
+                self.assertEqual(report["returncode"], None if survives else -9)
+                self.assertEqual(report["itimer"], [0.0, 0.0])
+                self.assertEqual(report["handler"], "SIG_DFL")
+                self.assertTrue(report["blocked_again"])
+                self.assertFalse(report["pending_left"])  # consumed, not left to kill us later
+                self.assertLess(report["seconds"], 5)
 
     def test_it_stops_waiting_when_the_leader_survives_sigkill(self):
         process = self.child()
@@ -1967,6 +2049,50 @@ class GuardedRunEmergencyStopTests(unittest.TestCase):
             message = self.emergency_stop(process)
         self.assertIn("exit status was lost", message)
         self.assertEqual(process.returncode, 0)
+
+    def lifeline(self, holder):
+        """A private lifeline pipe; with holder, a separate-session process keeps it open."""
+        read, write = os.pipe()
+        os.set_blocking(read, False)
+        self.addCleanup(os.close, read)
+        if holder:
+            process = subprocess.Popen(["/bin/sleep", "60"], pass_fds=(write,),
+                                       start_new_session=True)
+            self.addCleanup(lambda: (process.kill(), process.wait()))
+        os.close(write)
+        return read
+
+    def emergency_stop_with_lifeline(self, process, read):
+        log = io.StringIO()
+        with contextlib.redirect_stderr(log):
+            self.run.emergency_stop(process, read)
+        return log.getvalue()
+
+    def test_it_reports_a_holder_that_survives_the_group_kill(self):
+        process = self.child()
+        message = self.emergency_stop_with_lifeline(process, self.lifeline(holder=True))
+        self.assertEqual(process.returncode, -signal.SIGKILL)
+        self.assertIn("processes holding the command's descriptors remain", message)
+        self.assertNotIn("sleep", message)  # no command text
+
+    def test_it_says_nothing_when_no_descriptor_holder_is_left(self):
+        process = self.child()
+        self.assertEqual(self.emergency_stop_with_lifeline(process, self.lifeline(holder=False)),
+                         "")
+        self.assertEqual(process.returncode, -signal.SIGKILL)
+
+    def test_a_collected_leader_is_not_signalled_but_its_holders_are_reported(self):
+        for holder in (True, False):
+            with self.subTest(holder=holder):
+                process = self.child()
+                process.kill()
+                process.wait()
+                with mock.patch.object(helper.GuardedRun, "send_group") as send:
+                    message = self.emergency_stop_with_lifeline(process,
+                                                                self.lifeline(holder=holder))
+                send.assert_not_called()
+                self.assertEqual("processes holding the command's descriptors remain" in message,
+                                 holder)
 
 
 @unittest.skipUnless(sys.platform == "darwin", "native lockf and kqueue tests require macOS")
