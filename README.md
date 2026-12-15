@@ -2247,6 +2247,15 @@ reservation. It fails closed (exit 1, no lock opened, no work) if it cannot do
 that, and also if a child's status is ever found already collected elsewhere.
 This changes only the runner's own process state.
 
+If the runner's own event monitoring (kqueue wait) fails while a command is
+active, the runner stops using it: it SIGKILLs the still-owned process group
+before collecting the leader (so the group id is still reserved), waits for the
+leader with a single blocking wait bounded by `--grace` (an interval timer, no
+polling), warns with the exception class only, and keeps the original
+classification (otherwise `error`). If the leader was already collected, its
+group can no longer be signalled safely and leftovers are only reported; a
+process the kernel cannot kill (uninterruptible) can still keep the lock.
+
 Limits: the command inherits the lock descriptor and a private lifeline pipe,
 so if the runner is killed with SIGKILL the lock stays held while its tree runs.
 Processes the command moves to a new session/group (or daemons it leaves

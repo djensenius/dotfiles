@@ -140,6 +140,10 @@ def command_available(command):
     return EXIT_NOT_EXECUTABLE if found else EXIT_NOT_FOUND
 
 
+class EmergencyTimeout(Exception):
+    """Raised by the emergency stop's interval timer to bound its blocking wait."""
+
+
 class GuardedRun:
     def __init__(self, lock_path, max_wait, max_run, grace):
         self.lock_path = lock_path
@@ -156,6 +160,7 @@ class GuardedRun:
         # Children whose exit was observed but that are not reaped yet, so
         # their pids stay reserved. Fed only by kqueue (no waitid/polling).
         self.exited = set()
+        self.emergency_done = False
         self.signals = []
         self.first_signal = None
         self.integrity_error = None
@@ -434,7 +439,9 @@ class GuardedRun:
                 raise
             except BaseException:
                 # An unexpected supervisor error must not orphan the command.
-                if child.returncode is None:
+                # abort() has its own independent fallback; never retry it
+                # through a monitor that has already failed.
+                if child.returncode is None and not self.emergency_done:
                     self.abort(child, life_read, "error")
                 raise
             # The pre-reap decision above is the completion commit point. Events
@@ -474,26 +481,91 @@ class GuardedRun:
         first = self.first_signal if outcome == "signal" else signal.SIGTERM
         # The unreaped leader keeps pgid reserved, so killpg cannot hit a reused id.
         self.begin_abort(outcome)
-        self.send_group(pgid, first)
-        self.wait_until(lambda: self.has_exited(child.pid),
-                        time.monotonic() + self.grace, mode="grace")
-        self.send_group(pgid, signal.SIGKILL)
-        leader_gone = self.wait_until(lambda: self.has_exited(child.pid),
-                                      time.monotonic() + self.grace, mode="final") == "ok"
-        if leader_gone:
-            self.reap(child, needs_status=False)
-        # Only now watch the lifeline: edge-triggered, so an early EOF from a
-        # leader that closed it cannot spin the earlier waits.
-        self.kq.control([select.kevent(
-            life_read, select.KQ_FILTER_READ, select.KQ_EV_ADD | select.KQ_EV_CLEAR)], 0, 0)
-        holders_gone = self.wait_until(lambda: self.lifeline_closed(life_read),
-                                       time.monotonic() + self.grace, mode="final") == "ok"
+        try:
+            self.send_group(pgid, first)
+            self.wait_until(lambda: self.has_exited(child.pid),
+                            time.monotonic() + self.grace, mode="grace")
+            self.send_group(pgid, signal.SIGKILL)
+            leader_gone = self.wait_until(lambda: self.has_exited(child.pid),
+                                          time.monotonic() + self.grace, mode="final") == "ok"
+            if leader_gone:
+                self.reap(child, needs_status=False)
+            # Only now watch the lifeline: edge-triggered, so an early EOF from a
+            # leader that closed it cannot spin the earlier waits.
+            self.kq.control([select.kevent(
+                life_read, select.KQ_FILTER_READ, select.KQ_EV_ADD | select.KQ_EV_CLEAR)], 0, 0)
+            holders_gone = self.wait_until(lambda: self.lifeline_closed(life_read),
+                                           time.monotonic() + self.grace, mode="final") == "ok"
+        except Exception as error:
+            # The event monitor itself failed (pump/kevent/wait): finish the stop
+            # without it. The original outcome stays the reported result.
+            log(f"warning: event monitoring failed ({type(error).__name__}); "
+                "stopping the command group directly")
+            self.emergency_stop(child)
+            return
         if not leader_gone:
             log("the command did not exit after SIGKILL; it was not reaped and may keep "
                 "the build lock held")
         elif not holders_gone:
             log("processes outside the command's session may remain and may keep the build "
                 "lock held until they exit (they are left alone)")
+
+    def emergency_stop(self, child):
+        """SIGKILL the still-owned group and collect its leader without the monitor.
+
+        Used only after the kqueue/pump/wait machinery failed. It needs nothing
+        from that machinery: a direct killpg while the unreaped leader still
+        reserves the group id, then one blocking waitpid bounded by a one-shot
+        interval timer (no polling, no new process). If the leader is already
+        reaped the group id is no longer ours, so nothing is signalled. A process
+        the kernel cannot kill (uninterruptible sleep) or one that left the
+        group cannot be dealt with here and is only reported.
+        """
+        self.emergency_done = True
+        if child.returncode is not None:
+            log("the command was already collected, so its group can no longer be signalled "
+                "safely; leftover processes may keep the build lock held")
+            return
+        self.send_group(child.pid, signal.SIGKILL)
+
+        def expire(*_):
+            raise EmergencyTimeout
+
+        signal.set_wakeup_fd(-1)  # the monitor is gone; nothing reads the wake pipe now
+        previous_mask = signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGALRM})
+        previous = signal.signal(signal.SIGALRM, expire)
+        try:
+            try:
+                signal.setitimer(signal.ITIMER_REAL, self.grace)
+                try:
+                    _, raw = os.waitpid(child.pid, 0)
+                    child.returncode = os.waitstatus_to_exitcode(raw)
+                finally:
+                    # One-shot, so the handler can fire at most once and only before
+                    # this call completes; the outer except then still catches it.
+                    signal.setitimer(signal.ITIMER_REAL, 0)
+            except EmergencyTimeout:
+                pass
+            except ChildProcessError:
+                child.returncode = 0
+                log("the command's exit status was lost; its group was killed")
+        finally:
+            signal.signal(signal.SIGALRM, previous)
+            signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
+        if child.returncode is None:
+            # The timer may have fired just as the leader exited: one final
+            # non-blocking check (not a poll loop) before reporting it as alive.
+            try:
+                collected, raw = os.waitpid(child.pid, os.WNOHANG)
+            except ChildProcessError:
+                child.returncode = 0
+                log("the command's exit status was lost; its group was killed")
+            else:
+                if collected:
+                    child.returncode = os.waitstatus_to_exitcode(raw)
+                else:
+                    log("the command did not exit after SIGKILL; it was not collected "
+                        "and may keep the build lock held")
 
     @staticmethod
     def send_group(pgid, number):

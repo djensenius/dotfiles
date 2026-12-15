@@ -7,7 +7,9 @@ Xcode or shared xbuild lock is ever touched. The attacker steps only rename,
 unlink or symlink the fixture's own lock path.
 """
 
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import uuid
@@ -1430,6 +1432,7 @@ original_abort = module.GuardedRun.abort
 
 
 def abort(self, child, life_read, outcome):
+    state["aborting"] = True
     if "pending-second" in hooks and not state.get("second_sent"):
         state["second_sent"] = True
         # Delivered (the wake pipe is readable) but deliberately NOT drained.
@@ -1449,6 +1452,22 @@ def abort(self, child, life_read, outcome):
     return original_abort(self, child, life_read, outcome)
 
 
+original_pump = module.GuardedRun.pump
+
+
+def pump(self, timeout):
+    # Persistent monitor failure: every wait fails once the command is ready
+    # (break-pump) or once an abort has begun (break-pump-in-grace).
+    if "break-pump" in hooks and os.path.exists(os.environ["BOUNDARY_READY"]):
+        raise RuntimeError("secret-argument")
+    if "break-pump-in-grace" in hooks and state.get("aborting"):
+        raise RuntimeError("secret-argument")
+    if "break-pump" in hooks:
+        timeout = min(timeout, 0.05)  # re-check the ready file promptly
+    return original_pump(self, timeout)
+
+
+module.GuardedRun.pump = pump
 module.GuardedRun.abort = abort
 module.subprocess.Popen = RecordingPopen
 module.GuardedRun.run_command = run_command
@@ -1511,7 +1530,7 @@ class GuardedRunExitBoundaryTests(unittest.TestCase):
         return subprocess.run([LOCKF, "-k", "-s", "-t", str(seconds), str(self.lock),
                                "/usr/bin/true"]).returncode == 0
 
-    def popen_boundary(self, hooks, script, options):
+    def popen_boundary(self, hooks, script, options, ready=None):
         self.pids = self.base / "children.pids"
         replacement = self.base / "replacement"
         replacement.write_text("replacement")
@@ -1522,7 +1541,8 @@ class GuardedRunExitBoundaryTests(unittest.TestCase):
             stderr=subprocess.PIPE, preexec_fn=default_interrupt_signals,
             env={"PATH": "/usr/bin:/bin", "HOME": str(self.base),
                  "BOUNDARY_HOOKS": ",".join(hooks), "BOUNDARY_LOCK": str(self.lock),
-                 "BOUNDARY_REPLACEMENT": str(replacement), "BOUNDARY_PIDS": str(self.pids)})
+                 "BOUNDARY_REPLACEMENT": str(replacement), "BOUNDARY_PIDS": str(self.pids),
+                 "BOUNDARY_READY": str(ready or self.base / "unused-ready")})
         self.addCleanup(lambda: (process.kill() if process.poll() is None else None,
                                  process.communicate()))
         return process
@@ -1554,6 +1574,57 @@ class GuardedRunExitBoundaryTests(unittest.TestCase):
         self.children_gone()
         self.assertTrue(self.lock_free_within(10))
         self.assertIsNone(self.sentinel.poll())
+
+    def worker_and_stubborn_leader(self, ready):
+        # The worker records its pid only after it ignores TERM/INT, and the leader
+        # signals readiness only after that, so nothing can be killed by an early TERM.
+        worker, pidfile = self.base / "worker.py", self.base / "worker.pid"
+        worker.write_text("import os, signal, time\n"
+                          "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                          "signal.signal(signal.SIGINT, signal.SIG_IGN)\n"
+                          f"open({str(pidfile)!r}, 'w').write(str(os.getpid()))\n"
+                          "time.sleep(60)\n")
+        return (f"{sys.executable} {worker} {self.cookie} >/dev/null 2>&1 & "
+                f"while [ ! -s {pidfile} ]; do /bin/sleep 0.01; done; "
+                + self.stubborn_script(ready)), pidfile
+
+    def assert_emergency_cleanup(self, process, pidfile, expected, result):
+        _, error = process.communicate(timeout=15)
+        self.assertEqual(process.returncode, expected, error)
+        self.assertEqual(error.strip().splitlines()[-1].split(" detail=")[0],
+                         f"xbuild-run: result={result} exit={expected}")
+        self.assertIn("event monitoring failed (RuntimeError)", error)
+        self.assertNotIn("command-exit", error)
+        self.assertNotIn("Traceback", error)
+        self.assertNotIn("secret-argument", error)
+        self.assertTrue(process_gone(int(pidfile.read_text())))  # the TERM-ignoring worker
+        self.children_gone()  # the leader (and any lockf) of this run
+        self.assertTrue(self.lock_free_within(10))
+        self.assertIsNone(self.sentinel.poll())
+
+    def test_persistent_monitor_failure_in_a_normal_run_still_kills_the_group(self):
+        ready = self.base / "ready"
+        script, pidfile = self.worker_and_stubborn_leader(ready)
+        process = self.popen_boundary(
+            ["break-pump"], script, ["--max-wait", "5", "--max-run", "60", "--grace", "2"],
+            ready=ready)
+        self.assert_emergency_cleanup(process, pidfile, 1, "error")
+
+    def test_persistent_monitor_failure_during_the_grace_wait_keeps_the_classification(self):
+        for label, options, expected, result in (
+                ("owner-signal", ["--max-wait", "5", "--max-run", "60", "--grace", "2"],
+                 143, "signal"),
+                ("timeout", ["--max-wait", "5", "--max-run", "0.5", "--grace", "2"],
+                 124, "run-timeout")):
+            with self.subTest(label=label):
+                ready = self.base / f"ready-{label}"
+                script, pidfile = self.worker_and_stubborn_leader(ready)
+                process = self.popen_boundary(["break-pump-in-grace"], script, options,
+                                              ready=ready)
+                self.wait_ready(ready, process)
+                if label == "owner-signal":
+                    process.send_signal(signal.SIGTERM)
+                self.assert_emergency_cleanup(process, pidfile, expected, result)
 
     def test_a_second_signal_delivered_before_the_abort_escalates_at_once(self):
         ready = self.base / "ready"
@@ -1828,6 +1899,74 @@ if mode == "chld-stuck":
     module.signal.signal = refuse
 sys.exit(module.main(sys.argv[2:]))
 """
+
+
+@unittest.skipUnless(sys.platform == "darwin", "native lockf and kqueue tests require macOS")
+class GuardedRunEmergencyStopTests(unittest.TestCase):
+    """The monitor-independent stop, driven directly on private children."""
+
+    def setUp(self):
+        self.run = helper.GuardedRun("/unused", 1, 1, 0.3)
+        self.addCleanup(self.run.close)
+        self.previous_alarm = lambda *_: None
+        self.addCleanup(signal.signal, signal.SIGALRM, signal.getsignal(signal.SIGALRM))
+        signal.signal(signal.SIGALRM, self.previous_alarm)
+
+    def child(self):
+        process = subprocess.Popen(["/bin/sleep", "60"], start_new_session=True)
+        self.addCleanup(lambda: (process.kill(), process.wait()))
+        return process
+
+    def emergency_stop(self, process):
+        log = io.StringIO()
+        with contextlib.redirect_stderr(log):
+            self.run.emergency_stop(process)
+        self.assertTrue(self.run.emergency_done)
+        # The timer, the SIGALRM handler and the signal mask are all put back.
+        self.assertEqual(signal.getitimer(signal.ITIMER_REAL), (0.0, 0.0))
+        self.assertIs(signal.getsignal(signal.SIGALRM), self.previous_alarm)
+        return log.getvalue()
+
+    def test_it_kills_and_collects_the_leader_with_the_group_still_reserved(self):
+        process = self.child()
+        self.assertEqual(self.emergency_stop(process), "")
+        self.assertEqual(process.returncode, -signal.SIGKILL)
+
+    def test_it_still_bounds_the_wait_when_the_caller_had_blocked_sigalrm(self):
+        process = self.child()
+        signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGALRM})
+        self.addCleanup(signal.pthread_sigmask, signal.SIG_UNBLOCK, {signal.SIGALRM})
+        with mock.patch.object(helper.GuardedRun, "send_group"):  # nothing dies
+            self.assertIn("did not exit after SIGKILL", self.emergency_stop(process))
+        self.assertIsNone(process.returncode)
+        self.assertIn(signal.SIGALRM, signal.pthread_sigmask(signal.SIG_BLOCK, set()))
+
+    def test_it_stops_waiting_when_the_leader_survives_sigkill(self):
+        process = self.child()
+        started = time.monotonic()
+        with mock.patch.object(helper.GuardedRun, "send_group"):  # nothing dies
+            message = self.emergency_stop(process)
+        self.assertIn("did not exit after SIGKILL", message)
+        self.assertIsNone(process.returncode)
+        self.assertLess(time.monotonic() - started, 5)
+
+    def test_it_never_signals_a_group_whose_leader_was_already_collected(self):
+        process = self.child()
+        process.kill()
+        process.wait()
+        with mock.patch.object(helper.GuardedRun, "send_group") as send:
+            message = self.emergency_stop(process)
+        send.assert_not_called()
+        self.assertIn("already collected", message)
+
+    def test_it_reports_a_leader_status_collected_elsewhere(self):
+        process = self.child()
+        process.kill()
+        os.waitpid(process.pid, 0)  # collected behind the runner's back
+        with mock.patch.object(helper.GuardedRun, "send_group"):
+            message = self.emergency_stop(process)
+        self.assertIn("exit status was lost", message)
+        self.assertEqual(process.returncode, 0)
 
 
 @unittest.skipUnless(sys.platform == "darwin", "native lockf and kqueue tests require macOS")
