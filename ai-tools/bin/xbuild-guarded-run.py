@@ -187,6 +187,19 @@ class GuardedRun:
             self.old_handlers[number] = signal.signal(number, lambda *_: None)
         self.kq.control([select.kevent(
             self.wake_read, select.KQ_FILTER_READ, select.KQ_EV_ADD)], 0, 0)
+        # A signal mask survives exec: an owner signal blocked (or already pending)
+        # in the process that started us would never reach the handlers above, and
+        # a cancelled command would run to success. Unblock only our own handled
+        # signals, now that everything that receives them exists; a pending one is
+        # delivered here and is seen before any command starts. The command
+        # inherits this unblocked mask. If the mask cannot be made so, fail closed.
+        try:
+            signal.pthread_sigmask(signal.SIG_UNBLOCK, HANDLED_SIGNALS)
+            blocked = signal.pthread_sigmask(signal.SIG_BLOCK, set())
+            if any(number in blocked for number in HANDLED_SIGNALS):
+                raise OSError("owner signals are still blocked")
+        except (OSError, ValueError, RuntimeError):
+            raise Finish("error", EXIT_ERROR, "cannot unblock the owner signals") from None
 
     def open_lock(self):
         flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
@@ -449,11 +462,11 @@ class GuardedRun:
             # the result (never a false success), but the leader is reaped, so
             # its group id is no longer reserved and the group is never
             # signalled. Leftovers are always reported first, then left alone.
+            # Report leftovers first and on their own: this is a plain nonblocking
+            # read, so a failing monitor below cannot suppress the warning.
+            self.report_leftovers(life_read)
             self.pump(0)
             self.note_integrity()
-            if not self.lifeline_closed(life_read):
-                log("warning: processes started by the command are still running and may "
-                    "keep the build lock held until they exit (they are left alone)")
             if self.integrity_error:
                 raise Finish("integrity-abort", EXIT_INTEGRITY,
                              f"{self.integrity_error} after the command exited; its result "
@@ -465,6 +478,15 @@ class GuardedRun:
         if status < 0:
             raise Finish("command-signal", 128 - status, signal.Signals(-status).name)
         raise Finish("command-exit", status)
+
+    def report_leftovers(self, life_read):
+        try:
+            closed = self.lifeline_closed(life_read)
+        except OSError:
+            return  # cannot tell: say nothing untrue
+        if not closed:
+            log("warning: processes started by the command are still running and may "
+                "keep the build lock held until they exit (they are left alone)")
 
     def lifeline_closed(self, life_read):
         while True:

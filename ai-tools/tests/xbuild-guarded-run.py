@@ -1355,6 +1355,33 @@ class GuardedRunWithoutWaitidTests(unittest.TestCase):
         self.assertIsNone(self.sentinel.poll())
 
 
+# Private child driver for an inherited signal mask: the process starts with one
+# owner signal blocked (and, for "pending", already queued) BEFORE the CLI is
+# loaded, as an exec'ed parent could leave it. The mask-error / mask-stuck modes
+# make the runner's own unblocking fail or have no effect.
+MASKED_SIGNAL_DRIVER = """
+import errno, importlib.util, signal, sys
+helper, name, mode = sys.argv[1:4]
+number = getattr(signal, name)
+signal.pthread_sigmask(signal.SIG_BLOCK, {number})
+if mode == "pending":
+    signal.raise_signal(number)
+    assert number in signal.sigpending()
+if mode == "mask-error":
+    def refuse(how, mask):
+        raise OSError(errno.EPERM, "secret-argument")
+    signal.pthread_sigmask = refuse
+if mode == "mask-stuck":
+    real = signal.pthread_sigmask
+    signal.pthread_sigmask = lambda how, mask: real(
+        signal.SIG_BLOCK if how == signal.SIG_UNBLOCK else how, set() if how == signal.SIG_UNBLOCK else mask)
+spec = importlib.util.spec_from_file_location("xbuild_guarded_run", helper)
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+sys.exit(module.main(sys.argv[4:]))
+"""
+
+
 # Test-only hooks around the normal-exit boundary. The driver wraps the helper's
 # has_exited(): the first time the command's exit becomes visible (the leader is
 # still unreaped) it queues the requested events, exactly in the window between
@@ -1400,6 +1427,7 @@ def has_exited(self, pid):
 
 def reap(self, child, *args, **kwargs):
     status = original_reap(self, child, *args, **kwargs)
+    state["reaped"] = state["in_command"]
     late = [h[5:] for h in hooks if h.startswith("late-")]
     if late and state["in_command"] and not state["late_fired"]:
         state["late_fired"] = True
@@ -1461,6 +1489,8 @@ def pump(self, timeout):
     if "break-pump" in hooks and os.path.exists(os.environ["BOUNDARY_READY"]):
         raise RuntimeError("secret-argument")
     if "break-pump-in-grace" in hooks and state.get("aborting"):
+        raise RuntimeError("secret-argument")
+    if "break-pump-after-reap" in hooks and state.get("reaped"):
         raise RuntimeError("secret-argument")
     if "break-pump" in hooks:
         timeout = min(timeout, 0.05)  # re-check the ready file promptly
@@ -1670,6 +1700,85 @@ class GuardedRunExitBoundaryTests(unittest.TestCase):
         self.assertFalse(process_gone(holder))  # the outside holder is never signalled
         self.assertTrue(self.lock_is_held())  # so the report was truthful
         self.assertIsNone(self.sentinel.poll())  # teardown kills it by cookie only
+
+    def masked_signal_run(self, name, mode, script, options=None, ready=None):
+        """Start the CLI in a child that inherited `name` blocked (see the driver)."""
+        process = subprocess.Popen(
+            [sys.executable, "-B", "-c", MASKED_SIGNAL_DRIVER, str(BIN / "xbuild-guarded-run.py"),
+             name, mode, "--lock", str(self.lock),
+             *(options or ["--max-wait", "5", "--max-run", "30", "--grace", "1"]),
+             "--", "/bin/bash", "-c", script],
+            cwd=self.base, text=True, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, preexec_fn=default_interrupt_signals,
+            env={"PATH": "/usr/bin:/bin", "HOME": str(self.base)})
+        self.addCleanup(lambda: (process.kill() if process.poll() is None else None,
+                                 process.communicate()))
+        return process
+
+    def test_an_owner_signal_blocked_and_pending_at_start_cancels_before_the_command(self):
+        for name in ("SIGTERM", "SIGINT", "SIGHUP"):
+            with self.subTest(signal=name):
+                marker = self.base / f"marker-{name}"
+                process = self.masked_signal_run(name, "pending", f"touch {marker}")
+                _, error = process.communicate(timeout=20)
+                number = int(getattr(signal, name))
+                self.assertEqual(process.returncode, 128 + number, error)
+                self.assertEqual(error.strip().splitlines()[-1],
+                                 f"xbuild-run: result=signal exit={128 + number} detail={name}")
+                self.assertFalse(marker.exists())  # the command never ran
+                self.assertNotIn("Traceback", error)
+                self.assertTrue(self.lock_free_within(10))
+                self.assertIsNone(self.sentinel.poll())
+
+    def test_a_blocked_owner_signal_still_cancels_a_live_command_group(self):
+        for name in ("SIGTERM", "SIGINT", "SIGHUP"):
+            with self.subTest(signal=name):
+                ready = self.base / f"ready-masked-{name}"
+                self.lock = self.base / f"masked-{name}.lock"
+                script, pidfile = self.worker_and_stubborn_leader(ready)
+                process = self.masked_signal_run(name, "blocked", script, ready=ready)
+                self.wait_ready(ready, process)
+                worker = self.current_worker(pidfile)
+                process.send_signal(getattr(signal, name))
+                _, error = process.communicate(timeout=15)
+                number = int(getattr(signal, name))
+                self.assertEqual(process.returncode, 128 + number, error)
+                self.assertIn(f"result=signal exit={128 + number}", error)
+                self.assertTrue(process_gone(worker))  # the whole group, not just the leader
+                self.assertTrue(self.lock_free_within(10))
+                self.assertIsNone(self.sentinel.poll())
+
+    def test_failing_to_unblock_the_owner_signals_fails_closed(self):
+        for mode in ("mask-error", "mask-stuck"):
+            with self.subTest(mode=mode):
+                marker = self.base / f"marker-{mode}"
+                process = self.masked_signal_run("SIGTERM", mode, f"touch {marker}")
+                _, error = process.communicate(timeout=20)
+                self.assertEqual(process.returncode, 1, error)
+                self.assertEqual(error.strip().splitlines()[-1],
+                                 "xbuild-run: result=error exit=1 "
+                                 "detail=cannot unblock the owner signals")
+                self.assertFalse(marker.exists())
+                self.assertNotIn("secret-argument", error)
+                self.assertFalse(self.lock.exists())  # nothing was opened
+
+    def test_leftovers_are_reported_even_when_the_monitor_fails_after_the_reap(self):
+        for leftover in (True, False):
+            with self.subTest(leftover=leftover):
+                self.lock = self.base / f"after-reap-{leftover}.lock"
+                process, worker = self.run_boundary(["break-pump-after-reap"], leftover=leftover)
+                self.assertEqual(process.returncode, 1, process.stderr)
+                self.assertEqual(self.last_line(process),
+                                 "xbuild-run: result=error exit=1 detail=unexpected RuntimeError")
+                self.assertNotIn("secret-argument", process.stderr)
+                self.assertNotIn("Traceback", process.stderr)
+                self.assertEqual("processes started by the command are still running"
+                                 in process.stderr, leftover)  # never a false warning
+                self.assertEqual(self.lock_is_held(), leftover)
+                if leftover:
+                    self.assertFalse(process_gone(worker))  # left alone: no group kill after the reap
+                self.assertIsNone(self.sentinel.poll())
+                self.kill_owned()
 
     def test_a_second_signal_delivered_before_the_abort_escalates_at_once(self):
         ready = self.base / "ready"

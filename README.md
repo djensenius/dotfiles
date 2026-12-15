@@ -2191,6 +2191,13 @@ and `--max-run` (command budget) are required, finite, and at most 7 days;
 first signal. Waiting is event-driven by kqueue (lock-file and directory vnode
 events, child exit, signals, deadlines), with no polling.
 
+A signal mask survives exec, so the runner unblocks SIGINT/SIGTERM/SIGHUP itself
+once its handlers exist: an owner signal that was blocked or already pending when
+it started cancels the run before the command starts (128+signal), and it fails
+closed (exit 1) if the mask cannot be changed. The command inherits that
+unblocked mask. A signal that arrives after the runner's last observation is not
+guaranteed to be seen (see Limits).
+
 While queued **and** while the command runs, deletion, rename, revocation,
 replacement or symlinking of the lock file or a rename/deletion of its
 directory is fatal. The runner then signals only the command's process group:
