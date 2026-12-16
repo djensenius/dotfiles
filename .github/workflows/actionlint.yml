@@ -10,4 +10,41 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: rhysd/actionlint@v1.7.7
+      - name: Install embedded-script linters
+        run: |
+          set -euo pipefail
+          # actionlint silently skips these rules when an executable is
+          # missing, so fail the job instead.
+          command -v shellcheck
+          shellcheck --version
+          venv="$RUNNER_TEMP/pyflakes-venv"
+          python3 -m venv "$venv"
+          "$venv/bin/python" -m pip install pyflakes==3.2.0
+          echo "$venv/bin" >> "$GITHUB_PATH"
+          "$venv/bin/pyflakes" --version
+      - name: Download and verify actionlint
+        env:
+          ACTIONLINT_VERSION: 1.7.7
+          ACTIONLINT_SHA256: >-
+            023070a287cd8cccd71515fedc843f1985bf96c436b7effaecce67290e7e0757
+          RELEASE_URL: https://github.com/rhysd/actionlint/releases/download
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/actionlint"
+          name="actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          url="${RELEASE_URL}/v${ACTIONLINT_VERSION}/${name}"
+          mkdir -p "$dir"
+          curl --fail --location --silent --show-error \
+            "$url" --output "$dir/$name"
+          echo "${ACTIONLINT_SHA256}  $dir/$name" |
+            sha256sum --check --strict
+          tar -xzf "$dir/$name" -C "$dir" actionlint
+          version="$("$dir/actionlint" -version | head -n 1)"
+          test "$version" = "$ACTIONLINT_VERSION"
+          echo "$dir" >> "$GITHUB_PATH"
+      - name: Lint workflows
+        run: |
+          set -euo pipefail
+          command -v shellcheck
+          command -v pyflakes
+          actionlint
