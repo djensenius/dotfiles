@@ -131,8 +131,8 @@ assert_contains 'mise install failed' "$tmp/script-fail.out"
 assert_contains "fish_add_path -g \$HOME/.local/bin" "$ROOT/fish/conf.d/10-paths.fish"
 if command -v fish >/dev/null 2>&1; then
     fish_home="$tmp/fish-home"
-    mkdir -p "$fish_home"
-    HOME="$fish_home" XDG_CONFIG_HOME="$ROOT" fish -i -c 'contains -- "$HOME/.local/bin" $PATH' ||
+    mkdir -p "$fish_home/.local/bin"
+    HOME="$fish_home" XDG_CONFIG_HOME="$ROOT" fish -i -c "contains -- \"\$HOME/.local/bin\" \$PATH" ||
         fail 'Fish config did not add ~/.local/bin to interactive PATH'
     printf 'Fish local-bin PATH runtime check passed\n'
 else
