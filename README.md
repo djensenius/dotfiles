@@ -845,6 +845,17 @@ configuration adds `~/.local/bin` to interactive Fish PATH.
 Without a terminal, `--yes` can install Homebrew only if sudo is already
 unlocked (for example with `sudo -v`).
 
+Fish login is optional. For zsh, add these lines to
+`${ZDOTDIR:-$HOME}/.zshrc` yourself; the installer does not edit shell profiles:
+
+```zsh
+export PATH="$HOME/.local/bin:$PATH"
+eval "$(mise activate zsh)"
+```
+
+Open a new terminal to apply them. If you already activate mise in `.zshrc`,
+keep just one activation line.
+
 The thin `install-mac` entry point runs `mac/install.sh`. It checks the machine,
 installs the selected Homebrew categories, links the repo-owned dotfiles from
 `mac/links.txt`, trusts and installs the `mise` tools, installs only missing
