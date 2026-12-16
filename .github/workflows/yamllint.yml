@@ -9,8 +9,11 @@ jobs:
     steps:
       - name: 'Checkout'
         uses: actions/checkout@v4
-      - name: 'Yamllint'
-        uses: karancode/yamllint-github-action@master
+      - name: 'Set up Python'
+        uses: actions/setup-python@v6
         with:
-          yamllint_strict: true
-          yamllint_comment: false
+          python-version: '3.12'
+      - name: 'Install yamllint'
+        run: python -m pip install yamllint==1.38.0
+      - name: 'Yamllint'
+        run: yamllint --strict .
