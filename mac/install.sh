@@ -1265,10 +1265,21 @@ add_mise_shims_to_path() {
     esac
 }
 
+add_user_local_bin_to_path() {
+    case ":$PATH:" in
+        *":$HOME/.local/bin:"*) ;;
+        *) PATH="$HOME/.local/bin:$PATH"; export PATH ;;
+    esac
+}
+
 install_mise_tools() {
     local status=0
     section "mise"
+    add_user_local_bin_to_path
     if $DRY_RUN; then
+        if ! have mise; then
+            change "would install mise from https://mise.run to ~/.local/bin"
+        fi
         change "would run mise trust $DOTFILES_DIR/mise/config.toml"
         change "would run mise install -C $HOME"
         cleanup_mise_owned_homebrew_formulae || status=1
@@ -1279,8 +1290,21 @@ install_mise_tools() {
             change "mise missing; tools cannot be checked until mise is installed"
             return 0
         fi
-        fail "mise not found on PATH after Homebrew section (select foundations or install mise first)"
-        return 1
+        if ! have curl; then
+            fail "curl not found; cannot install mise from https://mise.run"
+            return 1
+        fi
+        printf 'Installing mise from https://mise.run\n'
+        if ! curl -fsSL https://mise.run | sh; then
+            fail "mise installer failed"
+            return 1
+        fi
+        hash -r
+        add_user_local_bin_to_path
+        if ! have mise; then
+            fail "mise installer completed but ~/.local/bin/mise is not executable"
+            return 1
+        fi
     fi
     if $CHECK_MODE; then
         local missing

@@ -1561,6 +1561,109 @@ test_legacy_herdr_plugin_and_invalid_tpm() {
     rm -rf "$tmp"
 }
 
+test_mise_bootstrap_without_homebrew() {
+    local tmp repo home manifest bin log installer out status no_curl_bin command
+    tmp="$(mktemp -d)"
+    repo="$(setup_repo "$tmp")"
+    home="$tmp/home"
+    manifest="$tmp/empty-links.txt"
+    bin="$tmp/bin"
+    log="$tmp/fake.log"
+    installer="$tmp/mise-installer.sh"
+    mkdir -p "$home" "$bin"
+    : >"$manifest"
+    cat >"$installer" <<'INSTALLER'
+#!/usr/bin/env bash
+set -eu
+mkdir -p "$HOME/.local/bin"
+cat >"$HOME/.local/bin/mise" <<'MISE'
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'mise %s\n' "$*" >>"$FAKE_LOG"
+[ "${FAKE_MISE_FAIL:-0}" != 1 ] || exit 1
+MISE
+chmod +x "$HOME/.local/bin/mise"
+INSTALLER
+    write_fake_bin "$bin"
+    rm -f "$bin/mise"
+    cat >"$bin/curl" <<'CURL'
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'curl %s\n' "$*" >>"$FAKE_LOG"
+[ "${FAKE_CURL_FAIL:-0}" != 1 ] || exit 22
+cat "$FAKE_MISE_INSTALLER"
+CURL
+    chmod +x "$bin/curl"
+
+    out="$(FAKE_LOG="$log" FAKE_MISE_INSTALLER="$installer" HOME="$home" PATH="$bin:/usr/bin:/bin" \
+        INSTALL_MAC_LINKS_FILE="$manifest" "$repo/install-mac" --only mise 2>&1)"
+    grep -F -q 'curl -fsSL https://mise.run' "$log" || fail_test 'missing mise did not use official installer'
+    grep -F -q 'mise trust ' "$log" || fail_test 'installed mise was not trusted'
+    grep -F -q 'mise install -C ' "$log" || fail_test 'installed mise tools were not installed'
+    [ -x "$home/.local/bin/mise" ] || fail_test 'official installer did not create local mise'
+
+    rm -f "$home/.local/bin/mise"
+    rm -f "$log"
+    : >"$log"
+    set +e
+    out="$(FAKE_LOG="$log" HOME="$home" PATH="$bin:/usr/bin:/bin" INSTALL_MAC_LINKS_FILE="$manifest" \
+        "$repo/install-mac" --only mise --check 2>&1)"
+    status=$?
+    set -e
+    [ "$status" -eq 2 ] || fail_test "missing mise under --check should exit 2, got $status"
+    ! grep -F -q 'curl ' "$log" || fail_test '--check attempted to download mise'
+
+    rm -f "$log"
+    : >"$log"
+    out="$(FAKE_LOG="$log" HOME="$home" PATH="$bin:/usr/bin:/bin" INSTALL_MAC_LINKS_FILE="$manifest" \
+        "$repo/install-mac" --only mise --dry-run 2>&1)"
+    printf '%s\n' "$out" | grep -F 'would install mise from https://mise.run' >/dev/null || fail_test 'dry run omitted mise bootstrap plan'
+    ! grep -F -q 'curl ' "$log" || fail_test '--dry-run attempted to download mise'
+    [ ! -e "$home/.local/bin/mise" ] || fail_test '--dry-run created mise'
+
+    mkdir -p "$home/.local/bin"
+    cat >"$home/.local/bin/mise" <<'MISE'
+#!/usr/bin/env bash
+printf 'local-mise %s\n' "$*" >>"$FAKE_LOG"
+MISE
+    chmod +x "$home/.local/bin/mise"
+    rm -f "$log"
+    FAKE_LOG="$log" HOME="$home" PATH="$bin:/usr/bin:/bin" INSTALL_MAC_LINKS_FILE="$manifest" \
+        "$repo/install-mac" --only mise >/dev/null 2>&1 || fail_test 'mise in ~/.local/bin was not found'
+    grep -F -q 'local-mise trust ' "$log" || fail_test 'installer did not use mise from ~/.local/bin'
+    ! grep -F -q 'curl ' "$log" || fail_test 'existing local mise triggered a download'
+
+    rm -f "$home/.local/bin/mise" "$log"
+    set +e
+    FAKE_LOG="$log" FAKE_CURL_FAIL=1 HOME="$home" PATH="$bin:/usr/bin:/bin" INSTALL_MAC_LINKS_FILE="$manifest" \
+        "$repo/install-mac" --only mise >/dev/null 2>&1
+    status=$?
+    set -e
+    [ "$status" -eq 1 ] || fail_test "mise download failure should exit 1, got $status"
+
+    no_curl_bin="$tmp/no-curl-bin"
+    mkdir -p "$no_curl_bin"
+    for command in bash env dirname; do
+        ln -s "$(command -v "$command")" "$no_curl_bin/$command"
+    done
+    cp "$bin/brew" "$no_curl_bin/brew"
+    set +e
+    FAKE_LOG="$log" HOME="$home" PATH="$no_curl_bin" INSTALL_MAC_LINKS_FILE="$manifest" \
+        "$repo/install-mac" --only mise >/dev/null 2>&1
+    status=$?
+    set -e
+    [ "$status" -eq 1 ] || fail_test "missing curl should make mise bootstrap exit 1, got $status"
+
+    printf 'exit 1\n' >"$installer"
+    set +e
+    FAKE_LOG="$log" FAKE_MISE_INSTALLER="$installer" HOME="$home" PATH="$bin:/usr/bin:/bin" INSTALL_MAC_LINKS_FILE="$manifest" \
+        "$repo/install-mac" --only mise >/dev/null 2>&1
+    status=$?
+    set -e
+    [ "$status" -eq 1 ] || fail_test "mise installer failure should exit 1, got $status"
+    rm -rf "$tmp"
+}
+
 test_gitconfig_wrong_links_and_external_dir_links() {
     local tmp repo home manifest external
     tmp="$(mktemp -d)"
@@ -1652,6 +1755,7 @@ main() {
     test_usage_errors_and_clean_full_check
     test_check_exit_precedence_and_mise_probe
     test_legacy_herdr_plugin_and_invalid_tpm
+    test_mise_bootstrap_without_homebrew
     test_gitconfig_wrong_links_and_external_dir_links
     bash "$ROOT/herdr-app/tests/install-settings-test.sh"
     real_home_after="$(snapshot_real_home)"

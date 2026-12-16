@@ -3,20 +3,22 @@ min_version = "2026.11.15"
 [tools]
 # global tool versions go here
 # you can set these with `mise use -g`
-atuin = 'latest'
 deno = 'latest'
-fzf = 'latest'
 go = 'latest'
-jq = 'latest'
-kubectl = 'latest'
 node = 'latest'
 python = 'latest'
 ruby = 'latest'
 rust = 'latest'
-starship = 'latest'
-yq = 'latest'
 zig = 'latest'
-zoxide = 'latest'
+
+# Linux-only CLI apps; macOS installs these from mac/Brewfile instead.
+atuin = { version = "latest", os = ["linux"] }
+fzf = { version = "latest", os = ["linux"] }
+jq = { version = "latest", os = ["linux"] }
+kubectl = { version = "latest", os = ["linux"] }
+starship = { version = "latest", os = ["linux"] }
+yq = { version = "latest", os = ["linux"] }
+zoxide = { version = "latest", os = ["linux"] }
 
 ## NPM packages
 "npm:@githubnext/github-copilot-cli" = "latest"

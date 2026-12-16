@@ -4,12 +4,8 @@ min_version = "2026.11.15"
 # global tool versions go here
 # you can set these with `mise use -g`
 jactionlint = "2.1.0"
-atuin = 'latest'
-fzf = 'latest'
 go = 'latest'
 herdr = 'latest'
-jq = 'latest'
-kubectl = 'latest'
 lua = 'latest'
 node = 'latest'
 npm = 'latest'
@@ -19,12 +15,16 @@ pipx =  'latest'
 python = 'latest'
 ruby = 'latest'
 rust = 'latest'
-starship = 'latest'
-yq = 'latest'
 zig = 'latest'
-zoxide = 'latest'
 
 ## Linux-only CLI tools; macOS installs these from mac/Brewfile instead.
+atuin = { version = "latest", os = ["linux"] }
+fzf = { version = "latest", os = ["linux"] }
+jq = { version = "latest", os = ["linux"] }
+kubectl = { version = "latest", os = ["linux"] }
+starship = { version = "latest", os = ["linux"] }
+yq = { version = "latest", os = ["linux"] }
+zoxide = { version = "latest", os = ["linux"] }
 bat = { version = "latest", os = ["linux"] }
 bottom = { version = "latest", os = ["linux"] }
 delta = { version = "latest", os = ["linux"] }
