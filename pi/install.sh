@@ -111,7 +111,7 @@ Usage: ./install-pi [OPTIONS]
 
 Runs, in order:
   1. apt packages (git, build tools, python, ...)
-  2. mise, from its own apt repository
+  2. mise, from its official installer
   3. dotfiles symlinks into ~/.config
   4. pi/mise.toml -> ~/.config/mise/config.toml, then `mise install`
   5. tmux plugin manager + plugins
@@ -120,7 +120,7 @@ Runs, in order:
   8. optional AI/coding-agent tooling stack (with --ai-tools)
 
 Options:
-  --skip-apt        Do not touch apt (no package installs, no mise repo)
+  --skip-apt        Do not touch apt (no package installs)
   --skip-mise       Do not install mise or its tool manifest
   --skip-links      Do not create ~/.config symlinks
   --skip-tmux       Do not install tmux plugins
@@ -367,41 +367,19 @@ install_mise() {
         return
     fi
 
-    if ! $DO_APT; then
-        # --skip-apt rules out mise's apt repository, so use its own installer.
-        log "Installing mise via https://mise.run (apt steps skipped)"
-        as_user bash -c 'curl -fsSL https://mise.run | sh'
-        export PATH="$HOME/.local/bin:$PATH"
-        if ! have mise && ! $DRY_RUN; then
-            die "mise install failed"
-        fi
-        ok "mise installed to ~/.local/bin/mise"
+    if $DRY_RUN; then
+        log "${C_DIM}[dry-run] curl -fsSL https://mise.run | sh${C_RESET}"
         return
     fi
 
-    as_root install -dm 755 /etc/apt/keyrings
-    if [ ! -s /etc/apt/keyrings/mise-archive-keyring.gpg ]; then
-        if $DRY_RUN; then
-            log "${C_DIM}[dry-run] fetch mise gpg key -> /etc/apt/keyrings/mise-archive-keyring.gpg${C_RESET}"
-        else
-            wget -qO - https://mise.jdx.dev/gpg-key.pub |
-                gpg --dearmor |
-                as_root tee /etc/apt/keyrings/mise-archive-keyring.gpg >/dev/null
-        fi
+    log "Installing mise via https://mise.run"
+    if ! run_as_user bash -o pipefail -c 'curl -fsSL https://mise.run | sh'; then
+        die "mise install failed"
     fi
-
-    local arch line
-    arch="$(dpkg --print-architecture 2>/dev/null || echo arm64)"
-    line="deb [signed-by=/etc/apt/keyrings/mise-archive-keyring.gpg arch=$arch] https://mise.jdx.dev/deb stable main"
-    if $DRY_RUN; then
-        log "${C_DIM}[dry-run] write /etc/apt/sources.list.d/mise.list${C_RESET}"
-    else
-        printf '%s\n' "$line" | as_root tee /etc/apt/sources.list.d/mise.list >/dev/null
-    fi
-
-    tee_log apt_get update
-    tee_log apt_get install -y mise
-    ok "mise installed from its apt repository"
+    export PATH="$HOME/.local/bin:$PATH"
+    hash -r
+    have mise || die "mise installer completed but ~/.local/bin/mise is not executable"
+    ok "mise installed to ~/.local/bin/mise"
 }
 
 install_mise_tools() {
@@ -415,6 +393,13 @@ install_mise_tools() {
 
     local mise_dir="$HOME/.config/mise"
     local mise_config="$mise_dir/config.toml"
+
+    if $DRY_RUN; then
+        log "${C_DIM}[dry-run] prepare $mise_config from $PI_DIR/mise.toml${C_RESET}"
+        log "${C_DIM}[dry-run] mise -C $mise_dir trust $mise_config${C_RESET}"
+        log "${C_DIM}[dry-run] mise -C $mise_dir install${C_RESET}"
+        return
+    fi
 
     # On a workstation ~/.config/mise is a symlink to this repo's mise/ (see
     # fish/config.fish). Writing config.toml through it would rewrite the repo's
@@ -757,6 +742,7 @@ main() {
     done
 
     detect_target_user
+    export PATH="$HOME/.local/bin:$PATH"
     init_logging
     BACKUP_DIR="$HOME/.dotfiles-backup/$(date +%Y%m%d-%H%M%S)"
 

@@ -58,9 +58,7 @@ overlap() {
     shift
     mise_tools "$config" >"$tmp/mise"
     brew_names "$@" >"$tmp/brew"
-    # mise itself is intentionally installed by Homebrew.
-    grep -vxF mise "$tmp/mise" >"$tmp/mise-no-brew-exception" || true
-    comm -12 "$tmp/mise-no-brew-exception" "$tmp/brew"
+    comm -12 "$tmp/mise" "$tmp/brew"
 }
 
 # Self-check: Linux-only entries pass; unrestricted or macOS/darwin-enabled entries fail.
@@ -96,6 +94,12 @@ fi
 if overlap="$(overlap "$ROOT/mise/config.toml" "$ROOT/mac/Brewfile" "$ROOT/mac/Brewfile.apps")" &&
     [ -n "$overlap" ]; then
     printf 'Brewfile entries overlap mise-owned tools:\n%s\n' "$overlap" >&2
+    exit 1
+fi
+
+if overlap="$(overlap "$ROOT/mise/config-test.toml" "$ROOT/mac/Brewfile" "$ROOT/mac/Brewfile.apps")" &&
+    [ -n "$overlap" ]; then
+    printf 'Brewfile entries overlap test mise-owned tools:\n%s\n' "$overlap" >&2
     exit 1
 fi
 

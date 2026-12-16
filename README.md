@@ -191,11 +191,15 @@ Debian-family setup uses `/usr/local/bin/fish` for the Fish version check,
 `/usr/local/bin/fish` when present and otherwise Fish from PATH.
 
 On Linux, the shared mise manifest also installs Neovim, the Tree-sitter CLI,
-eza, bat, ripgrep, fd, dust, gping, bottom, lazygit, delta (git-delta) and
-Television (`tv`, for the Herdr `termscope` plugin). These
-entries use mise's `os = ["linux"]` option, so macOS keeps installing them from
-`mac/Brewfile`; `mac/tests/brewfile-mise-lint.sh` ignores such Linux-only entries
-but still rejects any unrestricted overlap between mise and the Brewfiles.
+eza, bat, ripgrep, fd, dust, gping, bottom, lazygit, delta (git-delta),
+Television (`tv`, for the Herdr `termscope` plugin), and CLI apps such as
+Atuin, fzf, jq, kubectl, Starship, yq and zoxide. These entries use mise's
+`os = ["linux"]` option, so macOS installs the apps from `mac/Brewfile` instead.
+Languages and runtimes remain mise-managed. The macOS installer bootstraps mise
+with its official `https://mise.run` installer; an existing Homebrew mise is
+reused if present and is not automatically uninstalled. The Brewfile/mise lint
+checks both workstation manifests, permits platform-restricted Linux entries,
+and rejects app ownership overlaps.
 Because gping runs the system `ping`, the baseline packages include
 `iputils-ping` on Debian/Ubuntu and `iputils` on Arch.
 
@@ -834,8 +838,23 @@ your consent (or `--yes`), starts Apple's installer or runs the official
 Homebrew installer from <https://brew.sh/>. If Apple's Command Line Tools
 dialog is still running, finish it and rerun the same command; it resumes
 safely. `--check`, `--dry-run` and `--drift` never install either prerequisite.
+When the mise section runs without an existing mise, it installs mise through
+the official `https://mise.run` script into `~/.local/bin`; an existing
+Homebrew-installed mise is reused and is not removed. The shared Fish path
+configuration adds `~/.local/bin` to interactive Fish PATH.
 Without a terminal, `--yes` can install Homebrew only if sudo is already
 unlocked (for example with `sudo -v`).
+
+Fish login is optional. For zsh, add these lines to
+`${ZDOTDIR:-$HOME}/.zshrc` yourself; the installer does not edit shell profiles:
+
+```zsh
+export PATH="$HOME/.local/bin:$PATH"
+eval "$(mise activate zsh)"
+```
+
+Open a new terminal to apply them. If you already activate mise in `.zshrc`,
+keep just one activation line.
 
 The thin `install-mac` entry point runs `mac/install.sh`. It checks the machine,
 installs the selected Homebrew categories, links the repo-owned dotfiles from
