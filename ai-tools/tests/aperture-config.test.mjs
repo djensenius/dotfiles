@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomBytes } from "node:crypto";
@@ -18,7 +18,7 @@ import { syncBuiltinESMExports } from "node:module";
 const rename = fs.renameSync;
 let writes = 0;
 fs.renameSync = function(from, to) {
-  if (++writes === 3) {
+  if (++writes === Number(process.env.INJECT_AT || 3)) {
     if (process.env.INJECT_CONCURRENT === "1") {
       fs.writeFileSync(process.env.TEST_MODELS, "external models\\n");
       fs.writeFileSync(process.env.TEST_CLAUDE, "external claude\\n");
@@ -42,13 +42,53 @@ function fixture(name, initialSettings = {}) {
   writeFileSync(paths.claude, '{"hooks":{"keep":true}}\n', { mode: 0o600 });
   const env = { HOME: home, PATH: process.env.PATH, PI_CODING_AGENT_DIR: pi, CLAUDE_CONFIG_DIR: claude };
   const run = (command, extra = {}) => spawnSync(process.execPath, [...(extra.inject ? ["--import", injector] : []), script, command], {
-    env: { ...env, TEST_MODELS: paths.models, TEST_CLAUDE: paths.claude, INJECT_CONCURRENT: extra.concurrent ? "1" : "0" },
+    env: { ...env, ...extra.env, TEST_MODELS: paths.models, TEST_CLAUDE: paths.claude, INJECT_CONCURRENT: extra.concurrent ? "1" : "0", INJECT_AT: String(extra.injectAt ?? 3) },
     encoding: "utf8",
   });
-  return { paths, run };
+  return { paths, run, env };
 }
 const json = (path) => JSON.parse(readFileSync(path, "utf8"));
 const contents = (paths) => Object.fromEntries(Object.entries(paths).map(([key, path]) => [key, readFileSync(path, "utf8")]));
+const TARGET_IDS = [
+  "openai/gpt-6.2-sol", "openai/gpt-6.1-sol", "openai/gpt-6-luna", "google/gemini-4-neon",
+  "google/gemini-4-argon", "anthropic/claude-sonnet-5.5", "anthropic/claude-opus-5.5", "openai/gpt-6.2-astra",
+];
+const TARGET_ROLES = {
+  scout: "openai/gpt-6-luna",
+  researcher: "google/gemini-4-neon",
+  worker: "anthropic/claude-sonnet-5.5",
+  reviewer: "anthropic/claude-opus-5.5",
+  oracle: "openai/gpt-6.2-astra",
+  "council-claude": "anthropic/claude-opus-5.5",
+  "council-gemini": "google/gemini-4-argon",
+  "council-gpt": "openai/gpt-6.2-sol",
+};
+const legacyBlocks = () => json(join(root, "ai-tools/aperture-legacy-pi-provider.json")).providerBlocks;
+// Settings as left by earlier versions: six-model routing plus user-owned customisations.
+const legacySettings = () => ({
+  defaultProvider: "aperture-anthropic",
+  defaultModel: "openai/gpt-6.1-sol",
+  theme: "custom",
+  local: { nested: true },
+  subagents: {
+    agentOverrides: {
+      scout: { model: "aperture-anthropic/openai/gpt-6-luna" },
+      researcher: { model: "aperture-anthropic/google/gemini-4-argon" },
+      worker: { model: "aperture-anthropic/anthropic/claude-sonnet-5.5", custom: true },
+      reviewer: { model: "aperture-anthropic/anthropic/claude-opus-5.5" },
+      oracle: { model: "aperture-anthropic/openai/gpt-6.2-astra" },
+      "council-gpt": { model: "aperture-anthropic/openai/gpt-6.1-sol", thinking: "xhigh" },
+    },
+    agentOverridesByProvider: {
+      "aperture-anthropic": {
+        "council-gpt": { model: "aperture-anthropic/openai/gpt-6.1-sol" },
+        researcher: { model: "aperture-anthropic/google/gemini-4-argon", thinking: "low" },
+      },
+      "github-copilot": { worker: { model: "github-copilot/example" } },
+    },
+  },
+});
+const withSubagents = (subagents) => ({ ...legacySettings(), subagents });
 const noScratchFiles = (path) => assert.deepEqual(readdirSync(dirname(path)).filter((name) => name.endsWith(".tmp")), []);
 
 try {
@@ -199,6 +239,205 @@ try {
     }
     assert.equal(readFileSync(paths.settings, "utf8"), before.settings);
     console.log("PASS: concurrent edits are preserved and every recovery path is reported");
+  }
+  {
+    const { paths, run } = fixture("target-metadata");
+    assert.equal(run("apply").status, 0);
+    const catalog = json(join(root, "linux/pi-aperture-models.json")).providers["aperture-anthropic"].models;
+    const block = json(paths.models).providers["aperture-anthropic"];
+    assert.deepEqual([block.baseUrl, block.api, block.apiKey], ["http://ai", "anthropic-messages", "not-required"]);
+    assert.deepEqual(block.models.map((m) => m.id), TARGET_IDS);
+    assert.equal(block.models.some((m) => m.id.endsWith("-fast")), false);
+    const byId = Object.fromEntries(block.models.map((m) => [m.id, m]));
+    for (const id of ["google/gemini-4-neon", "google/gemini-4-argon"]) {
+      assert.equal(byId[id].contextWindow, 1048576, id);
+      assert.equal(byId[id].maxTokens, 65536, id);
+      assert.equal(byId[id].reasoning, true);
+      // Live efforts are low/medium/high only: off/minimal hidden, xhigh/max never offered.
+      assert.deepEqual(byId[id].thinkingLevelMap, { off: null, minimal: null });
+      assert.equal(byId[id].compat, undefined);
+    }
+    // Cost, input and cache values keep the shared catalog provenance (not live-verified).
+    const neon = catalog.find((m) => m.id === "google/gemini-4-neon");
+    assert.deepEqual(byId["google/gemini-4-neon"].cost, neon.cost);
+    assert.deepEqual(byId["google/gemini-4-neon"].input, neon.input);
+    assert.equal(byId["google/gemini-4-neon"].cost.input, 3);
+    assert.equal(byId["google/gemini-4-neon"].cost.output, 15);
+    assert.deepEqual(byId["openai/gpt-6.2-sol"].thinkingLevelMap, byId["openai/gpt-6.1-sol"].thinkingLevelMap);
+    assert.equal(byId["openai/gpt-6.2-sol"].maxTokens, 128000);
+    assert.equal(byId["openai/gpt-6.2-sol"].contextWindow, 1050000);
+    assert.deepEqual(byId["anthropic/claude-opus-5.5"].thinkingLevelMap, { off: null, minimal: null, xhigh: "xhigh", max: "max" });
+    assert.equal(byId["anthropic/claude-opus-5.5"].compat.forceAdaptiveThinking, true);
+    assert.equal(json(join(root, "linux/pi-aperture-models.json")).providers["aperture-anthropic"].models.find((m) => m.id === "google/gemini-4-neon").maxTokens, 1000000);
+    console.log("PASS: target catalog has Neon, GPT-6.2 Sol, live limits and the reasoning cap");
+  }
+  {
+    const { paths, run } = fixture("roles");
+    assert.equal(run("apply").status, 0);
+    const settings = json(paths.settings);
+    const models = new Set(json(paths.models).providers["aperture-anthropic"].models.map((m) => m.id));
+    assert.equal(settings.defaultProvider, "aperture-anthropic");
+    assert.equal(settings.defaultModel, "openai/gpt-6.2-sol");
+    assert.equal(settings.defaultThinkingLevel, "medium");
+    for (const [role, id] of Object.entries(TARGET_ROLES)) {
+      assert.equal(settings.subagents.agentOverrides[role].model, `aperture-anthropic/${id}`, role);
+      assert.ok(models.has(id), `${role}: ${id} missing from the provider catalog`);
+    }
+    assert.ok(models.has(settings.defaultModel));
+    // Role thinking is not written; pi-subagents built-in defaults and profile frontmatter apply.
+    for (const config of Object.values(settings.subagents.agentOverrides)) assert.equal("thinking" in config, false);
+    for (const name of ["claude", "gemini", "gpt"]) {
+      const frontmatter = readFileSync(join(root, `ai-tools/profiles-aperture/council-${name}.md`), "utf8").split("---")[1];
+      assert.match(frontmatter, new RegExp(`^model: aperture-anthropic/${TARGET_ROLES[`council-${name}`]}$`, "m"));
+      assert.match(frontmatter, /^thinking: high$/m);
+    }
+    console.log("PASS: every role, council and default resolves to a curated model matching the profiles");
+  }
+  {
+    const legacy = legacyBlocks();
+    for (const [index, block] of legacy.entries()) {
+      for (const via of ["check-pi/apply-pi", "apply"]) {
+        const { paths, run } = fixture(`legacy-${index}-${via.replace("/", "-")}`, legacySettings());
+        writeFileSync(paths.models, `${JSON.stringify({ providers: { other: { keep: true }, "aperture-anthropic": block } })}\n`, { mode: 0o640 });
+        if (via === "apply") {
+          assert.equal(run("apply").status, 0, via);
+        } else {
+          writeFileSync(paths.claude, "{ not json");
+          const before = contents(paths);
+          const claudeStat = lstatSync(paths.claude);
+          const checked = run("check-pi");
+          assert.equal(checked.status, 0, checked.stderr);
+          assert.match(checked.stdout, /models\.json: would change/);
+          assert.match(checked.stdout, /settings\.json: would change/);
+          assert.deepEqual(contents(paths), before);
+          assert.equal(run("apply-pi").status, 0);
+          assert.equal(readFileSync(paths.claude, "utf8"), "{ not json");
+          assert.equal(lstatSync(paths.claude).mtimeMs, claudeStat.mtimeMs);
+        }
+        const settings = json(paths.settings);
+        const providerBlock = json(paths.models).providers["aperture-anthropic"];
+        assert.deepEqual(providerBlock.models.map((m) => m.id), TARGET_IDS);
+        assert.deepEqual(json(paths.models).providers.other, { keep: true });
+        assert.equal(lstatSync(paths.models).mode & 0o777, 0o640);
+        assert.equal(settings.defaultModel, "openai/gpt-6.2-sol");
+        for (const [role, id] of Object.entries(TARGET_ROLES)) assert.equal(settings.subagents.agentOverrides[role].model, `aperture-anthropic/${id}`, role);
+        // Fields beside the migrated model and unrelated overrides survive.
+        assert.deepEqual(settings.subagents.agentOverrides["council-gpt"].thinking, "xhigh");
+        assert.equal(settings.subagents.agentOverrides.worker.custom, true);
+        assert.equal(settings.subagents.agentOverridesByProvider["aperture-anthropic"]["council-gpt"].model, "aperture-anthropic/openai/gpt-6.2-sol");
+        assert.equal(settings.subagents.agentOverridesByProvider["aperture-anthropic"].researcher.model, "aperture-anthropic/google/gemini-4-neon");
+        assert.equal(settings.subagents.agentOverridesByProvider["aperture-anthropic"].researcher.thinking, "low");
+        assert.equal(settings.subagents.agentOverridesByProvider["github-copilot"].worker.model, "github-copilot/example");
+        assert.equal(settings.theme, "custom");
+        assert.deepEqual(settings.local, { nested: true });
+        const after = contents(paths);
+        if (via !== "apply") {
+          const repeated = run("check-pi");
+          assert.match(repeated.stdout, /models\.json: unchanged/);
+          assert.match(repeated.stdout, /settings\.json: unchanged/);
+          assert.equal(run("apply-pi").status, 0);
+        } else assert.equal(run("apply").status, 0);
+        assert.deepEqual(contents(paths), after);
+        for (const path of Object.values(paths)) noScratchFiles(path);
+      }
+    }
+    console.log("PASS: exact legacy catalogs and routes migrate once, idempotently, preserving unrelated settings");
+  }
+  {
+    const legacy = legacyBlocks()[1];
+    const edited = structuredClone(legacy);
+    edited.models.find((m) => m.id === "google/gemini-4-argon").maxTokens = 123;
+    const extraModel = structuredClone(legacy);
+    extraModel.models.push({ id: "custom/model" });
+    const otherUrl = { ...structuredClone(legacy), baseUrl: "http://other" };
+    const withHeaders = { ...structuredClone(legacy), headers: { "x-custom": "1" } };
+    const conflicts = [
+      ["edited-metadata", { models: { providers: { "aperture-anthropic": edited } } }, /Conflicting Pi provider/],
+      ["extra-model", { models: { providers: { "aperture-anthropic": extraModel } } }, /Conflicting Pi provider/],
+      ["base-url", { models: { providers: { "aperture-anthropic": otherUrl } } }, /Conflicting Pi provider/],
+      ["headers", { models: { providers: { "aperture-anthropic": withHeaders } } }, /Conflicting Pi provider/],
+      ["default-model", { settings: { ...legacySettings(), defaultModel: "custom/model" } }, /Conflicting Pi defaultModel/],
+      ["researcher", { settings: withSubagents({ agentOverrides: { researcher: { model: "aperture-anthropic/google/gemini-4-carbon" } } }) }, /Conflicting Pi researcher model/],
+      ["council-ordinary", { settings: withSubagents({ agentOverrides: { "council-gpt": { model: "aperture-anthropic/openai/gpt-6-luna" } } }) }, /Conflicting Pi agent council-gpt|Conflicting Pi agentOverrides\.council-gpt/],
+      ["council-scoped", { settings: withSubagents({ agentOverridesByProvider: { "aperture-anthropic": { "council-gpt": { model: "aperture-anthropic/openai/gpt-6.1-sol-fast" } } } }) }, /Conflicting Pi agentOverridesByProvider/],
+      ["researcher-scoped", { settings: withSubagents({ agentOverridesByProvider: { "aperture-anthropic": { researcher: { model: "github-copilot/gemini-4-argon" } } } }) }, /Conflicting Pi agentOverridesByProvider/],
+      ["credentials", { auth: { "aperture-anthropic": { type: "api_key", key: "secret" } } }, /auth\.json credentials/],
+      ["not-active", { settings: { defaultProvider: "github-copilot", defaultModel: "gpt-6.1-sol" } }, /not active/],
+    ];
+    for (const [name, change, message] of conflicts) {
+      const { paths, run } = fixture(`pi-conflict-${name}`, change.settings ?? legacySettings());
+      writeFileSync(paths.models, `${JSON.stringify(change.models ?? { providers: { "aperture-anthropic": legacy } })}\n`, { mode: 0o640 });
+      if (change.auth) writeFileSync(join(dirname(paths.settings), "auth.json"), JSON.stringify(change.auth), { mode: 0o600 });
+      const authPath = join(dirname(paths.settings), "auth.json");
+      const files = existsSync(authPath) ? { ...paths, auth: authPath } : paths;
+      const before = contents(files);
+      for (const command of ["check-pi", "apply-pi"]) {
+        const result = run(command);
+        assert.notEqual(result.status, 0, `${name}: ${command}`);
+        assert.match(result.stderr, message, `${name}: ${command}`);
+        assert.deepEqual(contents(files), before, `${name}: ${command}`);
+        for (const path of Object.values(files)) noScratchFiles(path);
+      }
+    }
+    console.log("PASS: custom providers, models and overrides are never overwritten by Pi-only commands");
+  }
+  {
+    const claudeStates = {
+      invalid: (paths) => writeFileSync(paths.claude, "{ not json"),
+      helper: (paths) => writeFileSync(paths.claude, '{"apiKeyHelper":"x","env":{"ANTHROPIC_AUTH_TOKEN":"secret"}}\n'),
+      symlink: (paths) => { unlinkSync(paths.claude); symlinkSync(paths.settings, paths.claude); },
+      absent: (paths) => unlinkSync(paths.claude),
+    };
+    for (const [name, prepare] of Object.entries(claudeStates)) {
+      const { paths, run } = fixture(`pi-only-${name}`, legacySettings());
+      writeFileSync(paths.models, `${JSON.stringify({ providers: { "aperture-anthropic": legacyBlocks()[1] } })}\n`);
+      prepare(paths);
+      const claudeBefore = lstatSync(paths.claude, { throwIfNoEntry: false });
+      const claudeText = claudeBefore?.isFile() ? readFileSync(paths.claude, "utf8") : null;
+      assert.equal(run("check-pi").status, 0, name);
+      const applied = run("apply-pi");
+      assert.equal(applied.status, 0, `${name}: ${applied.stderr}`);
+      const claudeAfter = lstatSync(paths.claude, { throwIfNoEntry: false });
+      assert.equal(claudeAfter?.ino, claudeBefore?.ino, name);
+      assert.equal(claudeAfter?.mtimeMs, claudeBefore?.mtimeMs, name);
+      if (claudeText !== null) assert.equal(readFileSync(paths.claude, "utf8"), claudeText);
+      if (name !== "absent") assert.notEqual(run("check").status, 0, `combined check still rejects ${name}`);
+    }
+    // A Claude configuration directory that does not exist is never created.
+    const { paths, run } = fixture("pi-only-no-claude-dir", legacySettings());
+    writeFileSync(paths.models, `${JSON.stringify({ providers: { "aperture-anthropic": legacyBlocks()[1] } })}\n`);
+    const missing = join(dirname(dirname(paths.claude)), "never-created", "claude");
+    assert.equal(run("apply-pi", { env: { CLAUDE_CONFIG_DIR: missing } }).status, 0);
+    assert.equal(existsSync(dirname(missing)), false);
+    console.log("PASS: Pi-only check/apply never read, validate, create or write Claude configuration");
+  }
+  {
+    const { paths, run } = fixture("pi-only-rollback", legacySettings());
+    writeFileSync(paths.models, `${JSON.stringify({ providers: { "aperture-anthropic": legacyBlocks()[1] } })}\n`, { mode: 0o640 });
+    const before = contents(paths);
+    const result = run("apply-pi", { inject: true, injectAt: 2 });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /injected late rename failure/);
+    assert.deepEqual(contents(paths), before);
+    assert.equal(lstatSync(paths.models).mode & 0o777, 0o640);
+    for (const path of [paths.models, paths.settings]) noScratchFiles(path);
+    console.log("PASS: Pi-only late write failure restores both Pi files");
+  }
+  {
+    const { paths, run } = fixture("pi-symlink", legacySettings());
+    writeFileSync(paths.models, `${JSON.stringify({ providers: { "aperture-anthropic": legacyBlocks()[1] } })}\n`);
+    const target = join(dirname(paths.models), "target-models.json");
+    writeFileSync(target, readFileSync(paths.models));
+    unlinkSync(paths.models);
+    symlinkSync(target, paths.models);
+    const before = readFileSync(target, "utf8");
+    for (const command of ["check-pi", "apply-pi"]) {
+      const result = run(command);
+      assert.notEqual(result.status, 0);
+      assert.match(result.stderr, /Symlink is not supported/);
+    }
+    assert.equal(readFileSync(target, "utf8"), before);
+    console.log("PASS: Pi-only commands reject symlinked Pi files");
   }
 } finally {
   const current = lstatSync(scratch, { throwIfNoEntry: false });

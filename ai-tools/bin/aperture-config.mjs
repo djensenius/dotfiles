@@ -12,9 +12,10 @@ const settingsPath = join(pi, "settings.json");
 const modelsPath = join(pi, "models.json");
 const claudePath = join(claude, "settings.json");
 const provider = "aperture-anthropic";
+const defaultModelId = "openai/gpt-6.2-sol";
 const assignments = {
   scout: "openai/gpt-6-luna",
-  researcher: "google/gemini-4-argon",
+  researcher: "google/gemini-4-neon",
   worker: "anthropic/claude-sonnet-5.5",
   reviewer: "anthropic/claude-opus-5.5",
   oracle: "openai/gpt-6.2-astra",
@@ -22,13 +23,42 @@ const assignments = {
 const councilAssignments = {
   "council-claude": "anthropic/claude-opus-5.5",
   "council-gemini": "google/gemini-4-argon",
+  "council-gpt": defaultModelId,
+};
+// Exact routes written or recommended by earlier versions of this script.
+// They are migrated to the current targets; any other value stays a conflict.
+const previouslyManagedDefaultModel = "openai/gpt-6.1-sol";
+const previouslyManagedRoles = {
+  researcher: "google/gemini-4-argon",
   "council-gpt": "openai/gpt-6.1-sol",
 };
 const defaults = JSON.parse(readFileSync(join(root, "ai-tools/settings.json"), "utf8"));
-const ids = ["openai/gpt-6.1-sol", ...Object.values(assignments)];
+// Curated Pi catalog. openai/gpt-6.1-sol stays selectable for rollback; Neon-fast is excluded.
+const ids = [
+  defaultModelId,
+  "openai/gpt-6.1-sol",
+  "openai/gpt-6-luna",
+  "google/gemini-4-neon",
+  "google/gemini-4-argon",
+  "anthropic/claude-sonnet-5.5",
+  "anthropic/claude-opus-5.5",
+  "openai/gpt-6.2-astra",
+];
+// Fields verified against GET /v1/models on 2026-12-19, applied over the shared
+// linux catalog (which stays unchanged). The endpoint reports no image-input or
+// cache-price fields; those catalog values are retained and are not live-verified.
+const liveMetadata = {
+  "google/gemini-4-argon": { contextWindow: 1048576, maxTokens: 65536 },
+  "google/gemini-4-neon": { contextWindow: 1048576, maxTokens: 65536 },
+};
+// Reasoning is mandatory for every model except GPT-6 Luna. Hiding off/minimal leaves
+// low..high; Gemini's live maximum is high, so xhigh/max stay unmapped (unavailable).
+// xhigh/max are mapped only for Claude, whose Messages thinking is native.
 const reasoningMetadata = {
+  "openai/gpt-6.2-sol": { reasoning: true, thinkingLevelMap: { off: null, minimal: null } },
   "openai/gpt-6.1-sol": { reasoning: true, thinkingLevelMap: { off: null, minimal: null } },
   "openai/gpt-6-luna": { reasoning: true, thinkingLevelMap: { minimal: null } },
+  "google/gemini-4-neon": { reasoning: true, thinkingLevelMap: { off: null, minimal: null } },
   "google/gemini-4-argon": { reasoning: true, thinkingLevelMap: { off: null, minimal: null } },
   "anthropic/claude-sonnet-5.5": {
     reasoning: true,
@@ -157,16 +187,17 @@ function checkSubagentRouting(subagents) {
   if (!object(ordinary) || !object(byProvider)) throw new Error("Conflicting Pi subagent overrides");
   for (const [name, id] of Object.entries(targets)) {
     const expected = `${provider}/${id}`;
+    const accepted = [expected, ...(name in previouslyManagedRoles ? [`${provider}/${previouslyManagedRoles[name]}`] : [])];
     const override = ordinary[name];
     if (override !== undefined && !object(override)) throw new Error(`Conflicting Pi agent ${name} override`);
-    if (name in councilAssignments && override && "model" in override && override.model !== expected) {
+    if (name in councilAssignments && override && "model" in override && !accepted.includes(override.model)) {
       throw new Error(`Conflicting Pi agentOverrides.${name}.model; resolve it manually`);
     }
     const scoped = byProvider[provider];
     if (scoped !== undefined && !object(scoped)) throw new Error(`Conflicting Pi agentOverridesByProvider.${provider}`);
     const entry = scoped?.[name];
     if (entry !== undefined && !object(entry)) throw new Error(`Conflicting Pi provider override for ${name}`);
-    if (entry && "model" in entry && entry.model !== expected) {
+    if (entry && "model" in entry && !accepted.includes(entry.model)) {
       throw new Error(`Conflicting Pi agentOverridesByProvider.${provider}.${name}.model; resolve it manually`);
     }
   }
@@ -304,19 +335,21 @@ function writeAll(entries) {
     }
   }
 }
-function plan() {
-  if (settingsPath === claudePath) throw new Error("Pi and Claude settings paths must be different");
+function desiredProvider() {
   const catalog = JSON.parse(readFileSync(join(root, "linux/pi-aperture-models.json"), "utf8"));
   const sourceModels = catalog.providers[provider].models;
-  const previousModels = ids.map((id) => {
+  const models = ids.map((id) => {
     const source = sourceModels.find((model) => model.id === id) ||
       (id === "anthropic/claude-opus-5.5" && sourceModels.find((model) => model.id === "anthropic/claude-opus-5-5"));
     if (!source) throw new Error(`Missing model metadata for ${id}`);
-    return { ...source, id };
+    return { ...source, id, ...liveMetadata[id], ...reasoningMetadata[id] };
   });
-  const models = previousModels.map((model) => ({ ...model, ...reasoningMetadata[model.id] }));
-  const wantedProvider = { baseUrl: "http://ai", api: "anthropic-messages", apiKey: "not-required", models };
-  const previousProvider = { ...wantedProvider, models: previousModels };
+  return { baseUrl: "http://ai", api: "anthropic-messages", apiKey: "not-required", models };
+}
+function legacyProviders() {
+  return JSON.parse(readFileSync(join(root, "ai-tools/aperture-legacy-pi-provider.json"), "utf8")).providerBlocks;
+}
+function checkEnvironment() {
   if (process.env["not-required"]) throw new Error("Environment overrides the Pi Aperture API key placeholder");
   for (const [key, value] of Object.entries(process.env)) {
     if (!value) continue;
@@ -326,10 +359,17 @@ function plan() {
       throw new Error(`Environment variable ${key} can override Aperture routing or credentials; unset it`);
     }
   }
+}
+// Reads and plans only Pi's settings.json and models.json (plus auth.json for the conflict check).
+function planPi({ requireActive = false } = {}) {
+  const wantedProvider = desiredProvider();
+  checkEnvironment();
   const piSettings = read(settingsPath);
   const piModels = read(modelsPath);
   const piAuth = read(join(pi, "auth.json"));
-  const claudeSettings = read(claudePath);
+  if (requireActive && piSettings.defaultProvider !== provider) {
+    throw new Error("Aperture is not active for Pi; run the full opt-in install first");
+  }
   if ("enabledModels" in piSettings &&
       (!Array.isArray(piSettings.enabledModels) || piSettings.enabledModels.length > 0)) {
     throw new Error("Pi enabledModels may restrict Aperture models; resolve it manually");
@@ -338,15 +378,42 @@ function plan() {
   if ("subagents" in piSettings && !object(piSettings.subagents)) throw new Error("Conflicting Pi subagents");
   checkSubagentRouting(piSettings.subagents ?? {});
   const providers = ensureObject(piModels, "providers", "Pi models providers");
-  assign(providers, provider, wantedProvider, [previousProvider, wantedProvider], `Pi provider ${provider}`);
+  assign(providers, provider, wantedProvider, [...legacyProviders(), wantedProvider], `Pi provider ${provider}`);
   assign(piSettings, "defaultProvider", provider, ["github-copilot", provider], "Pi defaultProvider");
-  assign(piSettings, "defaultModel", ids[0], [defaults.defaultModel, ids[0]], "Pi defaultModel");
-  const agents = ensureObject(ensureObject(piSettings, "subagents", "Pi subagents"), "agentOverrides", "Pi agentOverrides");
+  assign(piSettings, "defaultModel", defaultModelId, [defaults.defaultModel, previouslyManagedDefaultModel, defaultModelId], "Pi defaultModel");
+  const subagents = ensureObject(piSettings, "subagents", "Pi subagents");
+  const agents = ensureObject(subagents, "agentOverrides", "Pi agentOverrides");
   for (const [agent, id] of Object.entries(assignments)) {
     const config = ensureObject(agents, agent, `Pi agent ${agent}`);
-    const old = defaults.subagents.agentOverrides[agent].model;
-    assign(config, "model", `${provider}/${id}`, [old, `${provider}/${id}`], `Pi ${agent} model`);
+    const allowed = [defaults.subagents.agentOverrides[agent].model, `${provider}/${id}`];
+    if (agent in previouslyManagedRoles) allowed.push(`${provider}/${previouslyManagedRoles[agent]}`);
+    assign(config, "model", `${provider}/${id}`, allowed, `Pi ${agent} model`);
   }
+  // Council profile files may still name an earlier model until their symlink target is updated,
+  // and agentOverrides win over profile frontmatter, so pin the target explicitly.
+  for (const [agent, id] of Object.entries(councilAssignments)) {
+    const config = ensureObject(agents, agent, `Pi agent ${agent}`);
+    const allowed = [`${provider}/${id}`];
+    if (agent in previouslyManagedRoles) allowed.push(`${provider}/${previouslyManagedRoles[agent]}`);
+    assign(config, "model", `${provider}/${id}`, allowed, `Pi ${agent} model`);
+  }
+  // A provider-scoped pin to a previously managed route would mask the migrated target.
+  const scoped = subagents.agentOverridesByProvider?.[provider];
+  for (const [agent, id] of Object.entries({ ...assignments, ...councilAssignments })) {
+    const entry = scoped?.[agent];
+    if (entry && agent in previouslyManagedRoles && entry.model === `${provider}/${previouslyManagedRoles[agent]}`) {
+      entry.model = `${provider}/${id}`;
+    }
+  }
+  const normal = structuredClone(defaults);
+  delete normal.defaultProvider;
+  delete normal.defaultModel;
+  delete normal.subagents;
+  merge(piSettings, normal);
+  return [[modelsPath, piModels], [settingsPath, piSettings]];
+}
+function planClaude() {
+  const claudeSettings = read(claudePath);
   if ("apiKeyHelper" in claudeSettings) throw new Error("Claude apiKeyHelper may override Aperture authentication; back up and remove it from Claude settings before retrying");
   const env = ensureObject(claudeSettings, "env", "Claude env");
   for (const key of Object.keys(env)) {
@@ -357,12 +424,18 @@ function plan() {
   }
   for (const [key, value] of Object.entries(wantedEnv)) assign(env, key, value, [value], `Claude env ${key} (back up and remove the old value before retrying)`);
   assign(claudeSettings, "model", wantedClaudeModel, [wantedClaudeModel], "Claude model (back up and remove the old value before retrying)");
-  const normal = structuredClone(defaults);
-  delete normal.defaultProvider;
-  delete normal.defaultModel;
-  delete normal.subagents;
-  merge(piSettings, normal);
-  return [[modelsPath, piModels], [claudePath, claudeSettings], [settingsPath, piSettings]];
+  return claudeSettings;
+}
+function plan() {
+  if (settingsPath === claudePath) throw new Error("Pi and Claude settings paths must be different");
+  const [models, settings] = planPi();
+  return [models, [claudePath, planClaude()], settings];
+}
+function describe(entries) {
+  return entries.map(([path, value]) => {
+    const unchanged = snapshots.get(path)?.text === `${JSON.stringify(value, null, 2)}\n`;
+    return `${basename(path)}: ${unchanged ? "unchanged" : "would change"}`;
+  });
 }
 
 try {
@@ -386,8 +459,13 @@ try {
   } else if (command === "apply") {
     writeAll(plan());
     console.log("Aperture routing configured for Pi and Claude Code");
+  } else if (command === "check-pi") {
+    console.log(describe(planPi({ requireActive: true })).join("\n"));
+  } else if (command === "apply-pi") {
+    writeAll(planPi({ requireActive: true }));
+    console.log("Aperture routing configured for Pi only; Claude Code was not read or changed");
   } else {
-    throw new Error("usage: aperture-config.mjs check|apply|active|refresh");
+    throw new Error("usage: aperture-config.mjs check|apply|check-pi|apply-pi|active|refresh");
   }
 } catch (error) {
   console.error(`Aperture: ${error.message}`);

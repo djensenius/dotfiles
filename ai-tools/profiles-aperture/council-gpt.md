@@ -1,8 +1,8 @@
 ---
 name: council-gpt
-description: Read-only fresh-context council advisor (aperture-anthropic/openai/gpt-6.1-sol) for bounded decisions
+description: Read-only fresh-context council advisor (aperture-anthropic/openai/gpt-6.2-sol) for bounded decisions
 tools: read, grep, find, ls
-model: aperture-anthropic/openai/gpt-6.1-sol
+model: aperture-anthropic/openai/gpt-6.2-sol
 thinking: high
 systemPromptMode: replace
 inheritProjectContext: true
