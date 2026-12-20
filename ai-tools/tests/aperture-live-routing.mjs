@@ -117,7 +117,7 @@ if (Object.values(clients).some(Boolean)) {
     if (clients.pi) {
       const piArgs = ["--no-session", "--no-extensions", "--no-skills", "--no-prompt-templates", "--no-context-files", "--no-tools", "--offline"];
       for (const model of [
-        "openai/gpt-6.1-sol", "openai/gpt-6-luna", "google/gemini-4-argon",
+        "openai/gpt-6.2-sol", "openai/gpt-6.1-sol", "openai/gpt-6-luna", "google/gemini-4-neon", "google/gemini-4-argon",
         "anthropic/claude-sonnet-5.5", "anthropic/claude-opus-5.5", "openai/gpt-6.2-astra",
       ]) {
         await run("pi", [...piArgs, "--model", `aperture-anthropic/${model}`, "--thinking", "medium", "-p", "Say hello"], model);

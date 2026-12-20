@@ -1494,15 +1494,69 @@ For the private Aperture gateway, explicitly opt in instead:
 This persists Claude Code and Pi routing to `http://ai` on the **current
 tailnet**; it does not change Copilot CLI's provider or model. Pi uses the
 Anthropic Messages API via `aperture-anthropic`: its default is
-`openai/gpt-6.1-sol`, with scout `openai/gpt-6-luna`, researcher
-`google/gemini-4-argon`, worker `anthropic/claude-sonnet-5.5`, reviewer
+`openai/gpt-6.2-sol`, with scout `openai/gpt-6-luna`, researcher
+`google/gemini-4-neon`, worker `anthropic/claude-sonnet-5.5`, reviewer
 `anthropic/claude-opus-5.5`, and oracle `openai/gpt-6.2-astra`. Claude Code
 uses `anthropic/claude-opus-5.5`, `ANTHROPIC_BASE_URL=http://ai`, and the
 Aperture CLI Anthropic backend's `ANTHROPIC_AUTH_TOKEN=-`. Unrelated Claude
 settings and hooks are preserved. Pi's council Claude, Gemini and GPT profiles
 also use Aperture, with `anthropic/claude-opus-5.5`,
-`google/gemini-4-argon` and `openai/gpt-6.1-sol` respectively. The installer
+`google/gemini-4-argon` and `openai/gpt-6.2-sol` respectively; the settings
+file also pins those three council models explicitly so they apply even if a
+profile symlink still points at an older checkout. The installer
 switches its own profile symlinks, leaving unrelated profiles alone.
+
+The curated Pi catalog has eight models: `openai/gpt-6.2-sol`,
+`openai/gpt-6.1-sol` (kept for rollback), `openai/gpt-6-luna`,
+`google/gemini-4-neon`, `google/gemini-4-argon`,
+`anthropic/claude-sonnet-5.5`, `anthropic/claude-opus-5.5` and
+`openai/gpt-6.2-astra`. `google/gemini-4-neon-fast` is deliberately excluded.
+The role assignments are informed cost and generation choices (GPT-6.2 Sol
+lists the same price and limits as 6.1; Neon lists 25% less than Argon with the
+same output cap), **not benchmark results**; compare on your own tasks before
+relying on them. Thinking levels are not written by the installer: pi-subagents'
+built-in defaults apply (scout low, researcher medium, worker, reviewer and
+oracle high) and the council profiles pin high. Gemini's advertised maximum
+effort is high, so Neon and Argon expose only low, medium and high.
+Opt-in and later refreshes preserve existing unrelated Pi settings, including
+theme and thinking level; shared defaults are added only when absent.
+
+Catalog metadata for Argon and Neon was corrected against
+`GET http://ai/v1/models` on 2026-12-19 (1,048,576-token context, 65,536
+output tokens, Neon $3/$15 per million input/output tokens). The shared Linux
+catalog is unchanged. That endpoint reports no image-input or cache prices, so
+those catalog values are kept and are **not live-verified**; Neon usage costs
+that depend on them may be inaccurate.
+
+Existing installs are not migrated by an ordinary installer rerun. To upgrade
+only Pi (Claude Code is neither read nor changed, so an invalid Claude file
+cannot block it), stop other Pi configuration writers, back up the two Pi
+files, then check before applying:
+
+```bash
+cd /path/to/this/checkout
+backup=$(date +%Y%m%d%H%M%S)
+cp -p ~/.pi/agent/models.json ~/.pi/agent/models.json.bak-$backup
+cp -p ~/.pi/agent/settings.json ~/.pi/agent/settings.json.bak-$backup
+node ai-tools/bin/aperture-config.mjs check-pi   # prints "would change"/"unchanged"
+node ai-tools/bin/aperture-config.mjs apply-pi
+```
+
+Both commands require Aperture to be active for Pi already and fail without
+writing otherwise. They upgrade only the exact previously generated six-model
+provider block and exact previously managed routes (default
+`openai/gpt-6.1-sol`, researcher or council-GPT pinned to the old Argon or
+6.1-Sol model in ordinary or provider-scoped overrides), which are rewritten
+to the new targets; any edited provider, extra model, custom route or
+credential is reported as a conflict and left untouched. They read `auth.json`
+only to refuse a conflicting credential and never print it. Run `/reload` in
+Pi afterwards and check `/subagents-models`. Like the combined opt-in, the two
+files are rolled back on a write failure but are not a crash-atomic
+transaction; restore the backups if an interruption leaves them inconsistent.
+A future idea, not implemented: gateway-endpoint profiles and an explicit
+model-list refresh command could replace hand-checking `/v1/models`; nothing
+here switches endpoints or falls back automatically.
+
 Opt-in and later refreshes preserve existing unrelated Pi settings, including
 theme and thinking level; shared defaults are added only when absent.
 
@@ -1525,7 +1579,7 @@ either gateway accepts it or the advertised limits. Check each tailnet's
 personal Pi/Claude settings after independently verifying equivalents. A later
 opt-in rerun reports conflicting edits instead of overwriting them.
 
-Pi's six selected models have reasoning enabled based on the
+Pi's eight selected models have reasoning enabled based on the
 [Pi 1.10.0 model catalog](https://github.com/earendil-works/pi/releases/tag/v1.10.0).
 The Claude models use adaptive thinking and effort; Pi sends Anthropic
 Messages budget-based thinking for the OpenAI and Gemini models instead.

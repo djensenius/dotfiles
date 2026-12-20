@@ -1498,7 +1498,7 @@ const fs = require("fs"), path = require("path"), root = process.argv[2];
 for (const [name, oldModel, newModel] of [
   ["claude", "claude-opus-5.5", "anthropic/claude-opus-5.5"],
   ["gemini", "gemini-4-argon", "google/gemini-4-argon"],
-  ["gpt", "gpt-6.1-sol", "openai/gpt-6.1-sol"],
+  ["gpt", "gpt-6.1-sol", "openai/gpt-6.2-sol"],
 ]) {
   const file = `council-${name}.md`;
   const original = fs.readFileSync(path.join(root, "profiles", file), "utf8");
@@ -1508,24 +1508,29 @@ for (const [name, oldModel, newModel] of [
 NODE
   assert_contains 'model: aperture-anthropic/anthropic/claude-opus-5.5' "$root/pi-agent/agents/council-claude.md"
   assert_contains 'model: aperture-anthropic/google/gemini-4-argon' "$root/pi-agent/agents/council-gemini.md"
-  assert_contains 'model: aperture-anthropic/openai/gpt-6.1-sol' "$root/pi-agent/agents/council-gpt.md"
+  assert_contains 'model: aperture-anthropic/openai/gpt-6.2-sol' "$root/pi-agent/agents/council-gpt.md"
   assert_contains 'personal profile' "$root/pi-agent/agents/personal.md"
   assert_json "$root/home/.claude/settings.json" \
     'value.model === "anthropic/claude-opus-5.5" && value.env.ANTHROPIC_BASE_URL === "http://ai" && value.env.ANTHROPIC_AUTH_TOKEN === "-" && value.env.OTHER === "keep" && value.hooks.PreToolUse[0].matcher === "Moshi" && value.hooks.Stop[0].hooks[0].command === "hindsight" && value.local === "keep"' "Claude routing and hooks"
   assert_json "$root/pi-agent/settings.json" \
-    'value.local === "keep" && value.subagents.agentOverrides.worker.local === "keep" && value.defaultProvider === "aperture-anthropic" && value.defaultModel === "openai/gpt-6.1-sol" && value.subagents.agentOverrides.scout.model === "aperture-anthropic/openai/gpt-6-luna" && value.subagents.agentOverrides.researcher.model === "aperture-anthropic/google/gemini-4-argon" && value.subagents.agentOverrides.worker.model === "aperture-anthropic/anthropic/claude-sonnet-5.5" && value.subagents.agentOverrides.reviewer.model === "aperture-anthropic/anthropic/claude-opus-5.5" && value.subagents.agentOverrides.oracle.model === "aperture-anthropic/openai/gpt-6.2-astra"' "Pi assignments"
+    'value.local === "keep" && value.subagents.agentOverrides.worker.local === "keep" && value.defaultProvider === "aperture-anthropic" && value.defaultModel === "openai/gpt-6.2-sol" && value.subagents.agentOverrides.scout.model === "aperture-anthropic/openai/gpt-6-luna" && value.subagents.agentOverrides.researcher.model === "aperture-anthropic/google/gemini-4-neon" && value.subagents.agentOverrides["council-claude"].model === "aperture-anthropic/anthropic/claude-opus-5.5" && value.subagents.agentOverrides["council-gemini"].model === "aperture-anthropic/google/gemini-4-argon" && value.subagents.agentOverrides["council-gpt"].model === "aperture-anthropic/openai/gpt-6.2-sol" && value.subagents.agentOverrides.worker.model === "aperture-anthropic/anthropic/claude-sonnet-5.5" && value.subagents.agentOverrides.reviewer.model === "aperture-anthropic/anthropic/claude-opus-5.5" && value.subagents.agentOverrides.oracle.model === "aperture-anthropic/openai/gpt-6.2-astra"' "Pi assignments"
   assert_json "$root/pi-agent/settings.json" \
     'value.theme === "custom" && value.defaultThinkingLevel === "high"' "preserved Pi preferences"
   assert_json "$root/pi-agent/models.json" \
     'value.providers.personal.apiKey === "private" && value.providers["aperture-anthropic"].baseUrl === "http://ai" && value.providers["aperture-anthropic"].api === "anthropic-messages" && value.providers["aperture-anthropic"].models.some(m => m.id === "anthropic/claude-opus-5.5")' "Pi catalog"
   assert_json "$root/pi-agent/models.json" \
-    '(() => { const m = value.providers["aperture-anthropic"].models; return m.length === 6 && m.every(x => x.reasoning === true && x.thinkingLevelMap.minimal === null) && m.filter(x => x.id.startsWith("anthropic/")).every(x => x.thinkingLevelMap.off === null && x.thinkingLevelMap.xhigh === "xhigh" && x.thinkingLevelMap.max === "max" && x.compat.forceAdaptiveThinking === true && x.compat.supportsTemperature === false) && m.filter(x => !x.id.startsWith("anthropic/")).every(x => !x.compat && !("xhigh" in x.thinkingLevelMap)) && m.find(x => x.id === "openai/gpt-6-luna").thinkingLevelMap.off === undefined && m.filter(x => x.id !== "openai/gpt-6-luna").every(x => x.thinkingLevelMap.off === null); })()' "Pi reasoning metadata"
+    '(() => { const m = value.providers["aperture-anthropic"].models; return m.length === 8 && m.some(x => x.id === "google/gemini-4-neon" && x.maxTokens === 65536 && x.contextWindow === 1048576) && m.some(x => x.id === "openai/gpt-6.2-sol") && !m.some(x => x.id.endsWith("-fast")) && m.every(x => x.reasoning === true && x.thinkingLevelMap.minimal === null) && m.filter(x => x.id.startsWith("anthropic/")).every(x => x.thinkingLevelMap.off === null && x.thinkingLevelMap.xhigh === "xhigh" && x.thinkingLevelMap.max === "max" && x.compat.forceAdaptiveThinking === true && x.compat.supportsTemperature === false) && m.filter(x => !x.id.startsWith("anthropic/")).every(x => !x.compat && !("xhigh" in x.thinkingLevelMap)) && m.find(x => x.id === "openai/gpt-6-luna").thinkingLevelMap.off === undefined && m.filter(x => x.id !== "openai/gpt-6-luna").every(x => x.thinkingLevelMap.off === null); })()' "Pi reasoning metadata"
   cp "$root/pi-agent/settings.json" "$root/pi-before"
   cp "$root/pi-agent/models.json" "$root/models-before"
   cp "$root/home/.claude/settings.json" "$root/claude-before"
-  node -e 'const fs=require("fs"), p=process.argv[1], v=JSON.parse(fs.readFileSync(p)); for (const m of v.providers["aperture-anthropic"].models) { delete m.reasoning; delete m.thinkingLevelMap; delete m.compat; } fs.writeFileSync(p, JSON.stringify(v));' "$root/pi-agent/models.json"
-  run_installer "$root" "Linux" 0 >"$output" 2>&1 || { cat "$output"; fail "upgrade previous catalog"; }
-  cmp -s "$root/pi-agent/models.json" "$root/models-before" || fail "previous catalog not upgraded"
+  # Previously generated six-model catalogs (with and without reasoning metadata) and routes upgrade exactly.
+  for legacy_block in 0 1; do
+    node -e 'const fs=require("fs"), [models, settings, legacy, index]=process.argv.slice(1); const m=JSON.parse(fs.readFileSync(models)); m.providers["aperture-anthropic"]=JSON.parse(fs.readFileSync(legacy)).providerBlocks[Number(index)]; fs.writeFileSync(models, JSON.stringify(m)); const s=JSON.parse(fs.readFileSync(settings)); s.defaultModel="openai/gpt-6.1-sol"; s.subagents.agentOverrides.researcher.model="aperture-anthropic/google/gemini-4-argon"; s.subagents.agentOverrides["council-gpt"].model="aperture-anthropic/openai/gpt-6.1-sol"; fs.writeFileSync(settings, JSON.stringify(s));' "$root/pi-agent/models.json" "$root/pi-agent/settings.json" "$REPO_ROOT/ai-tools/aperture-legacy-pi-provider.json" "$legacy_block"
+    run_installer "$root" "Linux" 0 >"$output" 2>&1 || { cat "$output"; fail "upgrade previous catalog $legacy_block"; }
+    cmp -s "$root/pi-agent/models.json" "$root/models-before" || fail "previous catalog $legacy_block not upgraded"
+    cmp -s "$root/pi-agent/settings.json" "$root/pi-before" || fail "previous routes $legacy_block not upgraded"
+    cmp -s "$root/home/.claude/settings.json" "$root/claude-before" || fail "Claude changed during previous catalog upgrade $legacy_block"
+  done
   run_installer "$root" "Linux" 0 >"$output" 2>&1 || { cat "$output"; fail "repeat opt-in"; }
   cmp -s "$root/pi-agent/settings.json" "$root/pi-before" || fail "Pi rerun changed"
   cmp -s "$root/pi-agent/models.json" "$root/models-before" || fail "models rerun changed"
