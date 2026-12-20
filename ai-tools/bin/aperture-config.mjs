@@ -16,7 +16,7 @@ const defaultModelId = "openai/gpt-6.2-sol";
 const assignments = {
   scout: "openai/gpt-6-luna",
   researcher: "google/gemini-4-neon",
-  worker: "anthropic/claude-sonnet-5.5",
+  worker: "google/gemini-4-neon",
   reviewer: "anthropic/claude-opus-5.5",
   oracle: "openai/gpt-6.2-astra",
 };
@@ -30,6 +30,7 @@ const councilAssignments = {
 const previouslyManagedDefaultModel = "openai/gpt-6.1-sol";
 const previouslyManagedRoles = {
   researcher: "google/gemini-4-argon",
+  worker: "anthropic/claude-sonnet-5.5",
   "council-gpt": "openai/gpt-6.1-sol",
 };
 const defaults = JSON.parse(readFileSync(join(root, "ai-tools/settings.json"), "utf8"));

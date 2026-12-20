@@ -56,7 +56,7 @@ const TARGET_IDS = [
 const TARGET_ROLES = {
   scout: "openai/gpt-6-luna",
   researcher: "google/gemini-4-neon",
-  worker: "anthropic/claude-sonnet-5.5",
+  worker: "google/gemini-4-neon",
   reviewer: "anthropic/claude-opus-5.5",
   oracle: "openai/gpt-6.2-astra",
   "council-claude": "anthropic/claude-opus-5.5",
@@ -83,6 +83,7 @@ const legacySettings = () => ({
       "aperture-anthropic": {
         "council-gpt": { model: "aperture-anthropic/openai/gpt-6.1-sol" },
         researcher: { model: "aperture-anthropic/google/gemini-4-argon", thinking: "low" },
+        worker: { model: "aperture-anthropic/anthropic/claude-sonnet-5.5", thinking: "high" },
       },
       "github-copilot": { worker: { model: "github-copilot/example" } },
     },
@@ -114,7 +115,7 @@ try {
     assert.equal(settings.tuiMode, "inline");
     assert.equal(settings.quietStartup, "header");
     assert.equal(settings.defaultProvider, "aperture-anthropic");
-    assert.equal(settings.subagents.agentOverrides.worker.model, "aperture-anthropic/anthropic/claude-sonnet-5.5");
+    assert.equal(settings.subagents.agentOverrides.worker.model, "aperture-anthropic/google/gemini-4-neon");
     assert.equal(settings.subagents.agentOverrides.worker.custom, true);
     assert.deepEqual(settings.local, { nested: true });
     assert.deepEqual(json(paths.claude).hooks, { keep: true });
@@ -157,6 +158,9 @@ try {
     const conflicts = [
       { agentOverridesByProvider: { "aperture-anthropic": { worker: { model: "github-copilot/claude-sonnet-5.5" } } } },
       { agentOverridesByProvider: { "aperture-anthropic": { "council-gpt": { model: false } } } },
+      { agentOverrides: { worker: { model: "aperture-anthropic/anthropic/claude-opus-5.5" } } },
+      { agentOverridesByProvider: { "aperture-anthropic": { worker: { model: "aperture-anthropic/anthropic/claude-opus-5.5" } } } },
+      { agentOverridesByProvider: { "aperture-anthropic": { worker: { model: "aperture-anthropic/anthropic/claude-sonnet-5.5-extra" } } } },
       { agentOverrides: { "council-claude": { model: "github-copilot/claude-opus-5.5" } } },
       { modelScope: { enforce: true, strict: true, allow: ["github-copilot/*"] } },
       { modelScope: { enforce: true, strict: true, allow: ["aperture-anthropic/*"], agents: { worker: { allow: ["github-copilot/*"] } } } },
@@ -180,9 +184,9 @@ try {
   }
   {
     const compatible = [
-      { agentOverridesByProvider: { "github-copilot": { worker: { model: "github-copilot/example" } }, "aperture-anthropic": { worker: { model: "aperture-anthropic/anthropic/claude-sonnet-5.5", thinking: "high" } } } },
+      { agentOverridesByProvider: { "github-copilot": { worker: { model: "github-copilot/example" } }, "aperture-anthropic": { worker: { model: "aperture-anthropic/google/gemini-4-neon", thinking: "high" } } } },
       { agentOverrides: { "council-gpt": { model: "aperture-anthropic/openai/gpt-6.1-sol" } } },
-      { modelScope: { enforce: true, strict: true, allow: ["APERTURE-ANTHROPIC/*"], agents: { worker: { allow: ["aperture-anthropic/anthropic/claude-*.5"] } } } },
+      { modelScope: { enforce: true, strict: true, allow: ["APERTURE-ANTHROPIC/*"], agents: { worker: { allow: ["aperture-anthropic/google/gemini-*"] } } } },
       { modelScope: { enforce: true, strict: false, allow: ["github-copilot/*"] } },
       { modelScope: { enforce: true, strict: true, agents: { unrelated: { allow: ["github-copilot/*"] }, worker: { enforce: false, allow: ["github-copilot/*"] } } } },
       { modelScope: { enforce: true, strict: true, allow: ["scoped", "aperture-anthropic/*"] } },
@@ -336,6 +340,7 @@ try {
         assert.equal(settings.subagents.agentOverridesByProvider["aperture-anthropic"]["council-gpt"].model, "aperture-anthropic/openai/gpt-6.2-sol");
         assert.equal(settings.subagents.agentOverridesByProvider["aperture-anthropic"].researcher.model, "aperture-anthropic/google/gemini-4-neon");
         assert.equal(settings.subagents.agentOverridesByProvider["aperture-anthropic"].researcher.thinking, "low");
+        assert.deepEqual(settings.subagents.agentOverridesByProvider["aperture-anthropic"].worker, { model: "aperture-anthropic/google/gemini-4-neon", thinking: "high" });
         assert.equal(settings.subagents.agentOverridesByProvider["github-copilot"].worker.model, "github-copilot/example");
         assert.equal(settings.theme, "custom");
         assert.deepEqual(settings.local, { nested: true });
@@ -351,6 +356,44 @@ try {
       }
     }
     console.log("PASS: exact legacy catalogs and routes migrate once, idempotently, preserving unrelated settings");
+  }
+  {
+    // Already-installed eight-model provider with the exact previous Sonnet worker routes.
+    const seed = fixture("current-catalog-seed");
+    assert.equal(seed.run("apply").status, 0);
+    const { paths, run } = fixture("current-catalog-worker");
+    const current = json(seed.paths.settings);
+    current.subagents.agentOverrides.worker = { model: "aperture-anthropic/anthropic/claude-sonnet-5.5", thinking: "low", custom: true };
+    current.subagents.agentOverridesByProvider = {
+      "aperture-anthropic": { worker: { model: "aperture-anthropic/anthropic/claude-sonnet-5.5", thinking: "high" } },
+      "github-copilot": { worker: { model: "github-copilot/example" } },
+    };
+    writeFileSync(paths.settings, `${JSON.stringify(current)}\n`);
+    writeFileSync(paths.models, readFileSync(seed.paths.models), { mode: 0o640 });
+    const modelsBefore = readFileSync(paths.models, "utf8");
+    const checked = run("check-pi");
+    assert.equal(checked.status, 0, checked.stderr);
+    assert.match(checked.stdout, /models\.json: unchanged/);
+    assert.match(checked.stdout, /settings\.json: would change/);
+    assert.equal(readFileSync(paths.settings, "utf8"), `${JSON.stringify(current)}\n`);
+    assert.equal(run("apply-pi").status, 0);
+    const settings = json(paths.settings);
+    assert.equal(readFileSync(paths.models, "utf8"), modelsBefore, "eight-model provider bytes changed");
+    assert.deepEqual(json(paths.models).providers["aperture-anthropic"].models.map((m) => m.id), TARGET_IDS);
+    assert.deepEqual(settings.subagents.agentOverrides.worker, { model: "aperture-anthropic/google/gemini-4-neon", thinking: "low", custom: true });
+    assert.deepEqual(settings.subagents.agentOverridesByProvider, {
+      "aperture-anthropic": { worker: { model: "aperture-anthropic/google/gemini-4-neon", thinking: "high" } },
+      "github-copilot": { worker: { model: "github-copilot/example" } },
+    });
+    for (const [role, id] of Object.entries(TARGET_ROLES)) assert.equal(settings.subagents.agentOverrides[role].model, `aperture-anthropic/${id}`, role);
+    const after = contents(paths);
+    const repeated = run("check-pi");
+    assert.match(repeated.stdout, /models\.json: unchanged/);
+    assert.match(repeated.stdout, /settings\.json: unchanged/);
+    assert.equal(run("apply-pi").status, 0);
+    assert.deepEqual(contents(paths), after);
+    for (const path of Object.values(paths)) noScratchFiles(path);
+    console.log("PASS: installed eight-model catalog keeps its bytes while the exact previous Sonnet worker routes migrate to Neon");
   }
   {
     const legacy = legacyBlocks()[1];

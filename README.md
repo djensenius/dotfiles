@@ -1495,7 +1495,7 @@ This persists Claude Code and Pi routing to `http://ai` on the **current
 tailnet**; it does not change Copilot CLI's provider or model. Pi uses the
 Anthropic Messages API via `aperture-anthropic`: its default is
 `openai/gpt-6.2-sol`, with scout `openai/gpt-6-luna`, researcher
-`google/gemini-4-neon`, worker `anthropic/claude-sonnet-5.5`, reviewer
+`google/gemini-4-neon`, worker `google/gemini-4-neon`, reviewer
 `anthropic/claude-opus-5.5`, and oracle `openai/gpt-6.2-astra`. Claude Code
 uses `anthropic/claude-opus-5.5`, `ANTHROPIC_BASE_URL=http://ai`, and the
 Aperture CLI Anthropic backend's `ANTHROPIC_AUTH_TOKEN=-`. Unrelated Claude
@@ -1551,13 +1551,21 @@ Both commands require Aperture to be active for Pi already and fail without
 writing otherwise. They upgrade only the exact previously generated six-model
 provider block and exact previously managed routes (default
 `openai/gpt-6.1-sol`, researcher or council-GPT pinned to the old Argon or
-6.1-Sol model in ordinary or provider-scoped overrides), which are rewritten
+6.1-Sol model, or worker pinned to the previous
+`aperture-anthropic/anthropic/claude-sonnet-5.5` route, in ordinary or
+provider-scoped overrides), which are rewritten
 to the new targets; any edited provider, extra model, custom route or
 credential is reported as a conflict and left untouched. They read `auth.json`
 only to refuse a conflicting credential and never print it. Run `/reload` in
 Pi afterwards and check `/subagents-models`. Like the combined opt-in, the two
 files are rolled back on a write failure but are not a crash-atomic
 transaction; restore the backups if an interruption leaves them inconsistent.
+Worker now routes to Neon instead of Sonnet 5.5; Sonnet stays in the
+catalog and selectable. Any other worker model is a custom route and remains a
+conflict. `check-pi` and `check` are static configuration validation only: they
+do not contact `http://ai` or establish that the current tailnet, gateway or
+Neon is reachable. The catalog is static, with no model autodiscovery and no
+automatic fallback to another model or endpoint if Neon is unavailable.
 A future idea, not implemented: gateway-endpoint profiles and an explicit
 model-list refresh command could replace hand-checking `/v1/models`; nothing
 here switches endpoints or falls back automatically.
