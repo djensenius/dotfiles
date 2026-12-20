@@ -1500,10 +1500,15 @@ Anthropic Messages API via `aperture-anthropic`: its default is
 uses `anthropic/claude-opus-5.5`, `ANTHROPIC_BASE_URL=http://ai`, and the
 Aperture CLI Anthropic backend's `ANTHROPIC_AUTH_TOKEN=-`. Unrelated Claude
 settings and hooks are preserved. Pi's council Claude, Gemini and GPT profiles
-also use Aperture, with `anthropic/claude-opus-5.5`,
-`google/gemini-4-argon` and `openai/gpt-6.2-sol` respectively; the settings
-file also pins those three council models explicitly so they apply even if a
-profile symlink still points at an older checkout. The installer
+also use Aperture. The profile files in `ai-tools/profiles-aperture/` pin
+`anthropic/claude-opus-5.5`, `google/gemini-4-argon` and `openai/gpt-6.1-sol`;
+`openai/gpt-6.1-sol` is deliberately unchanged there because the installer links
+profiles straight to the checkout, so a host that pulls this change before
+migrating its catalog still has that model. Migration (`apply-pi` or
+`--aperture`) additionally writes explicit
+`subagents.agentOverrides` pins for the three council roles, and those win over
+profile frontmatter: migrated hosts therefore run council-GPT on
+`openai/gpt-6.2-sol` while the profile file still names 6.1 Sol. The installer
 switches its own profile symlinks, leaving unrelated profiles alone.
 
 The curated Pi catalog has eight models: `openai/gpt-6.2-sol`,
@@ -1556,9 +1561,6 @@ transaction; restore the backups if an interruption leaves them inconsistent.
 A future idea, not implemented: gateway-endpoint profiles and an explicit
 model-list refresh command could replace hand-checking `/v1/models`; nothing
 here switches endpoints or falls back automatically.
-
-Opt-in and later refreshes preserve existing unrelated Pi settings, including
-theme and thinking level; shared defaults are added only when absent.
 
 The Pi and Claude routing files are staged and checked before installation.
 If an ordinary write fails, previously installed files are rolled back when

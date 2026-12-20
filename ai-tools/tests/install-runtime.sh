@@ -1498,7 +1498,7 @@ const fs = require("fs"), path = require("path"), root = process.argv[2];
 for (const [name, oldModel, newModel] of [
   ["claude", "claude-opus-5.5", "anthropic/claude-opus-5.5"],
   ["gemini", "gemini-4-argon", "google/gemini-4-argon"],
-  ["gpt", "gpt-6.1-sol", "openai/gpt-6.2-sol"],
+  ["gpt", "gpt-6.1-sol", "openai/gpt-6.1-sol"],
 ]) {
   const file = `council-${name}.md`;
   const original = fs.readFileSync(path.join(root, "profiles", file), "utf8");
@@ -1508,7 +1508,7 @@ for (const [name, oldModel, newModel] of [
 NODE
   assert_contains 'model: aperture-anthropic/anthropic/claude-opus-5.5' "$root/pi-agent/agents/council-claude.md"
   assert_contains 'model: aperture-anthropic/google/gemini-4-argon' "$root/pi-agent/agents/council-gemini.md"
-  assert_contains 'model: aperture-anthropic/openai/gpt-6.2-sol' "$root/pi-agent/agents/council-gpt.md"
+  assert_contains 'model: aperture-anthropic/openai/gpt-6.1-sol' "$root/pi-agent/agents/council-gpt.md"
   assert_contains 'personal profile' "$root/pi-agent/agents/personal.md"
   assert_json "$root/home/.claude/settings.json" \
     'value.model === "anthropic/claude-opus-5.5" && value.env.ANTHROPIC_BASE_URL === "http://ai" && value.env.ANTHROPIC_AUTH_TOKEN === "-" && value.env.OTHER === "keep" && value.hooks.PreToolUse[0].matcher === "Moshi" && value.hooks.Stop[0].hooks[0].command === "hindsight" && value.local === "keep"' "Claude routing and hooks"

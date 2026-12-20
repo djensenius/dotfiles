@@ -286,12 +286,21 @@ try {
     assert.ok(models.has(settings.defaultModel));
     // Role thinking is not written; pi-subagents built-in defaults and profile frontmatter apply.
     for (const config of Object.values(settings.subagents.agentOverrides)) assert.equal("thinking" in config, false);
-    for (const name of ["claude", "gemini", "gpt"]) {
+    // Profile frontmatter: council-gpt stays on 6.1 Sol (present in old and new catalogs) because
+    // profiles are symlinked from the checkout; the migrated explicit override (6.2 Sol) wins.
+    const profileModels = { claude: "anthropic/claude-opus-5.5", gemini: "google/gemini-4-argon", gpt: "openai/gpt-6.1-sol" };
+    for (const [name, profileModel] of Object.entries(profileModels)) {
       const frontmatter = readFileSync(join(root, `ai-tools/profiles-aperture/council-${name}.md`), "utf8").split("---")[1];
-      assert.match(frontmatter, new RegExp(`^model: aperture-anthropic/${TARGET_ROLES[`council-${name}`]}$`, "m"));
+      assert.match(frontmatter, new RegExp(`^model: aperture-anthropic/${profileModel}$`, "m"));
       assert.match(frontmatter, /^thinking: high$/m);
+      assert.ok(models.has(profileModel), `${name} profile model missing from migrated catalog`);
+      // Old (unmigrated) hosts that pulled the profiles can still resolve every profile model.
+      for (const [index, block] of legacyBlocks().entries()) {
+        assert.ok(block.models.some((m) => m.id === profileModel), `${name} profile model missing from legacy block ${index}`);
+      }
     }
-    console.log("PASS: every role, council and default resolves to a curated model matching the profiles");
+    assert.equal(settings.subagents.agentOverrides["council-gpt"].model, "aperture-anthropic/openai/gpt-6.2-sol");
+    console.log("PASS: every role, council and default resolves to a curated model; profiles stay resolvable on legacy catalogs");
   }
   {
     const legacy = legacyBlocks();
