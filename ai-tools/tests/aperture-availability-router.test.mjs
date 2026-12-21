@@ -85,11 +85,24 @@ const BASE_APERTURE_MODELS = [
   },
   {
     provider: APERTURE_PROVIDER,
+    id: "anthropic/claude-sonnet-5.6",
+    api: "anthropic-messages",
+    baseUrl: "http://ai",
+    reasoning: true,
+    thinkingLevelMap: { off: null, minimal: null, xhigh: "xhigh", max: "max" },
+    compat: { forceAdaptiveThinking: true, supportsTemperature: false },
+    input: ["text", "image"],
+    contextWindow: 1_000_000,
+    maxTokens: 128_000,
+  },
+  {
+    provider: APERTURE_PROVIDER,
     id: "anthropic/claude-sonnet-5.5",
     api: "anthropic-messages",
     baseUrl: "http://ai",
     reasoning: true,
     thinkingLevelMap: { off: null, minimal: null, xhigh: "xhigh", max: "max" },
+    compat: { forceAdaptiveThinking: true, supportsTemperature: false },
     input: ["text", "image"],
     contextWindow: 1_000_000,
     maxTokens: 128_000,
@@ -876,17 +889,19 @@ test("[offline fixture] direct subagent single/tasks/chain routing: fallback, sa
   });
   try {
     const q = createQueueFetch([
-      // 1. single worker -> fallback to claude-sonnet-5.5
-      makeCatalogResponse(["anthropic/claude-sonnet-5.5"]),
+      // 1. single worker -> fallback to claude-sonnet-5.6
+      makeCatalogResponse(["anthropic/claude-sonnet-5.6"]),
       // 2. single worker next call -> preferred gemini-4-neon returns (same alias reflects fresh catalog!)
-      makeCatalogResponse(["google/gemini-4-neon", "anthropic/claude-sonnet-5.5"]),
-      // 3. mixed tasks[] batch -> worker gets fallback, reviewer untouched, explicit researcher untouched
+      makeCatalogResponse(["google/gemini-4-neon", "anthropic/claude-sonnet-5.6"]),
+      // 2c. single worker when catalog advertises ONLY old Sonnet 5.5 (Neon & Sonnet 5.6 absent) -> BLOCKED (no third fallback)
       makeCatalogResponse(["anthropic/claude-sonnet-5.5"]),
+      // 3. mixed tasks[] batch -> worker gets fallback, reviewer untouched, explicit researcher untouched
+      makeCatalogResponse(["anthropic/claude-sonnet-5.6"]),
       // 4. all-or-nothing batch failure: first leaf succeeds, second leaf fails discovery -> ZERO mutations
       makeCatalogResponse(["google/gemini-4-neon"]),
       makeCatalogResponse([]),
       // 5. options.chain (sequential + parallel) with workflow-scripts disabled
-      makeCatalogResponse(["anthropic/claude-sonnet-5.5"]),
+      makeCatalogResponse(["anthropic/claude-sonnet-5.6"]),
       makeCatalogResponse(["google/gemini-4-argon"]),
     ]);
 
@@ -914,7 +929,7 @@ test("[offline fixture] direct subagent single/tasks/chain routing: fallback, sa
       agent: "worker",
       task: "implement feature",
       label: "impl",
-      model: `${APERTURE_PROVIDER}/anthropic/claude-sonnet-5.5`,
+      model: `${APERTURE_PROVIDER}/anthropic/claude-sonnet-5.6`,
     });
 
     // 2. Single worker next call — preferred back -> picks gemini-4-neon
@@ -922,7 +937,7 @@ test("[offline fixture] direct subagent single/tasks/chain routing: fallback, sa
     assert.equal(await host.emit("tool_call", { toolName: "subagent", input: single2 }), undefined);
     assert.equal(single2.model, `${APERTURE_PROVIDER}/google/gemini-4-neon`);
 
-    // 2b. Protected role (reviewer) & explicit physical model -> UNTOUCHED, zero GET!
+    // 2b. Protected role (reviewer) & explicit physical models (including retained Sonnet 5.5 pin) -> UNTOUCHED, zero GET!
     const callsBeforeUntouched = q.calls.length;
     const revInput = { agent: "reviewer", task: "review" };
     assert.equal(await host.emit("tool_call", { toolName: "subagent", input: revInput }), undefined);
@@ -932,12 +947,24 @@ test("[offline fixture] direct subagent single/tasks/chain routing: fallback, sa
     assert.equal(await host.emit("tool_call", { toolName: "subagent", input: explicitInput }), undefined);
     assert.equal(explicitInput.model, `${APERTURE_PROVIDER}/openai/gpt-6-luna`);
 
+    // Explicit per-run Sonnet 5.5 pin must remain unchanged (never rewritten to Sonnet 5.6)
+    const explicitLegacySonnet = { agent: "worker", task: "pinned-legacy", model: `${APERTURE_PROVIDER}/anthropic/claude-sonnet-5.5` };
+    assert.equal(await host.emit("tool_call", { toolName: "subagent", input: explicitLegacySonnet }), undefined);
+    assert.equal(explicitLegacySonnet.model, `${APERTURE_PROVIDER}/anthropic/claude-sonnet-5.5`);
+
     // subagent_resume & options.reuseFrom -> untouched, zero GET!
     assert.equal(await host.emit("tool_call", { toolName: "subagent_resume", input: { id: "abc", message: "continue" } }), undefined);
     const reuseInput = { tasks: [{ agent: "worker", task: "a" }], options: { reuseFrom: "old-run-id" } };
     assert.equal(await host.emit("tool_call", { toolName: "subagent", input: reuseInput }), undefined);
     assert.equal(reuseInput.tasks[0].model, undefined);
     assert.equal(q.calls.length, callsBeforeUntouched);
+
+    // 2c. Regression: catalog advertises ONLY old Sonnet 5.5 while Neon & Sonnet 5.6 are absent -> BLOCKED, no mutation
+    const legacyOnlyInput = { agent: "worker", task: "no-legacy-fallback" };
+    const legacyOnlyBlk = await host.emit("tool_call", { toolName: "subagent", input: legacyOnlyInput });
+    assert.equal(legacyOnlyBlk?.block, true);
+    assert.match(legacyOnlyBlk.reason, /no_approved_model_advertised/i);
+    assert.equal(legacyOnlyInput.model, undefined);
 
     // 3. Mixed tasks[] batch
     const mixedBatch = {
@@ -948,7 +975,7 @@ test("[offline fixture] direct subagent single/tasks/chain routing: fallback, sa
       ],
     };
     assert.equal(await host.emit("tool_call", { toolName: "subagent", input: mixedBatch }), undefined);
-    assert.equal(mixedBatch.tasks[0].model, `${APERTURE_PROVIDER}/anthropic/claude-sonnet-5.5`);
+    assert.equal(mixedBatch.tasks[0].model, `${APERTURE_PROVIDER}/anthropic/claude-sonnet-5.6`);
     assert.equal(mixedBatch.tasks[1].model, undefined);
     assert.equal(mixedBatch.tasks[2].model, `${APERTURE_PROVIDER}/google/gemini-4-argon`);
 
@@ -979,10 +1006,10 @@ test("[offline fixture] direct subagent single/tasks/chain routing: fallback, sa
       },
     };
     assert.equal(await host.emit("tool_call", { toolName: "subagent", input: chainInput }), undefined);
-    assert.equal(chainInput.options.chain[0].model, `${APERTURE_PROVIDER}/anthropic/claude-sonnet-5.5`);
+    assert.equal(chainInput.options.chain[0].model, `${APERTURE_PROVIDER}/anthropic/claude-sonnet-5.6`);
     assert.equal(chainInput.options.chain[1].parallel[0].model, `${APERTURE_PROVIDER}/google/gemini-4-argon`);
     assert.equal(chainInput.options.chain[1].parallel[1].model, undefined);
-    assert.equal(q.calls.length, 7);
+    assert.equal(q.calls.length, 8);
   } finally {
     fx.cleanup();
   }
@@ -1001,7 +1028,7 @@ test("[offline fixture] direct subagent guards: project shadow, higher pin, plac
   try {
     const q = createQueueFetch([
       // Used only for scope-denial test where fallback sonnet is rejected by second preflight
-      makeCatalogResponse(["anthropic/claude-sonnet-5.5"]),
+      makeCatalogResponse(["anthropic/claude-sonnet-5.6"]),
     ]);
 
     const host = createFakePiHost({
@@ -1016,7 +1043,7 @@ test("[offline fixture] direct subagent guards: project shadow, higher pin, plac
         roles: {
           // Scope rejection on fallback candidate
           worker: {
-            rejectModel: `${APERTURE_PROVIDER}/anthropic/claude-sonnet-5.5`,
+            rejectModel: `${APERTURE_PROVIDER}/anthropic/claude-sonnet-5.6`,
             rejectCode: "model_scope",
           },
         },
@@ -1179,16 +1206,18 @@ test("[offline fixture] dynamic workflow: prepare tool advice, subagent_launch a
   const fx = makeTempAgentFixture();
   try {
     const q = createQueueFetch([
-      // 1. prepare tool: preferred absent -> recommends fallback sonnet (advice only, no launch)
+      // 1. prepare tool: preferred absent -> recommends fallback sonnet 5.6 (advice only, no launch)
+      makeCatalogResponse(["anthropic/claude-sonnet-5.6"]),
+      // 1b. prepare tool: catalog advertises ONLY old Sonnet 5.5 -> error (no third automatic fallback)
       makeCatalogResponse(["anthropic/claude-sonnet-5.5"]),
       // 2. subagent_launch with explicit prepared pin still advertised -> permitted, untouched
-      makeCatalogResponse(["anthropic/claude-sonnet-5.5"]),
+      makeCatalogResponse(["anthropic/claude-sonnet-5.6"]),
       // 3. subagent_launch with delayed pin disappearance -> BLOCKED, never reselected
       makeCatalogResponse(["google/gemini-4-neon"]),
       // 4. subagent_launch with NO explicit model & preferred advertised -> permitted, untouched
       makeCatalogResponse(["google/gemini-4-neon"]),
       // 5. subagent_launch with NO explicit model & preferred absent -> BLOCKED with prepare-and-pin instruction, ZERO mutation
-      makeCatalogResponse(["anthropic/claude-sonnet-5.5"]),
+      makeCatalogResponse(["anthropic/claude-sonnet-5.6"]),
     ]);
 
     const host = createFakePiHost({
@@ -1212,9 +1241,14 @@ test("[offline fixture] dynamic workflow: prepare tool advice, subagent_launch a
     assert.ok(prepTool);
     const prepRes = await prepTool.execute("tc-1", { role: "worker", cwd: fx.workDir }, undefined, undefined, host.ctx);
     assert.equal(prepRes.isError, false);
-    assert.equal(prepRes.details.model, `${APERTURE_PROVIDER}/anthropic/claude-sonnet-5.5`);
+    assert.equal(prepRes.details.model, `${APERTURE_PROVIDER}/anthropic/claude-sonnet-5.6`);
     assert.equal(prepRes.details.fallbackUsed, true);
     assert.equal(prepRes.details.adviceOnly, true);
+
+    // 1b. Prepare tool regression: catalog advertises ONLY old Sonnet 5.5 -> error, never recommends 5.5
+    const prepLegacyOnly = await prepTool.execute("tc-1b", { role: "worker", cwd: fx.workDir }, undefined, undefined, host.ctx);
+    assert.equal(prepLegacyOnly.isError, true);
+    assert.equal(prepLegacyOnly.details.code, "no_approved_model_advertised");
 
     // 2. subagent_launch with explicit prepared pin still advertised -> allowed, zero mutation
     const launchExplicitOk = {
@@ -1229,6 +1263,20 @@ test("[offline fixture] dynamic workflow: prepare tool advice, subagent_launch a
     assert.equal(launchExplicitOk.model, prepRes.details.model);
     assert.equal(launchExplicitOk.agent, "worker");
 
+    // 2b. subagent_launch with explicit per-run Sonnet 5.5 pin -> preserved unchanged (not rewritten to 5.6)
+    const callsBeforeLegacyPin = q.calls.length;
+    const launchExplicitLegacySonnet = {
+      workflowRunId: "wf-1",
+      key: "step1b",
+      agent: "worker",
+      task: "work-legacy",
+      cwd: fx.workDir,
+      model: `${APERTURE_PROVIDER}/anthropic/claude-sonnet-5.5`,
+    };
+    assert.equal(await host.emit("tool_call", { toolName: "subagent_launch", input: launchExplicitLegacySonnet }), undefined);
+    assert.equal(launchExplicitLegacySonnet.model, `${APERTURE_PROVIDER}/anthropic/claude-sonnet-5.5`);
+    assert.equal(q.calls.length, callsBeforeLegacyPin);
+
     // 3. subagent_launch when prepared/staged pin disappeared at delayed admission -> BLOCKED, never silently reselected!
     const launchPinGone = {
       workflowRunId: "wf-1",
@@ -1236,12 +1284,12 @@ test("[offline fixture] dynamic workflow: prepare tool advice, subagent_launch a
       agent: "worker",
       task: "work",
       cwd: fx.workDir,
-      model: `${APERTURE_PROVIDER}/anthropic/claude-sonnet-5.5`,
+      model: `${APERTURE_PROVIDER}/anthropic/claude-sonnet-5.6`,
     };
     const pinGoneBlk = await host.emit("tool_call", { toolName: "subagent_launch", input: launchPinGone });
     assert.equal(pinGoneBlk?.block, true);
     assert.match(pinGoneBlk.reason, /no longer advertised at admission/i);
-    assert.equal(launchPinGone.model, `${APERTURE_PROVIDER}/anthropic/claude-sonnet-5.5`);
+    assert.equal(launchPinGone.model, `${APERTURE_PROVIDER}/anthropic/claude-sonnet-5.6`);
 
     // 4. subagent_launch with no explicit model when preferred IS freshly advertised -> allowed, zero mutation
     const launchNoModelOk = {
@@ -1393,7 +1441,7 @@ test("[offline fixture] project trust placement, external runner, unverified too
     assert.equal(qExt.calls.length, 0);
 
     // 4. Thinking ceiling denial on fallback -> BLOCKED and input.model untouched
-    const qCeil = createQueueFetch([makeCatalogResponse(["anthropic/claude-sonnet-5.5"])]);
+    const qCeil = createQueueFetch([makeCatalogResponse(["anthropic/claude-sonnet-5.6"])]);
     const ceilHost = createFakePiHost({
       flags: { [FLAG_ROLES]: "worker" },
       cwd: fx.workDir,
@@ -1405,7 +1453,7 @@ test("[offline fixture] project trust placement, external runner, unverified too
       overrides: {
         roles: {
           worker: {
-            rejectModel: `${APERTURE_PROVIDER}/anthropic/claude-sonnet-5.5`,
+            rejectModel: `${APERTURE_PROVIDER}/anthropic/claude-sonnet-5.6`,
             rejectCode: "thinking_ceiling",
           },
         },
@@ -1807,6 +1855,18 @@ test(
               env: process.env,
               targetModelId: "google/gemini-4-neon",
             });
+            const sonnet56Transport = validateApertureTransportPreconditions({
+              modelRegistry: ctx.modelRegistry,
+              agentDir: ${JSON.stringify(agentDir)},
+              env: process.env,
+              targetModelId: "anthropic/claude-sonnet-5.6",
+            });
+            const sonnet55Transport = validateApertureTransportPreconditions({
+              modelRegistry: ctx.modelRegistry,
+              agentDir: ${JSON.stringify(agentDir)},
+              env: process.env,
+              targetModelId: "anthropic/claude-sonnet-5.5",
+            });
             const tools = pi.getAllTools().map((t) => t.name);
             const commands = pi.getCommands().map((c) => c.name);
             console.error("NATIVE_PROBE:" + JSON.stringify({
@@ -1822,6 +1882,10 @@ test(
               solTransportReason: solTransport.reason ?? null,
               neonTransportOk: neonTransport.ok,
               neonTransportReason: neonTransport.reason ?? null,
+              sonnet56TransportOk: sonnet56Transport.ok,
+              sonnet56TransportReason: sonnet56Transport.reason ?? null,
+              sonnet55TransportOk: sonnet55Transport.ok,
+              sonnet55TransportReason: sonnet55Transport.reason ?? null,
               hasPrepareTool: tools.includes(${JSON.stringify(PREPARE_TOOL_NAME)}),
               hasSubagentTool: tools.includes("subagent"),
               hasSubagentLaunch: tools.includes("subagent_launch"),
@@ -1879,6 +1943,8 @@ test(
       assert.equal(probeData.builtinCheckOk, true, "verifyBuiltinAgentFile must pass against real pi-subagents contract");
       assert.equal(probeData.solTransportOk, true, `Sol transport preconditions failed: ${probeData.solTransportReason}`);
       assert.equal(probeData.neonTransportOk, true, `Neon transport preconditions failed: ${probeData.neonTransportReason}`);
+      assert.equal(probeData.sonnet56TransportOk, true, `Sonnet 5.6 transport preconditions failed: ${probeData.sonnet56TransportReason}`);
+      assert.equal(probeData.sonnet55TransportOk, true, `Sonnet 5.5 transport preconditions failed: ${probeData.sonnet55TransportReason}`);
       assert.equal(probeData.hasPrepareTool, true);
       assert.equal(probeData.hasSubagentTool, true);
       assert.equal(probeData.hasSubagentLaunch, true);

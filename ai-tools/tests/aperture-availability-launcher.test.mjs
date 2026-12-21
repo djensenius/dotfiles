@@ -101,6 +101,7 @@ function makeModelsJson() {
     "openai/gpt-6-luna",
     "google/gemini-4-neon",
     "google/gemini-4-argon",
+    "anthropic/claude-sonnet-5.6",
     "anthropic/claude-sonnet-5.5",
     "anthropic/claude-opus-5.5",
     "openai/gpt-6.2-astra",
@@ -603,24 +604,26 @@ test(
       assert.match(notifyEvt.message, /enabledRoles: main, worker, researcher/);
       assert.match(notifyEvt.message, /zero requests performed/);
 
-      // 4. Explicit physical --model respected even with main,worker enabled
-      const explicitPinRpc = runRpc(
-        [
-          `--${FLAG_ROLES}`,
-          "main,worker",
-          "--model",
-          `${APERTURE_PROVIDER}/openai/gpt-6.1-sol`,
-          "--no-extensions",
-          "--no-session",
-          "--mode",
-          "rpc",
-        ],
-        ['{"type":"get_state"}'],
-      );
-      const explicitPinState = explicitPinRpc.events.find((e) => e.type === "response" && e.command === "get_state");
-      assert.equal(explicitPinState?.success, true);
-      assert.equal(explicitPinState.data.model.id, "openai/gpt-6.1-sol");
-      assert.equal(explicitPinState.data.model.api, "anthropic-messages");
+      // 4. Explicit physical --model respected even with main,worker enabled (including retained Sonnet 5.5 pin)
+      for (const pinnedId of ["openai/gpt-6.1-sol", "anthropic/claude-sonnet-5.5"]) {
+        const explicitPinRpc = runRpc(
+          [
+            `--${FLAG_ROLES}`,
+            "main,worker",
+            "--model",
+            `${APERTURE_PROVIDER}/${pinnedId}`,
+            "--no-extensions",
+            "--no-session",
+            "--mode",
+            "rpc",
+          ],
+          ['{"type":"get_state"}'],
+        );
+        const explicitPinState = explicitPinRpc.events.find((e) => e.type === "response" && e.command === "get_state");
+        assert.equal(explicitPinState?.success, true);
+        assert.equal(explicitPinState.data.model.id, pinnedId);
+        assert.equal(explicitPinState.data.model.api, "anthropic-messages");
+      }
 
       // 5. Config file opt-in verifies prepare tool registration and preserves user files & non-ambient layout
       const policyPath = path.join(tmp, "policy.json");

@@ -32,6 +32,7 @@ const FULL_CONFIGURED_REGISTRY = configuredEntries([
   "openai/gpt-6-luna",
   "google/gemini-4-neon",
   "google/gemini-4-argon",
+  "anthropic/claude-sonnet-5.6",
   "anthropic/claude-sonnet-5.5",
   "anthropic/claude-opus-5.5",
   "openai/gpt-6.2-astra",
@@ -114,7 +115,7 @@ test("deep-frozen approved role chains, policy constants, and stateless exports"
   assert.deepEqual(APPROVED_ROLES, ["main", "worker", "researcher"]);
   assert.deepEqual(APPROVED_ROLE_CHAINS, {
     main: ["openai/gpt-6.2-sol", "openai/gpt-6.1-sol"],
-    worker: ["google/gemini-4-neon", "anthropic/claude-sonnet-5.5"],
+    worker: ["google/gemini-4-neon", "anthropic/claude-sonnet-5.6"],
     researcher: ["google/gemini-4-neon", "google/gemini-4-argon"],
   });
 
@@ -158,7 +159,7 @@ test("deep-frozen approved role chains, policy constants, and stateless exports"
 test("pure selection preserves exact approved order across main, worker, and researcher", () => {
   const cases = [
     { role: "main", preferred: "openai/gpt-6.2-sol", fallback: "openai/gpt-6.1-sol" },
-    { role: "worker", preferred: "google/gemini-4-neon", fallback: "anthropic/claude-sonnet-5.5" },
+    { role: "worker", preferred: "google/gemini-4-neon", fallback: "anthropic/claude-sonnet-5.6" },
     { role: "researcher", preferred: "google/gemini-4-neon", fallback: "google/gemini-4-argon" },
   ];
 
@@ -197,15 +198,16 @@ test("pure selection preserves exact approved order across main, worker, and res
   const mixedRegistry = [
     { provider: "github-copilot", id: "openai/gpt-6.2-sol", name: "Copilot Sol" },
     { provider: APERTURE_PROVIDER, id: "google/gemini-4-neon", reasoning: true },
+    { provider: APERTURE_PROVIDER, id: "anthropic/claude-sonnet-5.6", api: "anthropic-messages" },
     { provider: APERTURE_PROVIDER, id: "anthropic/claude-sonnet-5.5", api: "anthropic-messages" },
   ];
   const objectHit = selectRoleModel({
     role: "worker",
     configuredModels: mixedRegistry,
-    discoveredModels: ["anthropic/claude-sonnet-5.5"],
+    discoveredModels: ["anthropic/claude-sonnet-5.5", "anthropic/claude-sonnet-5.6"],
   });
   assert.equal(objectHit.ok, true);
-  assert.equal(objectHit.selectedModel, "anthropic/claude-sonnet-5.5");
+  assert.equal(objectHit.selectedModel, "anthropic/claude-sonnet-5.6");
   assert.equal(objectHit.fallbackUsed, true);
 });
 
@@ -256,7 +258,7 @@ test("pure selection rejects unroutable roles, unsupported providers, empty cata
   assert.equal(emptyCatalog.reason, "no_approved_model_advertised");
   assert.equal(emptyCatalog.selectedModel, null);
 
-  // Fast variants, prefixed aliases, short names, case variants, and other-role models never match.
+  // Fast variants, prefixed aliases, short names, case variants, retained rollback models, and other-role models never match.
   const nonExact = selectRoleModel({
     role: "worker",
     configuredModels: FULL_CONFIGURED_REGISTRY,
@@ -266,25 +268,39 @@ test("pure selection rejects unroutable roles, unsupported providers, empty cata
       "gemini-4-neon",
       "GOOGLE/GEMINI-4-NEON",
       "google/gemini-4-argon",
+      "anthropic/claude-sonnet-5.5",
       "anthropic/claude-opus-5.5",
+      "anthropic/claude-opus-5.6",
       "openai/gpt-6-luna",
     ],
   });
   assert.equal(nonExact.ok, false);
   assert.equal(nonExact.reason, "no_approved_model_advertised");
   assert.equal(nonExact.selectedModel, null);
+
+  // Regression: when the 9-model catalog retains old Sonnet 5.5 and Neon + Sonnet 5.6 are absent,
+  // advertising only old Sonnet 5.5 must NOT act as a third automatic worker fallback.
+  const legacySonnetOnly = selectRoleModel({
+    role: "worker",
+    configuredModels: FULL_CONFIGURED_REGISTRY,
+    discoveredModels: ["anthropic/claude-sonnet-5.5"],
+  });
+  assert.equal(legacySonnetOnly.ok, false);
+  assert.equal(legacySonnetOnly.reason, "no_approved_model_advertised");
+  assert.equal(legacySonnetOnly.selectedModel, null);
+  assert.equal(legacySonnetOnly.fallbackUsed, false);
 });
 
 test("pure selection enforces strict registry/catalog shapes and rejects configured drift", () => {
   // Preferred missing from configured registry, even when fallback is configured & advertised.
   for (const discoveredModels of [
-    ["anthropic/claude-sonnet-5.5"],
-    ["google/gemini-4-neon", "anthropic/claude-sonnet-5.5"],
+    ["anthropic/claude-sonnet-5.6"],
+    ["google/gemini-4-neon", "anthropic/claude-sonnet-5.6"],
     [],
   ]) {
     const drifted = selectRoleModel({
       role: "worker",
-      configuredModels: configuredEntries(["anthropic/claude-sonnet-5.5"]),
+      configuredModels: configuredEntries(["anthropic/claude-sonnet-5.6"]),
       discoveredModels,
     });
     assert.equal(drifted.ok, false);
@@ -298,9 +314,9 @@ test("pure selection enforces strict registry/catalog shapes and rejects configu
     role: "worker",
     configuredModels: [
       { provider: "other-provider", id: "google/gemini-4-neon" },
-      { provider: APERTURE_PROVIDER, id: "anthropic/claude-sonnet-5.5" },
+      { provider: APERTURE_PROVIDER, id: "anthropic/claude-sonnet-5.6" },
     ],
-    discoveredModels: ["google/gemini-4-neon", "anthropic/claude-sonnet-5.5"],
+    discoveredModels: ["google/gemini-4-neon", "anthropic/claude-sonnet-5.6"],
   });
   assert.equal(otherProviderOnly.ok, false);
   assert.equal(otherProviderOnly.reason, "configured_registry_drift");
@@ -310,7 +326,7 @@ test("pure selection enforces strict registry/catalog shapes and rejects configu
     role: "worker",
     configuredModels: configuredEntries([
       "aperture-anthropic/google/gemini-4-neon",
-      "aperture-anthropic/anthropic/claude-sonnet-5.5",
+      "aperture-anthropic/anthropic/claude-sonnet-5.6",
     ]),
     discoveredModels: ["google/gemini-4-neon"],
   });
@@ -320,18 +336,19 @@ test("pure selection enforces strict registry/catalog shapes and rejects configu
   // Optional configuredRoleModel mismatch is rejected as drift.
   const roleDrift = selectRoleModel({
     role: "worker",
-    configuredRoleModel: "anthropic/claude-sonnet-5.5",
+    configuredRoleModel: "anthropic/claude-sonnet-5.6",
     configuredModels: FULL_CONFIGURED_REGISTRY,
-    discoveredModels: ["google/gemini-4-neon", "anthropic/claude-sonnet-5.5"],
+    discoveredModels: ["google/gemini-4-neon", "anthropic/claude-sonnet-5.6"],
   });
   assert.equal(roleDrift.ok, false);
   assert.equal(roleDrift.reason, "configured_registry_drift");
 
-  // Preferred configured, omitted from catalog, fallback advertised but NOT configured.
+  // Preferred configured, omitted from catalog, fallback advertised but NOT configured
+  // (even when legacy Sonnet 5.5 is both configured and advertised, it is never a fallback).
   const fallbackNotConfigured = selectRoleModel({
     role: "worker",
-    configuredModels: configuredEntries(["google/gemini-4-neon"]),
-    discoveredModels: ["anthropic/claude-sonnet-5.5"],
+    configuredModels: configuredEntries(["google/gemini-4-neon", "anthropic/claude-sonnet-5.5"]),
+    discoveredModels: ["anthropic/claude-sonnet-5.6", "anthropic/claude-sonnet-5.5"],
   });
   assert.equal(fallbackNotConfigured.ok, false);
   assert.equal(fallbackNotConfigured.reason, "fallback_not_configured");
@@ -467,9 +484,10 @@ test("metadata client sends GET only to canonical http://ai/v1/models, passes re
 
 test("successive catalogs for the same role alias reflect each fresh response without caching", async () => {
   const catalogs = [
-    ["google/gemini-4-neon", "anthropic/claude-sonnet-5.5"],
+    ["google/gemini-4-neon", "anthropic/claude-sonnet-5.6"],
+    ["anthropic/claude-sonnet-5.6"],
+    ["google/gemini-4-neon", "anthropic/claude-sonnet-5.6"],
     ["anthropic/claude-sonnet-5.5"],
-    ["google/gemini-4-neon", "anthropic/claude-sonnet-5.5"],
     [],
   ];
   let fetchCalls = 0;
@@ -498,7 +516,7 @@ test("successive catalogs for the same role alias reflect each fresh response wi
     fetch: fakeFetch,
   });
   assert.equal(second.ok, true);
-  assert.equal(second.selectedModel, "anthropic/claude-sonnet-5.5");
+  assert.equal(second.selectedModel, "anthropic/claude-sonnet-5.6");
   assert.equal(second.fallbackUsed, true);
   assert.equal(second.observation.recordCount, 1);
 
@@ -519,9 +537,20 @@ test("successive catalogs for the same role alias reflect each fresh response wi
   assert.equal(fourth.ok, false);
   assert.equal(fourth.reason, "no_approved_model_advertised");
   assert.equal(fourth.selectedModel, null);
-  assert.equal(fourth.observation.recordCount, 0);
+  assert.equal(fourth.fallbackUsed, false);
+  assert.equal(fourth.observation.recordCount, 1);
 
-  assert.equal(fetchCalls, 4);
+  const fifth = await resolveRoleModel({
+    role: "worker",
+    configuredModels: FULL_CONFIGURED_REGISTRY,
+    fetch: fakeFetch,
+  });
+  assert.equal(fifth.ok, false);
+  assert.equal(fifth.reason, "no_approved_model_advertised");
+  assert.equal(fifth.selectedModel, null);
+  assert.equal(fifth.observation.recordCount, 0);
+
+  assert.equal(fetchCalls, 5);
 });
 
 test("successful discovery followed by fetch error cannot reuse prior observation or cache", async () => {
@@ -582,7 +611,7 @@ test("successful discovery followed by fetch error cannot reuse prior observatio
 
   const drift = await resolveRoleModel({
     role: "worker",
-    configuredModels: configuredEntries(["anthropic/claude-sonnet-5.5"]),
+    configuredModels: configuredEntries(["anthropic/claude-sonnet-5.6"]),
     fetch: fakeFetch,
   });
   assert.equal(drift.ok, false);

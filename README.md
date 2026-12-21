@@ -1732,12 +1732,15 @@ optional `model` and `include-custom-instructions`) into `ai-tools/copilot/agent
 
 ##### Opt-in Aperture availability routing (Pi root launcher)
 
-> **Stacked prerequisite:** This feature builds on the curated eight-model
+> **Stacked prerequisite:** This feature builds on the curated nine-model
 > Aperture Pi configuration from PR #581 (still required as the stacked base and
-> not yet merged to `main`). It is **disabled by default**, is **not**
-> auto-enabled by `./ai-tools/install.sh --aperture`, and makes **no** active
-> changes to `~/.pi/agent/settings.json`, `models.json`, `auth.json`,
-> `~/.claude`, or any installed package.
+> not yet merged to `main`), which adds gateway-verified
+> `anthropic/claude-sonnet-5.6`, retains `anthropic/claude-sonnet-5.5` for
+> rollback/explicit pins, and leaves `anthropic/claude-opus-5.6` pending (not
+> advertised). It is **disabled by default**, is **not** auto-enabled by
+> `./ai-tools/install.sh --aperture`, and makes **no** active changes to
+> `~/.pi/agent/settings.json`, `models.json`, `auth.json`, `~/.claude`, or any
+> installed package.
 
 When an Aperture tailnet gateway does not advertise every preferred model in the
 static catalog, the explicit root-only launcher
@@ -1766,9 +1769,25 @@ directly.
 | Role | Preferred model | Approved fallback | Automatic fallback? |
 | --- | --- | --- | --- |
 | `main` | `aperture-anthropic/openai/gpt-6.2-sol` | `aperture-anthropic/openai/gpt-6.1-sol` | Opt-in (`--aperture-availability-roles main` + virtual selection) |
-| `worker` | `aperture-anthropic/google/gemini-4-neon` | `aperture-anthropic/anthropic/claude-sonnet-5.5` | Opt-in (`worker`) |
+| `worker` | `aperture-anthropic/google/gemini-4-neon` | `aperture-anthropic/anthropic/claude-sonnet-5.6` | Opt-in (`worker`) |
 | `researcher` | `aperture-anthropic/google/gemini-4-neon` | `aperture-anthropic/google/gemini-4-argon` | Opt-in (`researcher`) |
 | `scout`, `reviewer`, `oracle`, council, all others | Configured physical model | None | Never downgraded |
+
+`google/gemini-4-neon` remains preferred for `worker`, with
+`anthropic/claude-sonnet-5.6` as the sole approved automatic fallback (verified
+against `GET http://ai/v1/models` on 2026-12-21: 243 entries, 1,000,000-token
+context, 128,000 max output, $2/$10 per million input/output tokens, mandatory
+efforts `low`..`max`; image input, cache pricing $0.10/$2.50 5-minute TTL vs.
+$4/MTok 1-hour upstream, and adaptive/temperature compat flags come from
+primary Anthropic documentation rather than the gateway). Retained
+`anthropic/claude-sonnet-5.5` stays configured and selectable in the nine-model
+catalog for rollback or explicit per-run pins—explicit
+`aperture-anthropic/anthropic/claude-sonnet-5.5` pins are preserved unchanged
+(never rewritten to `5.6`)—and is **not** a third automatic fallback tier.
+`anthropic/claude-opus-5.6` is **not** advertised by the private gateway
+(pending), so `reviewer` and `council-claude` remain on
+`anthropic/claude-opus-5.5` with no automatic downgrade and the passive
+`ANTHROPIC_MODEL` environment guard remains `anthropic/claude-opus-5.5`.
 
 ###### How routing works
 
@@ -1818,12 +1837,12 @@ directly.
 ```js
 // 1. In the parent turn, obtain a point-in-time physical candidate (nothing launched):
 //    aperture_prepare_subagent({ role: "worker", cwd: "/path/to/worktree" })
-//    -> details.model === "aperture-anthropic/anthropic/claude-sonnet-5.5"
+//    -> details.model === "aperture-anthropic/anthropic/claude-sonnet-5.6"
 //
 // 2. Pass the explicit physical model pin inside subagent_workflow:
 return runs.run("impl", {
   agent: "worker",
-  model: "aperture-anthropic/anthropic/claude-sonnet-5.5",
+  model: "aperture-anthropic/anthropic/claude-sonnet-5.6",
   cwd: "/path/to/worktree",
   task: "Implement the assigned change.",
 });

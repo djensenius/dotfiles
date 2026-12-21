@@ -20,7 +20,7 @@ export const APERTURE_MODELS_URL = `${APERTURE_BASE_URL}${APERTURE_MODELS_PATH}`
 
 export const APPROVED_ROLE_CHAINS = Object.freeze({
   main: Object.freeze(["openai/gpt-6.2-sol", "openai/gpt-6.1-sol"]),
-  worker: Object.freeze(["google/gemini-4-neon", "anthropic/claude-sonnet-5.5"]),
+  worker: Object.freeze(["google/gemini-4-neon", "anthropic/claude-sonnet-5.6"]),
   researcher: Object.freeze(["google/gemini-4-neon", "google/gemini-4-argon"]),
 });
 
