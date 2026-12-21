@@ -32,6 +32,8 @@ const ALLOWED_ANTHROPIC_ENV = Object.freeze({
   ANTHROPIC_BASE_URL: APERTURE_BASE_URL,
   ANTHROPIC_AUTH_TOKEN: "-",
   ANTHROPIC_MODEL: "anthropic/claude-opus-5.5",
+  ANTHROPIC_DEFAULT_OPUS_MODEL: "anthropic/claude-opus-5.5",
+  ANTHROPIC_DEFAULT_SONNET_MODEL: "anthropic/claude-sonnet-5.6",
 });
 const CLAUDE_CLOUD_ENV_RE = /^CLAUDE_CODE_USE_(BEDROCK|VERTEX|FOUNDRY|MANTLE)$/;
 const CONTROL_CHAR_RE = /[\u0000-\u001F\u007F-\u009F]/gu;
@@ -374,7 +376,7 @@ export function inspectApertureEnvironment(env = process.env) {
     };
   }
   for (const [key, value] of Object.entries(env)) {
-    if (!value) continue;
+    if (value === undefined) continue;
     if (Object.hasOwn(ALLOWED_ANTHROPIC_ENV, key) && value === ALLOWED_ANTHROPIC_ENV[key]) continue;
     if (key.startsWith("ANTHROPIC_") || CLAUDE_CLOUD_ENV_RE.test(key)) {
       return {

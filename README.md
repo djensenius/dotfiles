@@ -1863,7 +1863,10 @@ return runs.run("impl", {
   verification, and no retries. Passive checks reject `auth.json` entries for
   `aperture-anthropic`, `!command` API keys (without executing them), custom
   headers, `authHeader`, `modelOverrides`, and conflicting `ANTHROPIC_*` or
-  `CLAUDE_CODE_USE_*` environment overrides before any network call.
+  `CLAUDE_CODE_USE_*` environment overrides (permitting only the exact managed
+  Aperture/Claude `ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN`,
+  `ANTHROPIC_MODEL`, `ANTHROPIC_DEFAULT_OPUS_MODEL`, and
+  `ANTHROPIC_DEFAULT_SONNET_MODEL` values) before any network call.
 - **Diagnostic-only observation (no TTL authority):** `/aperture-availability`
   prints the last recorded observation for diagnostics only; it has **no** TTL
   and **no** routing authority. Every eligible request—even for the same role

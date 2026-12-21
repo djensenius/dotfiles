@@ -883,6 +883,272 @@ test("[offline fixture] transport preconditions reject auth commands/headers/aut
   }
 });
 
+test("[offline fixture] managed Claude/Aperture ANTHROPIC_* env allowlist accepts exact alias pair and rejects wrong/empty/custom/prior overrides before fetch without leaking values", async () => {
+  const sentinelRoot = fs.mkdtempSync(path.join(os.tmpdir(), "aperture-env-sentinel-"));
+  const sentinel = path.join(sentinelRoot, "ENV_COMMAND_EXECUTED");
+  try {
+    const allowedEnvs = [
+      {
+        name: "exact alias pair alone",
+        env: {
+          ANTHROPIC_DEFAULT_OPUS_MODEL: "anthropic/claude-opus-5.5",
+          ANTHROPIC_DEFAULT_SONNET_MODEL: "anthropic/claude-sonnet-5.6",
+        },
+      },
+      {
+        name: "full Claude Code managed env (wantedEnv)",
+        env: {
+          ANTHROPIC_BASE_URL: "http://ai",
+          ANTHROPIC_AUTH_TOKEN: "-",
+          ANTHROPIC_DEFAULT_OPUS_MODEL: "anthropic/claude-opus-5.5",
+          ANTHROPIC_DEFAULT_SONNET_MODEL: "anthropic/claude-sonnet-5.6",
+        },
+      },
+      {
+        name: "full Claude Code managed env plus exact ANTHROPIC_MODEL Opus 5.5",
+        env: {
+          ANTHROPIC_BASE_URL: "http://ai",
+          ANTHROPIC_AUTH_TOKEN: "-",
+          ANTHROPIC_MODEL: "anthropic/claude-opus-5.5",
+          ANTHROPIC_DEFAULT_OPUS_MODEL: "anthropic/claude-opus-5.5",
+          ANTHROPIC_DEFAULT_SONNET_MODEL: "anthropic/claude-sonnet-5.6",
+        },
+      },
+      {
+        name: "explicitly undefined alias keys treated as unset",
+        env: {
+          ANTHROPIC_DEFAULT_OPUS_MODEL: undefined,
+          ANTHROPIC_DEFAULT_SONNET_MODEL: undefined,
+        },
+      },
+    ];
+
+    for (const tc of allowedEnvs) {
+      const fx = makeTempAgentFixture();
+      try {
+        const q = createQueueFetch([
+          makeCatalogResponse(["openai/gpt-6.2-sol"]),
+          makeCatalogResponse(["anthropic/claude-sonnet-5.6"]),
+        ]);
+        const host = createFakePiHost({
+          flags: { [FLAG_ROLES]: "main,worker" },
+          cwd: fx.workDir,
+          subagentToolPath: fx.subagentToolPath,
+        });
+        const preflight = createFakePreflightResolver({ ownerRoot: fx.ownerRoot });
+        createApertureAvailabilityExtension(host.pi, {
+          agentDir: fx.agentDir,
+          argv: ["node", "pi"],
+          env: tc.env,
+          fetch: q.fetch,
+          preflightAdapter: preflight.adapter,
+          onDiagnostic: () => {},
+        });
+        await host.emit("session_start");
+
+        // Main virtual routing succeeds
+        const vm = host.virtualModels.get(VIRTUAL_MAIN_QUALIFIED_ID);
+        const mainRes = await vm.route({ reason: "user", thinkingLevel: "medium", messages: [] }, host.ctx);
+        assert.equal(mainRes.model.id, "openai/gpt-6.2-sol", `${tc.name}: main route`);
+
+        // Worker fallback resolves Neon -> Sonnet 5.6
+        const workerInput = { agent: "worker", task: "implement" };
+        assert.equal(await host.emit("tool_call", { toolName: "subagent", input: workerInput }), undefined, `${tc.name}: worker fallback`);
+        assert.equal(workerInput.model, `${APERTURE_PROVIDER}/anthropic/claude-sonnet-5.6`, `${tc.name}: worker fallback model`);
+
+        // Explicit Sonnet 5.5 pin stays untouched with zero extra fetches
+        const pinned55 = {
+          agent: "worker",
+          task: "explicit rollback pin",
+          model: `${APERTURE_PROVIDER}/anthropic/claude-sonnet-5.5`,
+        };
+        assert.equal(await host.emit("tool_call", { toolName: "subagent", input: pinned55 }), undefined, `${tc.name}: explicit 5.5 pin`);
+        assert.equal(pinned55.model, `${APERTURE_PROVIDER}/anthropic/claude-sonnet-5.5`, `${tc.name}: explicit 5.5 pin preserved`);
+        assert.equal(q.calls.length, 2, `${tc.name}: exactly 2 fetches (main + worker fallback, 0 for explicit 5.5 pin)`);
+      } finally {
+        fx.cleanup();
+      }
+    }
+
+    const deniedCases = [
+      {
+        name: "prior Sonnet 5.5 default alias",
+        env: { ANTHROPIC_DEFAULT_SONNET_MODEL: "anthropic/claude-sonnet-5.5" },
+        keyPattern: /ANTHROPIC_DEFAULT_SONNET_MODEL/,
+        secret: "claude-sonnet-5.5",
+      },
+      {
+        name: "pending Opus 5.6 default alias",
+        env: { ANTHROPIC_DEFAULT_OPUS_MODEL: "anthropic/claude-opus-5.6" },
+        keyPattern: /ANTHROPIC_DEFAULT_OPUS_MODEL/,
+        secret: "claude-opus-5.6",
+      },
+      {
+        name: "empty ANTHROPIC_DEFAULT_SONNET_MODEL",
+        env: { ANTHROPIC_DEFAULT_SONNET_MODEL: "" },
+        keyPattern: /ANTHROPIC_DEFAULT_SONNET_MODEL/,
+      },
+      {
+        name: "empty ANTHROPIC_DEFAULT_OPUS_MODEL",
+        env: { ANTHROPIC_DEFAULT_OPUS_MODEL: "" },
+        keyPattern: /ANTHROPIC_DEFAULT_OPUS_MODEL/,
+      },
+      {
+        name: "whitespace-only ANTHROPIC_DEFAULT_SONNET_MODEL",
+        env: { ANTHROPIC_DEFAULT_SONNET_MODEL: "   " },
+        keyPattern: /ANTHROPIC_DEFAULT_SONNET_MODEL/,
+      },
+      {
+        name: "trailing-space ANTHROPIC_DEFAULT_SONNET_MODEL",
+        env: { ANTHROPIC_DEFAULT_SONNET_MODEL: "anthropic/claude-sonnet-5.6 " },
+        keyPattern: /ANTHROPIC_DEFAULT_SONNET_MODEL/,
+      },
+      {
+        name: "empty ANTHROPIC_BASE_URL",
+        env: { ANTHROPIC_BASE_URL: "" },
+        keyPattern: /ANTHROPIC_BASE_URL/,
+      },
+      {
+        name: "empty ANTHROPIC_AUTH_TOKEN",
+        env: { ANTHROPIC_AUTH_TOKEN: "" },
+        keyPattern: /ANTHROPIC_AUTH_TOKEN/,
+      },
+      {
+        name: "empty ANTHROPIC_MODEL",
+        env: { ANTHROPIC_MODEL: "" },
+        keyPattern: /ANTHROPIC_MODEL/,
+      },
+      {
+        name: "empty ANTHROPIC_API_KEY",
+        env: { ANTHROPIC_API_KEY: "" },
+        keyPattern: /ANTHROPIC_API_KEY/,
+      },
+      {
+        name: "custom secret ANTHROPIC_DEFAULT_SONNET_MODEL",
+        env: { ANTHROPIC_DEFAULT_SONNET_MODEL: "secret-custom-sonnet-val" },
+        keyPattern: /ANTHROPIC_DEFAULT_SONNET_MODEL/,
+        secret: "secret-custom-sonnet-val",
+      },
+      {
+        name: "custom secret ANTHROPIC_DEFAULT_OPUS_MODEL",
+        env: { ANTHROPIC_DEFAULT_OPUS_MODEL: "secret-custom-opus-val" },
+        keyPattern: /ANTHROPIC_DEFAULT_OPUS_MODEL/,
+        secret: "secret-custom-opus-val",
+      },
+      {
+        name: "command string in ANTHROPIC_DEFAULT_SONNET_MODEL",
+        env: { ANTHROPIC_DEFAULT_SONNET_MODEL: `!touch ${sentinel}` },
+        keyPattern: /ANTHROPIC_DEFAULT_SONNET_MODEL/,
+        secret: sentinel,
+      },
+      {
+        name: "unmanaged ANTHROPIC_DEFAULT_HAIKU_MODEL",
+        env: { ANTHROPIC_DEFAULT_HAIKU_MODEL: "anthropic/claude-haiku-5.5" },
+        keyPattern: /ANTHROPIC_DEFAULT_HAIKU_MODEL/,
+        secret: "claude-haiku-5.5",
+      },
+      {
+        name: "wrong ANTHROPIC_MODEL (Opus 5.6)",
+        env: { ANTHROPIC_MODEL: "anthropic/claude-opus-5.6" },
+        keyPattern: /ANTHROPIC_MODEL/,
+        secret: "claude-opus-5.6",
+      },
+      {
+        name: "wrong ANTHROPIC_BASE_URL with secret path",
+        env: { ANTHROPIC_BASE_URL: "https://evil.example/secret-endpoint" },
+        keyPattern: /ANTHROPIC_BASE_URL/,
+        secret: "secret-endpoint",
+      },
+      {
+        name: "wrong ANTHROPIC_AUTH_TOKEN with secret credential",
+        env: { ANTHROPIC_AUTH_TOKEN: "sk-ant-secret-token-value" },
+        keyPattern: /ANTHROPIC_AUTH_TOKEN/,
+        secret: "sk-ant-secret-token-value",
+      },
+      {
+        name: "ANTHROPIC_API_KEY secret credential",
+        env: { ANTHROPIC_API_KEY: "sk-ant-secret-api-key" },
+        keyPattern: /ANTHROPIC_API_KEY/,
+        secret: "sk-ant-secret-api-key",
+      },
+      {
+        name: "other ANTHROPIC_* prefix key with secret",
+        env: { ANTHROPIC_CUSTOM_HEADERS: "x-api-key: secret-header-val" },
+        keyPattern: /ANTHROPIC_CUSTOM_HEADERS/,
+        secret: "secret-header-val",
+      },
+      {
+        name: "CLAUDE_CODE_USE_BEDROCK override",
+        env: { CLAUDE_CODE_USE_BEDROCK: "1" },
+        keyPattern: /CLAUDE_CODE_USE_BEDROCK/,
+      },
+      {
+        name: "empty CLAUDE_CODE_USE_VERTEX override",
+        env: { CLAUDE_CODE_USE_VERTEX: "" },
+        keyPattern: /CLAUDE_CODE_USE_VERTEX/,
+      },
+    ];
+
+    for (const tc of deniedCases) {
+      const fx = makeTempAgentFixture();
+      try {
+        const q = createQueueFetch([]);
+        const diagnostics = [];
+        const host = createFakePiHost({
+          flags: { [FLAG_ROLES]: "main,worker" },
+          cwd: fx.workDir,
+          subagentToolPath: fx.subagentToolPath,
+        });
+        const preflight = createFakePreflightResolver({ ownerRoot: fx.ownerRoot });
+        createApertureAvailabilityExtension(host.pi, {
+          agentDir: fx.agentDir,
+          argv: ["node", "pi"],
+          env: tc.env,
+          fetch: q.fetch,
+          preflightAdapter: preflight.adapter,
+          onDiagnostic: (d) => diagnostics.push(d),
+        });
+        await host.emit("session_start");
+
+        // Main virtual route rejects before fetch and does not leak secret value
+        const vm = host.virtualModels.get(VIRTUAL_MAIN_QUALIFIED_ID);
+        let mainErr;
+        try {
+          await vm.route({ reason: "user", thinkingLevel: "medium", messages: [] }, host.ctx);
+        } catch (err) {
+          mainErr = err;
+        }
+        assert.ok(mainErr, `${tc.name}: main route must reject`);
+        assert.match(mainErr.message, tc.keyPattern, `${tc.name}: main error identifies key`);
+
+        // Worker subagent route also blocks before fetch and leaves input unmutated
+        const workerInput = { agent: "worker", task: "blocked-by-env" };
+        const blockRes = await host.emit("tool_call", { toolName: "subagent", input: workerInput });
+        assert.equal(blockRes?.block, true, `${tc.name}: worker route must block`);
+        assert.match(blockRes.reason, tc.keyPattern, `${tc.name}: worker block identifies key`);
+        assert.equal("model" in workerInput, false, `${tc.name}: worker input must stay unmutated`);
+
+        assert.equal(q.calls.length, 0, `${tc.name}: must perform 0 fetches`);
+        assert.equal(host.getAuthResolverCalls(), 0, `${tc.name}: must perform 0 auth resolver calls`);
+        assert.equal(fs.existsSync(sentinel), false, `${tc.name}: must never execute !command`);
+
+        if (tc.secret) {
+          assert.equal(mainErr.message.includes(tc.secret), false, `${tc.name}: main error must not leak env value`);
+          assert.equal(blockRes.reason.includes(tc.secret), false, `${tc.name}: worker block must not leak env value`);
+          assert.ok(
+            diagnostics.every((d) => !d.message.includes(tc.secret)),
+            `${tc.name}: diagnostics must not leak env value`,
+          );
+        }
+      } finally {
+        fx.cleanup();
+      }
+    }
+  } finally {
+    fs.rmSync(sentinelRoot, { recursive: true, force: true });
+  }
+});
+
 test("[offline fixture] direct subagent single/tasks/chain routing: fallback, same-alias catalog changes, protected roles, explicit pins, and all-or-nothing batches", async () => {
   const fx = makeTempAgentFixture({
     subagentConfigJson: { disabledFeatures: ["workflow-scripts"] },
