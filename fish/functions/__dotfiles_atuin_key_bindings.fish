@@ -31,10 +31,10 @@ function __dotfiles_atuin_key_bindings --argument-names action --description 'Re
                     bind -M insert \cr _atuin_search
                 end
                 if test "$__dotfiles_atuin_bind_up" = 1; and functions -q _atuin_bind_up
-                    bind -k up _atuin_bind_up
+                    bind -k up _atuin_bind_up 2>/dev/null
                     bind \eOA _atuin_bind_up
                     bind \e\[A _atuin_bind_up
-                    bind -M insert -k up _atuin_bind_up
+                    bind -M insert -k up _atuin_bind_up 2>/dev/null
                     bind -M insert \eOA _atuin_bind_up
                     bind -M insert \e\[A _atuin_bind_up
                 end

@@ -58,6 +58,9 @@ def parse_user_bindings(text: str) -> dict[tuple[str, str], str]:
             "alt-c": "alt-c",
             r"\ec": "alt-c",
             "up": "up",
+            r"\eOA": "up",
+            r"\e\[A": "up",
+            r"\e[A": "up",
         }.get(key)
         if canonical is not None:
             bindings[(mode, canonical)] = target
@@ -173,21 +176,25 @@ end
 function _atuin_bind_up
     true
 end"""
-    bind_body = (
-        "if string match -qr -- '^(?:[4-9]|\\d{2,})\\.' $version\n"
-        f"{ctrl_r_fish4}{up_fish4}else\n"
-        f"{ctrl_r_fish3}{up_fish3}end"
-    )
+    bind_section = ""
+    if bind_ctrl_r or bind_up:
+        bind_body = (
+            "if string match -qr -- '^(?:[4-9]|\\d{2,})\\.' $version\n"
+            f"{ctrl_r_fish4}{up_fish4}else\n"
+            f"{ctrl_r_fish3}{up_fish3}end"
+        )
+        bind_section = (
+            "if [ -z \"${ATUIN_NOBIND:-}\" ]; then\n"
+            f"{sh_print_lines(bind_body)}\n"
+            "fi\n"
+        )
 
     return f"""#!/bin/sh
 printf 'atuin %s\\n' "$*" >> '{log_path}'
 if [ "$1" = "init" ] && [ "$2" = "fish" ]; then
 {fail_block}
 {sh_print_lines(fn_body)}
-if [ -z "${{ATUIN_NOBIND:-}}" ]; then
-{sh_print_lines(bind_body)}
-fi
-exit 0
+{bind_section}exit 0
 fi
 exit 0
 """
@@ -236,7 +243,7 @@ class FishAtuinKeybindingsTest(unittest.TestCase):
         env = {
             "HOME": str(self.home),
             "USER": "fixture",
-            "TERM": "dumb",
+            "TERM": "xterm-256color",
             "LC_ALL": "C",
             "PATH": str(self.bin_dir),
             "XDG_CONFIG_HOME": str(self.home / ".config"),
@@ -245,6 +252,7 @@ class FishAtuinKeybindingsTest(unittest.TestCase):
             "XDG_STATE_HOME": str(self.home / ".local" / "state"),
             "MISE_FISH_AUTO_ACTIVATE": "0",
             "FISH_UNIT_TESTS_RUNNING": "1",
+            "fish_features": "no-query-term",
         }
         if extra:
             env.update(extra)
@@ -826,6 +834,85 @@ class FishAtuinKeybindingsTest(unittest.TestCase):
             context="after syntax retry",
         )
         self.assertEqual(self.atuin_init_count(), 2)
+
+    def test_parse_user_bindings_fish3_and_fish4_forms(self) -> None:
+        fish3_output = "\n".join(
+            [
+                r"bind \cr _atuin_search",
+                r"bind -M insert \cr _atuin_search",
+                r"bind \eOA _atuin_bind_up",
+                r"bind -M insert \e\[A _atuin_bind_up",
+                r"bind \ct fzf-file-widget",
+                r"bind -M insert \ec fzf-cd-widget",
+            ]
+        )
+        parsed_v3 = parse_user_bindings(fish3_output)
+        self.assertEqual(parsed_v3[("default", "ctrl-r")], "_atuin_search")
+        self.assertEqual(parsed_v3[("insert", "ctrl-r")], "_atuin_search")
+        self.assertEqual(parsed_v3[("default", "up")], "_atuin_bind_up")
+        self.assertEqual(parsed_v3[("insert", "up")], "_atuin_bind_up")
+        self.assertEqual(parsed_v3[("default", "ctrl-t")], "fzf-file-widget")
+        self.assertEqual(parsed_v3[("insert", "alt-c")], "fzf-cd-widget")
+
+        fish3_unescaped = parse_user_bindings(r"bind \e[A _atuin_bind_up")
+        self.assertEqual(fish3_unescaped[("default", "up")], "_atuin_bind_up")
+
+        fish4_output = "\n".join(
+            [
+                "bind ctrl-r _atuin_search",
+                "bind -M insert ctrl-r _atuin_search",
+                "bind up _atuin_bind_up",
+                "bind -M insert up _atuin_bind_up",
+                "bind ctrl-t fzf-file-widget",
+                "bind -M insert alt-c fzf-cd-widget",
+            ]
+        )
+        parsed_v4 = parse_user_bindings(fish4_output)
+        self.assertEqual(parsed_v4[("default", "ctrl-r")], "_atuin_search")
+        self.assertEqual(parsed_v4[("insert", "ctrl-r")], "_atuin_search")
+        self.assertEqual(parsed_v4[("default", "up")], "_atuin_bind_up")
+        self.assertEqual(parsed_v4[("insert", "up")], "_atuin_bind_up")
+        self.assertEqual(parsed_v4[("default", "ctrl-t")], "fzf-file-widget")
+        self.assertEqual(parsed_v4[("insert", "alt-c")], "fzf-cd-widget")
+
+    def test_dumb_terminal_up_fallback_and_no_apply_stderr(self) -> None:
+        self.install_fzf(vendored=False)
+        self.install_atuin(bind_ctrl_r=True, bind_up=True)
+        cb_err = self.out_dir / "dumb_cb_stderr"
+        apply_err = self.out_dir / "dumb_apply_stderr"
+        reload_err = self.out_dir / "dumb_reload_stderr"
+        self.run_pty_session(
+            [
+                self.dump_cmd("dumb_startup"),
+                f"fish_user_key_bindings 2> '{cb_err}'",
+                self.dump_cmd("dumb_after_cb"),
+                f"__dotfiles_atuin_key_bindings apply 2> '{apply_err}'",
+                "bind --erase --all --user",
+                f"source ~/.config/fish/config.fish 2> '{reload_err}'",
+                self.dump_cmd("dumb_after_reload"),
+            ],
+            extra_env={"TERM": "dumb"},
+        )
+        for label in ("dumb_startup", "dumb_after_cb", "dumb_after_reload"):
+            self.assert_bindings(
+                self.load_bindings(label),
+                ctrl_r="_atuin_search",
+                up="_atuin_bind_up",
+                ctrl_t="fzf-file-widget",
+                alt_c="fzf-cd-widget",
+                context=f"TERM=dumb {label}",
+            )
+        for label, err_file in (
+            ("callback", cb_err),
+            ("apply", apply_err),
+            ("reload", reload_err),
+        ):
+            self.assertEqual(
+                err_file.read_text(encoding="utf-8").strip(),
+                "",
+                f"Unexpected stderr on TERM=dumb during {label}",
+            )
+        self.assertEqual(self.atuin_init_count(), 1)
 
     def test_noninteractive_zero_external_init(self) -> None:
         self.install_fzf(vendored=False)
