@@ -51,8 +51,15 @@ const json = (path) => JSON.parse(readFileSync(path, "utf8"));
 const contents = (paths) => Object.fromEntries(Object.entries(paths).map(([key, path]) => [key, readFileSync(path, "utf8")]));
 const TARGET_IDS = [
   "openai/gpt-6.2-sol", "openai/gpt-6.1-sol", "openai/gpt-6-luna", "google/gemini-4-neon",
-  "google/gemini-4-argon", "anthropic/claude-sonnet-5.5", "anthropic/claude-opus-5.5", "openai/gpt-6.2-astra",
+  "google/gemini-4-argon", "anthropic/claude-sonnet-5.6", "anthropic/claude-sonnet-5.5",
+  "anthropic/claude-opus-5.5", "openai/gpt-6.2-astra",
 ];
+const TARGET_CLAUDE_ENV = {
+  ANTHROPIC_BASE_URL: "http://ai",
+  ANTHROPIC_AUTH_TOKEN: "-",
+  ANTHROPIC_DEFAULT_OPUS_MODEL: "anthropic/claude-opus-5.5",
+  ANTHROPIC_DEFAULT_SONNET_MODEL: "anthropic/claude-sonnet-5.6",
+};
 const TARGET_ROLES = {
   scout: "openai/gpt-6-luna",
   researcher: "google/gemini-4-neon",
@@ -251,7 +258,9 @@ try {
     const block = json(paths.models).providers["aperture-anthropic"];
     assert.deepEqual([block.baseUrl, block.api, block.apiKey], ["http://ai", "anthropic-messages", "not-required"]);
     assert.deepEqual(block.models.map((m) => m.id), TARGET_IDS);
+    assert.equal(block.models.length, 9);
     assert.equal(block.models.some((m) => m.id.endsWith("-fast")), false);
+    assert.equal(block.models.some((m) => m.id === "anthropic/claude-opus-5.6"), false);
     const byId = Object.fromEntries(block.models.map((m) => [m.id, m]));
     for (const id of ["google/gemini-4-neon", "google/gemini-4-argon"]) {
       assert.equal(byId[id].contextWindow, 1048576, id);
@@ -270,10 +279,26 @@ try {
     assert.deepEqual(byId["openai/gpt-6.2-sol"].thinkingLevelMap, byId["openai/gpt-6.1-sol"].thinkingLevelMap);
     assert.equal(byId["openai/gpt-6.2-sol"].maxTokens, 128000);
     assert.equal(byId["openai/gpt-6.2-sol"].contextWindow, 1050000);
+    // Sonnet 5.6 is locally curated (absent from shared Linux catalog): context, maxTokens,
+    // input/output pricing, and mandatory efforts are gateway-verified; image input, cache
+    // pricing (5-min write), and adaptive/temperature compat flags come from Anthropic docs.
+    assert.deepEqual(byId["anthropic/claude-sonnet-5.6"], {
+      id: "anthropic/claude-sonnet-5.6",
+      input: ["text", "image"],
+      cost: { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5 },
+      contextWindow: 1000000,
+      maxTokens: 128000,
+      reasoning: true,
+      thinkingLevelMap: { off: null, minimal: null, xhigh: "xhigh", max: "max" },
+      compat: { forceAdaptiveThinking: true, supportsTemperature: false },
+    });
+    assert.deepEqual(byId["anthropic/claude-sonnet-5.5"].thinkingLevelMap, { off: null, minimal: null, xhigh: "xhigh", max: "max" });
+    assert.deepEqual(byId["anthropic/claude-sonnet-5.5"].compat, { forceAdaptiveThinking: true, supportsTemperature: false });
     assert.deepEqual(byId["anthropic/claude-opus-5.5"].thinkingLevelMap, { off: null, minimal: null, xhigh: "xhigh", max: "max" });
-    assert.equal(byId["anthropic/claude-opus-5.5"].compat.forceAdaptiveThinking, true);
-    assert.equal(json(join(root, "linux/pi-aperture-models.json")).providers["aperture-anthropic"].models.find((m) => m.id === "google/gemini-4-neon").maxTokens, 1000000);
-    console.log("PASS: target catalog has Neon, GPT-6.2 Sol, live limits and the reasoning cap");
+    assert.deepEqual(byId["anthropic/claude-opus-5.5"].compat, { forceAdaptiveThinking: true, supportsTemperature: false });
+    assert.equal(catalog.some((m) => m.id === "anthropic/claude-sonnet-5.6"), false);
+    assert.equal(catalog.find((m) => m.id === "google/gemini-4-neon").maxTokens, 1000000);
+    console.log("PASS: target catalog has 9 curated models including Sonnet 5.6, live limits and reasoning caps");
   }
   {
     const { paths, run } = fixture("roles");
@@ -308,12 +333,17 @@ try {
   }
   {
     const legacy = legacyBlocks();
+    assert.equal(legacy.length, 3);
     for (const [index, block] of legacy.entries()) {
       for (const via of ["check-pi/apply-pi", "apply"]) {
         const { paths, run } = fixture(`legacy-${index}-${via.replace("/", "-")}`, legacySettings());
         writeFileSync(paths.models, `${JSON.stringify({ providers: { other: { keep: true }, "aperture-anthropic": block } })}\n`, { mode: 0o640 });
         if (via === "apply") {
           assert.equal(run("apply").status, 0, via);
+          const claudeSettings = json(paths.claude);
+          assert.equal(claudeSettings.model, "anthropic/claude-opus-5.5");
+          assert.deepEqual(claudeSettings.env, TARGET_CLAUDE_ENV);
+          assert.deepEqual(claudeSettings.hooks, { keep: true });
         } else {
           writeFileSync(paths.claude, "{ not json");
           const before = contents(paths);
@@ -355,10 +385,49 @@ try {
         for (const path of Object.values(paths)) noScratchFiles(path);
       }
     }
-    console.log("PASS: exact legacy catalogs and routes migrate once, idempotently, preserving unrelated settings");
+    console.log("PASS: exact 6- and 8-model legacy catalogs and routes migrate to 9 models once, idempotently, preserving unrelated settings");
   }
   {
-    // Already-installed eight-model provider with the exact previous Sonnet worker routes.
+    // Already-migrated 8-model catalog with current target routes upgrades only models.json on Pi-only
+    // and adds Claude aliases on combined apply, both idempotently.
+    const seed = fixture("target-settings-seed");
+    assert.equal(seed.run("apply").status, 0);
+    const currentSettingsText = readFileSync(seed.paths.settings, "utf8");
+    const priorEightBlock = legacyBlocks()[2];
+    assert.equal(priorEightBlock.models.length, 8);
+    for (const via of ["check-pi/apply-pi", "apply"]) {
+      const { paths, run } = fixture(`legacy-8-current-routes-${via.replace("/", "-")}`);
+      writeFileSync(paths.settings, currentSettingsText);
+      writeFileSync(paths.models, `${JSON.stringify({ providers: { other: { keep: true }, "aperture-anthropic": priorEightBlock } }, null, 2)}\n`, { mode: 0o640 });
+      writeFileSync(paths.claude, `${JSON.stringify({ hooks: { keep: true }, model: "anthropic/claude-opus-5.5", env: { ANTHROPIC_BASE_URL: "http://ai", ANTHROPIC_AUTH_TOKEN: "-", OTHER: "keep" } }, null, 2)}\n`, { mode: 0o600 });
+      if (via === "check-pi/apply-pi") {
+        const claudeBefore = readFileSync(paths.claude, "utf8");
+        const checked = run("check-pi");
+        assert.equal(checked.status, 0, checked.stderr);
+        assert.match(checked.stdout, /models\.json: would change/);
+        assert.match(checked.stdout, /settings\.json: unchanged/);
+        assert.equal(run("apply-pi").status, 0);
+        assert.equal(readFileSync(paths.settings, "utf8"), currentSettingsText);
+        assert.equal(readFileSync(paths.claude, "utf8"), claudeBefore);
+      } else {
+        assert.equal(run("check").status, 0);
+        assert.equal(run("apply").status, 0);
+        assert.equal(readFileSync(paths.settings, "utf8"), currentSettingsText);
+        const claudeSettings = json(paths.claude);
+        assert.equal(claudeSettings.model, "anthropic/claude-opus-5.5");
+        assert.deepEqual(claudeSettings.env, { ...TARGET_CLAUDE_ENV, OTHER: "keep" });
+        assert.deepEqual(claudeSettings.hooks, { keep: true });
+      }
+      assert.deepEqual(json(paths.models).providers["aperture-anthropic"].models.map((m) => m.id), TARGET_IDS);
+      assert.deepEqual(json(paths.models).providers.other, { keep: true });
+      const after = contents(paths);
+      assert.equal(run(via === "apply" ? "apply" : "apply-pi").status, 0);
+      assert.deepEqual(contents(paths), after);
+    }
+    console.log("PASS: exact 8-model catalog with current routes upgrades to 9 models idempotently (Pi-only and combined)");
+  }
+  {
+    // Already-installed nine-model provider with the exact previous Sonnet worker routes.
     const seed = fixture("current-catalog-seed");
     assert.equal(seed.run("apply").status, 0);
     const { paths, run } = fixture("current-catalog-worker");
@@ -378,7 +447,7 @@ try {
     assert.equal(readFileSync(paths.settings, "utf8"), `${JSON.stringify(current)}\n`);
     assert.equal(run("apply-pi").status, 0);
     const settings = json(paths.settings);
-    assert.equal(readFileSync(paths.models, "utf8"), modelsBefore, "eight-model provider bytes changed");
+    assert.equal(readFileSync(paths.models, "utf8"), modelsBefore, "nine-model provider bytes changed");
     assert.deepEqual(json(paths.models).providers["aperture-anthropic"].models.map((m) => m.id), TARGET_IDS);
     assert.deepEqual(settings.subagents.agentOverrides.worker, { model: "aperture-anthropic/google/gemini-4-neon", thinking: "low", custom: true });
     assert.deepEqual(settings.subagents.agentOverridesByProvider, {
@@ -393,19 +462,132 @@ try {
     assert.equal(run("apply-pi").status, 0);
     assert.deepEqual(contents(paths), after);
     for (const path of Object.values(paths)) noScratchFiles(path);
-    console.log("PASS: installed eight-model catalog keeps its bytes while the exact previous Sonnet worker routes migrate to Neon");
+    console.log("PASS: installed nine-model catalog keeps its bytes while the exact previous Sonnet worker routes migrate to Neon");
+  }
+  {
+    // Combined Claude alias management, exact prior Sonnet 5.5 migration, custom conflict rejection,
+    // and process environment guard.
+    const { paths: freshPaths, run: runFresh } = fixture("claude-aliases-fresh");
+    writeFileSync(freshPaths.claude, JSON.stringify({ hooks: { keep: true }, env: { OTHER: "keep" }, local: "keep" }));
+    assert.equal(runFresh("check").status, 0);
+    assert.equal(runFresh("apply").status, 0);
+    const freshClaude = json(freshPaths.claude);
+    assert.equal(freshClaude.model, "anthropic/claude-opus-5.5");
+    assert.deepEqual(freshClaude.env, { OTHER: "keep", ...TARGET_CLAUDE_ENV });
+    assert.equal("ANTHROPIC_DEFAULT_HAIKU_MODEL" in freshClaude.env, false);
+    assert.equal("ANTHROPIC_API_KEY" in freshClaude.env, false);
+    assert.deepEqual(freshClaude.hooks, { keep: true });
+    assert.equal(freshClaude.local, "keep");
+    const freshAfter = contents(freshPaths);
+    assert.equal(runFresh("apply").status, 0);
+    assert.deepEqual(contents(freshPaths), freshAfter);
+
+    const { paths: priorPaths, run: runPrior } = fixture("claude-aliases-prior-sonnet-55");
+    writeFileSync(priorPaths.claude, JSON.stringify({
+      hooks: { keep: true },
+      model: "anthropic/claude-opus-5.5",
+      env: {
+        ANTHROPIC_BASE_URL: "http://ai",
+        ANTHROPIC_AUTH_TOKEN: "-",
+        ANTHROPIC_DEFAULT_OPUS_MODEL: "anthropic/claude-opus-5.5",
+        ANTHROPIC_DEFAULT_SONNET_MODEL: "anthropic/claude-sonnet-5.5",
+        OTHER: "keep",
+      },
+    }));
+    assert.equal(runPrior("check").status, 0);
+    assert.equal(runPrior("apply").status, 0);
+    assert.deepEqual(json(priorPaths.claude), {
+      hooks: { keep: true },
+      model: "anthropic/claude-opus-5.5",
+      env: {
+        ANTHROPIC_BASE_URL: "http://ai",
+        ANTHROPIC_AUTH_TOKEN: "-",
+        ANTHROPIC_DEFAULT_OPUS_MODEL: "anthropic/claude-opus-5.5",
+        ANTHROPIC_DEFAULT_SONNET_MODEL: "anthropic/claude-sonnet-5.6",
+        OTHER: "keep",
+      },
+    });
+    const priorAfter = contents(priorPaths);
+    assert.equal(runPrior("apply").status, 0);
+    assert.deepEqual(contents(priorPaths), priorAfter);
+
+    const claudeConflicts = [
+      ["sonnet-custom", { env: { ANTHROPIC_DEFAULT_SONNET_MODEL: "claude-sonnet-4-6" } }, /Conflicting Claude env ANTHROPIC_DEFAULT_SONNET_MODEL/],
+      ["sonnet-suffix", { env: { ANTHROPIC_DEFAULT_SONNET_MODEL: "anthropic/claude-sonnet-5.5-extra" } }, /Conflicting Claude env ANTHROPIC_DEFAULT_SONNET_MODEL/],
+      ["sonnet-empty", { env: { ANTHROPIC_DEFAULT_SONNET_MODEL: "" } }, /Conflicting Claude env ANTHROPIC_DEFAULT_SONNET_MODEL/],
+      ["sonnet-null", { env: { ANTHROPIC_DEFAULT_SONNET_MODEL: null } }, /Conflicting Claude env ANTHROPIC_DEFAULT_SONNET_MODEL/],
+      ["opus-56", { env: { ANTHROPIC_DEFAULT_OPUS_MODEL: "anthropic/claude-opus-5.6" } }, /Conflicting Claude env ANTHROPIC_DEFAULT_OPUS_MODEL/],
+      ["opus-custom", { env: { ANTHROPIC_DEFAULT_OPUS_MODEL: "claude-opus-4-6" } }, /Conflicting Claude env ANTHROPIC_DEFAULT_OPUS_MODEL/],
+      ["haiku-unmanaged", { env: { ANTHROPIC_DEFAULT_HAIKU_MODEL: "anthropic/claude-haiku-5.5" } }, /Claude env ANTHROPIC_DEFAULT_HAIKU_MODEL can override/],
+      ["api-key", { env: { ANTHROPIC_API_KEY: "secret-key" } }, /Claude env ANTHROPIC_API_KEY can override/],
+      ["env-model", { env: { ANTHROPIC_MODEL: "anthropic/claude-opus-5.5" } }, /Claude env ANTHROPIC_MODEL can override/],
+      ["model-56", { model: "anthropic/claude-opus-5.6" }, /Conflicting Claude model/],
+      ["api-key-helper", { apiKeyHelper: "secret-helper" }, /Claude apiKeyHelper/],
+    ];
+    for (const [name, claudeConfig, pattern] of claudeConflicts) {
+      const { paths, run } = fixture(`claude-conflict-${name}`);
+      writeFileSync(paths.claude, `${JSON.stringify({ hooks: { keep: true }, ...claudeConfig })}\n`, { mode: 0o600 });
+      const before = contents(paths);
+      for (const command of ["check", "apply"]) {
+        const result = run(command);
+        assert.notEqual(result.status, 0, `${name}: ${command}`);
+        assert.match(result.stderr, pattern, `${name}: ${command}`);
+        assert.match(result.stderr, /back up and remove/, `${name}: ${command}`);
+        assert.equal(result.stderr.includes("secret"), false, `${name}: ${command} leaked value`);
+        assert.deepEqual(contents(paths), before, `${name}: ${command}`);
+        for (const path of Object.values(paths)) noScratchFiles(path);
+      }
+    }
+
+    // Environment conflict guard: only exact managed defaults are allowed in process.env.
+    const { paths: envOkPaths, run: runEnvOk } = fixture("claude-env-allowed");
+    const exactManagedEnv = {
+      ...TARGET_CLAUDE_ENV,
+      ANTHROPIC_MODEL: "anthropic/claude-opus-5.5",
+    };
+    assert.equal(runEnvOk("check", { env: exactManagedEnv }).status, 0);
+    assert.equal(runEnvOk("apply", { env: exactManagedEnv }).status, 0);
+    assert.equal(runEnvOk("check-pi", { env: exactManagedEnv }).status, 0);
+    assert.equal(runEnvOk("apply-pi", { env: exactManagedEnv }).status, 0);
+
+    const envConflicts = [
+      ["sonnet-prior-55", { ANTHROPIC_DEFAULT_SONNET_MODEL: "anthropic/claude-sonnet-5.5" }, /ANTHROPIC_DEFAULT_SONNET_MODEL/],
+      ["sonnet-custom", { ANTHROPIC_DEFAULT_SONNET_MODEL: "secret-sonnet" }, /ANTHROPIC_DEFAULT_SONNET_MODEL/],
+      ["opus-56", { ANTHROPIC_DEFAULT_OPUS_MODEL: "anthropic/claude-opus-5.6" }, /ANTHROPIC_DEFAULT_OPUS_MODEL/],
+      ["haiku", { ANTHROPIC_DEFAULT_HAIKU_MODEL: "anthropic/claude-haiku-5.5" }, /ANTHROPIC_DEFAULT_HAIKU_MODEL/],
+      ["api-key", { ANTHROPIC_API_KEY: "secret-key" }, /ANTHROPIC_API_KEY/],
+    ];
+    for (const [name, extraEnv, pattern] of envConflicts) {
+      const { paths, run } = fixture(`env-conflict-${name}`);
+      const before = contents(paths);
+      for (const command of ["check", "apply"]) {
+        const result = run(command, { env: extraEnv });
+        assert.notEqual(result.status, 0, `${name}: ${command}`);
+        assert.match(result.stderr, pattern, `${name}: ${command}`);
+        assert.equal(result.stderr.includes("secret"), false, `${name}: ${command} leaked env value`);
+        assert.deepEqual(contents(paths), before, `${name}: ${command}`);
+      }
+    }
+    console.log("PASS: combined Claude aliases migrate/preserve cleanly and reject custom aliases or non-exact env overrides");
   }
   {
     const legacy = legacyBlocks()[1];
+    const legacyEight = legacyBlocks()[2];
     const edited = structuredClone(legacy);
     edited.models.find((m) => m.id === "google/gemini-4-argon").maxTokens = 123;
+    const editedEight = structuredClone(legacyEight);
+    editedEight.models.find((m) => m.id === "anthropic/claude-sonnet-5.5").maxTokens = 123;
     const extraModel = structuredClone(legacy);
     extraModel.models.push({ id: "custom/model" });
+    const extraModelEight = structuredClone(legacyEight);
+    extraModelEight.models.push({ id: "custom/model" });
     const otherUrl = { ...structuredClone(legacy), baseUrl: "http://other" };
     const withHeaders = { ...structuredClone(legacy), headers: { "x-custom": "1" } };
     const conflicts = [
       ["edited-metadata", { models: { providers: { "aperture-anthropic": edited } } }, /Conflicting Pi provider/],
+      ["edited-metadata-8", { models: { providers: { "aperture-anthropic": editedEight } } }, /Conflicting Pi provider/],
       ["extra-model", { models: { providers: { "aperture-anthropic": extraModel } } }, /Conflicting Pi provider/],
+      ["extra-model-8", { models: { providers: { "aperture-anthropic": extraModelEight } } }, /Conflicting Pi provider/],
       ["base-url", { models: { providers: { "aperture-anthropic": otherUrl } } }, /Conflicting Pi provider/],
       ["headers", { models: { providers: { "aperture-anthropic": withHeaders } } }, /Conflicting Pi provider/],
       ["default-model", { settings: { ...legacySettings(), defaultModel: "custom/model" } }, /Conflicting Pi defaultModel/],
@@ -437,6 +619,7 @@ try {
     const claudeStates = {
       invalid: (paths) => writeFileSync(paths.claude, "{ not json"),
       helper: (paths) => writeFileSync(paths.claude, '{"apiKeyHelper":"x","env":{"ANTHROPIC_AUTH_TOKEN":"secret"}}\n'),
+      aliases: (paths) => writeFileSync(paths.claude, '{"env":{"ANTHROPIC_DEFAULT_OPUS_MODEL":"custom-opus","ANTHROPIC_DEFAULT_SONNET_MODEL":"custom-sonnet"}}\n'),
       symlink: (paths) => { unlinkSync(paths.claude); symlinkSync(paths.settings, paths.claude); },
       absent: (paths) => unlinkSync(paths.claude),
     };

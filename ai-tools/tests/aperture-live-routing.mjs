@@ -118,14 +118,20 @@ if (Object.values(clients).some(Boolean)) {
       const piArgs = ["--no-session", "--no-extensions", "--no-skills", "--no-prompt-templates", "--no-context-files", "--no-tools", "--offline"];
       for (const model of [
         "openai/gpt-6.2-sol", "openai/gpt-6.1-sol", "openai/gpt-6-luna", "google/gemini-4-neon", "google/gemini-4-argon",
-        "anthropic/claude-sonnet-5.5", "anthropic/claude-opus-5.5", "openai/gpt-6.2-astra",
+        "anthropic/claude-sonnet-5.6", "anthropic/claude-sonnet-5.5", "anthropic/claude-opus-5.5", "openai/gpt-6.2-astra",
       ]) {
         await run("pi", [...piArgs, "--model", `aperture-anthropic/${model}`, "--thinking", "medium", "-p", "Say hello"], model);
       }
+      await run("pi", [...piArgs, "--model", "aperture-anthropic/anthropic/claude-sonnet-5.6", "--thinking", "xhigh", "-p", "Say hello"], "anthropic/claude-sonnet-5.6", "xhigh");
       await run("pi", [...piArgs, "--model", "aperture-anthropic/anthropic/claude-opus-5.5", "--thinking", "xhigh", "-p", "Say hello"], "anthropic/claude-opus-5.5", "xhigh");
       await run("pi", [...piArgs, "--model", "aperture-anthropic/openai/gpt-6-luna", "--thinking", "off", "-p", "Say hello"], "openai/gpt-6-luna", "off");
     }
-    if (clients.claude) await run("claude", ["--setting-sources", "user", "--strict-mcp-config", "--tools", "", "--no-session-persistence", "--print", "Say hello"], "anthropic/claude-opus-5.5");
+    if (clients.claude) {
+      const claudeArgs = ["--setting-sources", "user", "--strict-mcp-config", "--tools", "", "--no-session-persistence", "--print", "Say hello"];
+      await run("claude", claudeArgs, "anthropic/claude-opus-5.5");
+      await run("claude", ["--model", "opus", ...claudeArgs], "anthropic/claude-opus-5.5");
+      await run("claude", ["--model", "sonnet", ...claudeArgs], "anthropic/claude-sonnet-5.6");
+    }
   } finally {
     await new Promise((ok) => server.close(ok));
     const current = lstatSync(scratch, { throwIfNoEntry: false });
