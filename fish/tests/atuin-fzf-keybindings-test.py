@@ -7,6 +7,7 @@ import fcntl
 import os
 from pathlib import Path
 import pty
+import re
 import select
 import shutil
 import stat
@@ -18,8 +19,8 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[2]
-FISH_BIN = shutil.which("fish")
 PROMPT_SENTINEL = "__FISH_ATUIN_TEST_PROMPT__> "
+FISH_VERSION_RE = re.compile(r"^fish,\s+version\s+(\d+)\.")
 
 
 def make_executable(path: Path, content: str) -> None:
@@ -27,8 +28,47 @@ def make_executable(path: Path, content: str) -> None:
     path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
 
+def require_fish4_executable(
+    fish_bin: str | None = None,
+    *,
+    search_path: str | None = None,
+) -> str:
+    """Require an executable Fish binary reporting major version 4."""
+    candidate = shutil.which("fish", path=search_path) if fish_bin is None else fish_bin
+    if not candidate:
+        raise RuntimeError(
+            "Fish 4.x executable is required, but 'fish' was not found on PATH"
+        )
+    try:
+        proc = subprocess.run(
+            [candidate, "--version"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except OSError as exc:
+        raise RuntimeError(f"Failed to execute Fish binary {candidate!r}: {exc}") from exc
+    output = (proc.stdout or "").strip()
+    if proc.returncode != 0:
+        stderr = (proc.stderr or "").strip()
+        raise RuntimeError(
+            f"Fish binary {candidate!r} exited {proc.returncode} for --version "
+            f"(stdout={output!r}, stderr={stderr!r})"
+        )
+    match = FISH_VERSION_RE.match(output)
+    if not match:
+        raise RuntimeError(f"Unable to parse Fish version from {candidate!r}: {output!r}")
+    major = int(match.group(1))
+    if major != 4:
+        raise RuntimeError(
+            f"Fish major version 4 is required, but {candidate!r} reported {output!r}"
+        )
+    return candidate
+
+
 def parse_user_bindings(text: str) -> dict[tuple[str, str], str]:
-    """Parse `bind --user` output from Fish 3.x or 4.x into (mode, key) -> target."""
+    """Parse Fish 4.x `bind --user` output into (mode, key) -> target."""
     bindings: dict[tuple[str, str], str] = {}
     for raw_line in text.splitlines():
         line = raw_line.strip()
@@ -42,7 +82,7 @@ def parse_user_bindings(text: str) -> dict[tuple[str, str], str]:
             if tok == "-M" and idx + 1 < len(tokens):
                 mode = tokens[idx + 1]
                 idx += 2
-            elif tok in ("-k", "--"):
+            elif tok == "--":
                 idx += 1
             else:
                 break
@@ -50,20 +90,8 @@ def parse_user_bindings(text: str) -> dict[tuple[str, str], str]:
             continue
         key = tokens[idx].strip("'")
         target = " ".join(tokens[idx + 1 :])
-        canonical = {
-            "ctrl-r": "ctrl-r",
-            r"\cr": "ctrl-r",
-            "ctrl-t": "ctrl-t",
-            r"\ct": "ctrl-t",
-            "alt-c": "alt-c",
-            r"\ec": "alt-c",
-            "up": "up",
-            r"\eOA": "up",
-            r"\e\[A": "up",
-            r"\e[A": "up",
-        }.get(key)
-        if canonical is not None:
-            bindings[(mode, canonical)] = target
+        if key in ("ctrl-r", "ctrl-t", "alt-c", "up"):
+            bindings[(mode, key)] = target
     return bindings
 
 
@@ -125,8 +153,11 @@ def atuin_stub_script(
     *,
     bind_ctrl_r: bool = True,
     bind_up: bool = True,
+    noop_output: bool = False,
     fail_first_n: int = 0,
     syntax_error_first_n: int = 0,
+    empty_output_first_n: int = 0,
+    runtime_fail_first_n: int = 0,
     state_file: Path | None = None,
 ) -> str:
     ctrl_r_fish4 = (
@@ -139,20 +170,39 @@ def atuin_stub_script(
         if bind_up
         else ""
     )
-    ctrl_r_fish3 = (
-        "    bind \\cr _atuin_search\n    bind -M insert \\cr _atuin_search\n"
-        if bind_ctrl_r
-        else ""
-    )
-    up_fish3 = (
-        "    bind -k up _atuin_bind_up; bind \\eOA _atuin_bind_up; bind \\e\\[A _atuin_bind_up\n"
-        "    bind -M insert -k up _atuin_bind_up; bind -M insert \\eOA _atuin_bind_up; bind -M insert \\e\\[A _atuin_bind_up\n"
-        if bind_up
-        else ""
-    )
+
+    attempt_checks: list[str] = []
+    if fail_first_n > 0:
+        attempt_checks.append(
+            f"""if [ "$count" -le {fail_first_n} ]; then
+    printf 'set -g __atuin_partial_output 1\\n'
+    exit 1
+fi"""
+        )
+    if syntax_error_first_n > 0:
+        attempt_checks.append(
+            f"""if [ "$count" -le {syntax_error_first_n} ]; then
+    printf 'function broken ((((\\n'
+    exit 0
+fi"""
+        )
+    if empty_output_first_n > 0:
+        attempt_checks.append(
+            f"""if [ "$count" -le {empty_output_first_n} ]; then
+    exit 0
+fi"""
+        )
+    if runtime_fail_first_n > 0:
+        attempt_checks.append(
+            f"""if [ "$count" -le {runtime_fail_first_n} ]; then
+    printf 'begin\\n    false\\nend\\n'
+    exit 0
+fi"""
+        )
 
     fail_block = ""
-    if (fail_first_n > 0 or syntax_error_first_n > 0) and state_file is not None:
+    if attempt_checks and state_file is not None:
+        checks_text = "\n".join(attempt_checks)
         fail_block = f"""
 count=0
 if [ -f '{state_file}' ]; then
@@ -160,41 +210,38 @@ if [ -f '{state_file}' ]; then
 fi
 count=$((count + 1))
 printf '%s\\n' "$count" > '{state_file}'
-if [ "$count" -le {fail_first_n} ]; then
-    printf 'set -g __atuin_partial_output 1\\n'
-    exit 1
-fi
-if [ "$count" -le {syntax_error_first_n} ]; then
-    printf 'function broken ((((\\n'
-    exit 0
-fi
+{checks_text}
 """
 
-    fn_body = """function _atuin_search
+    if noop_output:
+        init_payload = sh_print_lines("begin\nend")
+    else:
+        fn_body = """function _atuin_search
     true
 end
 function _atuin_bind_up
     true
 end"""
-    bind_section = ""
-    if bind_ctrl_r or bind_up:
+        # Match real Atuin 18.29 output shape: emit the Fish 4 conditional
+        # wrapper whenever ATUIN_NOBIND is unset, even if both bindings are off.
         bind_body = (
-            "if string match -qr -- '^(?:[4-9]|\\d{2,})\\.' $version\n"
+            "if string match -q '4.*' $version\n"
             f"{ctrl_r_fish4}{up_fish4}else\n"
-            f"{ctrl_r_fish3}{up_fish3}end"
+            "end"
         )
         bind_section = (
-            "if [ -z \"${ATUIN_NOBIND:-}\" ]; then\n"
+            'if [ -z "${ATUIN_NOBIND:-}" ]; then\n'
             f"{sh_print_lines(bind_body)}\n"
-            "fi\n"
+            "fi"
         )
+        init_payload = f"{sh_print_lines(fn_body)}\n{bind_section}"
 
     return f"""#!/bin/sh
 printf 'atuin %s\\n' "$*" >> '{log_path}'
 if [ "$1" = "init" ] && [ "$2" = "fish" ]; then
 {fail_block}
-{sh_print_lines(fn_body)}
-{bind_section}exit 0
+{init_payload}
+exit 0
 fi
 exit 0
 """
@@ -208,9 +255,13 @@ exit 0
 
 
 class FishAtuinKeybindingsTest(unittest.TestCase):
+    fish_bin: str
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.fish_bin = require_fish4_executable()
+
     def setUp(self) -> None:
-        if not FISH_BIN:
-            self.skipTest("fish executable not available")
         self.tmp = tempfile.TemporaryDirectory(prefix="fish-atuin-test-")
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name).resolve()
@@ -271,16 +322,22 @@ class FishAtuinKeybindingsTest(unittest.TestCase):
         *,
         bind_ctrl_r: bool = True,
         bind_up: bool = True,
+        noop_output: bool = False,
         fail_first_n: int = 0,
         syntax_error_first_n: int = 0,
+        empty_output_first_n: int = 0,
+        runtime_fail_first_n: int = 0,
     ) -> None:
         state_file = self.root / "atuin-attempts"
         script = atuin_stub_script(
             self.log_path,
             bind_ctrl_r=bind_ctrl_r,
             bind_up=bind_up,
+            noop_output=noop_output,
             fail_first_n=fail_first_n,
             syntax_error_first_n=syntax_error_first_n,
+            empty_output_first_n=empty_output_first_n,
+            runtime_fail_first_n=runtime_fail_first_n,
             state_file=state_file,
         )
         make_executable(self.bin_dir / "atuin", script)
@@ -313,7 +370,7 @@ class FishAtuinKeybindingsTest(unittest.TestCase):
             fcntl.ioctl(slave_fd, termios.TIOCSCTTY, 0)
 
         proc = subprocess.Popen(
-            [FISH_BIN, "-i"],
+            [self.fish_bin, "-i"],
             stdin=slave_fd,
             stdout=slave_fd,
             stderr=slave_fd,
@@ -678,14 +735,21 @@ class FishAtuinKeybindingsTest(unittest.TestCase):
     def test_atuin_both_bindings_disabled(self) -> None:
         self.install_fzf(vendored=False)
         self.install_atuin(bind_ctrl_r=False, bind_up=False)
+        marker_startup = self.out_dir / "both_disabled_marker_startup"
+        marker_reload = self.out_dir / "both_disabled_marker_reload"
         self.run_pty_session(
             [
                 self.dump_cmd("startup"),
+                f"set -q __dotfiles_atuin_initialized; echo $status > '{marker_startup}'",
                 "fish_user_key_bindings",
                 "source ~/.config/fish/config.fish",
+                "source ~/.config/fish/config.fish",
+                f"set -q __dotfiles_atuin_initialized; echo $status > '{marker_reload}'",
                 self.dump_cmd("after"),
             ]
         )
+        self.assertEqual(marker_startup.read_text(encoding="utf-8").strip(), "0")
+        self.assertEqual(marker_reload.read_text(encoding="utf-8").strip(), "0")
         for label in ("startup", "after"):
             self.assert_bindings(
                 self.load_bindings(label),
@@ -694,6 +758,35 @@ class FishAtuinKeybindingsTest(unittest.TestCase):
                 ctrl_t="fzf-file-widget",
                 alt_c="fzf-cd-widget",
                 context=f"both disabled {label}",
+            )
+        self.assertEqual(self.atuin_init_count(), 1)
+
+    def test_atuin_noop_begin_end_marks_initialized_once_across_reloads(self) -> None:
+        self.install_fzf(vendored=False)
+        self.install_atuin(noop_output=True)
+        marker_startup = self.out_dir / "noop_marker_startup"
+        marker_reload = self.out_dir / "noop_marker_reload"
+        self.run_pty_session(
+            [
+                self.dump_cmd("startup"),
+                f"set -q __dotfiles_atuin_initialized; echo $status > '{marker_startup}'",
+                "fish_user_key_bindings",
+                "source ~/.config/fish/config.fish",
+                "source ~/.config/fish/config.fish",
+                f"set -q __dotfiles_atuin_initialized; echo $status > '{marker_reload}'",
+                self.dump_cmd("after"),
+            ]
+        )
+        self.assertEqual(marker_startup.read_text(encoding="utf-8").strip(), "0")
+        self.assertEqual(marker_reload.read_text(encoding="utf-8").strip(), "0")
+        for label in ("startup", "after"):
+            self.assert_bindings(
+                self.load_bindings(label),
+                ctrl_r="fzf-history-widget",
+                up=None,
+                ctrl_t="fzf-file-widget",
+                alt_c="fzf-cd-widget",
+                context=f"noop begin/end {label}",
             )
         self.assertEqual(self.atuin_init_count(), 1)
 
@@ -835,28 +928,75 @@ class FishAtuinKeybindingsTest(unittest.TestCase):
         )
         self.assertEqual(self.atuin_init_count(), 2)
 
-    def test_parse_user_bindings_fish3_and_fish4_forms(self) -> None:
-        fish3_output = "\n".join(
+    def test_atuin_init_empty_output_does_not_mark_initialized(self) -> None:
+        self.install_fzf(vendored=False)
+        self.install_atuin(bind_ctrl_r=True, bind_up=True, empty_output_first_n=1)
+        marker_after_empty = self.out_dir / "empty_marker_fail"
+        marker_after_retry = self.out_dir / "empty_marker_retry"
+        self.run_pty_session(
             [
-                r"bind \cr _atuin_search",
-                r"bind -M insert \cr _atuin_search",
-                r"bind \eOA _atuin_bind_up",
-                r"bind -M insert \e\[A _atuin_bind_up",
-                r"bind \ct fzf-file-widget",
-                r"bind -M insert \ec fzf-cd-widget",
+                self.dump_cmd("after_empty"),
+                f"set -q __dotfiles_atuin_initialized; echo $status > '{marker_after_empty}'",
+                "source ~/.config/fish/config.fish",
+                f"set -q __dotfiles_atuin_initialized; echo $status > '{marker_after_retry}'",
+                self.dump_cmd("after_empty_retry"),
             ]
         )
-        parsed_v3 = parse_user_bindings(fish3_output)
-        self.assertEqual(parsed_v3[("default", "ctrl-r")], "_atuin_search")
-        self.assertEqual(parsed_v3[("insert", "ctrl-r")], "_atuin_search")
-        self.assertEqual(parsed_v3[("default", "up")], "_atuin_bind_up")
-        self.assertEqual(parsed_v3[("insert", "up")], "_atuin_bind_up")
-        self.assertEqual(parsed_v3[("default", "ctrl-t")], "fzf-file-widget")
-        self.assertEqual(parsed_v3[("insert", "alt-c")], "fzf-cd-widget")
+        self.assertEqual(marker_after_empty.read_text(encoding="utf-8").strip(), "1")
+        self.assertEqual(marker_after_retry.read_text(encoding="utf-8").strip(), "0")
+        self.assert_bindings(
+            self.load_bindings("after_empty"),
+            ctrl_r="fzf-history-widget",
+            up=None,
+            ctrl_t="fzf-file-widget",
+            alt_c="fzf-cd-widget",
+            context="after empty output",
+        )
+        self.assert_bindings(
+            self.load_bindings("after_empty_retry"),
+            ctrl_r="_atuin_search",
+            up="_atuin_bind_up",
+            ctrl_t="fzf-file-widget",
+            alt_c="fzf-cd-widget",
+            context="after empty output retry",
+        )
+        self.assertEqual(self.atuin_init_count(), 2)
 
-        fish3_unescaped = parse_user_bindings(r"bind \e[A _atuin_bind_up")
-        self.assertEqual(fish3_unescaped[("default", "up")], "_atuin_bind_up")
+    def test_atuin_init_runtime_false_does_not_mark_initialized(self) -> None:
+        self.install_fzf(vendored=False)
+        self.install_atuin(bind_ctrl_r=True, bind_up=True, runtime_fail_first_n=1)
+        marker_after_fail = self.out_dir / "runtime_marker_fail"
+        marker_after_retry = self.out_dir / "runtime_marker_retry"
+        self.run_pty_session(
+            [
+                self.dump_cmd("after_runtime_fail"),
+                f"set -q __dotfiles_atuin_initialized; echo $status > '{marker_after_fail}'",
+                "source ~/.config/fish/config.fish",
+                f"set -q __dotfiles_atuin_initialized; echo $status > '{marker_after_retry}'",
+                self.dump_cmd("after_runtime_retry"),
+            ]
+        )
+        self.assertEqual(marker_after_fail.read_text(encoding="utf-8").strip(), "1")
+        self.assertEqual(marker_after_retry.read_text(encoding="utf-8").strip(), "0")
+        self.assert_bindings(
+            self.load_bindings("after_runtime_fail"),
+            ctrl_r="fzf-history-widget",
+            up=None,
+            ctrl_t="fzf-file-widget",
+            alt_c="fzf-cd-widget",
+            context="after runtime false failure",
+        )
+        self.assert_bindings(
+            self.load_bindings("after_runtime_retry"),
+            ctrl_r="_atuin_search",
+            up="_atuin_bind_up",
+            ctrl_t="fzf-file-widget",
+            alt_c="fzf-cd-widget",
+            context="after runtime false retry",
+        )
+        self.assertEqual(self.atuin_init_count(), 2)
 
+    def test_parse_user_bindings_fish4_forms(self) -> None:
         fish4_output = "\n".join(
             [
                 "bind ctrl-r _atuin_search",
@@ -867,15 +1007,47 @@ class FishAtuinKeybindingsTest(unittest.TestCase):
                 "bind -M insert alt-c fzf-cd-widget",
             ]
         )
-        parsed_v4 = parse_user_bindings(fish4_output)
-        self.assertEqual(parsed_v4[("default", "ctrl-r")], "_atuin_search")
-        self.assertEqual(parsed_v4[("insert", "ctrl-r")], "_atuin_search")
-        self.assertEqual(parsed_v4[("default", "up")], "_atuin_bind_up")
-        self.assertEqual(parsed_v4[("insert", "up")], "_atuin_bind_up")
-        self.assertEqual(parsed_v4[("default", "ctrl-t")], "fzf-file-widget")
-        self.assertEqual(parsed_v4[("insert", "alt-c")], "fzf-cd-widget")
+        parsed = parse_user_bindings(fish4_output)
+        self.assertEqual(parsed[("default", "ctrl-r")], "_atuin_search")
+        self.assertEqual(parsed[("insert", "ctrl-r")], "_atuin_search")
+        self.assertEqual(parsed[("default", "up")], "_atuin_bind_up")
+        self.assertEqual(parsed[("insert", "up")], "_atuin_bind_up")
+        self.assertEqual(parsed[("default", "ctrl-t")], "fzf-file-widget")
+        self.assertEqual(parsed[("insert", "alt-c")], "fzf-cd-widget")
+        self.assertEqual(
+            parse_user_bindings("bind -- ctrl-r _atuin_search")[("default", "ctrl-r")],
+            "_atuin_search",
+        )
 
-    def test_dumb_terminal_up_fallback_and_no_apply_stderr(self) -> None:
+        legacy_fish3_output = "\n".join(
+            [
+                r"bind \cr _atuin_search",
+                r"bind -k up _atuin_bind_up",
+                r"bind \eOA _atuin_bind_up",
+                r"bind -M insert \e\[A _atuin_bind_up",
+            ]
+        )
+        self.assertEqual(parse_user_bindings(legacy_fish3_output), {})
+
+    def test_require_fish4_executable_rejects_missing_and_wrong_major(self) -> None:
+        with self.assertRaisesRegex(RuntimeError, "not found on PATH"):
+            require_fish4_executable(search_path="")
+
+        for label, script_body in (
+            ("fish3", "printf '%s\\n' 'fish, version 3.7.1'\n"),
+            ("fish5", "printf '%s\\n' 'fish, version 5.0.0'\n"),
+            ("bad_output", "printf '%s\\n' 'not a fish version'\n"),
+            ("nonzero", "exit 1\n"),
+        ):
+            with self.subTest(case=label):
+                stub_dir = self.root / f"stub-{label}"
+                stub_dir.mkdir()
+                stub_fish = stub_dir / "fish"
+                make_executable(stub_fish, f"#!/bin/sh\n{script_body}")
+                with self.assertRaises(RuntimeError):
+                    require_fish4_executable(str(stub_fish))
+
+    def test_dumb_terminal_up_binding_and_no_apply_stderr(self) -> None:
         self.install_fzf(vendored=False)
         self.install_atuin(bind_ctrl_r=True, bind_up=True)
         cb_err = self.out_dir / "dumb_cb_stderr"
@@ -921,7 +1093,7 @@ class FishAtuinKeybindingsTest(unittest.TestCase):
             make_executable(self.bin_dir / tool, inert_tool_stub(tool, self.log_path))
 
         proc = subprocess.run(
-            [FISH_BIN, "-c", "echo NONINTERACTIVE_OK"],
+            [self.fish_bin, "-c", "echo NONINTERACTIVE_OK"],
             cwd=str(self.home),
             env=self.base_env(),
             capture_output=True,
