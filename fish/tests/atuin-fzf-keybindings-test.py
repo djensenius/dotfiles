@@ -230,7 +230,7 @@ end"""
             "end"
         )
         bind_section = (
-            'if [ -z "${ATUIN_NOBIND:-}" ]; then\n'
+            'if [ -z "${ATUIN_NOBIND+x}" ]; then\n'
             f"{sh_print_lines(bind_body)}\n"
             "fi"
         )
@@ -647,27 +647,36 @@ class FishAtuinKeybindingsTest(unittest.TestCase):
         )
         self.assertEqual(self.atuin_init_count(), 1)
 
-    def test_atuin_nobind_modern_and_vendored_fzf(self) -> None:
+    def assert_atuin_nobind_opt_out(self, *, nobind_value: str, label_prefix: str) -> None:
         for vendored in (False, True):
-            with self.subTest(vendored=vendored):
+            with self.subTest(vendored=vendored, nobind_value=nobind_value):
                 self.log_path.unlink(missing_ok=True)
                 self.install_fzf(vendored=vendored)
                 self.install_atuin(bind_ctrl_r=True, bind_up=True)
-                fn_check = self.out_dir / f"nobind_fns_{vendored}"
+                env_check = self.out_dir / f"{label_prefix}_env_{vendored}"
+                fn_check = self.out_dir / f"{label_prefix}_fns_{vendored}"
+                init_startup = self.out_dir / f"{label_prefix}_init_startup_{vendored}"
+                init_after = self.out_dir / f"{label_prefix}_init_after_{vendored}"
                 self.run_pty_session(
                     [
+                        f"printf '%s|%s\\n' (set -q -x ATUIN_NOBIND; echo $status) \"$ATUIN_NOBIND\" > '{env_check}'",
                         f"functions -q _atuin_search; and functions -q _atuin_bind_up; echo $status > '{fn_check}'",
-                        self.dump_cmd(f"nobind_startup_{vendored}"),
+                        f"set -q __dotfiles_atuin_initialized; echo $status > '{init_startup}'",
+                        self.dump_cmd(f"{label_prefix}_startup_{vendored}"),
                         "fish_user_key_bindings",
                         "fish_vi_key_bindings",
                         "fish_default_key_bindings",
                         "source ~/.config/fish/config.fish",
-                        self.dump_cmd(f"nobind_after_{vendored}"),
+                        f"set -q __dotfiles_atuin_initialized; echo $status > '{init_after}'",
+                        self.dump_cmd(f"{label_prefix}_after_{vendored}"),
                     ],
-                    extra_env={"ATUIN_NOBIND": "true"},
+                    extra_env={"ATUIN_NOBIND": nobind_value},
                 )
+                self.assertEqual(env_check.read_text(encoding="utf-8").strip(), f"0|{nobind_value}")
                 self.assertEqual(fn_check.read_text(encoding="utf-8").strip(), "0")
-                for label in (f"nobind_startup_{vendored}", f"nobind_after_{vendored}"):
+                self.assertEqual(init_startup.read_text(encoding="utf-8").strip(), "0")
+                self.assertEqual(init_after.read_text(encoding="utf-8").strip(), "0")
+                for label in (f"{label_prefix}_startup_{vendored}", f"{label_prefix}_after_{vendored}"):
                     self.assert_bindings(
                         self.load_bindings(label),
                         ctrl_r="fzf-history-widget",
@@ -677,6 +686,12 @@ class FishAtuinKeybindingsTest(unittest.TestCase):
                         context=label,
                     )
                 self.assertEqual(self.atuin_init_count(), 1)
+
+    def test_atuin_nobind_modern_and_vendored_fzf(self) -> None:
+        self.assert_atuin_nobind_opt_out(nobind_value="true", label_prefix="nobind")
+
+    def test_atuin_nobind_empty_value_modern_and_vendored_fzf(self) -> None:
+        self.assert_atuin_nobind_opt_out(nobind_value="", label_prefix="nobind_empty")
 
     def test_atuin_bind_ctrl_r_disabled_only(self) -> None:
         for vendored in (False, True):
