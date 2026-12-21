@@ -1,0 +1,48 @@
+#!/bin/bash
+set -euo pipefail
+
+# Explicit root-only opt-in launcher for Aperture availability routing in Pi.
+# Resolves the repository-owned launcher through symlinks and executes it with
+# managed Node (offline via mise) or Node on PATH. Never modifies user config.
+
+source_path="${BASH_SOURCE[0]}"
+while [ -L "$source_path" ]; do
+  source_dir="$(cd -P "$(dirname "$source_path")" && pwd)"
+  source_path="$(readlink "$source_path")"
+  case "$source_path" in
+    /*) ;;
+    *) source_path="$source_dir/$source_path" ;;
+  esac
+done
+DIR="$(cd -P "$(dirname "$source_path")" && pwd)"
+REPO_ROOT="$(cd "$DIR/../.." && pwd)"
+
+NODE_BIN=""
+MISE_BIN="$(command -v mise || true)"
+if [ -z "$MISE_BIN" ]; then
+  for candidate in "${HOME:-}/.local/bin/mise" /opt/homebrew/bin/mise /usr/local/bin/mise; do
+    if [ -x "$candidate" ]; then
+      MISE_BIN="$candidate"
+      break
+    fi
+  done
+fi
+
+if [ -n "$MISE_BIN" ]; then
+  candidate_node="$(MISE_AUTO_INSTALL=false MISE_EXEC_AUTO_INSTALL=false MISE_OFFLINE=true \
+    "$MISE_BIN" -C "$REPO_ROOT" which --tool node node 2>/dev/null || true)"
+  if [ -n "$candidate_node" ] && [ -x "$candidate_node" ] && [[ "$candidate_node" == /* ]]; then
+    NODE_BIN="$candidate_node"
+  fi
+fi
+
+if [ -z "$NODE_BIN" ]; then
+  NODE_BIN="$(command -v node || true)"
+fi
+
+if [ -z "$NODE_BIN" ] || [ ! -x "$NODE_BIN" ]; then
+  printf 'pi-aperture-availability: error: executable node runtime not found.\n' >&2
+  exit 1
+fi
+
+exec "$NODE_BIN" "$DIR/pi-aperture-availability.mjs" "$@"
