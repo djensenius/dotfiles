@@ -15,11 +15,12 @@ import {
   VIRTUAL_MAIN_QUALIFIED_ID,
   createDiagnosticReporter,
   disabledPolicy,
+  hasDiskPhysicalVirtualCollision,
   hasPhysicalVirtualCollision,
-  inspectApertureDiskConfig,
   parseRolesCsv,
   resolveAgentDir,
   resolveOptInPolicy,
+  sanitizeDiagnosticText,
   validatePolicyObject,
 } from "./policy.mjs";
 import { MAIN_VIRTUAL_MODEL_SPEC, createMainRouteHandler } from "./main-router.mjs";
@@ -66,7 +67,7 @@ export const APERTURE_AVAILABILITY_CONTRACT = Object.freeze({
   statusKey: STATUS_KEY,
   approvedRoles: APPROVED_ROLES,
   subagentRoles: SUBAGENT_ROLES,
-  supportedPiSubagentsRange: "0.91.x",
+  supportedPiSubagentsRange: "~0.91.0",
 });
 
 const PREPARE_TOOL_PARAMETERS = Object.freeze({
@@ -189,9 +190,9 @@ export function createApertureAvailabilityExtension(pi, runtimeOptions = {}) {
       return;
     }
 
-    const diskCheck = inspectApertureDiskConfig(getAgentDir(), { checkVirtualCollision: true });
+    const diskCollision = hasDiskPhysicalVirtualCollision(getAgentDir());
     const registryCollision = modelRegistry ? hasPhysicalVirtualCollision(modelRegistry) : false;
-    if ((!diskCheck.ok && diskCheck.reason === "virtual_model_collision") || registryCollision) {
+    if (diskCollision || registryCollision) {
       if (virtualRegistered && typeof pi.unregisterVirtualModel === "function") {
         pi.unregisterVirtualModel(APERTURE_PROVIDER, VIRTUAL_MAIN_MODEL_ID);
       }
@@ -297,19 +298,26 @@ export function createApertureAvailabilityExtension(pi, runtimeOptions = {}) {
   }
 
   pi.on("session_start", async (_event, ctx) => {
-    const resolved = resolveOptInPolicy({ pi, argv, env, explicitPolicy });
+    // Prefer Pi's parsed session flags instead of reparsing shared process.argv.
+    const resolved = resolveOptInPolicy({ pi, argv, env, explicitPolicy, preferGetFlagOnly: true });
     applyResolvedPolicy(resolved, { modelRegistry: ctx?.modelRegistry, ctx });
   });
 
   pi.on("tool_call", async (event, ctx) => {
     if (!event || typeof event !== "object") return undefined;
-    if (event.toolName === "subagent") {
-      return subagentRouter.handleSubagentToolCall(event, ctx);
+    if (event.toolName !== "subagent" && event.toolName !== "subagent_launch") return undefined;
+    try {
+      if (event.toolName === "subagent") {
+        return await subagentRouter.handleSubagentToolCall(event, ctx);
+      }
+      return await subagentRouter.handleSubagentLaunchToolCall(event, ctx);
+    } catch (err) {
+      if (!policyError && !policy.enabled) return undefined;
+      const detail = sanitizeDiagnosticText(err?.message ?? String(err ?? "unexpected error"), 200);
+      const reason = `Aperture availability internal error blocked ${event.toolName}: ${detail}`;
+      reporter.emit(ctx, "error", reason);
+      return { block: true, reason };
     }
-    if (event.toolName === "subagent_launch") {
-      return subagentRouter.handleSubagentLaunchToolCall(event, ctx);
-    }
-    return undefined;
   });
 
   pi.on("session_shutdown", async (_event, ctx) => {

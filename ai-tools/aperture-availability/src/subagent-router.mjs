@@ -111,6 +111,232 @@ export function createSubagentRouter({
     };
   }
 
+  /**
+   * Shared managed subagent admission pipeline used across direct `subagent`,
+   * dynamic `subagent_launch` (no explicit model), and `aperture_prepare_subagent`:
+   * unmodified preflight -> virtual-model guard -> enabled role -> builtin definition
+   * -> independent placement -> expected managed preferred model.
+   */
+  async function inspectUnmodifiedManagedContract({
+    snapshot,
+    adapter,
+    policy,
+    agentDir,
+    cwd,
+    topOptions,
+    ctx,
+    label,
+    expectedRole,
+    strictPreferred = false,
+  }) {
+    const unmodified = await runPreflightSafely(adapter.resolveSubagentLaunchContract, snapshot);
+    if (!unmodified.ok) {
+      return {
+        status: "block",
+        code: unmodified.code ?? "preflight_error",
+        reason: `Aperture preflight blocked ${label} (${unmodified.code}): ${unmodified.message}`,
+      };
+    }
+
+    const contract = unmodified.contract;
+    if (contract.model && refersToVirtualMainModel(contract.model)) {
+      return {
+        status: "block",
+        code: "virtual_child_disallowed",
+        reason: virtualChildBlockReason(label),
+      };
+    }
+
+    const effectiveRole = contract.agent?.name;
+    if (expectedRole !== undefined) {
+      if (effectiveRole !== expectedRole) {
+        return {
+          status: "block",
+          code: "role_mismatch",
+          reason: `Agent '${expectedRole}' resolved to unexpected role '${effectiveRole ?? "unknown"}'.`,
+        };
+      }
+    } else if (!SUBAGENT_ROLE_SET.has(effectiveRole) || !policy.enabledRoleSet.has(effectiveRole)) {
+      return { status: "pass" };
+    }
+
+    const builtinCheck = verifyBuiltinAgentFile(contract, adapter.ownerRoot);
+    if (!builtinCheck.ok) {
+      if (strictPreferred) {
+        return { status: "block", code: "shadowed_definition", reason: builtinCheck.reason };
+      }
+      return { status: "pass", skippedReason: "shadowed_definition" };
+    }
+
+    const projectTrusted = typeof ctx?.isProjectTrusted === "function" ? ctx.isProjectTrusted() : true;
+    const placement = inspectIndependentPlacement({
+      role: effectiveRole,
+      cwd,
+      agentDir,
+      projectTrusted,
+      parentProvider: ctx?.model?.provider,
+      callOptions: topOptions,
+      agentFilePath: contract.agent?.filePath,
+      env,
+    });
+    if (!placement.ok) {
+      return {
+        status: "block",
+        code: placement.code ?? "placement_unsupported",
+        reason: placement.message,
+      };
+    }
+
+    if (typeof contract.model !== "string" || !contract.model.trim()) {
+      return {
+        status: "block",
+        code: strictPreferred ? "configured_registry_drift" : "external_runner_unsupported",
+        reason: `Aperture availability blocked ${label}: role '${effectiveRole}' resolved without a provable local native Pi model (possible external runner).`,
+      };
+    }
+
+    const expectedPreferredId = APPROVED_ROLE_CHAINS[effectiveRole][0];
+    const expectedPreferredQualified = `${APERTURE_PROVIDER}/${expectedPreferredId}`;
+    const effectiveBaseModel = splitThinkingSuffix(contract.model).baseModel;
+    if (effectiveBaseModel !== expectedPreferredQualified) {
+      if (strictPreferred) {
+        return {
+          status: "block",
+          code: "configured_registry_drift",
+          reason: `Role '${effectiveRole}' effective model is '${effectiveBaseModel || "none"}', expected managed preferred '${expectedPreferredQualified}'.`,
+        };
+      }
+      return { status: "pass", skippedReason: "higher_precedence_pin" };
+    }
+
+    return {
+      status: "eligible",
+      contract,
+      effectiveRole,
+      expectedPreferredId,
+      expectedPreferredQualified,
+    };
+  }
+
+  /**
+   * Shared fresh selection + second preflight verification for concrete physical
+   * Aperture candidates (`evaluateDirectLeaf` and `executePrepareTool`).
+   */
+  async function selectAndVerifyPhysicalCandidate({
+    effectiveRole,
+    expectedPreferredId,
+    contract,
+    snapshot,
+    adapter,
+    policy,
+    agentDir,
+    ctx,
+    signal,
+    label,
+    reasonTag,
+  }) {
+    const transport = validateApertureTransportPreconditions({
+      modelRegistry: ctx?.modelRegistry,
+      agentDir,
+      env,
+    });
+    if (!transport.ok) {
+      return {
+        ok: false,
+        code: transport.reason,
+        reason: `Aperture availability blocked ${label}: ${transport.message}`,
+      };
+    }
+
+    const physicalModels = getPhysicalRegistryModels(ctx?.modelRegistry);
+    if (!physicalModels) {
+      return {
+        ok: false,
+        code: "invalid_model_registry",
+        reason: `Aperture availability blocked ${label}: model registry is unavailable.`,
+      };
+    }
+
+    const resolved = await resolveRoleModel({
+      role: effectiveRole,
+      configuredModels: physicalModels,
+      configuredRoleModel: expectedPreferredId,
+      baseUrl: policy.baseUrl,
+      deadlineMs: policy.deadlineMs,
+      signal: signal ?? ctx?.signal,
+      ...(fetchImpl ? { fetch: fetchImpl } : {}),
+    });
+
+    reporter.recordObservation({
+      role: effectiveRole,
+      reason: reasonTag,
+      outcome: resolved.ok ? resolved.reason : resolved.discoveryReason ?? resolved.reason,
+      preferredModel: expectedPreferredId,
+      selectedModel: resolved.selectedModel,
+      fallbackUsed: resolved.fallbackUsed,
+      observation: resolved.observation,
+    });
+
+    if (!resolved.ok) {
+      const detail =
+        resolved.discoveryReason && resolved.discoveryReason !== "ok"
+          ? `${resolved.reason} (${resolved.discoveryReason})`
+          : resolved.reason;
+      const reason = `Aperture availability blocked ${label} (role=${effectiveRole}): ${detail}.`;
+      if (reasonTag !== "prepare") {
+        reporter.emit(ctx, "error", reason);
+      }
+      return { ok: false, code: resolved.reason, reason };
+    }
+
+    const targetTransport = validateApertureTransportPreconditions({
+      modelRegistry: ctx?.modelRegistry,
+      agentDir,
+      env,
+      targetModelId: resolved.selectedModel,
+    });
+    if (!targetTransport.ok) {
+      return {
+        ok: false,
+        code: targetTransport.reason,
+        reason: `Aperture availability blocked ${label}: ${targetTransport.message}`,
+      };
+    }
+
+    const thinkingCheck = isThinkingLevelCompatible(targetTransport.model, contract.thinking);
+    if (!thinkingCheck.ok) {
+      return {
+        ok: false,
+        code: thinkingCheck.reason,
+        reason: `Aperture availability blocked ${label}: ${thinkingCheck.message}`,
+      };
+    }
+
+    // Second preflight with the concrete physical candidate to prove modelScope and thinkingCeiling admission.
+    const finalPreflight = await runPreflightSafely(adapter.resolveSubagentLaunchContract, {
+      ...snapshot,
+      model: resolved.qualifiedModel,
+    });
+    if (!finalPreflight.ok) {
+      const reason = `Aperture candidate '${resolved.qualifiedModel}' for ${label} (role=${effectiveRole}) rejected by preflight (${finalPreflight.code}): ${finalPreflight.message}`;
+      if (reasonTag !== "prepare") {
+        reporter.emit(ctx, "error", reason);
+      }
+      return { ok: false, code: finalPreflight.code ?? "preflight_error", reason };
+    }
+
+    const finalThinkingCheck = isThinkingLevelCompatible(targetTransport.model, finalPreflight.contract?.thinking);
+    if (!finalThinkingCheck.ok) {
+      return {
+        ok: false,
+        code: finalThinkingCheck.reason,
+        reason: `Aperture availability blocked ${label}: ${finalThinkingCheck.message}`,
+      };
+    }
+
+    return { ok: true, resolved };
+  }
+
   async function evaluateDirectLeaf({
     targetObj,
     agentName,
@@ -165,145 +391,47 @@ export function createSubagentRouter({
       context,
       output,
     });
-    const unmodified = await runPreflightSafely(adapter.resolveSubagentLaunchContract, snapshot);
-    if (!unmodified.ok) {
-      return {
-        action: "block",
-        reason: `Aperture preflight blocked ${label} (${unmodified.code}): ${unmodified.message}`,
-      };
-    }
-
-    const contract = unmodified.contract;
-    if (contract.model && refersToVirtualMainModel(contract.model)) {
-      return { action: "block", reason: virtualChildBlockReason(label) };
-    }
-
-    const effectiveRole = contract.agent?.name;
-    if (!SUBAGENT_ROLE_SET.has(effectiveRole) || !policy.enabledRoleSet.has(effectiveRole)) {
-      return { action: "pass" };
-    }
-
-    // Do not substitute for project/user/custom/runtime shadows merely because they share the role name.
-    const builtinCheck = verifyBuiltinAgentFile(contract, adapter.ownerRoot);
-    if (!builtinCheck.ok) {
-      return { action: "pass", skippedReason: "shadowed_definition" };
-    }
-
-    const projectTrusted = typeof ctx?.isProjectTrusted === "function" ? ctx.isProjectTrusted() : true;
-    const parentProvider = ctx?.model?.provider;
-    const placement = inspectIndependentPlacement({
-      role: effectiveRole,
+    const inspected = await inspectUnmodifiedManagedContract({
+      snapshot,
+      adapter,
+      policy,
+      agentDir,
       cwd,
+      topOptions,
+      ctx,
+      label,
+    });
+    if (inspected.status === "pass") {
+      return inspected.skippedReason ? { action: "pass", skippedReason: inspected.skippedReason } : { action: "pass" };
+    }
+    if (inspected.status === "block") {
+      return { action: "block", reason: inspected.reason };
+    }
+
+    const candidate = await selectAndVerifyPhysicalCandidate({
+      effectiveRole: inspected.effectiveRole,
+      expectedPreferredId: inspected.expectedPreferredId,
+      contract: inspected.contract,
+      snapshot,
+      adapter,
+      policy,
       agentDir,
-      projectTrusted,
-      parentProvider,
-      callOptions: topOptions,
-      agentFilePath: contract.agent?.filePath,
-      env,
+      ctx,
+      label,
+      reasonTag: "subagent",
     });
-    if (!placement.ok) {
-      return { action: "block", reason: placement.message };
-    }
-
-    if (typeof contract.model !== "string" || !contract.model.trim()) {
-      return {
-        action: "block",
-        reason: `Aperture availability blocked ${label}: role '${effectiveRole}' resolved without a provable local native Pi model (possible external runner).`,
-      };
-    }
-
-    // Require the exact expected managed preferred physical model so higher-precedence pins are never clobbered.
-    const expectedPreferredId = APPROVED_ROLE_CHAINS[effectiveRole][0];
-    const expectedPreferredQualified = `${APERTURE_PROVIDER}/${expectedPreferredId}`;
-    const effectiveBaseModel = splitThinkingSuffix(contract.model).baseModel;
-    if (effectiveBaseModel !== expectedPreferredQualified) {
-      return { action: "pass", skippedReason: "higher_precedence_pin" };
-    }
-
-    // Validate Aperture transport preconditions BEFORE any network GET.
-    const transport = validateApertureTransportPreconditions({
-      modelRegistry: ctx?.modelRegistry,
-      agentDir,
-      env,
-    });
-    if (!transport.ok) {
-      return { action: "block", reason: `Aperture availability blocked ${label}: ${transport.message}` };
-    }
-
-    const physicalModels = getPhysicalRegistryModels(ctx?.modelRegistry);
-    if (!physicalModels) {
-      return { action: "block", reason: `Aperture availability blocked ${label}: model registry is unavailable.` };
-    }
-
-    const resolved = await resolveRoleModel({
-      role: effectiveRole,
-      configuredModels: physicalModels,
-      configuredRoleModel: expectedPreferredId,
-      baseUrl: policy.baseUrl,
-      deadlineMs: policy.deadlineMs,
-      signal: ctx?.signal,
-      ...(fetchImpl ? { fetch: fetchImpl } : {}),
-    });
-
-    reporter.recordObservation({
-      role: effectiveRole,
-      reason: "subagent",
-      outcome: resolved.ok ? resolved.reason : resolved.discoveryReason ?? resolved.reason,
-      preferredModel: expectedPreferredId,
-      selectedModel: resolved.selectedModel,
-      fallbackUsed: resolved.fallbackUsed,
-      observation: resolved.observation,
-    });
-
-    if (!resolved.ok) {
-      const detail =
-        resolved.discoveryReason && resolved.discoveryReason !== "ok"
-          ? `${resolved.reason} (${resolved.discoveryReason})`
-          : resolved.reason;
-      const reason = `Aperture availability blocked ${label} (role=${effectiveRole}): ${detail}.`;
-      reporter.emit(ctx, "error", reason);
-      return { action: "block", reason };
-    }
-
-    const targetTransport = validateApertureTransportPreconditions({
-      modelRegistry: ctx?.modelRegistry,
-      agentDir,
-      env,
-      targetModelId: resolved.selectedModel,
-    });
-    if (!targetTransport.ok) {
-      return { action: "block", reason: `Aperture availability blocked ${label}: ${targetTransport.message}` };
-    }
-
-    const thinkingCheck = isThinkingLevelCompatible(targetTransport.model, contract.thinking);
-    if (!thinkingCheck.ok) {
-      return { action: "block", reason: `Aperture availability blocked ${label}: ${thinkingCheck.message}` };
-    }
-
-    // Second preflight with the concrete physical candidate to prove modelScope and thinkingCeiling admission.
-    const finalPreflight = await runPreflightSafely(adapter.resolveSubagentLaunchContract, {
-      ...snapshot,
-      model: resolved.qualifiedModel,
-    });
-    if (!finalPreflight.ok) {
-      const reason = `Aperture candidate '${resolved.qualifiedModel}' for ${label} (role=${effectiveRole}) rejected by preflight (${finalPreflight.code}): ${finalPreflight.message}`;
-      reporter.emit(ctx, "error", reason);
-      return { action: "block", reason };
-    }
-
-    const finalThinkingCheck = isThinkingLevelCompatible(targetTransport.model, finalPreflight.contract?.thinking);
-    if (!finalThinkingCheck.ok) {
-      return { action: "block", reason: `Aperture availability blocked ${label}: ${finalThinkingCheck.message}` };
+    if (!candidate.ok) {
+      return { action: "block", reason: candidate.reason };
     }
 
     return {
       action: "stage",
       targetObj,
-      model: resolved.qualifiedModel,
-      role: effectiveRole,
-      preferredModel: expectedPreferredId,
-      selectedModel: resolved.selectedModel,
-      fallbackUsed: resolved.fallbackUsed,
+      model: candidate.resolved.qualifiedModel,
+      role: inspected.effectiveRole,
+      preferredModel: inspected.expectedPreferredId,
+      selectedModel: candidate.resolved.selectedModel,
+      fallbackUsed: candidate.resolved.fallbackUsed,
     };
   }
 
@@ -646,54 +774,20 @@ export function createSubagentRouter({
       task: input.task,
       cwd: input.cwd,
     });
-    const unmodified = await runPreflightSafely(adapter.resolveSubagentLaunchContract, snapshot);
-    if (!unmodified.ok) {
-      return { block: true, reason: `Aperture preflight blocked ${label} (${unmodified.code}): ${unmodified.message}` };
-    }
-
-    const contract = unmodified.contract;
-    if (contract.model && refersToVirtualMainModel(contract.model)) {
-      return { block: true, reason: virtualChildBlockReason(label) };
-    }
-
-    const effectiveRole = contract.agent?.name;
-    if (!SUBAGENT_ROLE_SET.has(effectiveRole) || !policy.enabledRoleSet.has(effectiveRole)) {
-      return undefined;
-    }
-
-    const builtinCheck = verifyBuiltinAgentFile(contract, adapter.ownerRoot);
-    if (!builtinCheck.ok) {
-      return undefined;
-    }
-
-    const projectTrusted = typeof ctx?.isProjectTrusted === "function" ? ctx.isProjectTrusted() : true;
-    const placement = inspectIndependentPlacement({
-      role: effectiveRole,
-      cwd: input.cwd,
+    const inspected = await inspectUnmodifiedManagedContract({
+      snapshot,
+      adapter,
+      policy,
       agentDir,
-      projectTrusted,
-      parentProvider: ctx?.model?.provider,
-      callOptions: undefined,
-      agentFilePath: contract.agent?.filePath,
-      env,
+      cwd: input.cwd,
+      topOptions: undefined,
+      ctx,
+      label,
     });
-    if (!placement.ok) {
-      return { block: true, reason: placement.message };
-    }
+    if (inspected.status === "pass") return undefined;
+    if (inspected.status === "block") return { block: true, reason: inspected.reason };
 
-    if (typeof contract.model !== "string" || !contract.model.trim()) {
-      return {
-        block: true,
-        reason: `Aperture availability blocked ${label}: role '${effectiveRole}' resolved without a provable local native Pi model.`,
-      };
-    }
-
-    const expectedPreferredId = APPROVED_ROLE_CHAINS[effectiveRole][0];
-    const expectedPreferredQualified = `${APERTURE_PROVIDER}/${expectedPreferredId}`;
-    const effectiveBaseModel = splitThinkingSuffix(contract.model).baseModel;
-    if (effectiveBaseModel !== expectedPreferredQualified) {
-      return undefined;
-    }
+    const { contract, effectiveRole, expectedPreferredId } = inspected;
 
     const transport = validateApertureTransportPreconditions({
       modelRegistry: ctx?.modelRegistry,
@@ -760,13 +854,6 @@ export function createSubagentRouter({
     const cwd = resolveChildCwd(ctx?.cwd, params?.cwd);
     const agentDir = getAgentDir();
 
-    const transport = validateApertureTransportPreconditions({
-      modelRegistry: ctx?.modelRegistry,
-      agentDir,
-      env,
-    });
-    if (!transport.ok) return failTool(transport.reason, transport.message);
-
     const adapter = await resolveVerifiedAdapter();
     if (!adapter.ok) return failTool(adapter.code ?? "preflight_unavailable", adapter.message);
 
@@ -779,94 +866,41 @@ export function createSubagentRouter({
       context: params?.context,
       thinking: params?.thinking,
     });
-    const unmodified = await runPreflightSafely(adapter.resolveSubagentLaunchContract, snapshot);
-    if (!unmodified.ok) return failTool(unmodified.code ?? "preflight_error", unmodified.message);
-
-    const contract = unmodified.contract;
-    if (contract.agent?.name !== role) {
-      return failTool("role_mismatch", `Agent '${role}' resolved to unexpected role '${contract.agent?.name ?? "unknown"}'.`);
-    }
-    const builtinCheck = verifyBuiltinAgentFile(contract, adapter.ownerRoot);
-    if (!builtinCheck.ok) return failTool("shadowed_definition", builtinCheck.reason);
-
-    const projectTrusted = typeof ctx?.isProjectTrusted === "function" ? ctx.isProjectTrusted() : true;
-    const placement = inspectIndependentPlacement({
-      role,
+    const inspected = await inspectUnmodifiedManagedContract({
+      snapshot,
+      adapter,
+      policy,
+      agentDir,
       cwd,
+      topOptions: undefined,
+      ctx,
+      label: `${PREPARE_TOOL_NAME}(${role})`,
+      expectedRole: role,
+      strictPreferred: true,
+    });
+    if (inspected.status === "block") {
+      return failTool(inspected.code ?? "preflight_error", inspected.reason);
+    }
+
+    const candidate = await selectAndVerifyPhysicalCandidate({
+      effectiveRole: inspected.effectiveRole,
+      expectedPreferredId: inspected.expectedPreferredId,
+      contract: inspected.contract,
+      snapshot,
+      adapter,
+      policy,
       agentDir,
-      projectTrusted,
-      parentProvider: ctx?.model?.provider,
-      callOptions: undefined,
-      agentFilePath: contract.agent?.filePath,
-      env,
+      ctx,
+      signal,
+      label: `${PREPARE_TOOL_NAME}(${role})`,
+      reasonTag: "prepare",
     });
-    if (!placement.ok) return failTool(placement.code ?? "placement_unsupported", placement.message);
-
-    const expectedPreferredId = APPROVED_ROLE_CHAINS[role][0];
-    const expectedPreferredQualified = `${APERTURE_PROVIDER}/${expectedPreferredId}`;
-    const effectiveBaseModel = splitThinkingSuffix(contract.model ?? "").baseModel;
-    if (effectiveBaseModel !== expectedPreferredQualified) {
-      return failTool(
-        "configured_registry_drift",
-        `Role '${role}' effective model is '${effectiveBaseModel || "none"}', expected managed preferred '${expectedPreferredQualified}'.`,
-      );
+    if (!candidate.ok) {
+      return failTool(candidate.code ?? "discovery_unavailable", candidate.reason);
     }
 
-    const physicalModels = getPhysicalRegistryModels(ctx?.modelRegistry);
-    if (!physicalModels) return failTool("invalid_model_registry", "Model registry is unavailable.");
-
-    const resolved = await resolveRoleModel({
-      role,
-      configuredModels: physicalModels,
-      configuredRoleModel: expectedPreferredId,
-      baseUrl: policy.baseUrl,
-      deadlineMs: policy.deadlineMs,
-      signal: signal ?? ctx?.signal,
-      ...(fetchImpl ? { fetch: fetchImpl } : {}),
-    });
-
-    reporter.recordObservation({
-      role,
-      reason: "prepare",
-      outcome: resolved.ok ? resolved.reason : resolved.discoveryReason ?? resolved.reason,
-      preferredModel: expectedPreferredId,
-      selectedModel: resolved.selectedModel,
-      fallbackUsed: resolved.fallbackUsed,
-      observation: resolved.observation,
-    });
-
-    if (!resolved.ok) {
-      const detail =
-        resolved.discoveryReason && resolved.discoveryReason !== "ok"
-          ? `${resolved.reason} (${resolved.discoveryReason})`
-          : resolved.reason;
-      return failTool(resolved.reason, `Unable to prepare Aperture physical model for '${role}': ${detail}.`);
-    }
-
-    const targetTransport = validateApertureTransportPreconditions({
-      modelRegistry: ctx?.modelRegistry,
-      agentDir,
-      env,
-      targetModelId: resolved.selectedModel,
-    });
-    if (!targetTransport.ok) return failTool(targetTransport.reason, targetTransport.message);
-
-    const thinkingCheck = isThinkingLevelCompatible(targetTransport.model, contract.thinking);
-    if (!thinkingCheck.ok) return failTool(thinkingCheck.reason, thinkingCheck.message);
-
-    const finalPreflight = await runPreflightSafely(adapter.resolveSubagentLaunchContract, {
-      ...snapshot,
-      model: resolved.qualifiedModel,
-    });
-    if (!finalPreflight.ok) {
-      return failTool(
-        finalPreflight.code ?? "preflight_error",
-        `Candidate '${resolved.qualifiedModel}' rejected by preflight: ${finalPreflight.message}`,
-      );
-    }
-
-    const finalThinkingCheck = isThinkingLevelCompatible(targetTransport.model, finalPreflight.contract?.thinking);
-    if (!finalThinkingCheck.ok) return failTool(finalThinkingCheck.reason, finalThinkingCheck.message);
+    const { resolved } = candidate;
+    const { expectedPreferredId } = inspected;
 
     if (resolved.fallbackUsed) {
       reporter.emit(

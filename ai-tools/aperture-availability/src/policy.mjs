@@ -407,8 +407,29 @@ function readOptionalJsonObject(filePath, label) {
   return { ok: true, exists: true, data: parsed };
 }
 
+export function hasDiskPhysicalVirtualCollision(agentDir) {
+  if (!agentDir) return false;
+  const modelsRead = readOptionalJsonObject(path.join(agentDir, "models.json"), "models_config");
+  if (!modelsRead.ok || !modelsRead.exists) return false;
+  const providers = modelsRead.data.providers;
+  if (!isPlainObject(providers) || !Object.hasOwn(providers, APERTURE_PROVIDER)) return false;
+  const providerCfg = providers[APERTURE_PROVIDER];
+  if (!isPlainObject(providerCfg) || !Array.isArray(providerCfg.models)) return false;
+  return providerCfg.models.some((entry) => isPlainObject(entry) && entry.id === VIRTUAL_MAIN_MODEL_ID);
+}
+
 export function inspectApertureDiskConfig(agentDir, { checkVirtualCollision = true } = {}) {
   if (!agentDir) return { ok: true };
+
+  // Scan for a colliding physical model ID independently BEFORE auth.json or other provider checks
+  // so an earlier auth/config error can never mask a virtual-over-physical collision.
+  if (checkVirtualCollision && hasDiskPhysicalVirtualCollision(agentDir)) {
+    return {
+      ok: false,
+      reason: "virtual_model_collision",
+      message: `Physical model '${VIRTUAL_MAIN_QUALIFIED_ID}' collides with the Aperture virtual main model ID.`,
+    };
+  }
 
   // Passively read auth.json without ever invoking Pi auth or credential commands.
   const authRead = readOptionalJsonObject(path.join(agentDir, "auth.json"), "auth_config");

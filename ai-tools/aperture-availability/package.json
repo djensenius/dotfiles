@@ -19,7 +19,7 @@
     ]
   },
   "dependencies": {
-    "pi-subagents": "0.91.0"
+    "pi-subagents": "~0.91.0"
   },
   "peerDependencies": {
     "@earendil-works/pi-agent-core": "*",

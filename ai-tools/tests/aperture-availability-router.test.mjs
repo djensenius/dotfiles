@@ -21,7 +21,11 @@ import {
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "../..");
-const INSTALLED_PI_SUBAGENTS = path.join(os.homedir(), ".pi", "agent", "npm", "node_modules", "pi-subagents");
+const PI_BIN = process.env.APERTURE_TEST_PI_BIN?.trim() || "pi";
+const INSTALLED_PI_SUBAGENTS =
+  process.env.APERTURE_TEST_PI_SUBAGENTS_DIR?.trim() ||
+  path.join(os.homedir(), ".pi", "agent", "npm", "node_modules", "pi-subagents");
+const REQUIRE_NATIVE_PI_SMOKE = process.env.APERTURE_REQUIRE_NATIVE_PI_SMOKE === "1";
 
 const BASE_APERTURE_MODELS = [
   {
@@ -1441,19 +1445,227 @@ test("[offline fixture] project trust placement, external runner, unverified too
   }
 });
 
+test("[offline fixture] B1 hardening: session_start flag-only, unexpected tool_call error block, independent collision scan, launcher/runner/provider-override placement, main-only subagent_launch guard", async () => {
+  // 1. session_start uses preferGetFlagOnly: true (does NOT reparse shared process.argv when pi.getFlag returns undefined)
+  const fx = makeTempAgentFixture();
+  try {
+    const argvOnlyHost = createFakePiHost({ flags: {}, cwd: fx.workDir, subagentToolPath: fx.subagentToolPath });
+    const argvOnlyRt = createApertureAvailabilityExtension(argvOnlyHost.pi, {
+      agentDir: fx.agentDir,
+      argv: ["node", "pi", `--${FLAG_ROLES}`, "main,worker"],
+      env: {},
+    });
+    assert.equal(argvOnlyRt.getPolicy().enabled, true, "Load-time argv parse enables before session flags exist");
+    await argvOnlyHost.emit("session_start");
+    assert.equal(argvOnlyRt.getPolicy().enabled, false, "session_start must trust pi.getFlag() rather than reparsing shared argv");
+    assert.equal(argvOnlyRt.isVirtualRegistered(), false);
+
+    // 2. Unexpected error thrown inside an enabled tool_call handler returns an explicit block (never silently continues)
+    const errHost = createFakePiHost({
+      flags: { [FLAG_ROLES]: "worker" },
+      cwd: fx.workDir,
+      subagentToolPath: fx.subagentToolPath,
+    });
+    errHost.ctx.modelRegistry.getAll = () => {
+      throw new Error("simulated unexpected host registry crash");
+    };
+    const errPreflight = createFakePreflightResolver({ ownerRoot: fx.ownerRoot });
+    const errDiagnostics = [];
+    createApertureAvailabilityExtension(errHost.pi, {
+      agentDir: fx.agentDir,
+      argv: ["node", "pi"],
+      env: {},
+      preflightAdapter: errPreflight.adapter,
+      onDiagnostic: (d) => errDiagnostics.push(d),
+    });
+    await errHost.emit("session_start");
+    const errRes = await errHost.emit("tool_call", { toolName: "subagent", input: { agent: "worker", task: "boom" } });
+    assert.equal(errRes?.block, true);
+    assert.match(errRes.reason, /internal error blocked subagent/i);
+    assert.ok(errDiagnostics.some((d) => d.level === "error" && /simulated unexpected host registry crash/.test(d.message)));
+
+    // 3. Independent physical-ID collision scan blocks virtual registration even when auth.json has an override
+    const collidingModels = [
+      ...BASE_APERTURE_MODELS,
+      {
+        provider: APERTURE_PROVIDER,
+        id: VIRTUAL_MAIN_MODEL_ID,
+        api: "anthropic-messages",
+        baseUrl: "http://ai",
+        reasoning: true,
+        input: ["text", "image"],
+      },
+    ];
+    const fxAuthCol = makeTempAgentFixture({
+      modelsJson: makeModelsJson(collidingModels),
+      authJson: { [APERTURE_PROVIDER]: { apiKey: "secret-should-not-mask-collision" } },
+    });
+    try {
+      const colHost = createFakePiHost({
+        flags: { [FLAG_ROLES]: "main" },
+        models: BASE_APERTURE_MODELS,
+        cwd: fxAuthCol.workDir,
+      });
+      const colRt = createApertureAvailabilityExtension(colHost.pi, {
+        agentDir: fxAuthCol.agentDir,
+        argv: ["node", "pi"],
+        env: {},
+        onDiagnostic: () => {},
+      });
+      await colHost.emit("session_start");
+      assert.equal(colRt.isVirtualRegistered(), false, "Collision scan must run independently of auth.json errors");
+      assert.equal(colHost.virtualModels.size, 0);
+    } finally {
+      fxAuthCol.cleanup();
+    }
+
+    // 4. Frontmatter launcher & runner refusal
+    const fxFm = makeTempAgentFixture();
+    try {
+      fs.writeFileSync(
+        path.join(fxFm.ownerRoot, "agents", "worker.md"),
+        "---\nname: worker\ndescription: Builtin worker\nlauncher: sandbox-net\nthinking: high\n---\nPrompt\n",
+      );
+      fs.writeFileSync(
+        path.join(fxFm.ownerRoot, "agents", "researcher.md"),
+        "---\nname: researcher\ndescription: Builtin researcher\nrunner:\n  type: external-cli\n  command: /bin/true\n---\nPrompt\n",
+      );
+      const fmQ = createQueueFetch([]);
+      const fmHost = createFakePiHost({
+        flags: { [FLAG_ROLES]: "worker,researcher" },
+        cwd: fxFm.workDir,
+        subagentToolPath: fxFm.subagentToolPath,
+      });
+      const fmPreflight = createFakePreflightResolver({ ownerRoot: fxFm.ownerRoot });
+      createApertureAvailabilityExtension(fmHost.pi, {
+        agentDir: fxFm.agentDir,
+        argv: ["node", "pi"],
+        env: {},
+        fetch: fmQ.fetch,
+        preflightAdapter: fmPreflight.adapter,
+        onDiagnostic: () => {},
+      });
+      await fmHost.emit("session_start");
+      const fmLauncherBlk = await fmHost.emit("tool_call", { toolName: "subagent", input: { agent: "worker", task: "t" } });
+      assert.equal(fmLauncherBlk?.block, true);
+      assert.match(fmLauncherBlk.reason, /launcher/i);
+      const fmRunnerBlk = await fmHost.emit("tool_call", { toolName: "subagent", input: { agent: "researcher", task: "t" } });
+      assert.equal(fmRunnerBlk?.block, true);
+      assert.match(fmRunnerBlk.reason, /runner/i);
+      assert.equal(fmQ.calls.length, 0);
+    } finally {
+      fxFm.cleanup();
+    }
+
+    // 5. Settings runner, settings launcher, and agentOverridesByProvider placement refusals
+    for (const [label, settingsJson, pattern] of [
+      [
+        "settings launcher",
+        { subagents: { agentOverrides: { worker: { launcher: "docker" } } } },
+        /launcher/i,
+      ],
+      [
+        "settings runner",
+        { subagents: { agentOverrides: { worker: { runner: { type: "external-cli" } } } } },
+        /runner/i,
+      ],
+      [
+        "agentOverridesByProvider machine",
+        { subagents: { agentOverridesByProvider: { [APERTURE_PROVIDER]: { worker: { machine: "gpu-box" } } } } },
+        /machine placement 'gpu-box'/i,
+      ],
+    ]) {
+      const fxSet = makeTempAgentFixture({ settingsJson });
+      try {
+        const qSet = createQueueFetch([]);
+        const hSet = createFakePiHost({
+          flags: { [FLAG_ROLES]: "worker" },
+          cwd: fxSet.workDir,
+          subagentToolPath: fxSet.subagentToolPath,
+        });
+        const pSet = createFakePreflightResolver({ ownerRoot: fxSet.ownerRoot });
+        createApertureAvailabilityExtension(hSet.pi, {
+          agentDir: fxSet.agentDir,
+          argv: ["node", "pi"],
+          env: {},
+          fetch: qSet.fetch,
+          preflightAdapter: pSet.adapter,
+          onDiagnostic: () => {},
+        });
+        await hSet.emit("session_start");
+        const blk = await hSet.emit("tool_call", { toolName: "subagent", input: { agent: "worker", task: label } });
+        assert.equal(blk?.block, true, `Expected block for ${label}`);
+        assert.match(blk.reason, pattern);
+        assert.equal(qSet.calls.length, 0);
+      } finally {
+        fxSet.cleanup();
+      }
+    }
+
+    // 6. main-only virtual guard on subagent_launch with explicit virtual model or 'inherit'
+    const mainOnlyHost = createFakePiHost({
+      flags: { [FLAG_ROLES]: "main" },
+      cwd: fx.workDir,
+      activeModel: { provider: APERTURE_PROVIDER, id: VIRTUAL_MAIN_MODEL_ID, api: "pi-virtual" },
+      subagentToolPath: fx.subagentToolPath,
+    });
+    createApertureAvailabilityExtension(mainOnlyHost.pi, {
+      agentDir: fx.agentDir,
+      argv: ["node", "pi"],
+      env: {},
+      onDiagnostic: () => {},
+    });
+    await mainOnlyHost.emit("session_start");
+    const launchExplicitVirtual = await mainOnlyHost.emit("tool_call", {
+      toolName: "subagent_launch",
+      input: { key: "w1", agent: "worker", cwd: fx.workDir, model: VIRTUAL_MAIN_QUALIFIED_ID },
+    });
+    assert.equal(launchExplicitVirtual?.block, true);
+    assert.match(launchExplicitVirtual.reason, /root virtual model/i);
+
+    const launchInheritVirtual = await mainOnlyHost.emit("tool_call", {
+      toolName: "subagent_launch",
+      input: { key: "w2", agent: "worker", cwd: fx.workDir, model: "inherit" },
+    });
+    assert.equal(launchInheritVirtual?.block, true);
+    assert.match(launchInheritVirtual.reason, /root virtual model/i);
+
+    const launchExplicitPhysical = await mainOnlyHost.emit("tool_call", {
+      toolName: "subagent_launch",
+      input: { key: "w3", agent: "worker", cwd: fx.workDir, model: `${APERTURE_PROVIDER}/google/gemini-4-neon` },
+    });
+    assert.equal(launchExplicitPhysical, undefined);
+  } finally {
+    fx.cleanup();
+  }
+});
+
 // ============================================================================
-// PART 2: NATIVE PI 1.10.0 HOST LOADER SMOKE TESTS (REAL PI BINARY + REAL pi-subagents 0.91.0)
+// PART 2: NATIVE PI 1.10.0 HOST LOADER SMOKE TESTS (REAL PI BINARY + REAL pi-subagents 0.91.x)
 // ============================================================================
 
-const hasNativePiHost = (() => {
-  const probe = spawnSync("pi", ["--version"], { encoding: "utf8", timeout: 5000 });
-  return probe.status === 0 && fs.existsSync(path.join(INSTALLED_PI_SUBAGENTS, "package.json"));
+const nativePiProbe = (() => {
+  const probe = spawnSync(PI_BIN, ["--version"], { encoding: "utf8", timeout: 5000 });
+  const piOk = probe.status === 0;
+  const ownerOk = fs.existsSync(path.join(INSTALLED_PI_SUBAGENTS, "package.json"));
+  return { piOk, ownerOk, ready: piOk && ownerOk };
 })();
 
 test(
-  "[native Pi host smoke] symlinked companion package loads real pi-subagents/preflight, registers command/tool/virtual model only when opted in, and enforces collision guard",
-  { skip: !hasNativePiHost },
+  "[native Pi host smoke] symlinked companion package loads real pi-subagents/preflight, verifies live registry transport preconditions, preserves physical default, and enforces collision guard",
+  { skip: !REQUIRE_NATIVE_PI_SMOKE && !nativePiProbe.ready },
   () => {
+    assert.equal(
+      nativePiProbe.piOk,
+      true,
+      `Native Pi binary '${PI_BIN}' is unavailable (APERTURE_REQUIRE_NATIVE_PI_SMOKE=1)`,
+    );
+    assert.equal(
+      nativePiProbe.ownerOk,
+      true,
+      `Installed pi-subagents package missing at '${INSTALLED_PI_SUBAGENTS}' (APERTURE_REQUIRE_NATIVE_PI_SMOKE=1)`,
+    );
+
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pi-aperture-native-smoke-"));
     try {
       // Build isolated companion package mirror in /tmp (linking node_modules/pi-subagents ONLY outside repo)
@@ -1490,14 +1702,16 @@ test(
         ),
       );
 
-      // Strip inherited PI_SUBAGENT_* env vars so isolated pi acts as a root session
+      // Strip inherited PI_SUBAGENT_* and ANTHROPIC_* env vars so isolated pi acts as a clean root session
       const cleanEnv = { ...process.env };
       for (const k of Object.keys(cleanEnv)) {
-        if (k.startsWith("PI_SUBAGENT")) delete cleanEnv[k];
+        if (k.startsWith("PI_SUBAGENT") || k.startsWith("ANTHROPIC_") || k.startsWith("CLAUDE_CODE_USE_")) {
+          delete cleanEnv[k];
+        }
       }
 
       // 1. Disabled by default: virtual model NOT listed
-      const disabledList = spawnSync("pi", ["--no-extensions", "--agent-dir", agentDir, "-e", entry, "--list-models", VIRTUAL_MAIN_MODEL_ID], {
+      const disabledList = spawnSync(PI_BIN, ["--no-extensions", "--agent-dir", agentDir, "-e", entry, "--list-models", VIRTUAL_MAIN_MODEL_ID], {
         encoding: "utf8",
         env: cleanEnv,
         timeout: 15_000,
@@ -1507,12 +1721,46 @@ test(
 
       // 2. Opt-in via --aperture-availability-roles main: virtual model listed before generation
       const enabledList = spawnSync(
-        "pi",
+        PI_BIN,
         ["--no-extensions", "--agent-dir", agentDir, "-e", entry, `--${FLAG_ROLES}`, "main", "--list-models", VIRTUAL_MAIN_MODEL_ID],
         { encoding: "utf8", env: cleanEnv, timeout: 15_000 },
       );
       assert.equal(enabledList.status, 0);
       assert.match(enabledList.stdout, new RegExp(`${APERTURE_PROVIDER}\\s+${VIRTUAL_MAIN_MODEL_ID}`));
+
+      // 2b. Native RPC get_state with --aperture-availability-roles main and NO --model proves physical default unchanged
+      const noModelRpc = spawnSync(
+        PI_BIN,
+        [
+          "--no-extensions",
+          "--no-session",
+          "--agent-dir",
+          agentDir,
+          "-e",
+          entry,
+          `--${FLAG_ROLES}`,
+          "main",
+          "--mode",
+          "rpc",
+        ],
+        {
+          input: `{"type":"get_state"}\n`,
+          encoding: "utf8",
+          env: cleanEnv,
+          timeout: 15_000,
+        },
+      );
+      assert.equal(noModelRpc.status, 0, noModelRpc.stderr);
+      const noModelState = noModelRpc.stdout
+        .trim()
+        .split("\n")
+        .filter(Boolean)
+        .map((l) => JSON.parse(l))
+        .find((e) => e.type === "response" && e.command === "get_state");
+      assert.equal(noModelState?.success, true);
+      assert.equal(noModelState.data.model.provider, APERTURE_PROVIDER);
+      assert.equal(noModelState.data.model.id, "openai/gpt-6.2-sol");
+      assert.equal(noModelState.data.model.api, "anthropic-messages", "Physical default must stay non-virtual when --model is omitted");
 
       // 3. Opt-in via validated --aperture-availability-config JSON file
       const policyPath = path.join(tmp, "policy.json");
@@ -1523,7 +1771,8 @@ test(
         probeExt,
         `
         import { getDeclaredPreflightAdapter } from ${JSON.stringify(path.join(symlinkedPkg, "src", "pi-subagents-preflight.mjs"))};
-        import { verifyActiveSubagentToolOwnership } from ${JSON.stringify(path.join(symlinkedPkg, "src", "preflight-adapter.mjs"))};
+        import { verifyActiveSubagentToolOwnership, verifyBuiltinAgentFile } from ${JSON.stringify(path.join(symlinkedPkg, "src", "preflight-adapter.mjs"))};
+        import { validateApertureTransportPreconditions } from ${JSON.stringify(path.join(symlinkedPkg, "src", "policy.mjs"))};
         export default function(pi) {
           pi.on("session_start", async (_ev, ctx) => {
             const adapter = getDeclaredPreflightAdapter();
@@ -1543,6 +1792,21 @@ test(
                   parentModel: ctx.model ? { provider: ctx.model.provider, id: ctx.model.id } : undefined,
                 })
               : null;
+            const builtinCheck = adapter.ok && preflightRes?.ok
+              ? verifyBuiltinAgentFile(preflightRes.contract, adapter.ownerRoot)
+              : null;
+            const solTransport = validateApertureTransportPreconditions({
+              modelRegistry: ctx.modelRegistry,
+              agentDir: ${JSON.stringify(agentDir)},
+              env: process.env,
+              targetModelId: "openai/gpt-6.2-sol",
+            });
+            const neonTransport = validateApertureTransportPreconditions({
+              modelRegistry: ctx.modelRegistry,
+              agentDir: ${JSON.stringify(agentDir)},
+              env: process.env,
+              targetModelId: "google/gemini-4-neon",
+            });
             const tools = pi.getAllTools().map((t) => t.name);
             const commands = pi.getCommands().map((c) => c.name);
             console.error("NATIVE_PROBE:" + JSON.stringify({
@@ -1553,6 +1817,11 @@ test(
               preflightAgentName: preflightRes?.ok ? preflightRes.contract.agent.name : null,
               preflightAgentSource: preflightRes?.ok ? preflightRes.contract.agent.source : null,
               preflightModel: preflightRes?.ok ? preflightRes.contract.model : null,
+              builtinCheckOk: builtinCheck?.ok ?? false,
+              solTransportOk: solTransport.ok,
+              solTransportReason: solTransport.reason ?? null,
+              neonTransportOk: neonTransport.ok,
+              neonTransportReason: neonTransport.reason ?? null,
               hasPrepareTool: tools.includes(${JSON.stringify(PREPARE_TOOL_NAME)}),
               hasSubagentTool: tools.includes("subagent"),
               hasSubagentLaunch: tools.includes("subagent_launch"),
@@ -1567,7 +1836,7 @@ test(
 
       // Run native Pi in RPC mode: verify get_state, get_commands, and slash command /aperture-availability (zero generation!)
       const rpc = spawnSync(
-        "pi",
+        PI_BIN,
         [
           "--no-extensions",
           "--no-session",
@@ -1607,6 +1876,9 @@ test(
       assert.equal(probeData.preflightAgentName, "worker");
       assert.equal(probeData.preflightAgentSource, "builtin");
       assert.equal(probeData.preflightModel, `${APERTURE_PROVIDER}/google/gemini-4-neon:high`);
+      assert.equal(probeData.builtinCheckOk, true, "verifyBuiltinAgentFile must pass against real pi-subagents contract");
+      assert.equal(probeData.solTransportOk, true, `Sol transport preconditions failed: ${probeData.solTransportReason}`);
+      assert.equal(probeData.neonTransportOk, true, `Neon transport preconditions failed: ${probeData.neonTransportReason}`);
       assert.equal(probeData.hasPrepareTool, true);
       assert.equal(probeData.hasSubagentTool, true);
       assert.equal(probeData.hasSubagentLaunch, true);
@@ -1652,7 +1924,7 @@ test(
       ];
       fs.writeFileSync(path.join(colAgentDir, "models.json"), JSON.stringify(makeModelsJson(colModels), null, 2));
       const colRpc = spawnSync(
-        "pi",
+        PI_BIN,
         [
           "--no-extensions",
           "--no-session",
