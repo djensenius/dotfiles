@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomBytes } from "node:crypto";
@@ -673,6 +673,73 @@ try {
     }
     assert.equal(readFileSync(target, "utf8"), before);
     console.log("PASS: Pi-only commands reject symlinked Pi files");
+  }
+  {
+    // Active Aperture fixture proving all check/apply paths reject overlapping Pi and Claude
+    // settings locations before reading or writing any file (plain, normalized .., parent
+    // symlink alias, and case-insensitive directory alias when supported by the filesystem).
+    const home = join(scratch, "overlap-active");
+    const shared = join(home, "shared");
+    const separateClaude = join(home, "separate-claude");
+    const sharedLink = join(home, "shared-link");
+    mkdirSync(shared, { recursive: true });
+    mkdirSync(separateClaude);
+    symlinkSync(shared, sharedLink);
+    const sharedSettings = join(shared, "settings.json");
+    const sharedModels = join(shared, "models.json");
+    const sentinel = `${JSON.stringify({ ...legacySettings(), hooks: { sentinel: true } })}\n`;
+    writeFileSync(sharedSettings, sentinel, { mode: 0o600 });
+
+    const runWith = (command, piDir, claudeDir) => spawnSync(process.execPath, [script, command], {
+      env: { HOME: home, PATH: process.env.PATH, PI_CODING_AGENT_DIR: piDir, CLAUDE_CONFIG_DIR: claudeDir },
+      encoding: "utf8",
+    });
+
+    // Control check: with a separate Claude dir, this active Aperture fixture is valid and eligible
+    // for Pi-only check, proving overlap rejections below are not false positives from other guards.
+    const control = runWith("check-pi", shared, separateClaude);
+    assert.equal(control.status, 0, control.stderr);
+    assert.match(control.stdout, /models\.json: would change/);
+    assert.match(control.stdout, /settings\.json: would change/);
+    assert.equal(existsSync(sharedModels), false);
+    assert.equal(readFileSync(sharedSettings, "utf8"), sentinel);
+
+    const cases = [
+      ["plain", shared, shared],
+      ["dotdot-claude", shared, `${shared}/../shared`],
+      ["dotdot-pi", `${shared}/nested/..`, shared],
+      ["symlinked-claude-dir", shared, sharedLink],
+      ["symlinked-pi-dir", sharedLink, shared],
+    ];
+    const sharedStat = statSync(shared, { bigint: true });
+    const upperDir = join(home, "SHARED");
+    const upperStat = statSync(upperDir, { bigint: true, throwIfNoEntry: false });
+    const caseInsensitiveFs = Boolean(upperStat && upperStat.dev === sharedStat.dev && upperStat.ino === sharedStat.ino);
+    if (caseInsensitiveFs) {
+      cases.push(["case-alias-claude", shared, upperDir], ["case-alias-pi", upperDir, shared]);
+    } else {
+      // On case-sensitive filesystems, an absent uppercase sibling is a distinct location.
+      assert.equal(runWith("check-pi", shared, upperDir).status, 0);
+    }
+
+    for (const [name, piDir, claudeDir] of cases) {
+      for (const command of ["check-pi", "apply-pi", "check", "apply"]) {
+        const beforeStat = lstatSync(sharedSettings, { bigint: true });
+        const beforeBytes = readFileSync(sharedSettings);
+        const result = runWith(command, piDir, claudeDir);
+        assert.notEqual(result.status, 0, `${name}: ${command}`);
+        assert.equal(result.stdout, "", `${name}: ${command}`);
+        assert.equal(result.stderr, "Aperture: Pi and Claude settings paths must be different\n", `${name}: ${command}`);
+        const afterStat = lstatSync(sharedSettings, { bigint: true });
+        assert.equal(afterStat.dev, beforeStat.dev, `${name}: ${command}`);
+        assert.equal(afterStat.ino, beforeStat.ino, `${name}: ${command}`);
+        assert.equal(afterStat.mtimeNs, beforeStat.mtimeNs, `${name}: ${command}`);
+        assert.equal(Buffer.compare(readFileSync(sharedSettings), beforeBytes), 0, `${name}: ${command}`);
+        assert.equal(existsSync(sharedModels), false, `${name}: ${command} must not create models.json`);
+        noScratchFiles(sharedSettings);
+      }
+    }
+    console.log(`PASS: check-pi/apply-pi and check/apply reject overlapping settings paths without writes (case-alias ${caseInsensitiveFs ? "verified on case-insensitive FS" : "not applicable on case-sensitive FS"})`);
   }
 } finally {
   const current = lstatSync(scratch, { throwIfNoEntry: false });

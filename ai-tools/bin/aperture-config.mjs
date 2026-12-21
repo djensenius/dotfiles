@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { lstatSync, readFileSync, mkdirSync, openSync, writeFileSync, closeSync, fchmodSync, fsyncSync, renameSync, unlinkSync } from "node:fs";
+import { lstatSync, statSync, readFileSync, mkdirSync, openSync, writeFileSync, closeSync, fchmodSync, fsyncSync, renameSync, unlinkSync } from "node:fs";
 import { dirname, resolve, join, basename } from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomBytes } from "node:crypto";
@@ -392,8 +392,23 @@ function checkEnvironment() {
     }
   }
 }
+function sameDirectory(a, b) {
+  try {
+    const statA = statSync(a, { bigint: true });
+    const statB = statSync(b, { bigint: true });
+    return statA.dev === statB.dev && statA.ino === statB.ino;
+  } catch {
+    return false;
+  }
+}
+function checkDistinctSettingsPaths() {
+  if (settingsPath === claudePath || sameDirectory(pi, claude)) {
+    throw new Error("Pi and Claude settings paths must be different");
+  }
+}
 // Reads and plans only Pi's settings.json and models.json (plus auth.json for the conflict check).
 function planPi({ requireActive = false } = {}) {
+  checkDistinctSettingsPaths();
   const wantedProvider = desiredProvider();
   checkEnvironment();
   const piSettings = read(settingsPath);
@@ -463,7 +478,6 @@ function planClaude() {
   return claudeSettings;
 }
 function plan() {
-  if (settingsPath === claudePath) throw new Error("Pi and Claude settings paths must be different");
   const [models, settings] = planPi();
   return [models, [claudePath, planClaude()], settings];
 }
