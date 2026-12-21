@@ -1,0 +1,48 @@
+{
+  "name": "aperture-availability",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Opt-in root Pi availability routing companion package for Aperture",
+  "exports": {
+    ".": "./src/index.mjs",
+    "./runtime": "./src/runtime.mjs",
+    "./policy": "./src/policy.mjs",
+    "./main-router": "./src/main-router.mjs",
+    "./preflight-adapter": "./src/preflight-adapter.mjs",
+    "./pi-subagents-preflight": "./src/pi-subagents-preflight.mjs",
+    "./subagent-router": "./src/subagent-router.mjs"
+  },
+  "pi": {
+    "extensions": [
+      "./src/index.mjs"
+    ]
+  },
+  "dependencies": {
+    "pi-subagents": "0.91.0"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-agent-core": "*",
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*",
+    "typebox": "*"
+  },
+  "peerDependenciesMeta": {
+    "@earendil-works/pi-agent-core": {
+      "optional": true
+    },
+    "@earendil-works/pi-ai": {
+      "optional": true
+    },
+    "@earendil-works/pi-coding-agent": {
+      "optional": true
+    },
+    "@earendil-works/pi-tui": {
+      "optional": true
+    },
+    "typebox": {
+      "optional": true
+    }
+  }
+}
