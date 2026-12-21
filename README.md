@@ -1185,6 +1185,9 @@ This dotfiles collection includes configurations for:
 ### [atuin](https://atuin.sh) ([repo](https://github.com/ellie/atuin))
 Atuin is a powerful and customizable shell history manager.
 - **Directory**: `atuin/`
+- **Fish key bindings & init**: Interactive Fish shells load `fzf` first and run `atuin init fish` once per session in `fish/config.fish`, avoiding duplicate history/index hooks on reload. `fish/functions/fish_user_key_bindings.fish` keeps Atuin's authoritative `Ctrl-R`/`Up` bindings alongside `fzf`'s `Ctrl-T`/`Alt-C` file and directory shortcuts across keymap switches and reloads, while honoring `ATUIN_NOBIND` and Atuin's `bind_ctrl_r` / `bind_up_arrow` settings (retaining `fzf` history when Atuin opts out or is absent).
+- **Stale PATH check**: After updating Atuin or switching install sources (Homebrew on macOS vs. mise on Linux), restart into a fresh interactive shell and check `command -v atuin` and `atuin --version` before changing PATH policy.
+- **AI / Threads vs. quick command fixes**: Atuin 18.29's AI/Threads feature (`atuin threads resume`, MCP/interrupt tooling) is not a replacement for quick command-error fixes; command correction remains separately wired as the optional `pay-respects` integration when installed.
 
 ### [bat](https://github.com/sharkdp/bat)
 Bat is a cat clone with syntax highlighting and Git integration.
