@@ -1,0 +1,1690 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+
+import {
+  APERTURE_PROVIDER,
+  COMMAND_NAME,
+  FLAG_CONFIG,
+  FLAG_ROLES,
+  PREPARE_TOOL_NAME,
+  VIRTUAL_MAIN_MODEL_ID,
+  VIRTUAL_MAIN_QUALIFIED_ID,
+  createApertureAvailabilityExtension,
+  resolveOptInPolicy,
+  validatePolicyObject,
+} from "../aperture-availability/src/runtime.mjs";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(__dirname, "../..");
+const INSTALLED_PI_SUBAGENTS = path.join(os.homedir(), ".pi", "agent", "npm", "node_modules", "pi-subagents");
+
+const BASE_APERTURE_MODELS = [
+  {
+    provider: APERTURE_PROVIDER,
+    id: "openai/gpt-6.2-sol",
+    api: "anthropic-messages",
+    baseUrl: "http://ai",
+    reasoning: true,
+    thinkingLevelMap: { off: null, minimal: null },
+    input: ["text", "image"],
+    contextWindow: 1_050_000,
+    maxTokens: 128_000,
+  },
+  {
+    provider: APERTURE_PROVIDER,
+    id: "openai/gpt-6.1-sol",
+    api: "anthropic-messages",
+    baseUrl: "http://ai",
+    reasoning: true,
+    thinkingLevelMap: { off: null, minimal: null },
+    input: ["text", "image"],
+    contextWindow: 1_050_000,
+    maxTokens: 128_000,
+  },
+  {
+    provider: APERTURE_PROVIDER,
+    id: "openai/gpt-6-luna",
+    api: "anthropic-messages",
+    baseUrl: "http://ai",
+    reasoning: true,
+    thinkingLevelMap: { minimal: null },
+    input: ["text", "image"],
+    contextWindow: 1_050_000,
+    maxTokens: 128_000,
+  },
+  {
+    provider: APERTURE_PROVIDER,
+    id: "google/gemini-4-neon",
+    api: "anthropic-messages",
+    baseUrl: "http://ai",
+    reasoning: true,
+    thinkingLevelMap: { off: null, minimal: null },
+    input: ["text", "image"],
+    contextWindow: 1_048_576,
+    maxTokens: 65_536,
+  },
+  {
+    provider: APERTURE_PROVIDER,
+    id: "google/gemini-4-argon",
+    api: "anthropic-messages",
+    baseUrl: "http://ai",
+    reasoning: true,
+    thinkingLevelMap: { off: null, minimal: null },
+    input: ["text", "image"],
+    contextWindow: 1_048_576,
+    maxTokens: 65_536,
+  },
+  {
+    provider: APERTURE_PROVIDER,
+    id: "anthropic/claude-sonnet-5.5",
+    api: "anthropic-messages",
+    baseUrl: "http://ai",
+    reasoning: true,
+    thinkingLevelMap: { off: null, minimal: null, xhigh: "xhigh", max: "max" },
+    input: ["text", "image"],
+    contextWindow: 1_000_000,
+    maxTokens: 128_000,
+  },
+  {
+    provider: APERTURE_PROVIDER,
+    id: "anthropic/claude-opus-5.5",
+    api: "anthropic-messages",
+    baseUrl: "http://ai",
+    reasoning: true,
+    thinkingLevelMap: { off: null, minimal: null, xhigh: "xhigh", max: "max" },
+    input: ["text", "image"],
+    contextWindow: 1_000_000,
+    maxTokens: 128_000,
+  },
+  {
+    provider: APERTURE_PROVIDER,
+    id: "openai/gpt-6.2-astra",
+    api: "anthropic-messages",
+    baseUrl: "http://ai",
+    reasoning: true,
+    thinkingLevelMap: { off: null, minimal: null },
+    input: ["text", "image"],
+    contextWindow: 1_050_000,
+    maxTokens: 128_000,
+  },
+];
+
+function makeModelsJson(models = BASE_APERTURE_MODELS, overrides = {}) {
+  return {
+    providers: {
+      [APERTURE_PROVIDER]: {
+        baseUrl: "http://ai",
+        api: "anthropic-messages",
+        apiKey: "not-required",
+        models: models.map(({ provider: _p, api: _a, baseUrl: _b, ...rest }) => ({
+          ...rest,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+        })),
+        ...overrides,
+      },
+    },
+  };
+}
+
+function makeCatalogResponse(ids, status = 200, extraHeaders = {}) {
+  const body = JSON.stringify({ object: "list", data: ids.map((id) => ({ id, object: "model" })) });
+  return new Response(body, {
+    status,
+    headers: { "content-type": "application/json", ...extraHeaders },
+  });
+}
+
+function createQueueFetch(responses) {
+  const calls = [];
+  let idx = 0;
+  const fetchFn = async (url, init) => {
+    calls.push({ url, init });
+    if (idx >= responses.length) {
+      throw new Error(`Unexpected extra fetch call #${calls.length}`);
+    }
+    const next = responses[idx++];
+    if (typeof next === "function") return next(url, init, calls.length);
+    if (next instanceof Error) throw next;
+    return next;
+  };
+  return { fetch: fetchFn, calls };
+}
+
+function makeTempAgentFixture({ modelsJson, settingsJson, authJson, subagentConfigJson, ownerRoot } = {}) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "aperture-router-test-"));
+  const agentDir = path.join(root, "agent");
+  const workDir = path.join(root, "work");
+  fs.mkdirSync(agentDir, { recursive: true });
+  fs.mkdirSync(workDir, { recursive: true });
+
+  const resolvedOwner = ownerRoot ?? path.join(root, "fake-pi-subagents");
+  const agentsDir = path.join(resolvedOwner, "agents");
+  const bundleDir = path.join(resolvedOwner, "bundle");
+  if (!ownerRoot) {
+    fs.mkdirSync(agentsDir, { recursive: true });
+    fs.mkdirSync(bundleDir, { recursive: true });
+    fs.writeFileSync(path.join(resolvedOwner, "package.json"), JSON.stringify({ name: "pi-subagents", version: "0.91.0" }));
+    fs.writeFileSync(path.join(bundleDir, "index.js"), "// stub");
+    for (const role of ["worker", "researcher", "scout", "reviewer", "oracle"]) {
+      fs.writeFileSync(
+        path.join(agentsDir, `${role}.md`),
+        `---\nname: ${role}\ndescription: Builtin ${role}\nthinking: ${role === "worker" ? "high" : "medium"}\n---\nPrompt\n`,
+      );
+    }
+  }
+
+  if (modelsJson !== undefined) {
+    fs.writeFileSync(path.join(agentDir, "models.json"), typeof modelsJson === "string" ? modelsJson : JSON.stringify(modelsJson, null, 2));
+  } else {
+    fs.writeFileSync(path.join(agentDir, "models.json"), JSON.stringify(makeModelsJson(), null, 2));
+  }
+  if (settingsJson !== undefined) {
+    fs.writeFileSync(path.join(agentDir, "settings.json"), typeof settingsJson === "string" ? settingsJson : JSON.stringify(settingsJson, null, 2));
+  }
+  if (authJson !== undefined) {
+    fs.writeFileSync(path.join(agentDir, "auth.json"), typeof authJson === "string" ? authJson : JSON.stringify(authJson, null, 2));
+  }
+  if (subagentConfigJson !== undefined) {
+    const subCfgDir = path.join(agentDir, "extensions", "subagent");
+    fs.mkdirSync(subCfgDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(subCfgDir, "config.json"),
+      typeof subagentConfigJson === "string" ? subagentConfigJson : JSON.stringify(subagentConfigJson, null, 2),
+    );
+  }
+
+  return {
+    root,
+    agentDir,
+    workDir,
+    ownerRoot: fs.realpathSync(resolvedOwner),
+    subagentToolPath: fs.realpathSync(path.join(resolvedOwner, "bundle", "index.js")),
+    cleanup: () => fs.rmSync(root, { recursive: true, force: true }),
+  };
+}
+
+function createFakePiHost({
+  flags = {},
+  models = BASE_APERTURE_MODELS,
+  availableModels,
+  scopedModels = [],
+  activeModel,
+  thinkingLevel = "medium",
+  projectTrusted = true,
+  hasUI = true,
+  mode = "tui",
+  cwd,
+  subagentToolPath,
+  includeSubagentLaunch = true,
+  registeredProviderConfig,
+  providerObj,
+} = {}) {
+  const handlers = new Map();
+  const virtualModels = new Map();
+  const tools = new Map();
+  const commands = new Map();
+  const registeredFlags = new Map();
+  const notifications = [];
+  const statuses = [];
+  let authResolverCalls = 0;
+
+  if (subagentToolPath) {
+    tools.set("subagent", {
+      name: "subagent",
+      sourceInfo: { path: subagentToolPath, source: "package", scope: "user", origin: "package" },
+    });
+  }
+  if (includeSubagentLaunch) {
+    tools.set("subagent_launch", {
+      name: "subagent_launch",
+      exposure: "deferred",
+      sourceInfo: { path: subagentToolPath ?? "stub", source: "package", scope: "user", origin: "package" },
+    });
+  }
+
+  const allModels = () => [
+    ...models,
+    ...[...virtualModels.values()].map((vm) => ({
+      provider: vm.provider,
+      id: vm.id,
+      api: "pi-virtual",
+      baseUrl: "",
+      reasoning: true,
+      input: vm.input ?? ["text", "image"],
+    })),
+  ];
+
+  const modelRegistry = {
+    getAll: () => allModels(),
+    getAvailable: () => (availableModels ? [...availableModels] : allModels()),
+    find: (provider, id) => allModels().find((m) => m.provider === provider && m.id === id),
+    getProvider: (id) => (id === APERTURE_PROVIDER ? providerObj ?? { id: APERTURE_PROVIDER, baseUrl: "http://ai" } : undefined),
+    getRegisteredProviderConfig: (id) => (id === APERTURE_PROVIDER ? registeredProviderConfig : undefined),
+    getError: () => undefined,
+    // Auth resolvers MUST NEVER be called by the availability router.
+    getProviderAuth: () => {
+      authResolverCalls += 1;
+      throw new Error("FORBIDDEN: getProviderAuth must never be called");
+    },
+    getApiKeyForProvider: () => {
+      authResolverCalls += 1;
+      throw new Error("FORBIDDEN: getApiKeyForProvider must never be called");
+    },
+    getApiKeyAndHeaders: () => {
+      authResolverCalls += 1;
+      throw new Error("FORBIDDEN: getApiKeyAndHeaders must never be called");
+    },
+  };
+
+  const pi = {
+    registerFlag(name, spec) {
+      registeredFlags.set(name, spec);
+    },
+    getFlag(name) {
+      return flags[name];
+    },
+    registerVirtualModel(def) {
+      virtualModels.set(`${def.provider}/${def.id}`, def);
+    },
+    unregisterVirtualModel(provider, id) {
+      virtualModels.delete(`${provider}/${id}`);
+    },
+    registerTool(def) {
+      tools.set(def.name, def);
+    },
+    getAllTools() {
+      return [...tools.values()];
+    },
+    registerCommand(name, spec) {
+      commands.set(name, spec);
+    },
+    getCommands() {
+      return [...commands.keys()].map((name) => ({ name, source: "extension" }));
+    },
+    on(event, fn) {
+      const list = handlers.get(event) ?? [];
+      list.push(fn);
+      handlers.set(event, list);
+      return () => {
+        const current = handlers.get(event) ?? [];
+        const idx = current.indexOf(fn);
+        if (idx >= 0) current.splice(idx, 1);
+      };
+    },
+  };
+
+  const ctx = {
+    cwd: cwd ?? process.cwd(),
+    mode,
+    hasUI,
+    model: activeModel ?? models[0],
+    thinkingLevel,
+    scopedModels,
+    modelRegistry,
+    isProjectTrusted: () => projectTrusted,
+    sessionManager: {
+      getSessionFile: () => null,
+      getSessionId: () => "test-session-id",
+      getLeafId: () => null,
+    },
+    ui: {
+      notify(message, level) {
+        notifications.push({ message, level });
+      },
+      setStatus(key, text) {
+        statuses.push({ key, text });
+      },
+    },
+  };
+
+  async function emit(eventName, eventPayload = {}) {
+    const list = handlers.get(eventName) ?? [];
+    let last;
+    for (const fn of list) {
+      const res = await fn(eventPayload, ctx);
+      if (res !== undefined) last = res;
+    }
+    return last;
+  }
+
+  return {
+    pi,
+    ctx,
+    virtualModels,
+    tools,
+    commands,
+    registeredFlags,
+    notifications,
+    statuses,
+    emit,
+    getAuthResolverCalls: () => authResolverCalls,
+  };
+}
+
+function createFakePreflightResolver({ ownerRoot, overrides = {} } = {}) {
+  const calls = [];
+  const defaultModels = {
+    worker: `${APERTURE_PROVIDER}/google/gemini-4-neon:high`,
+    researcher: `${APERTURE_PROVIDER}/google/gemini-4-neon:medium`,
+    scout: `${APERTURE_PROVIDER}/openai/gpt-6-luna:low`,
+    reviewer: `${APERTURE_PROVIDER}/anthropic/claude-opus-5.5:high`,
+    oracle: `${APERTURE_PROVIDER}/openai/gpt-6.2-astra:high`,
+  };
+  const aliases = {
+    developer: "worker",
+    coder: "worker",
+    implementer: "worker",
+    develop: "worker",
+  };
+
+  async function resolveSubagentLaunchContract(input) {
+    calls.push(input);
+    if (typeof overrides.handler === "function") {
+      const custom = await overrides.handler(input, calls.length);
+      if (custom !== undefined) return custom;
+    }
+
+    const canonical = aliases[input.agent] ?? input.agent;
+    const roleOverride = overrides.roles?.[canonical] ?? {};
+    if (roleOverride.error) {
+      return { ok: false, code: roleOverride.error.code ?? "preflight_error", message: roleOverride.error.message ?? "denied", diagnostics: [] };
+    }
+    if (roleOverride.throwError) {
+      throw new Error(roleOverride.throwError);
+    }
+
+    const source = roleOverride.source ?? "builtin";
+    const filePath = roleOverride.filePath ?? path.join(ownerRoot, "agents", `${canonical}.md`);
+    let resolvedModel;
+    if (input.model !== undefined) {
+      if (input.model === "inherit") {
+        resolvedModel = input.parentModel ? `${input.parentModel.provider}/${input.parentModel.id}` : undefined;
+      } else {
+        resolvedModel = input.model;
+      }
+    } else if (Object.hasOwn(roleOverride, "model")) {
+      resolvedModel = roleOverride.model;
+    } else if (defaultModels[canonical]) {
+      resolvedModel = defaultModels[canonical];
+    } else {
+      resolvedModel = input.parentModel ? `${input.parentModel.provider}/${input.parentModel.id}` : undefined;
+    }
+
+    // Apply modelScope/thinkingCeiling simulation if configured on fixture
+    if (roleOverride.rejectModel && resolvedModel && resolvedModel.startsWith(roleOverride.rejectModel)) {
+      return {
+        ok: false,
+        code: roleOverride.rejectCode ?? "model_scope",
+        message: roleOverride.rejectMessage ?? `Model '${resolvedModel}' rejected by ${roleOverride.rejectCode ?? "model_scope"}.`,
+        diagnostics: [],
+      };
+    }
+
+    const thinking =
+      input.thinking !== undefined
+        ? input.thinking
+        : roleOverride.thinking ?? (canonical === "worker" || canonical === "reviewer" || canonical === "oracle" ? "high" : "medium");
+
+    return {
+      ok: true,
+      contract: {
+        version: 3,
+        runId: "preflight",
+        agent: {
+          name: canonical,
+          source,
+          filePath,
+          definitionProjectionVersion: 1,
+          definitionDigest: "stub-digest",
+          shadowedCandidates: [],
+        },
+        context: input.context ?? "fresh",
+        ...(resolvedModel !== undefined ? { model: resolvedModel } : {}),
+        ...(thinking ? { thinking } : {}),
+        diagnostics: [],
+        launchContractDigest: "stub-launch",
+        digest: "stub-contract",
+      },
+    };
+  }
+
+  return {
+    calls,
+    adapter: {
+      ok: true,
+      ownerRoot,
+      ownerVersion: "0.91.0",
+      resolveSubagentLaunchContract,
+    },
+  };
+}
+
+// ============================================================================
+// PART 1: OFFLINE UNIT & HOOK FIXTURE TESTS (FAKE CONTEXT — NO REAL COMPLETIONS)
+// ============================================================================
+
+test("[offline fixture] disabled by default and PI_SUBAGENT_CHILD guard perform zero GETs and zero registrations", async () => {
+  const fx = makeTempAgentFixture();
+  try {
+    const q = createQueueFetch([]);
+    const host = createFakePiHost({ cwd: fx.workDir, subagentToolPath: fx.subagentToolPath });
+    const preflight = createFakePreflightResolver({ ownerRoot: fx.ownerRoot });
+
+    const rt = createApertureAvailabilityExtension(host.pi, {
+      agentDir: fx.agentDir,
+      argv: ["node", "pi"],
+      env: {},
+      fetch: q.fetch,
+      preflightAdapter: preflight.adapter,
+    });
+    await host.emit("session_start");
+
+    assert.equal(rt.getPolicy().enabled, false);
+    assert.equal(rt.isVirtualRegistered(), false);
+    assert.equal(host.virtualModels.size, 0);
+    assert.equal(rt.isPrepareToolRegistered(), false);
+    assert.equal(host.tools.has(PREPARE_TOOL_NAME), false);
+
+    const input = { agent: "worker", task: "do work" };
+    const block = await host.emit("tool_call", { toolName: "subagent", input });
+    assert.equal(block, undefined);
+    assert.equal(input.model, undefined);
+    assert.equal(q.calls.length, 0);
+    assert.equal(preflight.calls.length, 0);
+
+    // Child process guard: PI_SUBAGENT_CHILD=1 forces disabled even with explicit flags
+    const childHost = createFakePiHost({
+      flags: { [FLAG_ROLES]: "main,worker,researcher" },
+      cwd: fx.workDir,
+      subagentToolPath: fx.subagentToolPath,
+    });
+    const childRt = createApertureAvailabilityExtension(childHost.pi, {
+      agentDir: fx.agentDir,
+      argv: ["node", "pi", `--${FLAG_ROLES}`, "main,worker,researcher"],
+      env: { PI_SUBAGENT_CHILD: "1" },
+      fetch: q.fetch,
+      preflightAdapter: preflight.adapter,
+    });
+    await childHost.emit("session_start");
+    assert.equal(childRt.getPolicy().enabled, false);
+    assert.equal(childRt.getPolicy().childProcessBlocked, true);
+    assert.equal(childHost.virtualModels.size, 0);
+    assert.equal(childHost.tools.has(PREPARE_TOOL_NAME), false);
+    assert.equal(q.calls.length, 0);
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test("[offline fixture] policy validation accepts roles flag and JSON config and fails closed on conflicts/invalid inputs", async () => {
+  const fx = makeTempAgentFixture();
+  try {
+    const validCfg = path.join(fx.root, "policy.json");
+    fs.writeFileSync(validCfg, JSON.stringify({ version: 1, enabledRoles: ["main", "worker"], deadlineMs: 1200, baseUrl: "http://ai" }));
+    const resCfg = resolveOptInPolicy({ argv: ["node", "pi", `--${FLAG_CONFIG}`, validCfg], env: {} });
+    assert.equal(resCfg.ok, true);
+    assert.deepEqual(resCfg.policy.enabledRoles, ["main", "worker"]);
+    assert.equal(resCfg.policy.deadlineMs, 1200);
+
+    // Conflicting sources fail closed
+    const conflict = resolveOptInPolicy({
+      argv: ["node", "pi", `--${FLAG_ROLES}`, "main", `--${FLAG_CONFIG}`, validCfg],
+      env: {},
+    });
+    assert.equal(conflict.ok, false);
+    assert.equal(conflict.reason, "conflicting_policy_sources");
+
+    // Invalid role, bad version, extra key, non-canonical baseUrl all fail closed
+    assert.equal(resolveOptInPolicy({ argv: ["node", "pi", `--${FLAG_ROLES}`, "reviewer"], env: {} }).ok, false);
+    assert.equal(validatePolicyObject({ version: 2, enabledRoles: ["main"] }).ok, false);
+    assert.equal(validatePolicyObject({ version: 1, enabledRoles: ["main"], extra: true }).ok, false);
+    assert.equal(validatePolicyObject({ version: 1, enabledRoles: ["main"], baseUrl: "https://ai" }).ok, false);
+    assert.equal(validatePolicyObject({ version: 1, enabledRoles: ["main"], deadlineMs: 99999 }).ok, false);
+
+    // Physical default selection untouched even when main virtual model is enabled
+    const q = createQueueFetch([]);
+    const host = createFakePiHost({
+      flags: { [FLAG_ROLES]: "main" },
+      cwd: fx.workDir,
+      activeModel: BASE_APERTURE_MODELS[0],
+    });
+    createApertureAvailabilityExtension(host.pi, {
+      agentDir: fx.agentDir,
+      argv: ["node", "pi"],
+      env: {},
+      fetch: q.fetch,
+    });
+    await host.emit("session_start");
+    assert.equal(host.ctx.model.id, "openai/gpt-6.2-sol");
+    assert.equal(host.virtualModels.has(VIRTUAL_MAIN_QUALIFIED_ID), true);
+    assert.equal(q.calls.length, 0);
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test("[offline fixture] main virtual model handles all four root reasons: user, continuation, retry, and direct", async () => {
+  const fx = makeTempAgentFixture();
+  try {
+    const diagnostics = [];
+    const q = createQueueFetch([
+      // 1. user turn: preferred absent -> fallback to gpt-6.1-sol
+      makeCatalogResponse(["openai/gpt-6.1-sol"]),
+      // 2. user turn: preferred returns -> switches back to gpt-6.2-sol (same alias reflects fresh catalog)
+      makeCatalogResponse(["openai/gpt-6.2-sol", "openai/gpt-6.1-sol"]),
+      // 3. continuation: verifies previous gpt-6.1-sol still advertised
+      makeCatalogResponse(["openai/gpt-6.2-sol", "openai/gpt-6.1-sol"]),
+      // 4. continuation: previous gpt-6.1-sol disappeared -> MUST fail, never replace with gpt-6.2-sol
+      makeCatalogResponse(["openai/gpt-6.2-sol"]),
+      // 5. retry: failed.model verified fresh -> stays on failed.model + failed.thinkingLevel
+      makeCatalogResponse(["openai/gpt-6.1-sol", "openai/gpt-6.2-sol"]),
+      // 6. retry: failed.model disappeared -> MUST fail, never switch
+      makeCatalogResponse(["openai/gpt-6.2-sol"]),
+      // 7. direct: verifiable previous physical pin advertised -> allowed
+      makeCatalogResponse(["openai/gpt-6.1-sol"]),
+      // 8. direct: previous physical pin disappeared -> MUST fail
+      makeCatalogResponse(["openai/gpt-6.2-sol"]),
+    ]);
+
+    const host = createFakePiHost({
+      flags: { [FLAG_ROLES]: "main" },
+      cwd: fx.workDir,
+      hasUI: false,
+      mode: "print",
+    });
+    createApertureAvailabilityExtension(host.pi, {
+      agentDir: fx.agentDir,
+      argv: ["node", "pi"],
+      env: {},
+      fetch: q.fetch,
+      onDiagnostic: (d) => diagnostics.push(d),
+    });
+    await host.emit("session_start");
+    const vm = host.virtualModels.get(VIRTUAL_MAIN_QUALIFIED_ID);
+    assert.ok(vm);
+
+    const sol62 = BASE_APERTURE_MODELS[0];
+    const sol61 = BASE_APERTURE_MODELS[1];
+
+    // 1. user -> fallback
+    const r1 = await vm.route({ reason: "user", thinkingLevel: "medium", messages: [{ role: "user", content: "secret prompt xyz" }] }, host.ctx);
+    assert.equal(r1.model.id, "openai/gpt-6.1-sol");
+    assert.equal(r1.thinkingLevel, "medium");
+    assert.ok(diagnostics.some((d) => d.level === "warning" && d.message.includes("gpt-6.2-sol") && d.message.includes("gpt-6.1-sol")));
+    // Verify no conversation content leaked into diagnostics
+    assert.ok(diagnostics.every((d) => !d.message.includes("secret prompt xyz")));
+
+    // 2. user -> fresh GET picks preferred again even though prior turn used gpt-6.1-sol
+    const r2 = await vm.route({ reason: "user", thinkingLevel: "high", previous: { model: sol61, thinkingLevel: "medium" }, messages: [] }, host.ctx);
+    assert.equal(r2.model.id, "openai/gpt-6.2-sol");
+    assert.equal(r2.thinkingLevel, "high");
+    assert.ok(diagnostics.some((d) => d.level === "info" && d.message.includes("switch")));
+
+    // 3. continuation -> keeps previous physical pin + thinking level
+    const r3 = await vm.route({ reason: "continuation", thinkingLevel: "high", previous: { model: sol61, thinkingLevel: "low" }, messages: [] }, host.ctx);
+    assert.equal(r3.model.id, "openai/gpt-6.1-sol");
+    assert.equal(r3.thinkingLevel, "low");
+
+    // 4. continuation -> missing previous fails BEFORE GET
+    const callsBeforeMissingCont = q.calls.length;
+    await assert.rejects(() => vm.route({ reason: "continuation", thinkingLevel: "medium", messages: [] }, host.ctx), /provenance/i);
+    assert.equal(q.calls.length, callsBeforeMissingCont);
+
+    // 4b. continuation -> pinned model vanished fails, NEVER replaces with gpt-6.2-sol
+    await assert.rejects(
+      () => vm.route({ reason: "continuation", thinkingLevel: "medium", previous: { model: sol61, thinkingLevel: "medium" }, messages: [] }, host.ctx),
+      /refusing to replace pin/i,
+    );
+
+    // 5. retry without failed (routing itself failed) MUST fail even when previous exists, with ZERO GET
+    const callsBeforeRetryNoFailed = q.calls.length;
+    await assert.rejects(
+      () => vm.route({ reason: "retry", thinkingLevel: "medium", previous: { model: sol62, thinkingLevel: "medium" }, messages: [] }, host.ctx),
+      /failed\.model/i,
+    );
+    assert.equal(q.calls.length, callsBeforeRetryNoFailed);
+
+    // 5b. retry with failed.model succeeds when advertised and keeps failed.thinkingLevel
+    const r5 = await vm.route(
+      {
+        reason: "retry",
+        thinkingLevel: "high",
+        previous: { model: sol62, thinkingLevel: "high" },
+        failed: { model: sol61, thinkingLevel: "low", message: { stopReason: "error", errorMessage: "429" } },
+        messages: [],
+      },
+      host.ctx,
+    );
+    assert.equal(r5.model.id, "openai/gpt-6.1-sol");
+    assert.equal(r5.thinkingLevel, "low");
+
+    // 6. retry when failed.model disappeared -> fails closed, no switch
+    await assert.rejects(
+      () =>
+        vm.route(
+          {
+            reason: "retry",
+            thinkingLevel: "medium",
+            failed: { model: sol61, thinkingLevel: "medium", message: { stopReason: "error" } },
+            messages: [],
+          },
+          host.ctx,
+        ),
+      /refusing to replace pin/i,
+    );
+
+    // 7. direct without provenance (e.g., compaction) -> fails closed BEFORE GET
+    const callsBeforeDirectNoPrev = q.calls.length;
+    await assert.rejects(() => vm.route({ reason: "direct", thinkingLevel: "medium", messages: [] }, host.ctx), /provenance/i);
+    assert.equal(q.calls.length, callsBeforeDirectNoPrev);
+
+    // 7b. direct with verifiable approved previous pin -> allowed
+    const r7 = await vm.route({ reason: "direct", thinkingLevel: "medium", previous: { model: sol61, thinkingLevel: "low" }, messages: [] }, host.ctx);
+    assert.equal(r7.model.id, "openai/gpt-6.1-sol");
+    assert.equal(r7.thinkingLevel, "low");
+
+    // 8. direct when previous pin vanished -> fails closed
+    await assert.rejects(
+      () => vm.route({ reason: "direct", thinkingLevel: "medium", previous: { model: sol61, thinkingLevel: "medium" }, messages: [] }, host.ctx),
+      /refusing to replace pin/i,
+    );
+    assert.equal(q.calls.length, 8);
+    assert.equal(host.getAuthResolverCalls(), 0);
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test("[offline fixture] main enforces physical-ID collision guard, capability/thinking/modality/scope compatibility, and no cache reuse on error", async () => {
+  const fx = makeTempAgentFixture();
+  try {
+    // 1. Physical-ID collision guard prevents virtual model registration
+    const collidingModels = [
+      ...BASE_APERTURE_MODELS,
+      {
+        provider: APERTURE_PROVIDER,
+        id: VIRTUAL_MAIN_MODEL_ID,
+        api: "anthropic-messages",
+        baseUrl: "http://ai",
+        reasoning: true,
+        input: ["text", "image"],
+      },
+    ];
+    const fxCollision = makeTempAgentFixture({ modelsJson: makeModelsJson(collidingModels) });
+    try {
+      const hostCol = createFakePiHost({ flags: { [FLAG_ROLES]: "main" }, models: collidingModels, cwd: fxCollision.workDir });
+      const rtCol = createApertureAvailabilityExtension(hostCol.pi, { agentDir: fxCollision.agentDir, argv: ["node", "pi"], env: {} });
+      await hostCol.emit("session_start");
+      assert.equal(rtCol.isVirtualRegistered(), false);
+      assert.equal(hostCol.virtualModels.size, 0);
+    } finally {
+      fxCollision.cleanup();
+    }
+
+    // 2. Thinking incompatibility (no implicit clamp): off/xhigh rejected on gpt-6.2-sol
+    const q = createQueueFetch([
+      makeCatalogResponse(["openai/gpt-6.2-sol"]),
+      makeCatalogResponse(["openai/gpt-6.2-sol"]),
+      makeCatalogResponse(["openai/gpt-6.2-sol"]),
+      makeCatalogResponse(["openai/gpt-6.2-sol"]),
+      // 5. Successful discovery followed by HTTP 500 -> cannot reuse prior observation!
+      makeCatalogResponse(["openai/gpt-6.2-sol"]),
+      new Response('{"error":"RAW_SECRET_PAYLOAD_SHOULD_NOT_LEAK"}', { status: 500 }),
+    ]);
+
+    // Text-only variant to test image modality rejection
+    const textOnlyModels = BASE_APERTURE_MODELS.map((m) =>
+      m.id === "openai/gpt-6.2-sol" ? { ...m, input: ["text"] } : m,
+    );
+    const diagnostics = [];
+    const host = createFakePiHost({
+      flags: { [FLAG_ROLES]: "main" },
+      models: textOnlyModels,
+      scopedModels: [{ model: textOnlyModels[0], thinkingLevel: "medium" }],
+      cwd: fx.workDir,
+    });
+    const rt = createApertureAvailabilityExtension(host.pi, {
+      agentDir: fx.agentDir,
+      argv: ["node", "pi"],
+      env: {},
+      fetch: q.fetch,
+      onDiagnostic: (d) => diagnostics.push(d),
+    });
+    await host.emit("session_start");
+    const vm = host.virtualModels.get(VIRTUAL_MAIN_QUALIFIED_ID);
+
+    // Thinking level 'off' disallowed by thinkingLevelMap { off: null }
+    await assert.rejects(() => vm.route({ reason: "user", thinkingLevel: "off", messages: [] }, host.ctx), /does not support thinking level 'off'/i);
+    // Thinking level 'xhigh' disallowed
+    await assert.rejects(() => vm.route({ reason: "user", thinkingLevel: "xhigh", messages: [] }, host.ctx), /does not support thinking level 'xhigh'/i);
+    // Image modality requested against text-only model
+    await assert.rejects(
+      () =>
+        vm.route(
+          { reason: "user", thinkingLevel: "medium", messages: [{ role: "user", content: [{ type: "image", data: "abc", mimeType: "image/png" }] }] },
+          host.ctx,
+        ),
+      /image input/i,
+    );
+    // Scoped thinkingLevel mismatch (scoped requires 'medium', request asks 'high')
+    await assert.rejects(
+      () => vm.route({ reason: "user", thinkingLevel: "high", messages: [] }, host.ctx),
+      /requires thinking level 'medium'/i,
+    );
+    // Compatible request succeeds
+    const ok = await vm.route({ reason: "user", thinkingLevel: "medium", messages: [{ role: "user", content: "hi" }] }, host.ctx);
+    assert.equal(ok.model.id, "openai/gpt-6.2-sol");
+    assert.equal(rt.getLastObservation().selectedModel, "openai/gpt-6.2-sol");
+
+    // Next request fails HTTP 500 -> MUST fail (no cache reuse) and NEVER leak raw response body
+    await assert.rejects(() => vm.route({ reason: "user", thinkingLevel: "medium", messages: [] }, host.ctx), /discovery unavailable/i);
+    assert.ok(diagnostics.every((d) => !d.message.includes("RAW_SECRET_PAYLOAD_SHOULD_NOT_LEAK")));
+    assert.equal(rt.getLastObservation().outcome, "http_status");
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test("[offline fixture] transport preconditions reject auth commands/headers/auth.json/endpoint drift BEFORE fetch without executing commands", async () => {
+  const sentinelRoot = fs.mkdtempSync(path.join(os.tmpdir(), "aperture-auth-sentinel-"));
+  const sentinel = path.join(sentinelRoot, "COMMAND_EXECUTED");
+  try {
+    const cases = [
+      {
+        name: "!command apiKey in models.json",
+        fixtureOpts: { modelsJson: makeModelsJson(BASE_APERTURE_MODELS, { apiKey: `!touch ${sentinel}` }) },
+        env: {},
+        pattern: /managed placeholder/i,
+      },
+      {
+        name: "custom headers in models.json",
+        fixtureOpts: { modelsJson: makeModelsJson(BASE_APERTURE_MODELS, { headers: { Authorization: "Bearer secret" } }) },
+        env: {},
+        pattern: /custom headers/i,
+      },
+      {
+        name: "authHeader: true in models.json",
+        fixtureOpts: { modelsJson: makeModelsJson(BASE_APERTURE_MODELS, { authHeader: true }) },
+        env: {},
+        pattern: /authHeader/i,
+      },
+      {
+        name: "endpoint drift in models.json",
+        fixtureOpts: { modelsJson: makeModelsJson(BASE_APERTURE_MODELS, { baseUrl: "https://evil.example" }) },
+        env: {},
+        pattern: /canonical 'http:\/\/ai'/i,
+      },
+      {
+        name: "auth.json override for aperture-anthropic",
+        fixtureOpts: { authJson: { [APERTURE_PROVIDER]: { type: "api_key", key: "secret" } } },
+        env: {},
+        pattern: /auth\.json/i,
+      },
+      {
+        name: "ANTHROPIC_API_KEY env override",
+        fixtureOpts: {},
+        env: { ANTHROPIC_API_KEY: "sk-ant-secret" },
+        pattern: /ANTHROPIC_API_KEY/i,
+      },
+      {
+        name: "not-required env override",
+        fixtureOpts: {},
+        env: { "not-required": "override-key" },
+        pattern: /not-required/i,
+      },
+    ];
+
+    for (const tc of cases) {
+      const fx = makeTempAgentFixture(tc.fixtureOpts);
+      try {
+        const q = createQueueFetch([]);
+        const host = createFakePiHost({ flags: { [FLAG_ROLES]: "main" }, cwd: fx.workDir });
+        createApertureAvailabilityExtension(host.pi, {
+          agentDir: fx.agentDir,
+          argv: ["node", "pi"],
+          env: tc.env,
+          fetch: q.fetch,
+          onDiagnostic: () => {},
+        });
+        await host.emit("session_start");
+        const vm = host.virtualModels.get(VIRTUAL_MAIN_QUALIFIED_ID);
+        await assert.rejects(() => vm.route({ reason: "user", thinkingLevel: "medium", messages: [] }, host.ctx), tc.pattern, tc.name);
+        assert.equal(q.calls.length, 0, `${tc.name} must fail before fetch`);
+        assert.equal(host.getAuthResolverCalls(), 0, `${tc.name} must never call auth resolvers`);
+        assert.equal(fs.existsSync(sentinel), false, `${tc.name} must never execute !command`);
+      } finally {
+        fx.cleanup();
+      }
+    }
+  } finally {
+    fs.rmSync(sentinelRoot, { recursive: true, force: true });
+  }
+});
+
+test("[offline fixture] direct subagent single/tasks/chain routing: fallback, same-alias catalog changes, protected roles, explicit pins, and all-or-nothing batches", async () => {
+  const fx = makeTempAgentFixture({
+    subagentConfigJson: { disabledFeatures: ["workflow-scripts"] },
+  });
+  try {
+    const q = createQueueFetch([
+      // 1. single worker -> fallback to claude-sonnet-5.5
+      makeCatalogResponse(["anthropic/claude-sonnet-5.5"]),
+      // 2. single worker next call -> preferred gemini-4-neon returns (same alias reflects fresh catalog!)
+      makeCatalogResponse(["google/gemini-4-neon", "anthropic/claude-sonnet-5.5"]),
+      // 3. mixed tasks[] batch -> worker gets fallback, reviewer untouched, explicit researcher untouched
+      makeCatalogResponse(["anthropic/claude-sonnet-5.5"]),
+      // 4. all-or-nothing batch failure: first leaf succeeds, second leaf fails discovery -> ZERO mutations
+      makeCatalogResponse(["google/gemini-4-neon"]),
+      makeCatalogResponse([]),
+      // 5. options.chain (sequential + parallel) with workflow-scripts disabled
+      makeCatalogResponse(["anthropic/claude-sonnet-5.5"]),
+      makeCatalogResponse(["google/gemini-4-argon"]),
+    ]);
+
+    const host = createFakePiHost({
+      flags: { [FLAG_ROLES]: "worker,researcher" },
+      cwd: fx.workDir,
+      subagentToolPath: fx.subagentToolPath,
+    });
+    const preflight = createFakePreflightResolver({ ownerRoot: fx.ownerRoot });
+    createApertureAvailabilityExtension(host.pi, {
+      agentDir: fx.agentDir,
+      argv: ["node", "pi"],
+      env: {},
+      fetch: q.fetch,
+      preflightAdapter: preflight.adapter,
+      onDiagnostic: () => {},
+    });
+    await host.emit("session_start");
+
+    // 1. Single worker fallback — ONLY model mutated; original agent/task/label untouched
+    const single1 = { agent: "worker", task: "implement feature", label: "impl" };
+    const b1 = await host.emit("tool_call", { toolName: "subagent", input: single1 });
+    assert.equal(b1, undefined);
+    assert.deepEqual(single1, {
+      agent: "worker",
+      task: "implement feature",
+      label: "impl",
+      model: `${APERTURE_PROVIDER}/anthropic/claude-sonnet-5.5`,
+    });
+
+    // 2. Single worker next call — preferred back -> picks gemini-4-neon
+    const single2 = { agent: "worker", task: "next task" };
+    assert.equal(await host.emit("tool_call", { toolName: "subagent", input: single2 }), undefined);
+    assert.equal(single2.model, `${APERTURE_PROVIDER}/google/gemini-4-neon`);
+
+    // 2b. Protected role (reviewer) & explicit physical model -> UNTOUCHED, zero GET!
+    const callsBeforeUntouched = q.calls.length;
+    const revInput = { agent: "reviewer", task: "review" };
+    assert.equal(await host.emit("tool_call", { toolName: "subagent", input: revInput }), undefined);
+    assert.equal(revInput.model, undefined);
+
+    const explicitInput = { agent: "worker", task: "pinned", model: `${APERTURE_PROVIDER}/openai/gpt-6-luna` };
+    assert.equal(await host.emit("tool_call", { toolName: "subagent", input: explicitInput }), undefined);
+    assert.equal(explicitInput.model, `${APERTURE_PROVIDER}/openai/gpt-6-luna`);
+
+    // subagent_resume & options.reuseFrom -> untouched, zero GET!
+    assert.equal(await host.emit("tool_call", { toolName: "subagent_resume", input: { id: "abc", message: "continue" } }), undefined);
+    const reuseInput = { tasks: [{ agent: "worker", task: "a" }], options: { reuseFrom: "old-run-id" } };
+    assert.equal(await host.emit("tool_call", { toolName: "subagent", input: reuseInput }), undefined);
+    assert.equal(reuseInput.tasks[0].model, undefined);
+    assert.equal(q.calls.length, callsBeforeUntouched);
+
+    // 3. Mixed tasks[] batch
+    const mixedBatch = {
+      tasks: [
+        { agent: "worker", task: "w1" },
+        { agent: "reviewer", task: "r1" },
+        { agent: "researcher", task: "res1", model: `${APERTURE_PROVIDER}/google/gemini-4-argon` },
+      ],
+    };
+    assert.equal(await host.emit("tool_call", { toolName: "subagent", input: mixedBatch }), undefined);
+    assert.equal(mixedBatch.tasks[0].model, `${APERTURE_PROVIDER}/anthropic/claude-sonnet-5.5`);
+    assert.equal(mixedBatch.tasks[1].model, undefined);
+    assert.equal(mixedBatch.tasks[2].model, `${APERTURE_PROVIDER}/google/gemini-4-argon`);
+
+    // 4. All-or-nothing batch failure: first leaf succeeds, second fails -> ZERO mutation on tasks[0]!
+    const failingBatch = {
+      tasks: [
+        { agent: "worker", task: "w1" },
+        { agent: "researcher", task: "r2" },
+      ],
+    };
+    const batchBlock = await host.emit("tool_call", { toolName: "subagent", input: failingBatch });
+    assert.equal(batchBlock?.block, true);
+    assert.equal(failingBatch.tasks[0].model, undefined);
+    assert.equal(failingBatch.tasks[1].model, undefined);
+
+    // 5. options.chain (sequential + parallel group) when workflow-scripts disabled and subagent_launch present
+    const chainInput = {
+      options: {
+        chain: [
+          { agent: "worker", task: "step 1" },
+          {
+            parallel: [
+              { agent: "researcher", task: "step 2a" },
+              { agent: "reviewer", task: "step 2b" },
+            ],
+          },
+        ],
+      },
+    };
+    assert.equal(await host.emit("tool_call", { toolName: "subagent", input: chainInput }), undefined);
+    assert.equal(chainInput.options.chain[0].model, `${APERTURE_PROVIDER}/anthropic/claude-sonnet-5.5`);
+    assert.equal(chainInput.options.chain[1].parallel[0].model, `${APERTURE_PROVIDER}/google/gemini-4-argon`);
+    assert.equal(chainInput.options.chain[1].parallel[1].model, undefined);
+    assert.equal(q.calls.length, 7);
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test("[offline fixture] direct subagent guards: project shadow, higher pin, placement/runner, scope/ceiling denial, virtual child inheritance, chain without workflow-scripts/offer", async () => {
+  const fx = makeTempAgentFixture({
+    settingsJson: {
+      subagents: {
+        agentOverrides: {
+          researcher: { machine: "workmac" },
+        },
+      },
+    },
+  });
+  try {
+    const q = createQueueFetch([
+      // Used only for scope-denial test where fallback sonnet is rejected by second preflight
+      makeCatalogResponse(["anthropic/claude-sonnet-5.5"]),
+    ]);
+
+    const host = createFakePiHost({
+      flags: { [FLAG_ROLES]: "main,worker,researcher" },
+      cwd: fx.workDir,
+      subagentToolPath: fx.subagentToolPath,
+      activeModel: { provider: APERTURE_PROVIDER, id: VIRTUAL_MAIN_MODEL_ID, api: "pi-virtual" },
+    });
+    const preflight = createFakePreflightResolver({
+      ownerRoot: fx.ownerRoot,
+      overrides: {
+        roles: {
+          // Scope rejection on fallback candidate
+          worker: {
+            rejectModel: `${APERTURE_PROVIDER}/anthropic/claude-sonnet-5.5`,
+            rejectCode: "model_scope",
+          },
+        },
+      },
+    });
+    createApertureAvailabilityExtension(host.pi, {
+      agentDir: fx.agentDir,
+      argv: ["node", "pi"],
+      env: {},
+      fetch: q.fetch,
+      preflightAdapter: preflight.adapter,
+      onDiagnostic: () => {},
+    });
+    await host.emit("session_start");
+
+    // 1. Root virtual model blocked as explicit, abbreviated, thinking-suffixed, and inherited child selection
+    for (const badModel of [
+      VIRTUAL_MAIN_QUALIFIED_ID,
+      VIRTUAL_MAIN_MODEL_ID,
+      `${VIRTUAL_MAIN_QUALIFIED_ID}:high`,
+      "inherit",
+    ]) {
+      const inp = { agent: "reviewer", task: "x", model: badModel };
+      const blk = await host.emit("tool_call", { toolName: "subagent", input: inp });
+      assert.equal(blk?.block, true, `must block virtual child model ${badModel}`);
+    }
+
+    // Inherited virtual model (custom agent inheriting parent virtual model) -> BLOCKED
+    const inheritPreflight = createFakePreflightResolver({
+      ownerRoot: fx.ownerRoot,
+      overrides: { roles: { delegate: { model: VIRTUAL_MAIN_QUALIFIED_ID } } },
+    });
+    const inheritHost = createFakePiHost({
+      flags: { [FLAG_ROLES]: "main,worker" },
+      cwd: fx.workDir,
+      subagentToolPath: fx.subagentToolPath,
+      activeModel: { provider: APERTURE_PROVIDER, id: VIRTUAL_MAIN_MODEL_ID, api: "pi-virtual" },
+    });
+    createApertureAvailabilityExtension(inheritHost.pi, {
+      agentDir: fx.agentDir,
+      argv: ["node", "pi"],
+      env: {},
+      fetch: createQueueFetch([]).fetch,
+      preflightAdapter: inheritPreflight.adapter,
+      onDiagnostic: () => {},
+    });
+    await inheritHost.emit("session_start");
+    const inheritBlk = await inheritHost.emit("tool_call", { toolName: "subagent", input: { agent: "delegate", task: "hi" } });
+    assert.equal(inheritBlk?.block, true);
+
+    // 2. Machine placement via options.machine and settings.json agentOverrides.researcher.machine -> BLOCKED before GET
+    const m1 = await host.emit("tool_call", { toolName: "subagent", input: { agent: "worker", task: "x", options: { machine: "local" } } });
+    assert.equal(m1?.block, true);
+    assert.match(m1.reason, /options\.machine/i);
+
+    const m2 = await host.emit("tool_call", { toolName: "subagent", input: { agent: "researcher", task: "x" } });
+    assert.equal(m2?.block, true);
+    assert.match(m2.reason, /machine placement/i);
+
+    // 3. options.chain refused when workflow-scripts is NOT disabled
+    const chainRefused = await host.emit("tool_call", {
+      toolName: "subagent",
+      input: { options: { chain: [{ agent: "worker", task: "a" }] } },
+    });
+    assert.equal(chainRefused?.block, true);
+    assert.match(chainRefused.reason, /workflow-scripts/i);
+
+    // 4. Fallback rejected by second preflight (model_scope) -> BLOCKED and input.model NOT mutated
+    const scopeInput = { agent: "worker", task: "scoped" };
+    const scopeBlk = await host.emit("tool_call", { toolName: "subagent", input: scopeInput });
+    assert.equal(scopeBlk?.block, true);
+    assert.match(scopeBlk.reason, /model_scope/i);
+    assert.equal(scopeInput.model, undefined);
+    assert.equal(q.calls.length, 1);
+
+    // 5. Project shadow & higher-precedence pin & external runner
+    const shadowFetch = createQueueFetch([]);
+    const shadowHost = createFakePiHost({
+      flags: { [FLAG_ROLES]: "worker,researcher" },
+      cwd: fx.workDir,
+      subagentToolPath: fx.subagentToolPath,
+    });
+    const shadowPreflight = createFakePreflightResolver({
+      ownerRoot: fx.ownerRoot,
+      overrides: {
+        roles: {
+          // Project shadow for worker
+          worker: { source: "project", filePath: path.join(fx.workDir, ".pi", "agents", "worker.md") },
+          // Higher-precedence non-Aperture pin for researcher
+          researcher: { source: "builtin", model: "github-copilot/gemini-4-argon:medium" },
+        },
+      },
+    });
+    const fxClean = makeTempAgentFixture();
+    try {
+      createApertureAvailabilityExtension(shadowHost.pi, {
+        agentDir: fxClean.agentDir,
+        argv: ["node", "pi"],
+        env: {},
+        fetch: shadowFetch.fetch,
+        preflightAdapter: shadowPreflight.adapter,
+        onDiagnostic: () => {},
+      });
+      await shadowHost.emit("session_start");
+
+      const wShadow = { agent: "worker", task: "custom project worker" };
+      assert.equal(await shadowHost.emit("tool_call", { toolName: "subagent", input: wShadow }), undefined);
+      assert.equal(wShadow.model, undefined);
+
+      const rHigher = { agent: "researcher", task: "higher pin" };
+      assert.equal(await shadowHost.emit("tool_call", { toolName: "subagent", input: rHigher }), undefined);
+      assert.equal(rHigher.model, undefined);
+      assert.equal(shadowFetch.calls.length, 0);
+    } finally {
+      fxClean.cleanup();
+    }
+
+    // 6. Delayed multi-step options.chain declined when subagent_launch offer is unavailable
+    const fxChainNoOffer = makeTempAgentFixture({ subagentConfigJson: { disabledFeatures: ["workflow-scripts"] } });
+    try {
+      const noOfferFetch = createQueueFetch([makeCatalogResponse(["google/gemini-4-neon"])]);
+      const noOfferHost = createFakePiHost({
+        flags: { [FLAG_ROLES]: "worker" },
+        cwd: fxChainNoOffer.workDir,
+        subagentToolPath: fxChainNoOffer.subagentToolPath,
+        includeSubagentLaunch: false,
+      });
+      const noOfferPreflight = createFakePreflightResolver({ ownerRoot: fxChainNoOffer.ownerRoot });
+      createApertureAvailabilityExtension(noOfferHost.pi, {
+        agentDir: fxChainNoOffer.agentDir,
+        argv: ["node", "pi"],
+        env: {},
+        fetch: noOfferFetch.fetch,
+        preflightAdapter: noOfferPreflight.adapter,
+        onDiagnostic: () => {},
+      });
+      await noOfferHost.emit("session_start");
+      const delayedChain = {
+        options: {
+          chain: [
+            { agent: "worker", task: "step 1" },
+            { agent: "worker", task: "step 2" },
+          ],
+        },
+      };
+      const noOfferBlk = await noOfferHost.emit("tool_call", { toolName: "subagent", input: delayedChain });
+      assert.equal(noOfferBlk?.block, true);
+      assert.match(noOfferBlk.reason, /subagent_launch.*unavailable/i);
+      assert.equal(delayedChain.options.chain[0].model, undefined);
+      assert.equal(delayedChain.options.chain[1].model, undefined);
+    } finally {
+      fxChainNoOffer.cleanup();
+    }
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test("[offline fixture] dynamic workflow: prepare tool advice, subagent_launch admission, no ignored mutation, and delayed pin disappearance", async () => {
+  const fx = makeTempAgentFixture();
+  try {
+    const q = createQueueFetch([
+      // 1. prepare tool: preferred absent -> recommends fallback sonnet (advice only, no launch)
+      makeCatalogResponse(["anthropic/claude-sonnet-5.5"]),
+      // 2. subagent_launch with explicit prepared pin still advertised -> permitted, untouched
+      makeCatalogResponse(["anthropic/claude-sonnet-5.5"]),
+      // 3. subagent_launch with delayed pin disappearance -> BLOCKED, never reselected
+      makeCatalogResponse(["google/gemini-4-neon"]),
+      // 4. subagent_launch with NO explicit model & preferred advertised -> permitted, untouched
+      makeCatalogResponse(["google/gemini-4-neon"]),
+      // 5. subagent_launch with NO explicit model & preferred absent -> BLOCKED with prepare-and-pin instruction, ZERO mutation
+      makeCatalogResponse(["anthropic/claude-sonnet-5.5"]),
+    ]);
+
+    const host = createFakePiHost({
+      flags: { [FLAG_ROLES]: "worker,researcher" },
+      cwd: fx.workDir,
+      subagentToolPath: fx.subagentToolPath,
+    });
+    const preflight = createFakePreflightResolver({ ownerRoot: fx.ownerRoot });
+    createApertureAvailabilityExtension(host.pi, {
+      agentDir: fx.agentDir,
+      argv: ["node", "pi"],
+      env: {},
+      fetch: q.fetch,
+      preflightAdapter: preflight.adapter,
+      onDiagnostic: () => {},
+    });
+    await host.emit("session_start");
+
+    // 1. Prepare tool (metadata-only, returns physical recommendation)
+    const prepTool = host.tools.get(PREPARE_TOOL_NAME);
+    assert.ok(prepTool);
+    const prepRes = await prepTool.execute("tc-1", { role: "worker", cwd: fx.workDir }, undefined, undefined, host.ctx);
+    assert.equal(prepRes.isError, false);
+    assert.equal(prepRes.details.model, `${APERTURE_PROVIDER}/anthropic/claude-sonnet-5.5`);
+    assert.equal(prepRes.details.fallbackUsed, true);
+    assert.equal(prepRes.details.adviceOnly, true);
+
+    // 2. subagent_launch with explicit prepared pin still advertised -> allowed, zero mutation
+    const launchExplicitOk = {
+      workflowRunId: "wf-1",
+      key: "step1",
+      agent: "worker",
+      task: "work",
+      cwd: fx.workDir,
+      model: prepRes.details.model,
+    };
+    assert.equal(await host.emit("tool_call", { toolName: "subagent_launch", input: launchExplicitOk }), undefined);
+    assert.equal(launchExplicitOk.model, prepRes.details.model);
+    assert.equal(launchExplicitOk.agent, "worker");
+
+    // 3. subagent_launch when prepared/staged pin disappeared at delayed admission -> BLOCKED, never silently reselected!
+    const launchPinGone = {
+      workflowRunId: "wf-1",
+      key: "step2",
+      agent: "worker",
+      task: "work",
+      cwd: fx.workDir,
+      model: `${APERTURE_PROVIDER}/anthropic/claude-sonnet-5.5`,
+    };
+    const pinGoneBlk = await host.emit("tool_call", { toolName: "subagent_launch", input: launchPinGone });
+    assert.equal(pinGoneBlk?.block, true);
+    assert.match(pinGoneBlk.reason, /no longer advertised at admission/i);
+    assert.equal(launchPinGone.model, `${APERTURE_PROVIDER}/anthropic/claude-sonnet-5.5`);
+
+    // 4. subagent_launch with no explicit model when preferred IS freshly advertised -> allowed, zero mutation
+    const launchNoModelOk = {
+      workflowRunId: "wf-2",
+      key: "step1",
+      agent: "worker",
+      task: "work",
+      cwd: fx.workDir,
+    };
+    assert.equal(await host.emit("tool_call", { toolName: "subagent_launch", input: launchNoModelOk }), undefined);
+    assert.equal(launchNoModelOk.model, undefined);
+    assert.equal(launchNoModelOk.agent, "worker");
+
+    // 5. subagent_launch with no explicit model when preferred is NOT advertised -> BLOCKED with prepare instruction, ZERO mutation
+    const launchNoModelBlkInput = {
+      workflowRunId: "wf-2",
+      key: "step2",
+      agent: "worker",
+      task: "work",
+      cwd: fx.workDir,
+    };
+    const noModelBlk = await host.emit("tool_call", { toolName: "subagent_launch", input: launchNoModelBlkInput });
+    assert.equal(noModelBlk?.block, true);
+    assert.match(noModelBlk.reason, new RegExp(PREPARE_TOOL_NAME));
+    assert.equal(launchNoModelBlkInput.model, undefined);
+    assert.equal(launchNoModelBlkInput.agent, "worker");
+    assert.equal(launchNoModelBlkInput.task, "work");
+
+    // 6. subagent_launch retained resume & missing cwd
+    const callsBeforeExtra = q.calls.length;
+    assert.equal(
+      await host.emit("tool_call", {
+        toolName: "subagent_launch",
+        input: { workflowRunId: "wf-2", key: "step3", resume: "previous", task: "more" },
+      }),
+      undefined,
+    );
+    const missingCwdBlk = await host.emit("tool_call", {
+      toolName: "subagent_launch",
+      input: { workflowRunId: "wf-2", key: "step4", agent: "worker", task: "work" },
+    });
+    assert.equal(missingCwdBlk?.block, true);
+    assert.match(missingCwdBlk.reason, /omitted cwd/i);
+    assert.equal(q.calls.length, callsBeforeExtra);
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test("[offline fixture] project trust placement, external runner, unverified tool owner, thinking ceiling denial, and prepare tool negative errors", async () => {
+  const fx = makeTempAgentFixture();
+  try {
+    // 1. Project .pi/settings.json machine placement honored when trusted, ignored when untrusted
+    fs.mkdirSync(path.join(fx.workDir, ".pi"), { recursive: true });
+    fs.writeFileSync(
+      path.join(fx.workDir, ".pi", "settings.json"),
+      JSON.stringify({ subagents: { agentOverrides: { worker: { machine: "remote-mac" } } } }),
+    );
+    const qTrust = createQueueFetch([makeCatalogResponse(["google/gemini-4-neon"])]);
+    const preflightTrust = createFakePreflightResolver({ ownerRoot: fx.ownerRoot });
+
+    const trustedHost = createFakePiHost({
+      flags: { [FLAG_ROLES]: "worker" },
+      cwd: fx.workDir,
+      projectTrusted: true,
+      subagentToolPath: fx.subagentToolPath,
+    });
+    createApertureAvailabilityExtension(trustedHost.pi, {
+      agentDir: fx.agentDir,
+      argv: ["node", "pi"],
+      env: {},
+      fetch: qTrust.fetch,
+      preflightAdapter: preflightTrust.adapter,
+      onDiagnostic: () => {},
+    });
+    await trustedHost.emit("session_start");
+    const trustedBlk = await trustedHost.emit("tool_call", { toolName: "subagent", input: { agent: "worker", task: "x" } });
+    assert.equal(trustedBlk?.block, true);
+    assert.match(trustedBlk.reason, /machine placement 'remote-mac'/i);
+    assert.equal(qTrust.calls.length, 0);
+
+    const untrustedHost = createFakePiHost({
+      flags: { [FLAG_ROLES]: "worker" },
+      cwd: fx.workDir,
+      projectTrusted: false,
+      subagentToolPath: fx.subagentToolPath,
+    });
+    createApertureAvailabilityExtension(untrustedHost.pi, {
+      agentDir: fx.agentDir,
+      argv: ["node", "pi"],
+      env: {},
+      fetch: qTrust.fetch,
+      preflightAdapter: preflightTrust.adapter,
+      onDiagnostic: () => {},
+    });
+    await untrustedHost.emit("session_start");
+    const untrustedInput = { agent: "worker", task: "x" };
+    assert.equal(await untrustedHost.emit("tool_call", { toolName: "subagent", input: untrustedInput }), undefined);
+    assert.equal(untrustedInput.model, `${APERTURE_PROVIDER}/google/gemini-4-neon`);
+    assert.equal(qTrust.calls.length, 1);
+
+    // 2. External runner (contract.model undefined) -> BLOCKED before GET
+    const qExt = createQueueFetch([]);
+    const extHost = createFakePiHost({
+      flags: { [FLAG_ROLES]: "worker" },
+      cwd: fx.workDir,
+      projectTrusted: false,
+      subagentToolPath: fx.subagentToolPath,
+    });
+    const extPreflight = createFakePreflightResolver({
+      ownerRoot: fx.ownerRoot,
+      overrides: { roles: { worker: { model: undefined } } },
+    });
+    createApertureAvailabilityExtension(extHost.pi, {
+      agentDir: fx.agentDir,
+      argv: ["node", "pi"],
+      env: {},
+      fetch: qExt.fetch,
+      preflightAdapter: extPreflight.adapter,
+      onDiagnostic: () => {},
+    });
+    await extHost.emit("session_start");
+    const extBlk = await extHost.emit("tool_call", { toolName: "subagent", input: { agent: "worker", task: "x" } });
+    assert.equal(extBlk?.block, true);
+    assert.match(extBlk.reason, /external runner/i);
+    assert.equal(qExt.calls.length, 0);
+
+    // 3. Unverified subagent tool owner (path outside ownerRoot) -> BLOCKED before GET
+    const roguePath = path.join(fx.root, "rogue-subagent.js");
+    fs.writeFileSync(roguePath, "// rogue");
+    const rogueHost = createFakePiHost({
+      flags: { [FLAG_ROLES]: "worker" },
+      cwd: fx.workDir,
+      projectTrusted: false,
+      subagentToolPath: roguePath,
+    });
+    createApertureAvailabilityExtension(rogueHost.pi, {
+      agentDir: fx.agentDir,
+      argv: ["node", "pi"],
+      env: {},
+      fetch: qExt.fetch,
+      preflightAdapter: preflightTrust.adapter,
+      onDiagnostic: () => {},
+    });
+    await rogueHost.emit("session_start");
+    const rogueBlk = await rogueHost.emit("tool_call", { toolName: "subagent", input: { agent: "worker", task: "x" } });
+    assert.equal(rogueBlk?.block, true);
+    assert.match(rogueBlk.reason, /does not belong to the verified 'pi-subagents'/i);
+    assert.equal(qExt.calls.length, 0);
+
+    // 4. Thinking ceiling denial on fallback -> BLOCKED and input.model untouched
+    const qCeil = createQueueFetch([makeCatalogResponse(["anthropic/claude-sonnet-5.5"])]);
+    const ceilHost = createFakePiHost({
+      flags: { [FLAG_ROLES]: "worker" },
+      cwd: fx.workDir,
+      projectTrusted: false,
+      subagentToolPath: fx.subagentToolPath,
+    });
+    const ceilPreflight = createFakePreflightResolver({
+      ownerRoot: fx.ownerRoot,
+      overrides: {
+        roles: {
+          worker: {
+            rejectModel: `${APERTURE_PROVIDER}/anthropic/claude-sonnet-5.5`,
+            rejectCode: "thinking_ceiling",
+          },
+        },
+      },
+    });
+    createApertureAvailabilityExtension(ceilHost.pi, {
+      agentDir: fx.agentDir,
+      argv: ["node", "pi"],
+      env: {},
+      fetch: qCeil.fetch,
+      preflightAdapter: ceilPreflight.adapter,
+      onDiagnostic: () => {},
+    });
+    await ceilHost.emit("session_start");
+    const ceilInput = { agent: "worker", task: "ceil" };
+    const ceilBlk = await ceilHost.emit("tool_call", { toolName: "subagent", input: ceilInput });
+    assert.equal(ceilBlk?.block, true);
+    assert.match(ceilBlk.reason, /thinking_ceiling/i);
+    assert.equal(ceilInput.model, undefined);
+
+    // 5. Prepare tool negative errors: disabled role, unapproved role, placed role, discovery failure
+    const prepTool = trustedHost.tools.get(PREPARE_TOOL_NAME);
+    assert.ok(prepTool);
+    const badRole = await prepTool.execute("t1", { role: "reviewer" }, undefined, undefined, trustedHost.ctx);
+    assert.equal(badRole.isError, true);
+    assert.equal(badRole.details.code, "role_not_routable");
+
+    const disabledRole = await prepTool.execute("t2", { role: "researcher" }, undefined, undefined, trustedHost.ctx);
+    assert.equal(disabledRole.isError, true);
+    assert.equal(disabledRole.details.code, "role_not_enabled");
+
+    const placedPrep = await prepTool.execute("t3", { role: "worker", cwd: fx.workDir }, undefined, undefined, trustedHost.ctx);
+    assert.equal(placedPrep.isError, true);
+    assert.equal(placedPrep.details.code, "placement_unsupported");
+  } finally {
+    fx.cleanup();
+  }
+});
+
+// ============================================================================
+// PART 2: NATIVE PI 1.10.0 HOST LOADER SMOKE TESTS (REAL PI BINARY + REAL pi-subagents 0.91.0)
+// ============================================================================
+
+const hasNativePiHost = (() => {
+  const probe = spawnSync("pi", ["--version"], { encoding: "utf8", timeout: 5000 });
+  return probe.status === 0 && fs.existsSync(path.join(INSTALLED_PI_SUBAGENTS, "package.json"));
+})();
+
+test(
+  "[native Pi host smoke] symlinked companion package loads real pi-subagents/preflight, registers command/tool/virtual model only when opted in, and enforces collision guard",
+  { skip: !hasNativePiHost },
+  () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pi-aperture-native-smoke-"));
+    try {
+      // Build isolated companion package mirror in /tmp (linking node_modules/pi-subagents ONLY outside repo)
+      const tmpAiTools = path.join(tmp, "repo", "ai-tools");
+      const tmpPkg = path.join(tmpAiTools, "aperture-availability");
+      fs.mkdirSync(path.join(tmpPkg, "node_modules"), { recursive: true });
+      fs.cpSync(path.join(REPO_ROOT, "ai-tools", "lib"), path.join(tmpAiTools, "lib"), { recursive: true });
+      fs.cpSync(path.join(REPO_ROOT, "ai-tools", "aperture-availability"), tmpPkg, { recursive: true });
+      fs.symlinkSync(INSTALLED_PI_SUBAGENTS, path.join(tmpPkg, "node_modules", "pi-subagents"), "dir");
+
+      // Symlink the companion package directory to prove symlinked package resolution works end-to-end
+      const symlinkedPkg = path.join(tmp, "installed-aperture-availability");
+      fs.symlinkSync(tmpPkg, symlinkedPkg, "dir");
+      const entry = path.join(symlinkedPkg, "src", "index.mjs");
+
+      const agentDir = path.join(tmp, "agent");
+      fs.mkdirSync(agentDir, { recursive: true });
+      fs.writeFileSync(path.join(agentDir, "models.json"), JSON.stringify(makeModelsJson(), null, 2));
+      fs.writeFileSync(
+        path.join(agentDir, "settings.json"),
+        JSON.stringify(
+          {
+            defaultProvider: APERTURE_PROVIDER,
+            defaultModel: "openai/gpt-6.2-sol",
+            subagents: {
+              agentOverrides: {
+                worker: { model: `${APERTURE_PROVIDER}/google/gemini-4-neon` },
+                researcher: { model: `${APERTURE_PROVIDER}/google/gemini-4-neon` },
+              },
+            },
+          },
+          null,
+          2,
+        ),
+      );
+
+      // Strip inherited PI_SUBAGENT_* env vars so isolated pi acts as a root session
+      const cleanEnv = { ...process.env };
+      for (const k of Object.keys(cleanEnv)) {
+        if (k.startsWith("PI_SUBAGENT")) delete cleanEnv[k];
+      }
+
+      // 1. Disabled by default: virtual model NOT listed
+      const disabledList = spawnSync("pi", ["--no-extensions", "--agent-dir", agentDir, "-e", entry, "--list-models", VIRTUAL_MAIN_MODEL_ID], {
+        encoding: "utf8",
+        env: cleanEnv,
+        timeout: 15_000,
+      });
+      assert.equal(disabledList.status, 0);
+      assert.match(disabledList.stdout, /No models matching/i);
+
+      // 2. Opt-in via --aperture-availability-roles main: virtual model listed before generation
+      const enabledList = spawnSync(
+        "pi",
+        ["--no-extensions", "--agent-dir", agentDir, "-e", entry, `--${FLAG_ROLES}`, "main", "--list-models", VIRTUAL_MAIN_MODEL_ID],
+        { encoding: "utf8", env: cleanEnv, timeout: 15_000 },
+      );
+      assert.equal(enabledList.status, 0);
+      assert.match(enabledList.stdout, new RegExp(`${APERTURE_PROVIDER}\\s+${VIRTUAL_MAIN_MODEL_ID}`));
+
+      // 3. Opt-in via validated --aperture-availability-config JSON file
+      const policyPath = path.join(tmp, "policy.json");
+      fs.writeFileSync(policyPath, JSON.stringify({ version: 1, enabledRoles: ["main", "worker", "researcher"] }));
+
+      const probeExt = path.join(tmp, "native-probe.mjs");
+      fs.writeFileSync(
+        probeExt,
+        `
+        import { getDeclaredPreflightAdapter } from ${JSON.stringify(path.join(symlinkedPkg, "src", "pi-subagents-preflight.mjs"))};
+        import { verifyActiveSubagentToolOwnership } from ${JSON.stringify(path.join(symlinkedPkg, "src", "preflight-adapter.mjs"))};
+        export default function(pi) {
+          pi.on("session_start", async (_ev, ctx) => {
+            const adapter = getDeclaredPreflightAdapter();
+            const ownership = adapter.ok ? verifyActiveSubagentToolOwnership(pi, adapter.ownerRoot) : null;
+            const preflightRes = adapter.ok
+              ? await adapter.resolveSubagentLaunchContract({
+                  agent: "worker",
+                  cwd: ctx.cwd,
+                  projectTrusted: ctx.isProjectTrusted(),
+                  availableModels: ctx.modelRegistry.getAvailable().map((m) => ({
+                    provider: m.provider,
+                    id: m.id,
+                    fullId: m.provider + "/" + m.id,
+                    reasoning: m.reasoning,
+                  })),
+                  knownProviders: () => ctx.modelRegistry.getAll().map((m) => m.provider),
+                  parentModel: ctx.model ? { provider: ctx.model.provider, id: ctx.model.id } : undefined,
+                })
+              : null;
+            const tools = pi.getAllTools().map((t) => t.name);
+            const commands = pi.getCommands().map((c) => c.name);
+            console.error("NATIVE_PROBE:" + JSON.stringify({
+              adapterOk: adapter.ok,
+              ownerVersion: adapter.ownerVersion ?? null,
+              ownershipOk: ownership?.ok ?? false,
+              preflightOk: preflightRes?.ok ?? false,
+              preflightAgentName: preflightRes?.ok ? preflightRes.contract.agent.name : null,
+              preflightAgentSource: preflightRes?.ok ? preflightRes.contract.agent.source : null,
+              preflightModel: preflightRes?.ok ? preflightRes.contract.model : null,
+              hasPrepareTool: tools.includes(${JSON.stringify(PREPARE_TOOL_NAME)}),
+              hasSubagentTool: tools.includes("subagent"),
+              hasSubagentLaunch: tools.includes("subagent_launch"),
+              hasCommand: commands.includes(${JSON.stringify(COMMAND_NAME)}),
+              activeModel: ctx.model ? ctx.model.provider + "/" + ctx.model.id : null,
+              activeModelApi: ctx.model?.api ?? null,
+            }));
+          });
+        }
+        `,
+      );
+
+      // Run native Pi in RPC mode: verify get_state, get_commands, and slash command /aperture-availability (zero generation!)
+      const rpc = spawnSync(
+        "pi",
+        [
+          "--no-extensions",
+          "--no-session",
+          "--agent-dir",
+          agentDir,
+          "-e",
+          path.join(INSTALLED_PI_SUBAGENTS, "bundle", "index.js"),
+          "-e",
+          entry,
+          "-e",
+          probeExt,
+          `--${FLAG_CONFIG}`,
+          policyPath,
+          "--model",
+          VIRTUAL_MAIN_QUALIFIED_ID,
+          "--mode",
+          "rpc",
+        ],
+        {
+          input: `{"type":"get_state"}\n{"type":"get_commands"}\n{"type":"prompt","message":"/${COMMAND_NAME}"}\n`,
+          encoding: "utf8",
+          env: cleanEnv,
+          timeout: 20_000,
+        },
+      );
+      assert.equal(rpc.status, 0, rpc.stderr);
+
+      const probeLine = rpc.stderr
+        .split("\n")
+        .find((line) => line.startsWith("NATIVE_PROBE:"));
+      assert.ok(probeLine, `Expected NATIVE_PROBE output, got stderr:\n${rpc.stderr}`);
+      const probeData = JSON.parse(probeLine.slice("NATIVE_PROBE:".length));
+      assert.equal(probeData.adapterOk, true);
+      assert.match(probeData.ownerVersion, /^0\.91\.\d+$/);
+      assert.equal(probeData.ownershipOk, true);
+      assert.equal(probeData.preflightOk, true);
+      assert.equal(probeData.preflightAgentName, "worker");
+      assert.equal(probeData.preflightAgentSource, "builtin");
+      assert.equal(probeData.preflightModel, `${APERTURE_PROVIDER}/google/gemini-4-neon:high`);
+      assert.equal(probeData.hasPrepareTool, true);
+      assert.equal(probeData.hasSubagentTool, true);
+      assert.equal(probeData.hasSubagentLaunch, true);
+      assert.equal(probeData.hasCommand, true);
+      assert.equal(probeData.activeModel, VIRTUAL_MAIN_QUALIFIED_ID);
+      assert.equal(probeData.activeModelApi, "pi-virtual");
+
+      const rpcEvents = rpc.stdout
+        .trim()
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => JSON.parse(line));
+      const stateResp = rpcEvents.find((e) => e.type === "response" && e.command === "get_state");
+      assert.equal(stateResp?.success, true);
+      assert.equal(stateResp.data.model.id, VIRTUAL_MAIN_MODEL_ID);
+      assert.equal(stateResp.data.model.api, "pi-virtual");
+
+      const cmdResp = rpcEvents.find((e) => e.type === "response" && e.command === "get_commands");
+      assert.equal(cmdResp?.success, true);
+      assert.ok(cmdResp.data.commands.some((c) => c.name === COMMAND_NAME));
+
+      const notifyEvt = rpcEvents.find((e) => e.type === "extension_ui_request" && e.method === "notify");
+      assert.ok(notifyEvt, "Expected /aperture-availability slash command to emit notify event");
+      assert.match(notifyEvt.message, /enabledRoles: main, worker, researcher/);
+      assert.match(notifyEvt.message, /virtualMainModel: aperture-anthropic\/aperture-availability\/main \(registered\)/);
+      assert.match(notifyEvt.message, /zero requests performed/);
+
+      // 4. Physical-ID collision guard in native Pi: physical model with same ID prevents virtual registration
+      const colAgentDir = path.join(tmp, "agent-collision");
+      fs.mkdirSync(colAgentDir, { recursive: true });
+      const colModels = [
+        ...BASE_APERTURE_MODELS,
+        {
+          provider: APERTURE_PROVIDER,
+          id: VIRTUAL_MAIN_MODEL_ID,
+          api: "anthropic-messages",
+          baseUrl: "http://ai",
+          reasoning: true,
+          input: ["text", "image"],
+          contextWindow: 100_000,
+          maxTokens: 16_000,
+        },
+      ];
+      fs.writeFileSync(path.join(colAgentDir, "models.json"), JSON.stringify(makeModelsJson(colModels), null, 2));
+      const colRpc = spawnSync(
+        "pi",
+        [
+          "--no-extensions",
+          "--no-session",
+          "--agent-dir",
+          colAgentDir,
+          "-e",
+          entry,
+          `--${FLAG_ROLES}`,
+          "main",
+          "--model",
+          VIRTUAL_MAIN_QUALIFIED_ID,
+          "--mode",
+          "rpc",
+        ],
+        {
+          input: `{"type":"get_state"}\n`,
+          encoding: "utf8",
+          env: cleanEnv,
+          timeout: 15_000,
+        },
+      );
+      assert.equal(colRpc.status, 0);
+      const colState = colRpc.stdout
+        .trim()
+        .split("\n")
+        .filter(Boolean)
+        .map((l) => JSON.parse(l))
+        .find((e) => e.type === "response" && e.command === "get_state");
+      assert.equal(colState?.success, true);
+      assert.equal(colState.data.model.api, "anthropic-messages", "Physical model must NOT be shadowed by virtual model on collision");
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  },
+);
