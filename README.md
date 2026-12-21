@@ -1497,41 +1497,63 @@ Anthropic Messages API via `aperture-anthropic`: its default is
 `openai/gpt-6.2-sol`, with scout `openai/gpt-6-luna`, researcher
 `google/gemini-4-neon`, worker `google/gemini-4-neon`, reviewer
 `anthropic/claude-opus-5.5`, and oracle `openai/gpt-6.2-astra`. Claude Code
-uses `anthropic/claude-opus-5.5`, `ANTHROPIC_BASE_URL=http://ai`, and the
-Aperture CLI Anthropic backend's `ANTHROPIC_AUTH_TOKEN=-`. Unrelated Claude
-settings and hooks are preserved. Pi's council Claude, Gemini and GPT profiles
-also use Aperture. The profile files in `ai-tools/profiles-aperture/` pin
-`anthropic/claude-opus-5.5`, `google/gemini-4-argon` and `openai/gpt-6.1-sol`;
-`openai/gpt-6.1-sol` is deliberately unchanged there because the installer links
-profiles straight to the checkout, so a host that pulls this change before
-migrating its catalog still has that model. Migration (`apply-pi` or
-`--aperture`) additionally writes explicit
-`subagents.agentOverrides` pins for the three council roles, and those win over
-profile frontmatter: migrated hosts therefore run council-GPT on
-`openai/gpt-6.2-sol` while the profile file still names 6.1 Sol. The installer
-switches its own profile symlinks, leaving unrelated profiles alone.
+uses `anthropic/claude-opus-5.5`, `ANTHROPIC_BASE_URL=http://ai`, the
+Aperture CLI Anthropic backend's `ANTHROPIC_AUTH_TOKEN=-`,
+`ANTHROPIC_DEFAULT_OPUS_MODEL=anthropic/claude-opus-5.5`, and
+`ANTHROPIC_DEFAULT_SONNET_MODEL=anthropic/claude-sonnet-5.6` so `/model`
+`opus` and `sonnet` aliases stay on Aperture routes (no Haiku alias is guessed
+or written, and `ANTHROPIC_API_KEY` / auth routing are unchanged). Plain
+`claude` uses this repository's managed `~/.claude/settings.json` Aperture
+configuration; the separate `aperture claude` wrapper manages its own
+per-launch routing and rejects persistent route env entries—do not mix the two
+ownership paths. Unrelated Claude settings and hooks are preserved. Pi's
+council Claude, Gemini and GPT profiles also use Aperture. The profile files in
+`ai-tools/profiles-aperture/` pin `anthropic/claude-opus-5.5`,
+`google/gemini-4-argon` and `openai/gpt-6.1-sol`; `openai/gpt-6.1-sol` is
+deliberately unchanged there because the installer links profiles straight to
+the checkout, so a host that pulls this change before migrating its catalog
+still has that model. Migration (`apply-pi` or `--aperture`) additionally
+writes explicit `subagents.agentOverrides` pins for the three council roles,
+and those win over profile frontmatter: migrated hosts therefore run
+council-GPT on `openai/gpt-6.2-sol` while the profile file still names 6.1 Sol.
+The installer switches its own profile symlinks, leaving unrelated profiles
+alone.
 
-The curated Pi catalog has eight models: `openai/gpt-6.2-sol`,
+The curated Pi catalog has nine models: `openai/gpt-6.2-sol`,
 `openai/gpt-6.1-sol` (kept for rollback), `openai/gpt-6-luna`,
 `google/gemini-4-neon`, `google/gemini-4-argon`,
-`anthropic/claude-sonnet-5.5`, `anthropic/claude-opus-5.5` and
-`openai/gpt-6.2-astra`. `google/gemini-4-neon-fast` is deliberately excluded.
-The role assignments are informed cost and generation choices (GPT-6.2 Sol
-lists the same price and limits as 6.1; Neon lists 25% less than Argon with the
-same output cap), **not benchmark results**; compare on your own tasks before
-relying on them. Thinking levels are not written by the installer: pi-subagents'
-built-in defaults apply (scout low, researcher medium, worker, reviewer and
-oracle high) and the council profiles pin high. Gemini's advertised maximum
-effort is high, so Neon and Argon expose only low, medium and high.
-Opt-in and later refreshes preserve existing unrelated Pi settings, including
-theme and thinking level; shared defaults are added only when absent.
+`anthropic/claude-sonnet-5.6`, `anthropic/claude-sonnet-5.5` (kept for
+rollback), `anthropic/claude-opus-5.5` and `openai/gpt-6.2-astra`.
+`google/gemini-4-neon-fast` is deliberately excluded. `anthropic/claude-opus-5.6`
+is **not** advertised by the private gateway (pending), so it is not added or
+assigned and Opus 5.5 remains the active Opus target; updating the repository
+does not perform a live host rollout until you explicitly run `apply-pi` or
+`--aperture`. The role assignments are informed cost and generation choices
+(GPT-6.2 Sol lists the same price and limits as 6.1; Neon lists 25% less than
+Argon with the same output cap), **not benchmark results**; compare on your own
+tasks before relying on them. Thinking levels are not written by the installer:
+pi-subagents' built-in defaults apply (scout low, researcher medium, worker,
+reviewer and oracle high) and the council profiles pin high. Gemini's
+advertised maximum effort is high, so Neon and Argon expose only low, medium
+and high. Opt-in and later refreshes preserve existing unrelated Pi settings,
+including theme and thinking level; shared defaults are added only when absent.
 
 Catalog metadata for Argon and Neon was corrected against
 `GET http://ai/v1/models` on 2026-12-19 (1,048,576-token context, 65,536
-output tokens, Neon $3/$15 per million input/output tokens). The shared Linux
-catalog is unchanged. That endpoint reports no image-input or cache prices, so
-those catalog values are kept and are **not live-verified**; Neon usage costs
-that depend on them may be inaccurate.
+output tokens, Neon $3/$15 per million input/output tokens). Metadata for
+`anthropic/claude-sonnet-5.6` (locally curated because the shared Linux catalog
+stays unchanged) was verified against `GET http://ai/v1/models` on 2026-12-21
+(243 entries; `/v1/messages`, `/responses`, `/chat`; 1,000,000-token context,
+128,000 max output, $2/$10 per million input/output tokens, mandatory reasoning
+efforts `low`/`medium`/`high`/`xhigh`/`max`). That endpoint reports no
+image-input, cache-price, or adaptive-thinking fields: for Neon/Argon the
+shared catalog values are kept without live verification, and for Sonnet 5.6
+image input (`["text", "image"]`), cache prices ($0.10 cache hit and $2.50
+5-minute cache write per million tokens; upstream 1-hour cache write is
+$4/MTok, while Pi's catalog stores a single `cacheWrite` rate), and always-on
+adaptive thinking / `supportsTemperature: false` come from primary Anthropic
+documentation rather than the gateway. Usage costs that depend on unverified
+cache rates may be inaccurate.
 
 Existing installs are not migrated by an ordinary installer rerun. To upgrade
 only Pi (Claude Code is neither read nor changed, so an invalid Claude file
@@ -1548,8 +1570,8 @@ node ai-tools/bin/aperture-config.mjs apply-pi
 ```
 
 Both commands require Aperture to be active for Pi already and fail without
-writing otherwise. They upgrade only the exact previously generated six-model
-provider block and exact previously managed routes (default
+writing otherwise. They upgrade only the exact previously generated six- and
+eight-model provider blocks and exact previously managed routes (default
 `openai/gpt-6.1-sol`, researcher or council-GPT pinned to the old Argon or
 6.1-Sol model, or worker pinned to the previous
 `aperture-anthropic/anthropic/claude-sonnet-5.5` route, in ordinary or
@@ -1560,8 +1582,8 @@ only to refuse a conflicting credential and never print it. Run `/reload` in
 Pi afterwards and check `/subagents-models`. Like the combined opt-in, the two
 files are rolled back on a write failure but are not a crash-atomic
 transaction; restore the backups if an interruption leaves them inconsistent.
-Worker now routes to Neon instead of Sonnet 5.5; Sonnet stays in the
-catalog and selectable. Any other worker model is a custom route and remains a
+Worker now routes to Neon instead of Sonnet 5.5; both Sonnet 5.6 and Sonnet 5.5
+stay in the catalog and selectable. Any other worker model is a custom route and remains a
 conflict. `check-pi` and `check` are static configuration validation only: they
 do not contact `http://ai` or establish that the current tailnet, gateway or
 Neon is reachable. The catalog is static, with no model autodiscovery and no
@@ -1589,7 +1611,7 @@ either gateway accepts it or the advertised limits. Check each tailnet's
 personal Pi/Claude settings after independently verifying equivalents. A later
 opt-in rerun reports conflicting edits instead of overwriting them.
 
-Pi's eight selected models have reasoning enabled based on the
+Pi's nine selected models have reasoning enabled based on the
 [Pi 1.10.0 model catalog](https://github.com/earendil-works/pi/releases/tag/v1.10.0).
 The Claude models use adaptive thinking and effort; Pi sends Anthropic
 Messages budget-based thinking for the OpenAI and Gemini models instead.
@@ -1628,20 +1650,28 @@ every launch. Adjust conflicting overrides or scope policies yourself; setup
 never changes the policy. Project settings and per-run selections can still
 override user routing. In particular, back up `~/.claude/settings.json` and
 remove or migrate conflicting `env.ANTHROPIC_MODEL`,
-`env.ANTHROPIC_DEFAULT_*`, `env.ANTHROPIC_API_KEY`,
+`env.ANTHROPIC_DEFAULT_*` (combined `--aperture` / `apply` manages only exact
+`ANTHROPIC_DEFAULT_OPUS_MODEL` and `ANTHROPIC_DEFAULT_SONNET_MODEL`, migrating
+only an exact prior `anthropic/claude-sonnet-5.5` Sonnet alias; custom values
+and `ANTHROPIC_DEFAULT_HAIKU_MODEL` remain conflicts), `env.ANTHROPIC_API_KEY`,
 `env.ANTHROPIC_AUTH_TOKEN`, `env.ANTHROPIC_BASE_URL`, `apiKeyHelper`, and
 top-level `model` entries before retrying; retain any credentials securely for
 use outside Aperture. Also unset conflicting inherited `ANTHROPIC_*` and
-`CLAUDE_CODE_USE_*` variables in the installer environment. The installer
+`CLAUDE_CODE_USE_*` variables in the installer environment (only the exact
+current managed defaults are permitted). The installer
 reports the conflicting key without printing its value. Re-running
 without `--aperture` does not undo a previous opt-in; it preserves Pi routing
 and leaves Claude routing alone. To revert, manually remove the Aperture Pi
-provider and its default/subagent selections and the Claude model and two
-`ANTHROPIC_*` env entries, preserving other settings, then run the ordinary
-installer to restore Pi's Copilot defaults. Use the configured
+provider and its default/subagent selections and the Claude `model` and four
+managed `ANTHROPIC_*` env entries (`ANTHROPIC_BASE_URL`,
+`ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_DEFAULT_OPUS_MODEL`,
+`ANTHROPIC_DEFAULT_SONNET_MODEL`), preserving other settings, then run the
+ordinary installer to restore Pi's Copilot defaults. Use the configured
 `PI_CODING_AGENT_DIR` and `CLAUDE_CONFIG_DIR` instead of the default paths when
-overridden. Aperture CLI's own launcher may reject these persistent Claude env
-entries; remove them before using that launcher's separate per-launch routing.
+overridden. Plain `claude` uses these managed settings; Aperture CLI's own
+`aperture claude` wrapper manages its own per-launch routing and rejects these
+persistent Claude env entries, so remove them manually before using that
+wrapper instead of mixing both.
 `node ai-tools/tests/aperture-live-routing.mjs` optionally exercises installed
 Pi and Claude clients against an isolated loopback stub, not the live gateway;
 it uses an exclusively created worktree-local scratch directory, disables
