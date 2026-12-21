@@ -318,15 +318,17 @@ export async function fetchApertureModels(options = {}) {
     } catch (err) {
       fetchPromise = Promise.reject(err);
     }
-    fetchPromise.then(
-      (res) => {
-        const body = res && typeof res === "object" ? res.body ?? null : null;
-        if (!body) return;
-        if (settled && !streamConsumed && !responseBody) cancelStreamResource(body);
-        else if (!responseBody) lateBody = body;
-      },
-      () => {},
-    );
+    fetchPromise
+      .then(
+        (res) => {
+          const body = res && typeof res === "object" ? res.body ?? null : null;
+          if (!body) return;
+          if (settled && !streamConsumed && !responseBody) cancelStreamResource(body);
+          else if (!responseBody) lateBody = body;
+        },
+        () => {},
+      )
+      .catch(() => {});
 
     const response = await raceAbort(fetchPromise, sig);
     responseBody = response && typeof response === "object" ? response.body ?? null : null;
@@ -336,6 +338,7 @@ export async function fetchApertureModels(options = {}) {
     }
 
     status = response.status;
+    // Per Fetch spec, synthetic Response objects have response.url === ""; real HTTP responses report their final URL.
     const urlMismatch = response.url !== undefined && response.url !== "" && response.url !== modelsUrl;
     if (response.type === "opaqueredirect" || response.redirected === true || urlMismatch || (status >= 300 && status < 400)) {
       if (status === 0) status = null;
