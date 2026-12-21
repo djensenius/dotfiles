@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { getEventListeners } from "node:events";
 import { test } from "node:test";
+import * as apertureAvailability from "../lib/aperture-availability.mjs";
 import {
   APERTURE_BASE_URL,
   APERTURE_MODELS_PATH,
@@ -9,11 +10,11 @@ import {
   APPROVED_ROLE_CHAINS,
   APPROVED_ROLES,
   METADATA_LIMITS,
-  createApertureAvailabilityClient,
   fetchApertureModels,
   getApprovedChain,
   isApprovedRole,
   isValidModelId,
+  resolveRoleModel,
   selectRoleModel,
   validateApertureBaseUrl,
   validateModelsPayload,
@@ -21,7 +22,11 @@ import {
 
 const encoder = new TextEncoder();
 
-const FULL_CONFIGURED_REGISTRY = Object.freeze([
+function configuredEntries(ids, provider = APERTURE_PROVIDER) {
+  return Object.freeze(ids.map((id) => Object.freeze({ provider, id })));
+}
+
+const FULL_CONFIGURED_REGISTRY = configuredEntries([
   "openai/gpt-6.2-sol",
   "openai/gpt-6.1-sol",
   "openai/gpt-6-luna",
@@ -31,6 +36,10 @@ const FULL_CONFIGURED_REGISTRY = Object.freeze([
   "anthropic/claude-opus-5.5",
   "openai/gpt-6.2-astra",
 ]);
+
+function activeTimeoutCount() {
+  return process.getActiveResourcesInfo().filter((name) => name === "Timeout").length;
+}
 
 function makeTrackedStream(chunks, { onPull } = {}) {
   let index = 0;
@@ -89,52 +98,13 @@ function makeJsonResponse(payload, options = {}) {
   return makeRawResponse(JSON.stringify(payload), options);
 }
 
-function makeTimerTracker() {
-  const active = new Set();
-  let scheduled = 0;
-  let cleared = 0;
-  return {
-    setTimeout(fn, ms) {
-      scheduled += 1;
-      const id = globalThis.setTimeout(() => {
-        active.delete(id);
-        fn();
-      }, ms);
-      active.add(id);
-      return id;
-    },
-    clearTimeout(id) {
-      if (active.delete(id)) {
-        cleared += 1;
-      }
-      globalThis.clearTimeout(id);
-    },
-    get activeCount() {
-      return active.size;
-    },
-    get scheduled() {
-      return scheduled;
-    },
-    get cleared() {
-      return cleared;
-    },
-  };
-}
-
-function makeDeterministicClock(times) {
-  let idx = 0;
-  return () => {
-    const value = times[Math.min(idx, times.length - 1)];
-    idx += 1;
-    return value;
-  };
-}
-
-test("deep-frozen approved role chains and policy constants", () => {
+test("deep-frozen approved role chains, policy constants, and stateless exports", () => {
   assert.equal(APERTURE_PROVIDER, "aperture-anthropic");
   assert.equal(APERTURE_BASE_URL, "http://ai");
   assert.equal(APERTURE_MODELS_PATH, "/v1/models");
   assert.equal(APERTURE_MODELS_URL, "http://ai/v1/models");
+  assert.equal(Object.hasOwn(apertureAvailability, "createApertureAvailabilityClient"), false);
+  assert.equal(typeof resolveRoleModel, "function");
   assert.deepEqual(METADATA_LIMITS, {
     deadlineMs: 2500,
     maxBodyBytes: 512 * 1024,
@@ -212,8 +182,8 @@ test("pure selection preserves exact approved order across main, worker, and res
     // Valid fresh catalog omits preferred and advertises exact approved fallback.
     const fallbackHit = selectRoleModel({
       role,
-      configuredModels: new Set(FULL_CONFIGURED_REGISTRY),
-      discoveredModels: new Set([fallback]),
+      configuredModels: FULL_CONFIGURED_REGISTRY,
+      discoveredModels: [fallback],
     });
     assert.equal(fallbackHit.ok, true);
     assert.equal(fallbackHit.reason, "fallback_available");
@@ -223,15 +193,15 @@ test("pure selection preserves exact approved order across main, worker, and res
     assert.equal(fallbackHit.fallbackUsed, true);
   }
 
-  // Accepts Pi-style { provider, id } objects and intersects strictly within aperture-anthropic.
-  const objectRegistry = [
-    { provider: "github-copilot", id: "openai/gpt-6.2-sol" },
-    { provider: APERTURE_PROVIDER, id: "google/gemini-4-neon" },
-    { provider: APERTURE_PROVIDER, id: "anthropic/claude-sonnet-5.5" },
+  // Accepts Pi-style { provider, id } objects (with extra fields) and intersects strictly within aperture-anthropic.
+  const mixedRegistry = [
+    { provider: "github-copilot", id: "openai/gpt-6.2-sol", name: "Copilot Sol" },
+    { provider: APERTURE_PROVIDER, id: "google/gemini-4-neon", reasoning: true },
+    { provider: APERTURE_PROVIDER, id: "anthropic/claude-sonnet-5.5", api: "anthropic-messages" },
   ];
   const objectHit = selectRoleModel({
     role: "worker",
-    configuredModels: objectRegistry,
+    configuredModels: mixedRegistry,
     discoveredModels: ["anthropic/claude-sonnet-5.5"],
   });
   assert.equal(objectHit.ok, true);
@@ -240,6 +210,8 @@ test("pure selection preserves exact approved order across main, worker, and res
 });
 
 test("pure selection rejects unroutable roles, unsupported providers, empty catalogs, and non-exact candidates", () => {
+  const fullDiscovered = FULL_CONFIGURED_REGISTRY.map((entry) => entry.id);
+
   for (const role of [
     "reviewer",
     "oracle",
@@ -256,7 +228,7 @@ test("pure selection rejects unroutable roles, unsupported providers, empty cata
     const res = selectRoleModel({
       role,
       configuredModels: FULL_CONFIGURED_REGISTRY,
-      discoveredModels: FULL_CONFIGURED_REGISTRY,
+      discoveredModels: fullDiscovered,
     });
     assert.equal(res.ok, false);
     assert.equal(res.reason, "role_not_routable");
@@ -269,7 +241,7 @@ test("pure selection rejects unroutable roles, unsupported providers, empty cata
     role: "worker",
     provider: "github-copilot",
     configuredModels: FULL_CONFIGURED_REGISTRY,
-    discoveredModels: FULL_CONFIGURED_REGISTRY,
+    discoveredModels: fullDiscovered,
   });
   assert.equal(badProvider.ok, false);
   assert.equal(badProvider.reason, "unsupported_provider");
@@ -303,7 +275,7 @@ test("pure selection rejects unroutable roles, unsupported providers, empty cata
   assert.equal(nonExact.selectedModel, null);
 });
 
-test("pure selection rejects configured registry drift instead of pretending advertised absence", () => {
+test("pure selection enforces strict registry/catalog shapes and rejects configured drift", () => {
   // Preferred missing from configured registry, even when fallback is configured & advertised.
   for (const discoveredModels of [
     ["anthropic/claude-sonnet-5.5"],
@@ -312,7 +284,7 @@ test("pure selection rejects configured registry drift instead of pretending adv
   ]) {
     const drifted = selectRoleModel({
       role: "worker",
-      configuredModels: ["anthropic/claude-sonnet-5.5"],
+      configuredModels: configuredEntries(["anthropic/claude-sonnet-5.5"]),
       discoveredModels,
     });
     assert.equal(drifted.ok, false);
@@ -336,10 +308,10 @@ test("pure selection rejects configured registry drift instead of pretending adv
   // Prefixed alias in configuredModels does not satisfy exact physical ID check.
   const aliasConfigured = selectRoleModel({
     role: "worker",
-    configuredModels: [
+    configuredModels: configuredEntries([
       "aperture-anthropic/google/gemini-4-neon",
       "aperture-anthropic/anthropic/claude-sonnet-5.5",
-    ],
+    ]),
     discoveredModels: ["google/gemini-4-neon"],
   });
   assert.equal(aliasConfigured.ok, false);
@@ -350,7 +322,7 @@ test("pure selection rejects configured registry drift instead of pretending adv
     role: "worker",
     configuredRoleModel: "anthropic/claude-sonnet-5.5",
     configuredModels: FULL_CONFIGURED_REGISTRY,
-    discoveredModels: FULL_CONFIGURED_REGISTRY,
+    discoveredModels: ["google/gemini-4-neon", "anthropic/claude-sonnet-5.5"],
   });
   assert.equal(roleDrift.ok, false);
   assert.equal(roleDrift.reason, "configured_registry_drift");
@@ -358,7 +330,7 @@ test("pure selection rejects configured registry drift instead of pretending adv
   // Preferred configured, omitted from catalog, fallback advertised but NOT configured.
   const fallbackNotConfigured = selectRoleModel({
     role: "worker",
-    configuredModels: ["google/gemini-4-neon"],
+    configuredModels: configuredEntries(["google/gemini-4-neon"]),
     discoveredModels: ["anthropic/claude-sonnet-5.5"],
   });
   assert.equal(fallbackNotConfigured.ok, false);
@@ -368,46 +340,50 @@ test("pure selection rejects configured registry drift instead of pretending adv
   // Preferred configured & advertised even when fallback is absent from configuredModels.
   const preferredOnlyConfigured = selectRoleModel({
     role: "worker",
-    configuredModels: ["google/gemini-4-neon"],
+    configuredModels: configuredEntries(["google/gemini-4-neon"]),
     discoveredModels: ["google/gemini-4-neon"],
   });
   assert.equal(preferredOnlyConfigured.ok, true);
   assert.equal(preferredOnlyConfigured.selectedModel, "google/gemini-4-neon");
   assert.equal(preferredOnlyConfigured.fallbackUsed, false);
 
-  // Invalid registry & discovery shapes fail closed.
-  assert.equal(
-    selectRoleModel({
-      role: "main",
-      configuredModels: "openai/gpt-6.2-sol",
-      discoveredModels: ["openai/gpt-6.2-sol"],
-    }).reason,
-    "invalid_configured_registry",
-  );
-  assert.equal(
-    selectRoleModel({
-      role: "main",
-      configuredModels: [{ id: "openai/gpt-6.2-sol" }],
-      discoveredModels: ["openai/gpt-6.2-sol"],
-    }).reason,
-    "invalid_configured_registry",
-  );
-  assert.equal(
-    selectRoleModel({
-      role: "main",
-      configuredModels: FULL_CONFIGURED_REGISTRY,
-      discoveredModels: { ok: false, reason: "timeout", modelIds: null },
-    }).reason,
-    "discovery_unavailable",
-  );
-  assert.equal(
-    selectRoleModel({
-      role: "main",
-      configuredModels: FULL_CONFIGURED_REGISTRY,
-      discoveredModels: ["openai/gpt-6.2-sol", "openai/gpt-6.2-sol"],
-    }).reason,
-    "invalid_discovered_catalog",
-  );
+  // configuredModels requires an array of { provider, id } objects only (no bare strings or Sets).
+  for (const badConfigured of [
+    "openai/gpt-6.2-sol",
+    ["openai/gpt-6.2-sol", "openai/gpt-6.1-sol"],
+    new Set(FULL_CONFIGURED_REGISTRY),
+    [{ id: "openai/gpt-6.2-sol" }],
+    [{ provider: APERTURE_PROVIDER, id: "" }],
+    [Object.create({ provider: APERTURE_PROVIDER, id: "openai/gpt-6.2-sol" })],
+  ]) {
+    assert.equal(
+      selectRoleModel({
+        role: "main",
+        configuredModels: badConfigured,
+        discoveredModels: ["openai/gpt-6.2-sol"],
+      }).reason,
+      "invalid_configured_registry",
+    );
+  }
+
+  // discoveredModels requires a plain array of unique valid IDs only (no Sets or fetch-result objects).
+  for (const badDiscovered of [
+    new Set(["openai/gpt-6.2-sol"]),
+    { ok: true, modelIds: ["openai/gpt-6.2-sol"] },
+    { ok: false, reason: "timeout", modelIds: null },
+    ["openai/gpt-6.2-sol", "openai/gpt-6.2-sol"],
+    ["bad\nid"],
+  ]) {
+    assert.equal(
+      selectRoleModel({
+        role: "main",
+        configuredModels: FULL_CONFIGURED_REGISTRY,
+        discoveredModels: badDiscovered,
+      }).reason,
+      "invalid_discovered_catalog",
+    );
+  }
+
   assert.equal(
     selectRoleModel({
       role: "main",
@@ -419,26 +395,37 @@ test("pure selection rejects configured registry drift instead of pretending adv
   );
 });
 
-test("metadata client sends GET only to canonical http://ai/v1/models and consumes stream cleanly", async () => {
+test("metadata client sends GET only to canonical http://ai/v1/models, passes real Request init validation, and cleans up", async () => {
   for (const baseUrl of [undefined, "http://ai", "http://ai/"]) {
-    const timers = makeTimerTracker();
+    const timersBefore = activeTimeoutCount();
     const callerController = new AbortController();
     const calls = [];
     const bodyText = JSON.stringify({
       object: "list",
       data: [{ id: "openai/gpt-6.2-sol" }, { id: "google/gemini-4-neon" }],
     });
-    const { response, tracked } = makeRawResponse(bodyText, {
-      chunks: [bodyText.slice(0, 20), bodyText.slice(20, 45), bodyText.slice(45)],
-    });
+    const tracked = makeTrackedStream([bodyText.slice(0, 20), bodyText.slice(20, 45), bodyText.slice(45)]);
+    const response = {
+      status: 200,
+      url: APERTURE_MODELS_URL,
+      redirected: false,
+      type: "basic",
+      headers: new Headers({ "content-type": "application/json" }),
+      body: tracked.stream,
+    };
 
     const result = await fetchApertureModels({
       ...(baseUrl === undefined ? {} : { baseUrl }),
       signal: callerController.signal,
-      now: makeDeterministicClock([1_700_000_000_000, 1_700_000_000_042]),
-      setTimeout: timers.setTimeout,
-      clearTimeout: timers.clearTimeout,
       fetch: async (url, init) => {
+        // Real undici Request constructor must accept the exact URL + init passed to fetch.
+        const realReq = new Request(url, init);
+        assert.equal(realReq.method, "GET");
+        assert.equal(realReq.url, "http://ai/v1/models");
+        assert.equal(realReq.credentials, "omit");
+        assert.equal(realReq.redirect, "error");
+        assert.equal(realReq.cache, "no-store");
+        assert.equal(realReq.headers.get("accept"), "application/json");
         calls.push({ url, init });
         return response;
       },
@@ -461,21 +448,19 @@ test("metadata client sends GET only to canonical http://ai/v1/models and consum
     assert.equal(result.status, 200);
     assert.deepEqual(result.modelIds, ["openai/gpt-6.2-sol", "google/gemini-4-neon"]);
     assert.equal(Object.isFrozen(result.modelIds), true);
-    assert.deepEqual(result.observation, {
-      ok: true,
-      reason: "ok",
-      endpoint: "http://ai/v1/models",
-      status: 200,
-      recordCount: 2,
-      bytesRead: Buffer.byteLength(bodyText, "utf8"),
-      durationMs: 42,
-      observedAt: "2023-11-14T22:13:20.042Z",
-    });
+    assert.equal(result.observation.ok, true);
+    assert.equal(result.observation.reason, "ok");
+    assert.equal(result.observation.endpoint, "http://ai/v1/models");
+    assert.equal(result.observation.status, 200);
+    assert.equal(result.observation.recordCount, 2);
+    assert.equal(result.observation.bytesRead, Buffer.byteLength(bodyText, "utf8"));
+    assert.equal(typeof result.observation.durationMs, "number");
+    assert.equal(result.observation.durationMs >= 0, true);
+    assert.equal(Number.isNaN(Date.parse(result.observation.observedAt)), false);
 
     assert.equal(tracked.pulledChunks, 3);
     assert.equal(tracked.cancelled, false);
-    assert.equal(timers.activeCount, 0);
-    assert.equal(timers.scheduled, 1);
+    assert.equal(activeTimeoutCount(), timersBefore);
     assert.equal(getEventListeners(callerController.signal, "abort").length, 0);
   }
 });
@@ -488,94 +473,95 @@ test("successive catalogs for the same role alias reflect each fresh response wi
     [],
   ];
   let fetchCalls = 0;
-  const client = createApertureAvailabilityClient({
-    fetch: async (url, init) => {
-      assert.equal(url, "http://ai/v1/models");
-      assert.equal(init.method, "GET");
-      const ids = catalogs[fetchCalls];
-      fetchCalls += 1;
-      return makeJsonResponse({ data: ids.map((id) => ({ id })) }).response;
-    },
-  });
+  const fakeFetch = async (url, init) => {
+    assert.equal(url, "http://ai/v1/models");
+    assert.equal(init.method, "GET");
+    const ids = catalogs[fetchCalls];
+    fetchCalls += 1;
+    return makeJsonResponse({ data: ids.map((id) => ({ id })) }).response;
+  };
 
-  assert.equal(client.getLastObservation(), null);
-
-  const first = await client.resolveRoleModel({
+  const first = await resolveRoleModel({
     role: "worker",
     configuredModels: FULL_CONFIGURED_REGISTRY,
+    fetch: fakeFetch,
   });
   assert.equal(first.ok, true);
   assert.equal(first.selectedModel, "google/gemini-4-neon");
   assert.equal(first.fallbackUsed, false);
-  assert.equal(client.getLastObservation().recordCount, 2);
-  assert.equal(Object.hasOwn(client.getLastObservation(), "modelIds"), false);
+  assert.equal(first.observation.recordCount, 2);
+  assert.equal(Object.hasOwn(first.observation, "modelIds"), false);
 
-  const second = await client.resolveRoleModel({
+  const second = await resolveRoleModel({
     role: "worker",
     configuredModels: FULL_CONFIGURED_REGISTRY,
+    fetch: fakeFetch,
   });
   assert.equal(second.ok, true);
   assert.equal(second.selectedModel, "anthropic/claude-sonnet-5.5");
   assert.equal(second.fallbackUsed, true);
-  assert.equal(client.getLastObservation().recordCount, 1);
+  assert.equal(second.observation.recordCount, 1);
 
-  const third = await client.resolveRoleModel({
+  const third = await resolveRoleModel({
     role: "worker",
     configuredModels: FULL_CONFIGURED_REGISTRY,
+    fetch: fakeFetch,
   });
   assert.equal(third.ok, true);
   assert.equal(third.selectedModel, "google/gemini-4-neon");
   assert.equal(third.fallbackUsed, false);
 
-  const fourth = await client.resolveRoleModel({
+  const fourth = await resolveRoleModel({
     role: "worker",
     configuredModels: FULL_CONFIGURED_REGISTRY,
+    fetch: fakeFetch,
   });
   assert.equal(fourth.ok, false);
   assert.equal(fourth.reason, "no_approved_model_advertised");
   assert.equal(fourth.selectedModel, null);
-  assert.equal(client.getLastObservation().recordCount, 0);
+  assert.equal(fourth.observation.recordCount, 0);
 
   assert.equal(fetchCalls, 4);
 });
 
 test("successful discovery followed by fetch error cannot reuse prior observation or cache", async () => {
   let fetchCalls = 0;
-  const client = createApertureAvailabilityClient({
-    fetch: async () => {
-      fetchCalls += 1;
-      if (fetchCalls === 1) {
-        return makeJsonResponse({ data: [{ id: "openai/gpt-6.2-sol" }] }).response;
-      }
-      if (fetchCalls === 2) {
-        throw new Error("gateway unreachable");
-      }
-      return makeRawResponse("server failure", { status: 500 }).response;
-    },
-  });
+  const fakeFetch = async () => {
+    fetchCalls += 1;
+    if (fetchCalls === 1) {
+      return makeJsonResponse({ data: [{ id: "openai/gpt-6.2-sol" }] }).response;
+    }
+    if (fetchCalls === 2) {
+      throw new Error("gateway unreachable");
+    }
+    return makeRawResponse("server failure", { status: 500 }).response;
+  };
 
-  const okRes = await client.resolveRoleModel({
+  const okRes = await resolveRoleModel({
     role: "main",
     configuredModels: FULL_CONFIGURED_REGISTRY,
+    fetch: fakeFetch,
   });
   assert.equal(okRes.ok, true);
   assert.equal(okRes.selectedModel, "openai/gpt-6.2-sol");
-  assert.equal(client.getLastObservation().ok, true);
+  assert.equal(okRes.observation.ok, true);
 
-  const netErr = await client.resolveRoleModel({
+  const netErr = await resolveRoleModel({
     role: "main",
     configuredModels: FULL_CONFIGURED_REGISTRY,
+    fetch: fakeFetch,
   });
   assert.equal(netErr.ok, false);
   assert.equal(netErr.reason, "discovery_unavailable");
   assert.equal(netErr.discoveryReason, "network_error");
   assert.equal(netErr.selectedModel, null);
-  assert.equal(client.getLastObservation().ok, false);
-  assert.equal(client.getLastObservation().reason, "network_error");
+  assert.equal(netErr.observation.ok, false);
+  assert.equal(netErr.observation.reason, "network_error");
 
-  const statusErr = await client.resolveRoleModel({
+  const statusErr = await resolveRoleModel({
     role: "main",
     configuredModels: FULL_CONFIGURED_REGISTRY,
+    fetch: fakeFetch,
   });
   assert.equal(statusErr.ok, false);
   assert.equal(statusErr.reason, "discovery_unavailable");
@@ -584,37 +570,45 @@ test("successful discovery followed by fetch error cannot reuse prior observatio
   assert.equal(statusErr.selectedModel, null);
   assert.equal(fetchCalls, 3);
 
-  // Unroutable roles and config drift reject before touching fetch.
-  const unroutable = await client.resolveRoleModel({
+  // Unroutable roles, config drift, and pre-supplied discoveredModels reject before touching fetch.
+  const unroutable = await resolveRoleModel({
     role: "reviewer",
     configuredModels: FULL_CONFIGURED_REGISTRY,
+    fetch: fakeFetch,
   });
   assert.equal(unroutable.ok, false);
   assert.equal(unroutable.reason, "role_not_routable");
   assert.equal(unroutable.observation, null);
 
-  const drift = await client.resolveRoleModel({
+  const drift = await resolveRoleModel({
     role: "worker",
-    configuredModels: ["anthropic/claude-sonnet-5.5"],
+    configuredModels: configuredEntries(["anthropic/claude-sonnet-5.5"]),
+    fetch: fakeFetch,
   });
   assert.equal(drift.ok, false);
   assert.equal(drift.reason, "configured_registry_drift");
   assert.equal(drift.observation, null);
 
+  const staleAttempt = await resolveRoleModel({
+    role: "main",
+    configuredModels: FULL_CONFIGURED_REGISTRY,
+    discoveredModels: ["openai/gpt-6.2-sol"],
+    fetch: fakeFetch,
+  });
+  assert.equal(staleAttempt.ok, false);
+  assert.equal(staleAttempt.reason, "unsupported_option");
+  assert.equal(staleAttempt.observation, null);
+
   assert.equal(fetchCalls, 3);
-  client.clearLastObservation();
-  assert.equal(client.getLastObservation(), null);
 });
 
-test("abort before fetch, during pending fetch, and during streaming body read", async () => {
+test("abort before fetch, during pending fetch (both late-body orders), and during streaming body read", async () => {
   // 1. Aborted before fetch starts: zero fetches and zero timers.
   {
-    const timers = makeTimerTracker();
+    const timersBefore = activeTimeoutCount();
     let fetchCalls = 0;
     const res = await fetchApertureModels({
       signal: AbortSignal.abort(),
-      setTimeout: timers.setTimeout,
-      clearTimeout: timers.clearTimeout,
       fetch: async () => {
         fetchCalls += 1;
         return makeJsonResponse({ data: [] }).response;
@@ -623,13 +617,12 @@ test("abort before fetch, during pending fetch, and during streaming body read",
     assert.equal(res.ok, false);
     assert.equal(res.reason, "aborted");
     assert.equal(fetchCalls, 0);
-    assert.equal(timers.scheduled, 0);
-    assert.equal(timers.activeCount, 0);
+    assert.equal(activeTimeoutCount(), timersBefore);
   }
 
-  // 2. Caller aborts during pending fetch (even if fetch ignores signal and resolves late).
+  // 2a. Caller aborts during pending fetch, and fetch resolves late AFTER abort settles.
   {
-    const timers = makeTimerTracker();
+    const timersBefore = activeTimeoutCount();
     const caller = new AbortController();
     let seenSignal;
     let resolveLate;
@@ -637,8 +630,6 @@ test("abort before fetch, during pending fetch, and during streaming body read",
 
     const promise = fetchApertureModels({
       signal: caller.signal,
-      setTimeout: timers.setTimeout,
-      clearTimeout: timers.clearTimeout,
       fetch: (_url, init) => {
         seenSignal = init.signal;
         return new Promise((resolve) => {
@@ -653,7 +644,7 @@ test("abort before fetch, during pending fetch, and during streaming body read",
     assert.equal(res.ok, false);
     assert.equal(res.reason, "aborted");
     assert.equal(seenSignal.aborted, true);
-    assert.equal(timers.activeCount, 0);
+    assert.equal(activeTimeoutCount(), timersBefore);
     assert.equal(getEventListeners(caller.signal, "abort").length, 0);
 
     // Late resolution cancels its unconsumed body cleanly.
@@ -662,9 +653,60 @@ test("abort before fetch, during pending fetch, and during streaming body read",
     assert.equal(lateTracked.cancelled, true);
   }
 
+  // 2b. Fetch resolves right BEFORE synchronous caller.abort() in the same turn (Order C / B).
+  {
+    const timersBefore = activeTimeoutCount();
+    const caller = new AbortController();
+    let seenSignal;
+    let resolveFetch;
+    const raceTracked = makeTrackedStream(['{"data":[]}']);
+
+    const promise = fetchApertureModels({
+      signal: caller.signal,
+      fetch: (_url, init) => {
+        seenSignal = init.signal;
+        return new Promise((resolve) => {
+          resolveFetch = resolve;
+        });
+      },
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    resolveFetch(new Response(raceTracked.stream, { status: 200 }));
+    caller.abort();
+
+    const res = await promise;
+    assert.equal(res.ok, false);
+    assert.equal(res.reason, "aborted");
+    assert.equal(seenSignal.aborted, true);
+    assert.equal(raceTracked.cancelled, true);
+    assert.equal(activeTimeoutCount(), timersBefore);
+    assert.equal(getEventListeners(caller.signal, "abort").length, 0);
+  }
+
+  // 2c. Fetch aborts caller synchronously inside fetch and still returns a response.
+  {
+    const timersBefore = activeTimeoutCount();
+    const caller = new AbortController();
+    const syncTracked = makeTrackedStream(['{"data":[]}']);
+
+    const res = await fetchApertureModels({
+      signal: caller.signal,
+      fetch: async () => {
+        caller.abort();
+        return new Response(syncTracked.stream, { status: 200 });
+      },
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.reason, "aborted");
+    assert.equal(syncTracked.cancelled, true);
+    assert.equal(activeTimeoutCount(), timersBefore);
+    assert.equal(getEventListeners(caller.signal, "abort").length, 0);
+  }
+
   // 3. Caller aborts during streaming body read.
   {
-    const timers = makeTimerTracker();
+    const timersBefore = activeTimeoutCount();
     const caller = new AbortController();
     let seenSignal;
     let pullCount = 0;
@@ -678,11 +720,10 @@ test("abort before fetch, during pending fetch, and during streaming body read",
       pull(controller) {
         pullCount += 1;
         if (pullCount === 1) {
-          controller.enqueue(encoder.encode('{"data":[')) ;
+          controller.enqueue(encoder.encode('{"data":['));
           firstChunkDelivered();
           return;
         }
-        // Stall second chunk until caller aborts.
         return new Promise(() => {});
       },
       cancel() {
@@ -692,8 +733,6 @@ test("abort before fetch, during pending fetch, and during streaming body read",
 
     const promise = fetchApertureModels({
       signal: caller.signal,
-      setTimeout: timers.setTimeout,
-      clearTimeout: timers.clearTimeout,
       fetch: async (_url, init) => {
         seenSignal = init.signal;
         return new Response(stream, { status: 200 });
@@ -710,21 +749,19 @@ test("abort before fetch, during pending fetch, and during streaming body read",
     assert.equal(res.status, 200);
     assert.equal(seenSignal.aborted, true);
     assert.equal(cancelled, true);
-    assert.equal(timers.activeCount, 0);
+    assert.equal(activeTimeoutCount(), timersBefore);
     assert.equal(getEventListeners(caller.signal, "abort").length, 0);
   }
 });
 
-test("total deadline enforces timeout on hanging fetch and trickled body", async () => {
+test("total deadline enforces timeout on hanging fetch and trickled body with real timers", async () => {
   // 1. Hanging fetch exceeds deadline.
   {
-    const timers = makeTimerTracker();
+    const timersBefore = activeTimeoutCount();
     let seenSignal;
     let fetchCalls = 0;
     const res = await fetchApertureModels({
       deadlineMs: 25,
-      setTimeout: timers.setTimeout,
-      clearTimeout: timers.clearTimeout,
       fetch: (_url, init) => {
         fetchCalls += 1;
         seenSignal = init.signal;
@@ -736,12 +773,12 @@ test("total deadline enforces timeout on hanging fetch and trickled body", async
     assert.equal(res.status, null);
     assert.equal(fetchCalls, 1);
     assert.equal(seenSignal.aborted, true);
-    assert.equal(timers.activeCount, 0);
+    assert.equal(activeTimeoutCount(), timersBefore);
   }
 
   // 2. Trickled body exceeds total deadline (deadline is NOT reset per chunk).
   {
-    const timers = makeTimerTracker();
+    const timersBefore = activeTimeoutCount();
     let seenSignal;
     let cancelled = false;
     let chunkTimers = [];
@@ -777,8 +814,6 @@ test("total deadline enforces timeout on hanging fetch and trickled body", async
 
     const res = await fetchApertureModels({
       deadlineMs: 35,
-      setTimeout: timers.setTimeout,
-      clearTimeout: timers.clearTimeout,
       fetch: async (_url, init) => {
         seenSignal = init.signal;
         return new Response(stream, { status: 200 });
@@ -790,7 +825,7 @@ test("total deadline enforces timeout on hanging fetch and trickled body", async
     assert.equal(res.status, 200);
     assert.equal(seenSignal.aborted, true);
     assert.equal(cancelled, true);
-    assert.equal(timers.activeCount, 0);
+    assert.equal(activeTimeoutCount(), timersBefore);
   }
 
   // 3. Deadline cannot be raised above 2500ms or set to invalid values.
@@ -976,8 +1011,8 @@ test("rejects invalid JSON, invalid UTF-8, invalid schema, bad rows, invalid IDs
   assert.equal(tooMany.modelIds, null);
 });
 
-test("rejects redirects and non-200 HTTP statuses without reading body or retrying", async () => {
-  // Redirect status codes and opaqueredirect/redirected flags.
+test("rejects redirects, mismatched response.url, and non-200 HTTP statuses without reading body or retrying", async () => {
+  // Redirect status codes.
   for (const status of [301, 302, 303, 307, 308]) {
     let fetchCalls = 0;
     let seenSignal;
@@ -995,6 +1030,42 @@ test("rejects redirects and non-200 HTTP statuses without reading body or retryi
     assert.equal(res.ok, false);
     assert.equal(res.reason, "redirect_blocked");
     assert.equal(res.status, status);
+    assert.equal(fetchCalls, 1);
+    assert.equal(tracked.pulledChunks, 0);
+    assert.equal(tracked.cancelled, true);
+    assert.equal(seenSignal.aborted, true);
+  }
+
+  // Mismatched response.url (even with status 200 and redirected: false).
+  for (const badResponseUrl of [
+    "http://evil.example/v1/models",
+    "http://ai/v1/models?x",
+    "http://ai/v1/models#frag",
+    "https://ai/v1/models",
+    "http://ai/other",
+    123,
+  ]) {
+    let fetchCalls = 0;
+    let seenSignal;
+    const tracked = makeTrackedStream(['{"data":[{"id":"openai/gpt-6.2-sol"}]}']);
+    const fakeMismatch = {
+      status: 200,
+      url: badResponseUrl,
+      redirected: false,
+      type: "basic",
+      headers: new Headers(),
+      body: tracked.stream,
+    };
+    const res = await fetchApertureModels({
+      fetch: async (_url, init) => {
+        fetchCalls += 1;
+        seenSignal = init.signal;
+        return fakeMismatch;
+      },
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.reason, "redirect_blocked");
+    assert.equal(res.status, 200);
     assert.equal(fetchCalls, 1);
     assert.equal(tracked.pulledChunks, 0);
     assert.equal(tracked.cancelled, true);
@@ -1029,6 +1100,7 @@ test("rejects redirects and non-200 HTTP statuses without reading body or retryi
     const res = await fetchApertureModels({ fetch: async () => fakeOpaqueRedirect });
     assert.equal(res.ok, false);
     assert.equal(res.reason, "redirect_blocked");
+    assert.equal(res.status, null);
     assert.equal(tracked.pulledChunks, 0);
     assert.equal(tracked.cancelled, true);
   }
@@ -1061,7 +1133,7 @@ test("rejects redirects and non-200 HTTP statuses without reading body or retryi
   }
 });
 
-test("rejects disallowed endpoints and unsupported auth or policy options before calling fetch", async () => {
+test("rejects disallowed endpoints, injected timers/clocks, and unsupported auth or policy options before calling fetch", async () => {
   const disallowedUrls = [
     "http://user:pass@ai",
     "http://user@ai",
@@ -1094,32 +1166,25 @@ test("rejects disallowed endpoints and unsupported auth or policy options before
   for (const baseUrl of disallowedUrls) {
     assert.equal(validateApertureBaseUrl(baseUrl).ok, false);
     let fetchCalls = 0;
-    const res = await fetchApertureModels({
-      baseUrl,
-      fetch: async () => {
-        fetchCalls += 1;
-        return makeJsonResponse({ data: [] }).response;
-      },
-    });
+    const spyFetch = async () => {
+      fetchCalls += 1;
+      return makeJsonResponse({ data: [] }).response;
+    };
+    const res = await fetchApertureModels({ baseUrl, fetch: spyFetch });
     assert.equal(res.ok, false);
     assert.equal(res.reason, "invalid_endpoint");
     assert.equal(res.endpoint, null);
     assert.equal(fetchCalls, 0);
 
-    const client = createApertureAvailabilityClient({
-      baseUrl,
-      fetch: async () => {
-        fetchCalls += 1;
-        return makeJsonResponse({ data: [] }).response;
-      },
-    });
-    const viaClient = await client.resolveRoleModel({
+    const viaResolve = await resolveRoleModel({
       role: "worker",
       configuredModels: FULL_CONFIGURED_REGISTRY,
+      baseUrl,
+      fetch: spyFetch,
     });
-    assert.equal(viaClient.ok, false);
-    assert.equal(viaClient.reason, "invalid_endpoint");
-    assert.equal(viaClient.discoveryReason, "invalid_endpoint");
+    assert.equal(viaResolve.ok, false);
+    assert.equal(viaResolve.reason, "invalid_endpoint");
+    assert.equal(viaResolve.discoveryReason, "invalid_endpoint");
     assert.equal(fetchCalls, 0);
   }
 
@@ -1139,8 +1204,13 @@ test("rejects disallowed endpoints and unsupported auth or policy options before
     { cacheTtlMs: 5000 },
     { fallbackEndpoints: ["http://backup"] },
     { signal: { aborted: false } },
+    // Injected timers and clocks are strictly rejected so callers cannot disable deadlines or crash Date.
+    { setTimeout: () => 0, clearTimeout: () => {} },
+    { setTimeout: globalThis.setTimeout, clearTimeout: globalThis.clearTimeout },
     { setTimeout: globalThis.setTimeout },
     { clearTimeout: globalThis.clearTimeout },
+    { now: () => 1e20 },
+    { now: Date.now },
     { now: "not-a-function" },
   ];
 
@@ -1155,29 +1225,25 @@ test("rejects disallowed endpoints and unsupported auth or policy options before
     assert.equal(direct.reason, "unsupported_option");
     assert.equal(fetchCalls, 0);
 
-    const client = createApertureAvailabilityClient({ fetch: spyFetch });
-    const viaClient = await client.fetchModels(badOpts);
-    assert.equal(viaClient.ok, false);
-    assert.equal(viaClient.reason, "unsupported_option");
-    assert.equal(fetchCalls, 0);
-
-    const badClient = createApertureAvailabilityClient({ ...badOpts, fetch: spyFetch });
-    const viaBadClient = await badClient.resolveRoleModel({
+    const viaResolve = await resolveRoleModel({
       role: "worker",
       configuredModels: FULL_CONFIGURED_REGISTRY,
+      ...badOpts,
+      fetch: spyFetch,
     });
-    assert.equal(viaBadClient.ok, false);
-    assert.equal(viaBadClient.reason, "unsupported_option");
+    assert.equal(viaResolve.ok, false);
+    assert.equal(viaResolve.reason, "unsupported_option");
     assert.equal(fetchCalls, 0);
   }
 });
 
-test("diagnostics and observations never leak raw response bodies, headers, errors, credentials, or remote IDs", async () => {
+test("diagnostics and observations never leak raw response bodies, headers, errors, credentials, URLs, or remote IDs", async () => {
   const sentinels = [
     "SECRET_BODY_500",
     "SECRET_HEADER_500",
     "SECRET_AUTH_401",
     "SECRET_LOC_302",
+    "SECRET_RESP_URL",
     "SECRET_BAD_JSON",
     "SECRET_BAD_ID",
     "SECRET_NET_ERR",
@@ -1227,6 +1293,20 @@ test("diagnostics and observations never leak raw response bodies, headers, erro
     }),
   );
 
+  // Mismatched response.url containing secret.
+  assertNoSecrets(
+    await fetchApertureModels({
+      fetch: async () => ({
+        status: 200,
+        url: "http://evil.example/v1/models?tok=SECRET_RESP_URL",
+        redirected: false,
+        type: "basic",
+        headers: new Headers(),
+        body: makeTrackedStream(['{"data":[]}']).stream,
+      }),
+    }),
+  );
+
   // Malformed JSON containing secret.
   assertNoSecrets(
     await fetchApertureModels({
@@ -1241,7 +1321,7 @@ test("diagnostics and observations never leak raw response bodies, headers, erro
     }),
   );
 
-  // Thrown network error containing secret.
+  // Thrown network error (async and synchronous) containing secret.
   assertNoSecrets(
     await fetchApertureModels({
       fetch: async () => {
@@ -1249,10 +1329,27 @@ test("diagnostics and observations never leak raw response bodies, headers, erro
       },
     }),
   );
+  {
+    const timersBefore = activeTimeoutCount();
+    const syncThrow = await fetchApertureModels({
+      fetch: () => {
+        throw new Error("sync failure: SECRET_NET_ERR");
+      },
+    });
+    assert.equal(syncThrow.ok, false);
+    assert.equal(syncThrow.reason, "network_error");
+    assert.equal(activeTimeoutCount(), timersBefore);
+    assertNoSecrets(syncThrow);
+  }
+  {
+    const badResp = await fetchApertureModels({ fetch: async () => null });
+    assert.equal(badResp.ok, false);
+    assert.equal(badResp.reason, "invalid_response");
+  }
 
   // Mid-stream read error aborts, cleans timers, and never leaks stream error text.
   {
-    const timers = makeTimerTracker();
+    const timersBefore = activeTimeoutCount();
     let seenSignal;
     let pullCount = 0;
     const failingStream = new ReadableStream(
@@ -1269,8 +1366,6 @@ test("diagnostics and observations never leak raw response bodies, headers, erro
       { highWaterMark: 0 },
     );
     const streamErr = await fetchApertureModels({
-      setTimeout: timers.setTimeout,
-      clearTimeout: timers.clearTimeout,
       fetch: async (_url, init) => {
         seenSignal = init.signal;
         return new Response(failingStream, { status: 200 });
@@ -1280,7 +1375,7 @@ test("diagnostics and observations never leak raw response bodies, headers, erro
     assert.equal(streamErr.reason, "body_read_error");
     assert.equal(streamErr.status, 200);
     assert.equal(seenSignal.aborted, true);
-    assert.equal(timers.activeCount, 0);
+    assert.equal(activeTimeoutCount(), timersBefore);
     assertNoSecrets(streamErr);
   }
 
@@ -1293,7 +1388,9 @@ test("diagnostics and observations never leak raw response bodies, headers, erro
   );
 
   // Successful 200 catalog with private remote ID: observation and role selection must not leak it.
-  const client = createApertureAvailabilityClient({
+  const resolved = await resolveRoleModel({
+    role: "worker",
+    configuredModels: FULL_CONFIGURED_REGISTRY,
     fetch: async () =>
       makeJsonResponse({
         data: [
@@ -1302,13 +1399,8 @@ test("diagnostics and observations never leak raw response bodies, headers, erro
         ],
       }).response,
   });
-  const resolved = await client.resolveRoleModel({
-    role: "worker",
-    configuredModels: FULL_CONFIGURED_REGISTRY,
-  });
   assert.equal(resolved.ok, true);
   assert.equal(resolved.selectedModel, "google/gemini-4-neon");
   assertNoSecrets(resolved);
   assertNoSecrets(resolved.observation);
-  assertNoSecrets(client.getLastObservation());
 });

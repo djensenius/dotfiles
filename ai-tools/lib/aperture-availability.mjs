@@ -3,17 +3,15 @@
 // Scope and honest boundaries:
 // - Pure exact-ID model selection over the owner-approved same-provider
 //   `aperture-anthropic` fallback chains (`main`, `worker`, `researcher`).
+//   `selectRoleModel` is pure: callers own the freshness of `discoveredModels`
+//   (or use `resolveRoleModel`, which performs a fresh metadata fetch per call).
 // - Single-shot, uncached `GET http://ai/v1/models` metadata client with strict
 //   endpoint, option, size, record, schema, deadline, and cancellation limits.
-// - Caller responsibilities (not enforced here): Pi model-scope checks,
-//   thinking-level ceilings, explicit per-call model pins, project trust, and
-//   native Pi extension/hook wiring.
-// - Does NOT assume public child virtual-model integration or dynamic
-//   `subagent_launch` model propagation.
+// - Caller responsibilities: Pi model-scope checks, thinking-level ceilings,
+//   explicit per-call model pins, project trust, and Pi extension/hook wiring.
 // - A point-in-time `GET /v1/models` listing cannot bind a subsequent
 //   generation call to the same backend instance or prove generation quota or
-//   access, and this module provides no security guarantees for an unknown or
-//   untrusted runtime context.
+//   access, and provides no guarantees for an unknown or untrusted runtime.
 
 export const APERTURE_PROVIDER = "aperture-anthropic";
 export const APERTURE_BASE_URL = "http://ai";
@@ -35,201 +33,73 @@ export const METADATA_LIMITS = Object.freeze({
   maxModelIdLength: 256,
 });
 
-const REQUEST_HEADERS = Object.freeze({
-  Accept: "application/json",
-});
-
+const REQUEST_HEADERS = Object.freeze({ Accept: "application/json" });
 const CONTROL_CHAR_RE = /[\u0000-\u001F\u007F-\u009F]/u;
-
-const ALLOWED_FETCH_OPTIONS = new Set([
-  "baseUrl",
-  "signal",
-  "deadlineMs",
-  "fetch",
-  "now",
-  "setTimeout",
-  "clearTimeout",
-]);
-
-const ALLOWED_CLIENT_DEFAULTS = new Set([
-  "baseUrl",
-  "deadlineMs",
-  "fetch",
-  "now",
-  "setTimeout",
-  "clearTimeout",
-]);
-
-const ALLOWED_SELECT_OPTIONS = new Set([
-  "role",
-  "configuredModels",
-  "discoveredModels",
-  "provider",
-  "configuredRoleModel",
-]);
-
-const ALLOWED_RESOLVE_OPTIONS = new Set([
-  "role",
-  "configuredModels",
-  "provider",
-  "configuredRoleModel",
-  ...ALLOWED_FETCH_OPTIONS,
-]);
+const ALLOWED_FETCH_OPTIONS = new Set(["baseUrl", "signal", "deadlineMs", "fetch"]);
+const ALLOWED_SELECT_OPTIONS = new Set(["role", "configuredModels", "discoveredModels", "provider", "configuredRoleModel"]);
 
 function isPlainObject(value) {
-  if (value === null || typeof value !== "object" || Array.isArray(value)) {
-    return false;
-  }
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
   const proto = Object.getPrototypeOf(value);
   return proto === Object.prototype || proto === null;
 }
 
 function hasOnlyAllowedKeys(obj, allowed) {
-  for (const key of Reflect.ownKeys(obj)) {
-    if (typeof key !== "string" || !allowed.has(key)) {
-      return false;
-    }
-  }
-  return true;
-}
-
-function readClock(nowFn) {
-  try {
-    const value = nowFn();
-    return Number.isFinite(value) ? value : 0;
-  } catch {
-    return 0;
-  }
-}
-
-function makeObservation({ ok, reason, endpoint, status, recordCount, bytesRead, startedAt, nowFn }) {
-  const finishedAt = readClock(nowFn);
-  const durationMs = Math.max(0, Math.round(finishedAt - startedAt));
-  return Object.freeze({
-    ok,
-    reason,
-    endpoint,
-    status,
-    recordCount,
-    bytesRead,
-    durationMs,
-    observedAt: new Date(finishedAt).toISOString(),
-  });
-}
-
-function makeFetchFailure(reason, endpoint, status, bytesRead, startedAt, nowFn) {
-  const observation = makeObservation({
-    ok: false,
-    reason,
-    endpoint,
-    status,
-    recordCount: null,
-    bytesRead,
-    startedAt,
-    nowFn,
-  });
-  return Object.freeze({
-    ok: false,
-    reason,
-    endpoint,
-    status,
-    modelIds: null,
-    observation,
-  });
+  return Reflect.ownKeys(obj).every((key) => typeof key === "string" && allowed.has(key));
 }
 
 function exceedsContentLengthLimit(headers) {
-  if (!headers || typeof headers.get !== "function") {
-    return false;
-  }
-  const raw = headers.get("content-length");
-  if (raw === null || raw === undefined) {
-    return false;
-  }
-  const trimmed = String(raw).trim();
-  if (trimmed.length === 0) {
-    return false;
-  }
+  const raw = typeof headers?.get === "function" ? headers.get("content-length") : null;
+  if (raw === null || raw === undefined) return false;
   const limit = BigInt(METADATA_LIMITS.maxBodyBytes);
-  for (const part of trimmed.split(",")) {
-    const token = part.trim();
-    if (/^\d+$/u.test(token) && BigInt(token) > limit) {
-      return true;
-    }
-  }
-  return false;
+  return String(raw)
+    .split(",")
+    .some((part) => {
+      const token = part.trim();
+      return /^\d+$/u.test(token) && BigInt(token) > limit;
+    });
 }
 
 function extractConfiguredModelSet(configuredModels) {
-  if (!Array.isArray(configuredModels) && !(configuredModels instanceof Set)) {
-    return null;
-  }
+  if (!Array.isArray(configuredModels)) return null;
   const configuredSet = new Set();
   for (const entry of configuredModels) {
-    if (typeof entry === "string") {
-      if (!isValidModelId(entry)) {
-        return null;
-      }
-      configuredSet.add(entry);
-      continue;
+    if (
+      entry === null ||
+      typeof entry !== "object" ||
+      Array.isArray(entry) ||
+      !Object.hasOwn(entry, "provider") ||
+      !Object.hasOwn(entry, "id") ||
+      typeof entry.provider !== "string" ||
+      typeof entry.id !== "string"
+    ) {
+      return null;
     }
-    if (entry !== null && typeof entry === "object" && !Array.isArray(entry)) {
-      if (
-        !Object.hasOwn(entry, "provider") ||
-        !Object.hasOwn(entry, "id") ||
-        typeof entry.provider !== "string" ||
-        typeof entry.id !== "string"
-      ) {
-        return null;
-      }
-      if (entry.provider === APERTURE_PROVIDER) {
-        if (!isValidModelId(entry.id)) {
-          return null;
-        }
-        configuredSet.add(entry.id);
-      }
-      continue;
+    if (entry.provider === APERTURE_PROVIDER) {
+      if (!isValidModelId(entry.id)) return null;
+      configuredSet.add(entry.id);
     }
-    return null;
   }
   return configuredSet;
 }
 
 function extractDiscoveredModelSet(discoveredModels) {
-  let source = discoveredModels;
-  if (isPlainObject(discoveredModels) && typeof discoveredModels.ok === "boolean") {
-    if (!discoveredModels.ok) {
-      return { ok: false, reason: "discovery_unavailable" };
-    }
-    source = discoveredModels.modelIds;
-  }
-  if (!Array.isArray(source) && !(source instanceof Set)) {
-    return { ok: false, reason: "invalid_discovered_catalog" };
+  if (!Array.isArray(discoveredModels) || discoveredModels.length > METADATA_LIMITS.maxRecords) {
+    return null;
   }
   const discoveredSet = new Set();
-  let count = 0;
-  for (const id of source) {
-    count += 1;
-    if (count > METADATA_LIMITS.maxRecords) {
-      return { ok: false, reason: "invalid_discovered_catalog" };
-    }
-    if (!isValidModelId(id) || discoveredSet.has(id)) {
-      return { ok: false, reason: "invalid_discovered_catalog" };
-    }
+  for (const id of discoveredModels) {
+    if (!isValidModelId(id) || discoveredSet.has(id)) return null;
     discoveredSet.add(id);
   }
-  return { ok: true, discoveredSet };
+  return discoveredSet;
 }
 
-function makeSelectionResult({
+function selectionResult(
   ok,
   reason,
-  role = null,
-  selectedModel = null,
-  preferredModel = null,
-  fallbackUsed = false,
-  approvedChain = null,
-}) {
+  { role = null, selectedModel = null, preferredModel = null, fallbackUsed = false, approvedChain = null } = {},
+) {
   return Object.freeze({
     ok,
     reason,
@@ -244,161 +114,81 @@ function makeSelectionResult({
 }
 
 function validateRoleAndRegistry({ role, configuredModels, provider = APERTURE_PROVIDER, configuredRoleModel }) {
-  if (provider !== APERTURE_PROVIDER) {
-    return {
-      ok: false,
-      result: makeSelectionResult({ ok: false, reason: "unsupported_provider" }),
-    };
-  }
-  if (!isApprovedRole(role)) {
-    return {
-      ok: false,
-      result: makeSelectionResult({ ok: false, reason: "role_not_routable" }),
-    };
-  }
+  if (provider !== APERTURE_PROVIDER) return { ok: false, result: selectionResult(false, "unsupported_provider") };
+  if (!isApprovedRole(role)) return { ok: false, result: selectionResult(false, "role_not_routable") };
   const approvedChain = APPROVED_ROLE_CHAINS[role];
   const preferredModel = approvedChain[0];
+  const meta = { role, preferredModel, approvedChain };
   const configuredSet = extractConfiguredModelSet(configuredModels);
-  if (configuredSet === null) {
-    return {
-      ok: false,
-      result: makeSelectionResult({
-        ok: false,
-        reason: "invalid_configured_registry",
-        role,
-        preferredModel,
-        approvedChain,
-      }),
-    };
-  }
-  if (configuredRoleModel !== undefined && configuredRoleModel !== preferredModel) {
-    return {
-      ok: false,
-      result: makeSelectionResult({
-        ok: false,
-        reason: "configured_registry_drift",
-        role,
-        preferredModel,
-        approvedChain,
-      }),
-    };
-  }
-  if (!configuredSet.has(preferredModel)) {
-    return {
-      ok: false,
-      result: makeSelectionResult({
-        ok: false,
-        reason: "configured_registry_drift",
-        role,
-        preferredModel,
-        approvedChain,
-      }),
-    };
+  if (configuredSet === null) return { ok: false, result: selectionResult(false, "invalid_configured_registry", meta) };
+  if ((configuredRoleModel !== undefined && configuredRoleModel !== preferredModel) || !configuredSet.has(preferredModel)) {
+    return { ok: false, result: selectionResult(false, "configured_registry_drift", meta) };
   }
   return { ok: true, role, approvedChain, preferredModel, configuredSet };
 }
 
-function selectFromValidatedInputs({ role, approvedChain, preferredModel, configuredSet, discoveredSet }) {
+function selectFromValidated({ role, approvedChain, preferredModel, configuredSet, discoveredSet }) {
+  const meta = { role, preferredModel, approvedChain };
   if (discoveredSet.has(preferredModel)) {
-    return makeSelectionResult({
-      ok: true,
-      reason: "preferred_available",
-      role,
-      selectedModel: preferredModel,
-      preferredModel,
-      fallbackUsed: false,
-      approvedChain,
-    });
+    return selectionResult(true, "preferred_available", { ...meta, selectedModel: preferredModel });
   }
-
   let advertisedUnconfiguredFallback = false;
   for (let i = 1; i < approvedChain.length; i += 1) {
     const candidate = approvedChain[i];
     if (discoveredSet.has(candidate)) {
       if (configuredSet.has(candidate)) {
-        return makeSelectionResult({
-          ok: true,
-          reason: "fallback_available",
-          role,
-          selectedModel: candidate,
-          preferredModel,
-          fallbackUsed: true,
-          approvedChain,
-        });
+        return selectionResult(true, "fallback_available", { ...meta, selectedModel: candidate, fallbackUsed: true });
       }
       advertisedUnconfiguredFallback = true;
     }
   }
-
-  return makeSelectionResult({
-    ok: false,
-    reason: advertisedUnconfiguredFallback ? "fallback_not_configured" : "no_approved_model_advertised",
-    role,
-    preferredModel,
-    approvedChain,
-  });
+  return selectionResult(false, advertisedUnconfiguredFallback ? "fallback_not_configured" : "no_approved_model_advertised", meta);
 }
 
 function validateFetchOptions(options) {
-  if (options !== undefined && !isPlainObject(options)) {
-    return { ok: false, reason: "unsupported_option" };
-  }
+  if (options !== undefined && !isPlainObject(options)) return { ok: false, reason: "unsupported_option" };
   const opts = options ?? {};
-  if (!hasOnlyAllowedKeys(opts, ALLOWED_FETCH_OPTIONS)) {
-    return { ok: false, reason: "unsupported_option" };
-  }
-
-  const nowFn = opts.now ?? Date.now;
-  if (typeof nowFn !== "function") {
-    return { ok: false, reason: "unsupported_option" };
-  }
-
+  if (!hasOnlyAllowedKeys(opts, ALLOWED_FETCH_OPTIONS)) return { ok: false, reason: "unsupported_option" };
   const baseCheck = validateApertureBaseUrl(opts.baseUrl);
-  if (!baseCheck.ok) {
-    return { ok: false, reason: "invalid_endpoint", nowFn };
-  }
-
+  if (!baseCheck.ok) return { ok: false, reason: "invalid_endpoint" };
   const deadlineMs = opts.deadlineMs ?? METADATA_LIMITS.deadlineMs;
-  if (
-    typeof deadlineMs !== "number" ||
-    !Number.isFinite(deadlineMs) ||
-    deadlineMs <= 0 ||
-    deadlineMs > METADATA_LIMITS.deadlineMs
-  ) {
-    return { ok: false, reason: "unsupported_option", nowFn };
+  if (typeof deadlineMs !== "number" || !Number.isFinite(deadlineMs) || deadlineMs <= 0 || deadlineMs > METADATA_LIMITS.deadlineMs) {
+    return { ok: false, reason: "unsupported_option" };
   }
-
-  const signal = opts.signal;
-  if (signal !== undefined && !(signal instanceof AbortSignal)) {
-    return { ok: false, reason: "unsupported_option", nowFn };
-  }
-
-  const hasSetTimeout = opts.setTimeout !== undefined;
-  const hasClearTimeout = opts.clearTimeout !== undefined;
-  if (hasSetTimeout !== hasClearTimeout) {
-    return { ok: false, reason: "unsupported_option", nowFn };
-  }
-  const setTimeoutFn = opts.setTimeout ?? globalThis.setTimeout;
-  const clearTimeoutFn = opts.clearTimeout ?? globalThis.clearTimeout;
-  if (typeof setTimeoutFn !== "function" || typeof clearTimeoutFn !== "function") {
-    return { ok: false, reason: "unsupported_option", nowFn };
-  }
-
+  if (opts.signal !== undefined && !(opts.signal instanceof AbortSignal)) return { ok: false, reason: "unsupported_option" };
   const fetchImpl = opts.fetch ?? globalThis.fetch;
-  if (typeof fetchImpl !== "function") {
-    return { ok: false, reason: "unsupported_option", nowFn };
-  }
+  if (typeof fetchImpl !== "function") return { ok: false, reason: "unsupported_option" };
+  return { ok: true, modelsUrl: baseCheck.modelsUrl, deadlineMs, signal: opts.signal, fetchImpl };
+}
 
-  return {
-    ok: true,
-    modelsUrl: baseCheck.modelsUrl,
-    deadlineMs,
-    signal,
-    fetchImpl,
-    nowFn,
-    setTimeoutFn,
-    clearTimeoutFn,
-  };
+function cancelStreamResource(resource) {
+  if (!resource || typeof resource.cancel !== "function") return;
+  try {
+    void Promise.resolve(resource.cancel()).catch(() => {});
+  } catch {
+    // Ignore uncooperative stream cancellation errors.
+  }
+}
+
+function raceAbort(promise, sig) {
+  if (sig.aborted) {
+    promise.catch(() => {});
+    return Promise.reject(new Error("aborted"));
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(new Error("aborted"));
+    sig.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        sig.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (err) => {
+        sig.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+    );
+  });
 }
 
 export function isApprovedRole(role) {
@@ -420,30 +210,10 @@ export function isValidModelId(id) {
 }
 
 export function validateApertureBaseUrl(baseUrl = APERTURE_BASE_URL) {
-  if (typeof baseUrl !== "string") {
-    return Object.freeze({ ok: false, reason: "invalid_endpoint" });
-  }
   if (baseUrl !== APERTURE_BASE_URL && baseUrl !== `${APERTURE_BASE_URL}/`) {
     return Object.freeze({ ok: false, reason: "invalid_endpoint" });
   }
-  const parsed = new URL(baseUrl);
-  if (
-    parsed.protocol !== "http:" ||
-    parsed.hostname !== "ai" ||
-    parsed.port !== "" ||
-    parsed.username !== "" ||
-    parsed.password !== "" ||
-    parsed.pathname !== "/" ||
-    parsed.search !== "" ||
-    parsed.hash !== ""
-  ) {
-    return Object.freeze({ ok: false, reason: "invalid_endpoint" });
-  }
-  return Object.freeze({
-    ok: true,
-    baseUrl: APERTURE_BASE_URL,
-    modelsUrl: APERTURE_MODELS_URL,
-  });
+  return Object.freeze({ ok: true, baseUrl: APERTURE_BASE_URL, modelsUrl: APERTURE_MODELS_URL });
 }
 
 export function validateModelsPayload(payload) {
@@ -453,456 +223,230 @@ export function validateModelsPayload(payload) {
   if (payload.data.length > METADATA_LIMITS.maxRecords) {
     return Object.freeze({ ok: false, reason: "too_many_records" });
   }
-
   const seen = new Set();
   const modelIds = [];
   for (const row of payload.data) {
-    if (!isPlainObject(row)) {
-      return Object.freeze({ ok: false, reason: "invalid_row" });
-    }
+    if (!isPlainObject(row)) return Object.freeze({ ok: false, reason: "invalid_row" });
     if (!Object.hasOwn(row, "id") || !isValidModelId(row.id)) {
       return Object.freeze({ ok: false, reason: "invalid_model_id" });
     }
-    if (seen.has(row.id)) {
-      return Object.freeze({ ok: false, reason: "duplicate_model_id" });
-    }
+    if (seen.has(row.id)) return Object.freeze({ ok: false, reason: "duplicate_model_id" });
     seen.add(row.id);
     modelIds.push(row.id);
   }
-
-  return Object.freeze({
-    ok: true,
-    modelIds: Object.freeze(modelIds),
-  });
+  return Object.freeze({ ok: true, modelIds: Object.freeze(modelIds) });
 }
 
 export function selectRoleModel(input) {
   if (!isPlainObject(input) || !hasOnlyAllowedKeys(input, ALLOWED_SELECT_OPTIONS)) {
-    return makeSelectionResult({ ok: false, reason: "unsupported_option" });
+    return selectionResult(false, "unsupported_option");
   }
   const precheck = validateRoleAndRegistry(input);
-  if (!precheck.ok) {
-    return precheck.result;
-  }
-  const discovered = extractDiscoveredModelSet(input.discoveredModels);
-  if (!discovered.ok) {
-    return makeSelectionResult({
-      ok: false,
-      reason: discovered.reason,
+  if (!precheck.ok) return precheck.result;
+  const discoveredSet = extractDiscoveredModelSet(input.discoveredModels);
+  if (discoveredSet === null) {
+    return selectionResult(false, "invalid_discovered_catalog", {
       role: precheck.role,
       preferredModel: precheck.preferredModel,
       approvedChain: precheck.approvedChain,
     });
   }
-  return selectFromValidatedInputs({
-    ...precheck,
-    discoveredSet: discovered.discoveredSet,
-  });
+  return selectFromValidated({ ...precheck, discoveredSet });
 }
 
 export async function fetchApertureModels(options = {}) {
+  const startedAt = Date.now();
   const validated = validateFetchOptions(options);
-  if (!validated.ok) {
-    const nowFn = validated.nowFn ?? Date.now;
-    const startedAt = readClock(nowFn);
-    return makeFetchFailure(validated.reason, null, null, 0, startedAt, nowFn);
-  }
+  const endpoint = validated.ok ? validated.modelsUrl : null;
+  let status = null;
+  let bytesRead = 0;
+  let internal = null;
 
-  const { modelsUrl, deadlineMs, signal, fetchImpl, nowFn, setTimeoutFn, clearTimeoutFn } = validated;
-  const startedAt = readClock(nowFn);
-
-  if (signal?.aborted) {
-    return makeFetchFailure("aborted", modelsUrl, null, 0, startedAt, nowFn);
-  }
-
-  const controller = new AbortController();
-  let abortKind = null;
-  let settled = false;
-  let responseBody = null;
-  let reader = null;
-  let streamConsumed = false;
-  let cancelCalled = false;
-
-  const cancelStream = () => {
-    if (cancelCalled || streamConsumed) {
-      return;
-    }
-    cancelCalled = true;
-    if (reader) {
-      try {
-        void Promise.resolve(reader.cancel()).catch(() => {});
-      } catch {
-        // Ignore uncooperative stream cancellation errors.
-      }
-      return;
-    }
-    if (responseBody && typeof responseBody.cancel === "function") {
-      try {
-        void Promise.resolve(responseBody.cancel()).catch(() => {});
-      } catch {
-        // Ignore uncooperative stream cancellation errors.
-      }
-    }
+  const observe = (ok, reason, recordCount = null) => {
+    const finishedAt = Date.now();
+    return Object.freeze({
+      ok,
+      reason,
+      endpoint,
+      status,
+      recordCount,
+      bytesRead,
+      durationMs: Math.max(0, Math.round(finishedAt - startedAt)),
+      observedAt: new Date(finishedAt).toISOString(),
+    });
   };
 
-  const abortInternal = () => {
-    if (abortKind === null) {
-      abortKind = "internal";
-    }
-    cancelStream();
-    if (!controller.signal.aborted) {
-      controller.abort();
-    }
+  const fail = (reason, abort = false) => {
+    if (abort && internal && !internal.signal.aborted) internal.abort();
+    return Object.freeze({ ok: false, reason, endpoint, status, modelIds: null, observation: observe(false, reason) });
   };
 
-  let rejectAbort;
-  const abortPromise = new Promise((_, reject) => {
-    rejectAbort = reject;
-  });
-  abortPromise.catch(() => {});
+  if (!validated.ok) return fail(validated.reason);
+  const { modelsUrl, deadlineMs, signal, fetchImpl } = validated;
+  if (signal?.aborted) return fail("aborted");
 
-  const onControllerAbort = () => {
-    rejectAbort(new Error(abortKind || "aborted"));
-    cancelStream();
-  };
-  controller.signal.addEventListener("abort", onControllerAbort, { once: true });
-
-  const onCallerAbort = () => {
-    if (abortKind === null) {
-      abortKind = "aborted";
-    }
-    if (!controller.signal.aborted) {
-      controller.abort();
-    }
-  };
-  if (signal) {
-    signal.addEventListener("abort", onCallerAbort, { once: true });
-  }
-
-  const timerId = setTimeoutFn(() => {
-    if (abortKind === null) {
-      abortKind = "timeout";
-    }
-    if (!controller.signal.aborted) {
-      controller.abort();
+  internal = new AbortController();
+  const sig = signal ? AbortSignal.any([internal.signal, signal]) : internal.signal;
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    if (!sig.aborted) {
+      timedOut = true;
+      internal.abort();
     }
   }, deadlineMs);
 
-  let status = null;
-  let bytesRead = 0;
+  const abortReason = () => (timedOut ? "timeout" : signal?.aborted ? "aborted" : null);
+  let settled = false;
+  let responseBody = null;
+  let lateBody = null;
+  let reader = null;
+  let streamConsumed = false;
 
   try {
-    const fetchPromise = Promise.resolve().then(() =>
-      fetchImpl(modelsUrl, {
-        method: "GET",
-        headers: REQUEST_HEADERS,
-        credentials: "omit",
-        redirect: "error",
-        cache: "no-store",
-        signal: controller.signal,
-      }),
-    );
+    let fetchPromise;
+    try {
+      fetchPromise = Promise.resolve(
+        fetchImpl(modelsUrl, {
+          method: "GET",
+          headers: REQUEST_HEADERS,
+          credentials: "omit",
+          redirect: "error",
+          cache: "no-store",
+          signal: sig,
+        }),
+      );
+    } catch (err) {
+      fetchPromise = Promise.reject(err);
+    }
     fetchPromise.then(
-      (lateResponse) => {
-        if (settled && lateResponse && typeof lateResponse === "object") {
-          const lateBody = lateResponse.body;
-          if (lateBody && typeof lateBody.cancel === "function") {
-            try {
-              void Promise.resolve(lateBody.cancel()).catch(() => {});
-            } catch {
-              // Ignore late cancellation errors.
-            }
-          }
-        }
+      (res) => {
+        const body = res && typeof res === "object" ? res.body ?? null : null;
+        if (!body) return;
+        if (settled && !streamConsumed && !responseBody) cancelStreamResource(body);
+        else if (!responseBody) lateBody = body;
       },
       () => {},
     );
 
-    const response = await Promise.race([fetchPromise, abortPromise]);
-
-    if (controller.signal.aborted) {
-      responseBody = response && typeof response === "object" ? response.body ?? null : null;
-      cancelStream();
-      return makeFetchFailure(
-        abortKind === "timeout" ? "timeout" : "aborted",
-        modelsUrl,
-        null,
-        0,
-        startedAt,
-        nowFn,
-      );
-    }
-
+    const response = await raceAbort(fetchPromise, sig);
+    responseBody = response && typeof response === "object" ? response.body ?? null : null;
+    if (abortReason()) return fail(abortReason());
     if (!response || typeof response !== "object" || typeof response.status !== "number") {
-      abortInternal();
-      return makeFetchFailure("invalid_response", modelsUrl, null, 0, startedAt, nowFn);
+      return fail("invalid_response", true);
     }
 
     status = response.status;
-    responseBody = response.body ?? null;
-
-    if (
-      response.type === "opaqueredirect" ||
-      response.redirected === true ||
-      (status >= 300 && status < 400)
-    ) {
-      abortInternal();
-      return makeFetchFailure("redirect_blocked", modelsUrl, status || null, 0, startedAt, nowFn);
+    const urlMismatch = response.url !== undefined && response.url !== "" && response.url !== modelsUrl;
+    if (response.type === "opaqueredirect" || response.redirected === true || urlMismatch || (status >= 300 && status < 400)) {
+      if (status === 0) status = null;
+      return fail("redirect_blocked", true);
     }
-
-    if (status !== 200) {
-      abortInternal();
-      return makeFetchFailure("http_status", modelsUrl, status, 0, startedAt, nowFn);
-    }
-
-    if (exceedsContentLengthLimit(response.headers)) {
-      abortInternal();
-      return makeFetchFailure("body_too_large", modelsUrl, status, 0, startedAt, nowFn);
-    }
-
-    if (!responseBody) {
-      abortInternal();
-      return makeFetchFailure("invalid_json", modelsUrl, status, 0, startedAt, nowFn);
-    }
-
-    if (typeof responseBody.getReader !== "function") {
-      abortInternal();
-      return makeFetchFailure("body_read_error", modelsUrl, status, 0, startedAt, nowFn);
-    }
-
+    if (status !== 200) return fail("http_status", true);
+    if (exceedsContentLengthLimit(response.headers)) return fail("body_too_large", true);
+    if (!responseBody) return fail("invalid_json", true);
+    if (typeof responseBody.getReader !== "function") return fail("body_read_error", true);
     try {
       reader = responseBody.getReader();
     } catch {
-      abortInternal();
-      return makeFetchFailure("body_read_error", modelsUrl, status, 0, startedAt, nowFn);
+      return fail("body_read_error", true);
     }
 
     const chunks = [];
     while (true) {
-      if (controller.signal.aborted) {
-        return makeFetchFailure(
-          abortKind === "timeout" ? "timeout" : "aborted",
-          modelsUrl,
-          status,
-          bytesRead,
-          startedAt,
-          nowFn,
-        );
-      }
-
-      const readPromise = Promise.resolve().then(() => reader.read());
-      readPromise.catch(() => {});
-
+      if (abortReason()) return fail(abortReason());
       let step;
       try {
-        step = await Promise.race([readPromise, abortPromise]);
+        step = await raceAbort(Promise.resolve().then(() => reader.read()), sig);
       } catch {
-        if (abortKind === "timeout") {
-          return makeFetchFailure("timeout", modelsUrl, status, bytesRead, startedAt, nowFn);
-        }
-        if (abortKind === "aborted") {
-          return makeFetchFailure("aborted", modelsUrl, status, bytesRead, startedAt, nowFn);
-        }
-        abortInternal();
-        return makeFetchFailure("body_read_error", modelsUrl, status, bytesRead, startedAt, nowFn);
+        const cause = abortReason();
+        return fail(cause ?? "body_read_error", !cause);
       }
-
-      if (controller.signal.aborted) {
-        return makeFetchFailure(
-          abortKind === "timeout" ? "timeout" : "aborted",
-          modelsUrl,
-          status,
-          bytesRead,
-          startedAt,
-          nowFn,
-        );
-      }
-
-      if (!step || typeof step !== "object") {
-        abortInternal();
-        return makeFetchFailure("body_read_error", modelsUrl, status, bytesRead, startedAt, nowFn);
-      }
-
+      if (abortReason()) return fail(abortReason());
+      if (!step || typeof step !== "object") return fail("body_read_error", true);
       if (step.done) {
         streamConsumed = true;
         break;
       }
-
       const chunk = step.value;
-      if (!(chunk instanceof Uint8Array)) {
-        abortInternal();
-        return makeFetchFailure("body_read_error", modelsUrl, status, bytesRead, startedAt, nowFn);
-      }
-
-      if (bytesRead + chunk.byteLength > METADATA_LIMITS.maxBodyBytes) {
-        abortInternal();
-        return makeFetchFailure("body_too_large", modelsUrl, status, bytesRead, startedAt, nowFn);
-      }
-
+      if (!(chunk instanceof Uint8Array)) return fail("body_read_error", true);
+      if (bytesRead + chunk.byteLength > METADATA_LIMITS.maxBodyBytes) return fail("body_too_large", true);
       bytesRead += chunk.byteLength;
       chunks.push(chunk);
     }
 
-    const combined = new Uint8Array(bytesRead);
-    let offset = 0;
-    for (const part of chunks) {
-      combined.set(part, offset);
-      offset += part.byteLength;
-    }
-
     let payload;
     try {
-      const text = new TextDecoder("utf-8", { fatal: true }).decode(combined);
-      payload = JSON.parse(text);
+      payload = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks, bytesRead)));
     } catch {
-      return makeFetchFailure("invalid_json", modelsUrl, status, bytesRead, startedAt, nowFn);
+      return fail("invalid_json");
     }
 
     const payloadCheck = validateModelsPayload(payload);
-    if (!payloadCheck.ok) {
-      return makeFetchFailure(payloadCheck.reason, modelsUrl, status, bytesRead, startedAt, nowFn);
-    }
+    if (!payloadCheck.ok) return fail(payloadCheck.reason);
 
-    const observation = makeObservation({
-      ok: true,
-      reason: "ok",
-      endpoint: modelsUrl,
-      status: 200,
-      recordCount: payloadCheck.modelIds.length,
-      bytesRead,
-      startedAt,
-      nowFn,
-    });
     return Object.freeze({
       ok: true,
       reason: "ok",
       endpoint: modelsUrl,
       status: 200,
       modelIds: payloadCheck.modelIds,
-      observation,
+      observation: observe(true, "ok", payloadCheck.modelIds.length),
     });
   } catch {
-    if (abortKind === "timeout") {
-      return makeFetchFailure("timeout", modelsUrl, status, bytesRead, startedAt, nowFn);
-    }
-    if (abortKind === "aborted") {
-      return makeFetchFailure("aborted", modelsUrl, status, bytesRead, startedAt, nowFn);
-    }
-    abortInternal();
-    return makeFetchFailure("network_error", modelsUrl, status, bytesRead, startedAt, nowFn);
+    const cause = abortReason();
+    return fail(cause ?? "network_error", !cause);
   } finally {
     settled = true;
-    clearTimeoutFn(timerId);
-    if (signal) {
-      signal.removeEventListener("abort", onCallerAbort);
-    }
-    controller.signal.removeEventListener("abort", onControllerAbort);
+    clearTimeout(timer);
     if (streamConsumed && reader) {
       try {
         reader.releaseLock();
       } catch {
         // Ignore lock release errors.
       }
+    } else if (reader) {
+      cancelStreamResource(reader);
     } else {
-      cancelStream();
+      cancelStreamResource(responseBody ?? lateBody);
     }
   }
 }
 
-export function createApertureAvailabilityClient(defaults = {}) {
-  const defaultsValid = isPlainObject(defaults) && hasOnlyAllowedKeys(defaults, ALLOWED_CLIENT_DEFAULTS);
-  const frozenDefaults = defaultsValid ? Object.freeze({ ...defaults }) : null;
-  let lastObservation = null;
+export async function resolveRoleModel(input) {
+  const wrap = (sel, discoveryReason = null, observation = null) =>
+    Object.freeze({ ...sel, discoveryReason, observation });
 
-  async function fetchModels(options = {}) {
-    if (!defaultsValid || !isPlainObject(options) || !hasOnlyAllowedKeys(options, ALLOWED_FETCH_OPTIONS)) {
-      const nowFn = typeof options?.now === "function"
-        ? options.now
-        : typeof frozenDefaults?.now === "function"
-          ? frozenDefaults.now
-          : Date.now;
-      const startedAt = readClock(nowFn);
-      const result = makeFetchFailure("unsupported_option", null, null, 0, startedAt, nowFn);
-      lastObservation = result.observation;
-      return result;
-    }
+  if (!isPlainObject(input)) return wrap(selectionResult(false, "unsupported_option"));
 
-    const merged = { ...frozenDefaults };
-    for (const [key, value] of Object.entries(options)) {
-      if (value !== undefined) {
-        merged[key] = value;
-      }
+  const fetchOptions = {};
+  for (const key of Reflect.ownKeys(input)) {
+    if (typeof key !== "string") return wrap(selectionResult(false, "unsupported_option"));
+    if (ALLOWED_FETCH_OPTIONS.has(key)) fetchOptions[key] = input[key];
+    else if (!ALLOWED_SELECT_OPTIONS.has(key) || key === "discoveredModels") {
+      return wrap(selectionResult(false, "unsupported_option"));
     }
-    const result = await fetchApertureModels(merged);
-    // Diagnostic history only: observation omits model IDs and never authorizes
-    // subsequent decisions or acts as a TTL cache.
-    lastObservation = result.observation;
-    return result;
   }
 
-  async function resolveRoleModel(input) {
-    if (!defaultsValid || !isPlainObject(input) || !hasOnlyAllowedKeys(input, ALLOWED_RESOLVE_OPTIONS)) {
-      return Object.freeze({
-        ...makeSelectionResult({ ok: false, reason: "unsupported_option" }),
-        discoveryReason: null,
-        observation: null,
-      });
-    }
+  const precheck = validateRoleAndRegistry(input);
+  if (!precheck.ok) return wrap(precheck.result);
 
-    const precheck = validateRoleAndRegistry(input);
-    if (!precheck.ok) {
-      return Object.freeze({
-        ...precheck.result,
-        discoveryReason: null,
-        observation: null,
-      });
-    }
-
-    const fetchOptions = {};
-    for (const key of ALLOWED_FETCH_OPTIONS) {
-      if (Object.hasOwn(input, key)) {
-        fetchOptions[key] = input[key];
-      }
-    }
-
-    const fresh = await fetchModels(fetchOptions);
-    if (!fresh.ok) {
-      const topReason =
-        fresh.reason === "unsupported_option" || fresh.reason === "invalid_endpoint"
-          ? fresh.reason
-          : "discovery_unavailable";
-      return Object.freeze({
-        ...makeSelectionResult({
-          ok: false,
-          reason: topReason,
-          role: precheck.role,
-          preferredModel: precheck.preferredModel,
-          approvedChain: precheck.approvedChain,
-        }),
-        discoveryReason: fresh.reason,
-        observation: fresh.observation,
-      });
-    }
-
-    const selection = selectFromValidatedInputs({
-      ...precheck,
-      discoveredSet: new Set(fresh.modelIds),
-    });
-    return Object.freeze({
-      ...selection,
-      discoveryReason: fresh.reason,
-      observation: fresh.observation,
-    });
+  const fresh = await fetchApertureModels(fetchOptions);
+  if (!fresh.ok) {
+    const reason =
+      fresh.reason === "unsupported_option" || fresh.reason === "invalid_endpoint"
+        ? fresh.reason
+        : "discovery_unavailable";
+    return wrap(
+      selectionResult(false, reason, {
+        role: precheck.role,
+        preferredModel: precheck.preferredModel,
+        approvedChain: precheck.approvedChain,
+      }),
+      fresh.reason,
+      fresh.observation,
+    );
   }
 
-  return Object.freeze({
-    fetchModels,
-    resolveRoleModel,
-    getLastObservation() {
-      return lastObservation;
-    },
-    clearLastObservation() {
-      lastObservation = null;
-    },
-  });
+  const selection = selectFromValidated({ ...precheck, discoveredSet: new Set(fresh.modelIds) });
+  return wrap(selection, fresh.reason, fresh.observation);
 }
