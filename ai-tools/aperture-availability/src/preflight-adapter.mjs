@@ -24,20 +24,50 @@ function safeRealpath(filePath) {
   }
 }
 
+function findEnclosingPackageJson(startFile) {
+  let current = path.dirname(path.resolve(startFile));
+  for (let depth = 0; depth < 6; depth += 1) {
+    const candidate = path.join(current, "package.json");
+    if (fs.existsSync(candidate)) {
+      return candidate;
+    }
+    const parent = path.dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+  return null;
+}
+
 export function verifyDeclaredPiSubagentsOwner(anchorUrl = import.meta.url) {
   const req = createRequire(anchorUrl);
-  let pkgJsonPath;
+  let resolvedPreflight;
   try {
-    pkgJsonPath = req.resolve("pi-subagents/package.json");
+    resolvedPreflight = req.resolve("pi-subagents/preflight");
   } catch {
     return {
       ok: false,
       code: "preflight_unavailable",
-      message: "Declared runtime dependency 'pi-subagents' could not be resolved from the companion package.",
+      message: "Declared runtime dependency 'pi-subagents/preflight' could not be resolved from the companion package.",
+    };
+  }
+  const realPreflight = safeRealpath(resolvedPreflight);
+  if (!realPreflight) {
+    return {
+      ok: false,
+      code: "preflight_unavailable",
+      message: "Resolved 'pi-subagents/preflight' entry is unreadable.",
+    };
+  }
+  const pkgJsonPath = findEnclosingPackageJson(realPreflight);
+  if (!pkgJsonPath) {
+    return {
+      ok: false,
+      code: "invalid_owner",
+      message: "Unable to locate enclosing package.json for resolved 'pi-subagents/preflight'.",
     };
   }
   const ownerRoot = safeRealpath(path.dirname(pkgJsonPath));
-  if (!ownerRoot) {
+  if (!ownerRoot || !isPathInside(ownerRoot, realPreflight)) {
     return {
       ok: false,
       code: "preflight_unavailable",
