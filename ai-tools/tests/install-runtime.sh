@@ -1511,7 +1511,7 @@ NODE
   assert_contains 'model: aperture-anthropic/openai/gpt-6.1-sol' "$root/pi-agent/agents/council-gpt.md"
   assert_contains 'personal profile' "$root/pi-agent/agents/personal.md"
   assert_json "$root/home/.claude/settings.json" \
-    'value.model === "anthropic/claude-opus-5.5" && value.env.ANTHROPIC_BASE_URL === "http://ai" && value.env.ANTHROPIC_AUTH_TOKEN === "-" && value.env.OTHER === "keep" && value.hooks.PreToolUse[0].matcher === "Moshi" && value.hooks.Stop[0].hooks[0].command === "hindsight" && value.local === "keep"' "Claude routing and hooks"
+    'value.model === "anthropic/claude-opus-5.5" && value.env.ANTHROPIC_BASE_URL === "http://ai" && value.env.ANTHROPIC_AUTH_TOKEN === "-" && value.env.ANTHROPIC_DEFAULT_OPUS_MODEL === "anthropic/claude-opus-5.5" && value.env.ANTHROPIC_DEFAULT_SONNET_MODEL === "anthropic/claude-sonnet-5.6" && !("ANTHROPIC_DEFAULT_HAIKU_MODEL" in value.env) && value.env.OTHER === "keep" && value.hooks.PreToolUse[0].matcher === "Moshi" && value.hooks.Stop[0].hooks[0].command === "hindsight" && value.local === "keep"' "Claude routing, aliases and hooks"
   assert_json "$root/pi-agent/settings.json" \
     'value.local === "keep" && value.subagents.agentOverrides.worker.local === "keep" && value.defaultProvider === "aperture-anthropic" && value.defaultModel === "openai/gpt-6.2-sol" && value.subagents.agentOverrides.scout.model === "aperture-anthropic/openai/gpt-6-luna" && value.subagents.agentOverrides.researcher.model === "aperture-anthropic/google/gemini-4-neon" && value.subagents.agentOverrides["council-claude"].model === "aperture-anthropic/anthropic/claude-opus-5.5" && value.subagents.agentOverrides["council-gemini"].model === "aperture-anthropic/google/gemini-4-argon" && value.subagents.agentOverrides["council-gpt"].model === "aperture-anthropic/openai/gpt-6.2-sol" && value.subagents.agentOverrides.worker.model === "aperture-anthropic/google/gemini-4-neon" && value.subagents.agentOverrides.reviewer.model === "aperture-anthropic/anthropic/claude-opus-5.5" && value.subagents.agentOverrides.oracle.model === "aperture-anthropic/openai/gpt-6.2-astra"' "Pi assignments"
   assert_json "$root/pi-agent/settings.json" \
@@ -1519,18 +1519,22 @@ NODE
   assert_json "$root/pi-agent/models.json" \
     'value.providers.personal.apiKey === "private" && value.providers["aperture-anthropic"].baseUrl === "http://ai" && value.providers["aperture-anthropic"].api === "anthropic-messages" && value.providers["aperture-anthropic"].models.some(m => m.id === "anthropic/claude-opus-5.5")' "Pi catalog"
   assert_json "$root/pi-agent/models.json" \
-    '(() => { const m = value.providers["aperture-anthropic"].models; return m.length === 8 && m.some(x => x.id === "google/gemini-4-neon" && x.maxTokens === 65536 && x.contextWindow === 1048576) && m.some(x => x.id === "openai/gpt-6.2-sol") && !m.some(x => x.id.endsWith("-fast")) && m.every(x => x.reasoning === true && x.thinkingLevelMap.minimal === null) && m.filter(x => x.id.startsWith("anthropic/")).every(x => x.thinkingLevelMap.off === null && x.thinkingLevelMap.xhigh === "xhigh" && x.thinkingLevelMap.max === "max" && x.compat.forceAdaptiveThinking === true && x.compat.supportsTemperature === false) && m.filter(x => !x.id.startsWith("anthropic/")).every(x => !x.compat && !("xhigh" in x.thinkingLevelMap)) && m.find(x => x.id === "openai/gpt-6-luna").thinkingLevelMap.off === undefined && m.filter(x => x.id !== "openai/gpt-6-luna").every(x => x.thinkingLevelMap.off === null); })()' "Pi reasoning metadata"
+    '(() => { const m = value.providers["aperture-anthropic"].models; return m.length === 9 && m.some(x => x.id === "google/gemini-4-neon" && x.maxTokens === 65536 && x.contextWindow === 1048576) && m.some(x => x.id === "openai/gpt-6.2-sol") && m.some(x => x.id === "anthropic/claude-sonnet-5.6" && x.contextWindow === 1000000 && x.maxTokens === 128000 && x.cost.input === 2 && x.cost.output === 10 && x.cost.cacheRead === 0.1 && x.cost.cacheWrite === 2.5) && m.some(x => x.id === "anthropic/claude-sonnet-5.5") && !m.some(x => x.id === "anthropic/claude-opus-5.6") && !m.some(x => x.id.endsWith("-fast")) && m.every(x => x.reasoning === true && x.thinkingLevelMap.minimal === null) && m.filter(x => x.id.startsWith("anthropic/")).every(x => x.thinkingLevelMap.off === null && x.thinkingLevelMap.xhigh === "xhigh" && x.thinkingLevelMap.max === "max" && x.compat.forceAdaptiveThinking === true && x.compat.supportsTemperature === false) && m.filter(x => !x.id.startsWith("anthropic/")).every(x => !x.compat && !("xhigh" in x.thinkingLevelMap)) && m.find(x => x.id === "openai/gpt-6-luna").thinkingLevelMap.off === undefined && m.filter(x => x.id !== "openai/gpt-6-luna").every(x => x.thinkingLevelMap.off === null); })()' "Pi reasoning metadata"
   cp "$root/pi-agent/settings.json" "$root/pi-before"
   cp "$root/pi-agent/models.json" "$root/models-before"
   cp "$root/home/.claude/settings.json" "$root/claude-before"
-  # Previously generated six-model catalogs (with and without reasoning metadata) and routes upgrade exactly.
-  for legacy_block in 0 1; do
+  # Previously generated six- and eight-model catalogs and routes upgrade exactly.
+  for legacy_block in 0 1 2; do
     node -e 'const fs=require("fs"), [models, settings, legacy, index]=process.argv.slice(1); const m=JSON.parse(fs.readFileSync(models)); m.providers["aperture-anthropic"]=JSON.parse(fs.readFileSync(legacy)).providerBlocks[Number(index)]; fs.writeFileSync(models, JSON.stringify(m)); const s=JSON.parse(fs.readFileSync(settings)); s.defaultModel="openai/gpt-6.1-sol"; s.subagents.agentOverrides.researcher.model="aperture-anthropic/google/gemini-4-argon"; s.subagents.agentOverrides["council-gpt"].model="aperture-anthropic/openai/gpt-6.1-sol"; s.subagents.agentOverrides.worker.model="aperture-anthropic/anthropic/claude-sonnet-5.5"; fs.writeFileSync(settings, JSON.stringify(s));' "$root/pi-agent/models.json" "$root/pi-agent/settings.json" "$REPO_ROOT/ai-tools/aperture-legacy-pi-provider.json" "$legacy_block"
     run_installer "$root" "Linux" 0 >"$output" 2>&1 || { cat "$output"; fail "upgrade previous catalog $legacy_block"; }
     cmp -s "$root/pi-agent/models.json" "$root/models-before" || fail "previous catalog $legacy_block not upgraded"
     cmp -s "$root/pi-agent/settings.json" "$root/pi-before" || fail "previous routes $legacy_block not upgraded"
     cmp -s "$root/home/.claude/settings.json" "$root/claude-before" || fail "Claude changed during previous catalog upgrade $legacy_block"
   done
+  # Exact prior Claude Sonnet 5.5 alias migrates to Sonnet 5.6 while preserving hooks and other env.
+  node -e 'const fs=require("fs"), p=process.argv[1], c=JSON.parse(fs.readFileSync(p)); c.env.ANTHROPIC_DEFAULT_SONNET_MODEL="anthropic/claude-sonnet-5.5"; fs.writeFileSync(p, JSON.stringify(c));' "$root/home/.claude/settings.json"
+  run_installer "$root" "Linux" 0 >"$output" 2>&1 || { cat "$output"; fail "upgrade prior Claude Sonnet 5.5 alias"; }
+  cmp -s "$root/home/.claude/settings.json" "$root/claude-before" || fail "prior Claude Sonnet 5.5 alias not upgraded"
   # A provider-scoped pin to the previous Sonnet worker route migrates to Neon and keeps adjacent fields.
   node -e 'const fs=require("fs"), p=process.argv[1], s=JSON.parse(fs.readFileSync(p)); s.subagents.agentOverridesByProvider={"aperture-anthropic":{worker:{model:"aperture-anthropic/anthropic/claude-sonnet-5.5",thinking:"high"}}}; fs.writeFileSync(p, JSON.stringify(s));' "$root/pi-agent/settings.json"
   run_installer "$root" "Linux" 0 >"$output" 2>&1 || { cat "$output"; fail "scoped previous worker route"; }
@@ -1553,7 +1557,7 @@ NODE
   assert_symlink_to "$REPO_ROOT/ai-tools/profiles-aperture/council-claude.md" "$root/pi-agent/agents/council-claude.md"
   cmp -s "$root/pi-agent/settings.json" "$root/pi-before" || fail "normal run changed Pi routing"
   cmp -s "$root/home/.claude/settings.json" "$root/claude-before" || fail "normal run changed Claude routing"
-  for kind in credential claude-model claude-default provider symlink auth environment model scope role-override council-override subagent-scope duplicate invalid helper; do
+  for kind in credential claude-model claude-default claude-opus-default claude-haiku-default provider symlink auth environment model scope role-override council-override subagent-scope duplicate invalid helper; do
     case_root="$tmp/conflict-$kind"
     setup_fixture "$case_root" "no" "no"
     mkdir -p "$case_root/pi-agent" "$case_root/home/.claude"
@@ -1561,6 +1565,8 @@ NODE
       credential) printf '%s\n' '{"env":{"ANTHROPIC_AUTH_TOKEN":"secret"}}' > "$case_root/home/.claude/settings.json" ;;
       claude-model) printf '%s\n' '{"env":{"ANTHROPIC_MODEL":"secret"}}' > "$case_root/home/.claude/settings.json" ;;
       claude-default) printf '%s\n' '{"env":{"ANTHROPIC_DEFAULT_SONNET_MODEL":"secret"}}' > "$case_root/home/.claude/settings.json" ;;
+      claude-opus-default) printf '%s\n' '{"env":{"ANTHROPIC_DEFAULT_OPUS_MODEL":"secret"}}' > "$case_root/home/.claude/settings.json" ;;
+      claude-haiku-default) printf '%s\n' '{"env":{"ANTHROPIC_DEFAULT_HAIKU_MODEL":"secret"}}' > "$case_root/home/.claude/settings.json" ;;
       provider) printf '%s\n' '{"providers":{"aperture-anthropic":{"baseUrl":"https://other"}}}' > "$case_root/pi-agent/models.json" ;;
       symlink) printf '%s\n' '{}' > "$case_root/target"; ln -s "$case_root/target" "$case_root/pi-agent/models.json" ;;
       auth) printf '%s\n' '{"aperture-anthropic":{"type":"api_key","key":"secret"}}' > "$case_root/pi-agent/auth.json" ;;
@@ -1585,7 +1591,7 @@ NODE
     if run_installer "$case_root" "Linux" 0 >"$output" 2>&1; then fail "$kind conflict accepted"; fi
     assert_contains "Aperture" "$output"
     assert_not_contains "secret" "$output"
-    case "$kind" in credential|claude-model|claude-default|helper)
+    case "$kind" in credential|claude-model|claude-default|claude-opus-default|claude-haiku-default|helper)
       assert_contains "back up and remove" "$output" ;;
     esac
     if [ -e "$case_root/pi-before" ]; then

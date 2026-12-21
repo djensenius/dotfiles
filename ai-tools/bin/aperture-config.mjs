@@ -34,17 +34,34 @@ const previouslyManagedRoles = {
   "council-gpt": "openai/gpt-6.1-sol",
 };
 const defaults = JSON.parse(readFileSync(join(root, "ai-tools/settings.json"), "utf8"));
-// Curated Pi catalog. openai/gpt-6.1-sol stays selectable for rollback; Neon-fast is excluded.
+// Curated Pi catalog. openai/gpt-6.1-sol and anthropic/claude-sonnet-5.5 stay
+// selectable for rollback; Neon-fast is excluded and Opus 5.6 is not advertised.
 const ids = [
   defaultModelId,
   "openai/gpt-6.1-sol",
   "openai/gpt-6-luna",
   "google/gemini-4-neon",
   "google/gemini-4-argon",
+  "anthropic/claude-sonnet-5.6",
   "anthropic/claude-sonnet-5.5",
   "anthropic/claude-opus-5.5",
   "openai/gpt-6.2-astra",
 ];
+// Locally curated metadata for models absent from linux/pi-aperture-models.json
+// (which stays unchanged). Context, maxTokens, input/output pricing, and mandatory
+// efforts for anthropic/claude-sonnet-5.6 were verified against GET http://ai/v1/models
+// on 2026-12-21; image input, cacheRead (0.1), cacheWrite (2.5 for 5-min TTL;
+// upstream 1-hour TTL is $4/MTok), and adaptive/temperature compat flags come from
+// primary Anthropic documentation and are not reported by the gateway.
+const curatedModels = {
+  "anthropic/claude-sonnet-5.6": {
+    id: "anthropic/claude-sonnet-5.6",
+    input: ["text", "image"],
+    cost: { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5 },
+    contextWindow: 1000000,
+    maxTokens: 128000,
+  },
+};
 // Fields verified against GET /v1/models on 2026-12-19, applied over the shared
 // linux catalog (which stays unchanged). The endpoint reports no image-input or
 // cache-price fields; those catalog values are retained and are not live-verified.
@@ -61,6 +78,11 @@ const reasoningMetadata = {
   "openai/gpt-6-luna": { reasoning: true, thinkingLevelMap: { minimal: null } },
   "google/gemini-4-neon": { reasoning: true, thinkingLevelMap: { off: null, minimal: null } },
   "google/gemini-4-argon": { reasoning: true, thinkingLevelMap: { off: null, minimal: null } },
+  "anthropic/claude-sonnet-5.6": {
+    reasoning: true,
+    thinkingLevelMap: { off: null, minimal: null, xhigh: "xhigh", max: "max" },
+    compat: { forceAdaptiveThinking: true, supportsTemperature: false },
+  },
   "anthropic/claude-sonnet-5.5": {
     reasoning: true,
     thinkingLevelMap: { off: null, minimal: null, xhigh: "xhigh", max: "max" },
@@ -73,7 +95,15 @@ const reasoningMetadata = {
   },
   "openai/gpt-6.2-astra": { reasoning: true, thinkingLevelMap: { off: null, minimal: null } },
 };
-const wantedEnv = { ANTHROPIC_BASE_URL: "http://ai", ANTHROPIC_AUTH_TOKEN: "-" };
+const wantedEnv = {
+  ANTHROPIC_BASE_URL: "http://ai",
+  ANTHROPIC_AUTH_TOKEN: "-",
+  ANTHROPIC_DEFAULT_OPUS_MODEL: "anthropic/claude-opus-5.5",
+  ANTHROPIC_DEFAULT_SONNET_MODEL: "anthropic/claude-sonnet-5.6",
+};
+const previouslyManagedClaudeEnv = {
+  ANTHROPIC_DEFAULT_SONNET_MODEL: "anthropic/claude-sonnet-5.5",
+};
 const wantedClaudeModel = "anthropic/claude-opus-5.5";
 const snapshots = new Map();
 
@@ -341,7 +371,8 @@ function desiredProvider() {
   const sourceModels = catalog.providers[provider].models;
   const models = ids.map((id) => {
     const source = sourceModels.find((model) => model.id === id) ||
-      (id === "anthropic/claude-opus-5.5" && sourceModels.find((model) => model.id === "anthropic/claude-opus-5-5"));
+      (id === "anthropic/claude-opus-5.5" && sourceModels.find((model) => model.id === "anthropic/claude-opus-5-5")) ||
+      curatedModels[id];
     if (!source) throw new Error(`Missing model metadata for ${id}`);
     return { ...source, id, ...liveMetadata[id], ...reasoningMetadata[id] };
   });
@@ -423,7 +454,11 @@ function planClaude() {
       throw new Error(`Claude env ${key} can override Aperture routing or credentials; back up and remove it from Claude settings before retrying`);
     }
   }
-  for (const [key, value] of Object.entries(wantedEnv)) assign(env, key, value, [value], `Claude env ${key} (back up and remove the old value before retrying)`);
+  for (const [key, value] of Object.entries(wantedEnv)) {
+    const allowed = [value];
+    if (key in previouslyManagedClaudeEnv) allowed.push(previouslyManagedClaudeEnv[key]);
+    assign(env, key, value, allowed, `Claude env ${key} (back up and remove the old value before retrying)`);
+  }
   assign(claudeSettings, "model", wantedClaudeModel, [wantedClaudeModel], "Claude model (back up and remove the old value before retrying)");
   return claudeSettings;
 }
