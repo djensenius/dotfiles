@@ -1648,6 +1648,58 @@ it uses an exclusively created worktree-local scratch directory, disables
 client tools and project context, reports skipped clients, and does not
 establish tailnet compatibility. It is not a network sandbox.
 
+The installer requires system Git 2.45.0 or newer for `--no-lazy-fetch`
+enforcement and checks it before making integration or extension changes.
+Upgrade Git with Homebrew (`brew install git`) on macOS or the operating
+system's package manager; Git is intentionally not managed by mise. The
+AI tools installer uses the mise-managed Node, Pi, and Herdr binaries, installs the
+Copilot Herdr integration when Copilot is available, links the repository-owned
+`review_git` and status extensions into Pi's agent directory, links the shared
+Catppuccin footer config, links the
+`reviewer` and `council-gpt`/`council-claude`/`council-gemini` profiles into
+`~/.pi/agent/agents/` (the reviewer loads `../extensions/reviewer-git.ts`
+relative to itself), and on macOS links `~/.local/bin/xbuild` to the tracked
+[`ai-tools/bin/xbuild`](ai-tools/bin/xbuild) executable. Re-running the installer
+converts older matching copies of extensions/profiles/footer/`xbuild` into
+symlinks. Conflicting files, directories, or links are moved aside to a unique
+`.backup`, `.backup.1`, etc. before linking; existing backups are never replaced.
+Keep the dotfiles checkout in place so the links continue to work.
+
+Copilot CLI custom agents live in `ai-tools/copilot/agents/*.agent.md`. The
+installer symlinks that whole directory to `${COPILOT_HOME:-~/.copilot}/agents`
+(user-level, available in every repo), so profiles added there later are picked
+up without re-running it. If a real `agents` directory already exists, the
+installer removes per-file links left by earlier installs and moves anything
+else aside to `agents.backup` (copy profiles you want to keep into the repo
+directory). None of the agents pins a model, so they use your current one, and all set
+`include-custom-instructions: true` so they follow the repository's instructions
+when Copilot runs them as subagents:
+
+| Agent | Tools | Purpose |
+| --- | --- | --- |
+| `scout` | read, search | Read-only reconnaissance handoff before implementation |
+| `planner` | read, search | Turns a scout report or task into ordered, testable steps |
+| `worker` | read, search, edit, execute | Minimal scoped change plus focused checks and a report |
+| `reviewer` | read, search, execute | Repo-aware review of a branch/commit/working tree with a verdict |
+| `docs-sync` | read, search, execute | Reports README/docs drift from a code change |
+| `shell-linter` | read, search, execute | Reviews shell scripts with `bash -n`/`shellcheck` |
+
+`reviewer`, `docs-sync`, and `shell-linter` need the shell for `git diff`,
+`bash -n`, and `shellcheck`. Their prompts forbid changes, but the `execute`
+tool alias grants the full shell, so that restriction is instruction-only. Invoke an agent with
+`/agent <name>`, `copilot --agent <name>`, or by asking Copilot to "use the
+planner agent to …". The personal defaults below let the primary session choose
+research → plan → worker → review proportionally without repeating that request.
+This is instruction-driven orchestration, not a new native chained workflow.
+Copilot already ships built-in subagents that need no configuration: `explore`
+(fast read-only codebase questions), `task` (runs tests/builds, terse output),
+`research`, `code-review` (review of staged/branch changes), `rubber-duck`
+(plan critique), and `general-purpose`. Copilot delegates to them automatically;
+ask for one by name to force it. `/fleet <goal>` runs independent subtasks in
+parallel through those subagents and needs no setup. Add more profiles by
+dropping `<name>.agent.md` (frontmatter: `name`, required `description`, `tools`,
+optional `model` and `include-custom-instructions`) into `ai-tools/copilot/agents/`.
+
 ##### Opt-in Aperture availability routing (Pi root launcher)
 
 > **Stacked prerequisite:** This feature builds on the curated eight-model
@@ -1671,7 +1723,13 @@ verified `pi-subagents` `0.91.x` (`~0.91.0`) package under
 install, never alters the installed `pi-subagents` package, performs no
 SSID/tailnet scanning, and fails closed without overwriting anything if the
 owner is missing, the version is outside `0.91.x`, or any path/symlink
-conflicts.
+conflicts. Because `./ai-tools/install.sh` leaves `pi-subagents` unpinned and
+updates it on every run, a future installer run can upgrade `pi-subagents` past
+`0.91.x`, in which case the launcher fails closed with a clear
+`unsupported_owner_version` error rather than auto-upgrading or modifying
+packages. To recover, stop active Pi/subagent jobs first, then either pin
+explicitly with `pi install npm:pi-subagents@0.91.0` or use plain `pi`
+directly.
 
 ###### Approved fallback chains
 
@@ -1764,6 +1822,11 @@ return runs.run("impl", {
   **not** prove runtime quota, authorization, reasoning/thinking translation,
   capability equivalence, or that the subsequent generation reaches the
   identical backend.
+- **Supported session modes only (not Pi subcommands):**
+  `ai-tools/bin/pi-aperture-availability` supports interactive, print, JSON,
+  and RPC sessions only—do **not** use it for Pi subcommands such as
+  `pi install`, `pi update`, or `pi auth` (the launcher prepends `-e` before
+  forwarded arguments). Use plain `pi` for package and auth commands.
 - **Chain, delayed-path, and non-hook limitations:**
   - Multi-step `options.chain` (`chain.length > 1`) requires `subagent_launch`
     to verify per-step freshness; if `subagent_launch` is unavailable (for
@@ -1827,58 +1890,6 @@ companion (not a claim that no other plugin exists anywhere):
 - [`aliou/pi-ts-aperture`](https://github.com/aliou/pi-ts-aperture) provides
   Aperture model discovery, not approved per-role fallback chains or
   `pi-subagents` `0.91.x` preflight-checked parent child routing.
-
-The installer requires system Git 2.45.0 or newer for `--no-lazy-fetch`
-enforcement and checks it before making integration or extension changes.
-Upgrade Git with Homebrew (`brew install git`) on macOS or the operating
-system's package manager; Git is intentionally not managed by mise. The
-AI tools installer uses the mise-managed Node, Pi, and Herdr binaries, installs the
-Copilot Herdr integration when Copilot is available, links the repository-owned
-`review_git` and status extensions into Pi's agent directory, links the shared
-Catppuccin footer config, links the
-`reviewer` and `council-gpt`/`council-claude`/`council-gemini` profiles into
-`~/.pi/agent/agents/` (the reviewer loads `../extensions/reviewer-git.ts`
-relative to itself), and on macOS links `~/.local/bin/xbuild` to the tracked
-[`ai-tools/bin/xbuild`](ai-tools/bin/xbuild) executable. Re-running the installer
-converts older matching copies of extensions/profiles/footer/`xbuild` into
-symlinks. Conflicting files, directories, or links are moved aside to a unique
-`.backup`, `.backup.1`, etc. before linking; existing backups are never replaced.
-Keep the dotfiles checkout in place so the links continue to work.
-
-Copilot CLI custom agents live in `ai-tools/copilot/agents/*.agent.md`. The
-installer symlinks that whole directory to `${COPILOT_HOME:-~/.copilot}/agents`
-(user-level, available in every repo), so profiles added there later are picked
-up without re-running it. If a real `agents` directory already exists, the
-installer removes per-file links left by earlier installs and moves anything
-else aside to `agents.backup` (copy profiles you want to keep into the repo
-directory). None of the agents pins a model, so they use your current one, and all set
-`include-custom-instructions: true` so they follow the repository's instructions
-when Copilot runs them as subagents:
-
-| Agent | Tools | Purpose |
-| --- | --- | --- |
-| `scout` | read, search | Read-only reconnaissance handoff before implementation |
-| `planner` | read, search | Turns a scout report or task into ordered, testable steps |
-| `worker` | read, search, edit, execute | Minimal scoped change plus focused checks and a report |
-| `reviewer` | read, search, execute | Repo-aware review of a branch/commit/working tree with a verdict |
-| `docs-sync` | read, search, execute | Reports README/docs drift from a code change |
-| `shell-linter` | read, search, execute | Reviews shell scripts with `bash -n`/`shellcheck` |
-
-`reviewer`, `docs-sync`, and `shell-linter` need the shell for `git diff`,
-`bash -n`, and `shellcheck`. Their prompts forbid changes, but the `execute`
-tool alias grants the full shell, so that restriction is instruction-only. Invoke an agent with
-`/agent <name>`, `copilot --agent <name>`, or by asking Copilot to "use the
-planner agent to …". The personal defaults below let the primary session choose
-research → plan → worker → review proportionally without repeating that request.
-This is instruction-driven orchestration, not a new native chained workflow.
-Copilot already ships built-in subagents that need no configuration: `explore`
-(fast read-only codebase questions), `task` (runs tests/builds, terse output),
-`research`, `code-review` (review of staged/branch changes), `rubber-duck`
-(plan critique), and `general-purpose`. Copilot delegates to them automatically;
-ask for one by name to force it. `/fleet <goal>` runs independent subtasks in
-parallel through those subagents and needs no setup. Add more profiles by
-dropping `<name>.agent.md` (frontmatter: `name`, required `description`, `tools`,
-optional `model` and `include-custom-instructions`) into `ai-tools/copilot/agents/`.
 
 #### Persistent Copilot defaults
 
