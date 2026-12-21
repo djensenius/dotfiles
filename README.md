@@ -1648,6 +1648,186 @@ it uses an exclusively created worktree-local scratch directory, disables
 client tools and project context, reports skipped clients, and does not
 establish tailnet compatibility. It is not a network sandbox.
 
+##### Opt-in Aperture availability routing (Pi root launcher)
+
+> **Stacked prerequisite:** This feature builds on the curated eight-model
+> Aperture Pi configuration from PR #581 (still required as the stacked base and
+> not yet merged to `main`). It is **disabled by default**, is **not**
+> auto-enabled by `./ai-tools/install.sh --aperture`, and makes **no** active
+> changes to `~/.pi/agent/settings.json`, `models.json`, `auth.json`,
+> `~/.claude`, or any installed package.
+
+When an Aperture tailnet gateway does not advertise every preferred model in the
+static catalog, the explicit root-only launcher
+[`ai-tools/bin/pi-aperture-availability`](ai-tools/bin/pi-aperture-availability)
+adds pre-generation availability routing for three approved roles over the same
+managed `aperture-anthropic` provider at `http://ai`. No installer run is
+needed: on an enabled launch, the launcher provisions a private, non-ambient
+companion runtime under `<agentDir>/aperture-availability-companion/` (never
+under `<agentDir>/extensions/` and never writing `node_modules/` into this
+repository) and links `node_modules/pi-subagents` to the already-installed,
+verified `pi-subagents` `0.91.x` (`~0.91.0`) package under
+`<agentDir>/npm/node_modules/pi-subagents`. It never runs a second package
+install, never alters the installed `pi-subagents` package, performs no
+SSID/tailnet scanning, and fails closed without overwriting anything if the
+owner is missing, the version is outside `0.91.x`, or any path/symlink
+conflicts.
+
+###### Approved fallback chains
+
+| Role | Preferred model | Approved fallback | Automatic fallback? |
+| --- | --- | --- | --- |
+| `main` | `aperture-anthropic/openai/gpt-6.2-sol` | `aperture-anthropic/openai/gpt-6.1-sol` | Opt-in (`--aperture-availability-roles main` + virtual selection) |
+| `worker` | `aperture-anthropic/google/gemini-4-neon` | `aperture-anthropic/anthropic/claude-sonnet-5.5` | Opt-in (`worker`) |
+| `researcher` | `aperture-anthropic/google/gemini-4-neon` | `aperture-anthropic/google/gemini-4-argon` | Opt-in (`researcher`) |
+| `scout`, `reviewer`, `oracle`, council, all others | Configured physical model | None | Never downgraded |
+
+###### How routing works
+
+- **Main role (`aperture-anthropic/aperture-availability/main` vs physical
+  default):** Opting into `main` registers the virtual model
+  `aperture-anthropic/aperture-availability/main`, while keeping your existing
+  physical default (`openai/gpt-6.2-sol`) untouched unless you explicitly select
+  the virtual model via `--select-virtual-main`,
+  `--model aperture-anthropic/aperture-availability/main`, or `/model`. Passing
+  an explicit physical `--model` (for example
+  `--model aperture-anthropic/openai/gpt-6.1-sol`) always bypasses automatic
+  main routing.
+  - `user` requests run a fresh `GET http://ai/v1/models` and dispatch the first
+    advertised model in the `main` chain, verifying thinking, image modality,
+    and active scoped-model compatibility with zero implicit clamping.
+  - `continuation` requests re-verify that `previous.model` is still freshly
+    advertised and refuse to replace the pin if it disappears.
+  - `retry` requests use `failed.model` only (never falling back to `previous`
+    or switching models) and stop if `failed.model` is missing or no longer
+    advertised.
+  - `direct` requests (such as compaction) require verifiable `previous`
+    physical provenance; a direct or compaction call with no pin stops instead
+    of guessing.
+  - **No cross-model error retries:** Generation errors, mid-stream errors, or
+    partial responses are never retried on another model.
+- **Direct fresh `subagent` pre-launch routing (`worker`, `researcher`):** A
+  parent `tool_call` hook intercepts direct `subagent` single calls, `tasks[]`
+  batches (staged all-or-nothing), and `options.chain` (only when
+  `extensions/subagent/config.json` includes `"workflow-scripts"` in
+  `disabledFeatures`). For each unpinned leaf, it resolves the unmodified role
+  through `pi-subagents/preflight`, requires the managed builtin agent
+  definition and exact expected preferred model (leaving project/user shadows,
+  higher-precedence pins, explicit pins, and `reuseFrom`/resumes untouched),
+  verifies local native placement (refusing `machine`, `launcher`, `runner`, and
+  untrusted project settings), performs a fresh `GET http://ai/v1/models`, and
+  runs a second preflight before mutating **only** `model` under the original
+  role so native `pi-subagents` `modelScope` and thinking-ceiling checks enforce
+  the final physical model. The root virtual model is always blocked from child
+  selection or inheritance (`inherit`, abbreviated forms, or thinking suffixes).
+- **Dynamic workflows (`aperture_prepare_subagent` + explicit `model` pin):**
+  In `pi-subagents` `0.91.x`, the nested `subagent_launch` hook propagates only
+  changed `agent` and `task` fields and ignores `model` mutations. Dynamic
+  workflows that need fallback must call the metadata-only
+  `aperture_prepare_subagent` tool (`adviceOnly: true`; never launches a child)
+  and pass the returned physical `provider/id` explicitly to `runs.run(...)`:
+
+```js
+// 1. In the parent turn, obtain a point-in-time physical candidate (nothing launched):
+//    aperture_prepare_subagent({ role: "worker", cwd: "/path/to/worktree" })
+//    -> details.model === "aperture-anthropic/anthropic/claude-sonnet-5.5"
+//
+// 2. Pass the explicit physical model pin inside subagent_workflow:
+return runs.run("impl", {
+  agent: "worker",
+  model: "aperture-anthropic/anthropic/claude-sonnet-5.5",
+  cwd: "/path/to/worktree",
+  task: "Implement the assigned change.",
+});
+```
+
+  At actual child admission, `subagent_launch` freshly verifies explicit
+  Aperture pins (blocking without silently reselecting if the pinned model has
+  disappeared) and blocks unpinned launches whose preferred model is absent with
+  instructions to call `aperture_prepare_subagent` and pass an explicit `model`.
+
+###### Transport bounds, diagnostic-only cache, and limitations
+
+- **Strict transport and auth boundary:** Only the managed `aperture-anthropic`
+  provider at canonical `http://ai` is accepted—there is no cross-endpoint or
+  cross-provider fallback. Discovery runs a fresh `GET http://ai/v1/models` with
+  a **2500 ms** total deadline, **512 KiB** decoded body cap, **4096** model
+  record cap, strict schema validation, no redirects, canonical `response.url`
+  verification, and no retries. Passive checks reject `auth.json` entries for
+  `aperture-anthropic`, `!command` API keys (without executing them), custom
+  headers, `authHeader`, `modelOverrides`, and conflicting `ANTHROPIC_*` or
+  `CLAUDE_CODE_USE_*` environment overrides before any network call.
+- **Diagnostic-only observation (no TTL authority):** `/aperture-availability`
+  prints the last recorded observation for diagnostics only; it has **no** TTL
+  and **no** routing authority. Every eligible request—even for the same role
+  alias—performs a fresh `GET http://ai/v1/models`. A metadata listing does
+  **not** prove runtime quota, authorization, reasoning/thinking translation,
+  capability equivalence, or that the subsequent generation reaches the
+  identical backend.
+- **Chain, delayed-path, and non-hook limitations:**
+  - Multi-step `options.chain` (`chain.length > 1`) requires `subagent_launch`
+    to verify per-step freshness; if `subagent_launch` is unavailable (for
+    example excluded via `--tools`), automatic routing is declined on the chain
+    (including step 0)—pass explicit physical `model` pins instead.
+  - Slash commands (`/run`, `/prompt-workflow`), prompt templates, RPC/SDK
+    launches, schedules, journal-reused/resumed children, and grandchildren are
+    outside parent `tool_call` hook coverage. Child processes never load the
+    companion ambiently, and `PI_SUBAGENT_CHILD=1` disables root routing.
+
+###### Opt-in commands, config, disabling, and rollback
+
+```bash
+# Default launch (no role flags): stock physical defaults, zero provisioning, zero GETs
+./ai-tools/bin/pi-aperture-availability
+
+# Register main virtual model only while keeping physical default unless selected via /model or --model
+./ai-tools/bin/pi-aperture-availability --aperture-availability-roles main
+
+# Opt into all three approved roles and explicitly select the virtual main model
+./ai-tools/bin/pi-aperture-availability \
+  --aperture-availability-roles main,worker,researcher \
+  --select-virtual-main
+
+# Keep an explicit physical main model while enabling worker/researcher hooks
+./ai-tools/bin/pi-aperture-availability \
+  --aperture-availability-roles worker,researcher \
+  --model aperture-anthropic/openai/gpt-6.2-sol
+
+# Or load a validated JSON policy file (mutually exclusive with --aperture-availability-roles)
+# File schema: { "version": 1, "enabledRoles": ["main", "worker", "researcher"], "deadlineMs": 2500, "baseUrl": "http://ai" }
+./ai-tools/bin/pi-aperture-availability \
+  --aperture-availability-config /path/to/aperture-availability.json
+
+# Respects PI_CODING_AGENT_DIR and --agent-dir; inspect status inside Pi with /aperture-availability
+# Explicitly disable on a launcher call (or launch plain `pi` directly)
+./ai-tools/bin/pi-aperture-availability --aperture-availability-roles off
+./ai-tools/bin/pi-aperture-availability --aperture-availability-roles none
+```
+
+To disable or roll back to static physical selection at any time, omit the role
+flags, pass `--aperture-availability-roles off`, switch models with `/model` or
+`--model`, or restart plain `pi`. Because no active Pi or Claude configuration
+files are modified, no settings rollback is needed; you may optionally delete
+`<agentDir>/aperture-availability-companion/` to remove the provisioned
+companion files.
+
+###### Why a small repo-owned companion instead of existing plugins
+
+Four maintained Pi plugins were compared read-only before building this
+companion (not a claim that no other plugin exists anywhere):
+
+- [`pi-router`](https://github.com/jiangge/pi-router) and
+  [`@timmyjl12/pi-fallback-chains`](https://github.com/timmyjl12/pi-fallback-chains)
+  focus on reactive failover across providers/models after failed requests
+  rather than strict same-endpoint pre-generation metadata checks with zero
+  post-error cross-model retries.
+- [`proper-llm-router`](https://github.com/sharaf-nassar/proper-pi-extensions/tree/main/proper-llm-router)
+  adds task/judge routing and alters model selection rather than preserving
+  strict per-role approved chains and untouched protected roles.
+- [`aliou/pi-ts-aperture`](https://github.com/aliou/pi-ts-aperture) provides
+  Aperture model discovery, not approved per-role fallback chains or
+  `pi-subagents` `0.91.x` preflight-checked parent child routing.
+
 The installer requires system Git 2.45.0 or newer for `--no-lazy-fetch`
 enforcement and checks it before making integration or extension changes.
 Upgrade Git with Homebrew (`brew install git`) on macOS or the operating

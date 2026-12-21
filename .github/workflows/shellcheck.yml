@@ -17,6 +17,26 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: '24'
+      - name: 'Test Aperture availability core'
+        run: node --test ai-tools/tests/aperture-availability.test.mjs
+      - name: 'Test Aperture availability router and launcher'
+        run: |
+          set -euo pipefail
+          pi_root="$(mktemp -d "${RUNNER_TEMP:-/tmp}/aperture-pi.XXXXXX")"
+          trap 'rm -rf -- "$pi_root"' EXIT
+          npm install --prefix "$pi_root/pi" --no-audit --no-fund \
+            @earendil-works/pi-coding-agent@1.10.0
+          pi_bin="$pi_root/pi/node_modules/.bin/pi"
+          agent_dir="$pi_root/agent"
+          PI_CODING_AGENT_DIR="$agent_dir" \
+            "$pi_bin" install npm:pi-subagents@0.91.0
+          subagents_dir="$agent_dir/npm/node_modules/pi-subagents"
+          APERTURE_REQUIRE_NATIVE_PI_SMOKE=1 \
+            APERTURE_TEST_PI_BIN="$pi_bin" \
+            APERTURE_TEST_PI_SUBAGENTS_DIR="$subagents_dir" \
+            node --test \
+              ai-tools/tests/aperture-availability-router.test.mjs \
+              ai-tools/tests/aperture-availability-launcher.test.mjs
       - name: 'Test xbuild cleanup (portable fixtures)'
         run: python3 -B ai-tools/tests/xbuild-cleanup-derived-data.py
       - name: 'Test AI tools memory guidance installer'
