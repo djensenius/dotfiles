@@ -1245,7 +1245,7 @@ Fastfetch is a neofetch-like tool for fetching system information.
 
 ### [fzf](https://github.com/junegunn/fzf)
 Fzf is a command-line fuzzy finder for files, commands, and more.
-- **Installation**: Via mise on local Linux and macOS; Codespaces uses `~/.fzf`.
+- **Installation**: Via Homebrew on macOS and mise on local Linux; Codespaces uses `~/.fzf`.
 
 ### [fd](https://github.com/sharkdp/fd)
 Fd is a simple, fast and user-friendly alternative to find.
