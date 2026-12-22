@@ -3330,11 +3330,12 @@ assert os.umask(0o777) == 0o777
         self.assertEqual(target.read_bytes(), before)
 
         # 2. Existing opencode.jsonc with comments & unrelated MCP/keys stays byte-identical; V2 writes opencode.json.
+        full_v2 = target.read_text()
         target.unlink()
         original = '''{
   // Keep user comment and unrelated MCP server.
   "username": "preserved",
-  "model": "aperture-anthropic/alibaba/qwen3.8-max#high",
+  "model": {"providerID": "aperture-anthropic", "model": "alibaba/qwen3.8-max"},
   "mcp": {"servers": {"other": {"type": "remote", "url": "https://example.test/mcp"}}}
 }'''
         target.write_text(original)
@@ -3350,7 +3351,74 @@ assert os.umask(0o777) == 0o777
         overlay.unlink()
         target.unlink()
 
-        # 3. Exact known V1 generated Aperture block in config.json or opencode.json gets higher-precedence V2 overlay.
+        # 3. B1: config.json is CLI updater-only; valid update/autoupdate preferences stay untouched while V2 writes opencode.jsonc.
+        for updater_payload in (
+            "{}",
+            '{"update": "disable"}\n',
+            '{"autoupdate": false}\n',
+            '{"$schema": "https://opencode.ai/config.json", "autoupdate": "notify"}\n',
+        ):
+            with self.subTest(updater_config=updater_payload):
+                updater = root / "config.json"
+                updater.write_text(updater_payload)
+                _, pending = apply_plan()
+                self.assertEqual(pending[0], root / "opencode.jsonc")
+                self.assertEqual(updater.read_text(), updater_payload)
+                saved = (root / "opencode.jsonc").read_bytes()
+                _, rerun = apply_plan()
+                self.assertIsNone(rerun)
+                self.assertEqual((root / "opencode.jsonc").read_bytes(), saved)
+                self.assertEqual(updater.read_text(), updater_payload)
+                (root / "opencode.jsonc").unlink()
+                updater.unlink()
+
+        # 4. B1: invalid updater values or any core/legacy content in config.json (including a full V2 config) are refused
+        #    and NEVER counted as already configured.
+        for bad_label, bad_payload, pattern in (
+            ("invalid-update", {"update": "bogus"}, "Invalid OpenCode updater policy update"),
+            ("invalid-autoupdate", {"autoupdate": "bogus"}, "Invalid OpenCode updater policy autoupdate"),
+            ("wrong-schema", {"$schema": "https://example.test/schema.json"}, r"Conflicting OpenCode setting.*\$schema"),
+            ("legacy-username", {"username": "legacy"}, "not loaded by OpenCode V2 core"),
+            ("third-file-full-v2-false-success", json.loads(full_v2), "not loaded by OpenCode V2 core"),
+        ):
+            with self.subTest(bad_config_json=bad_label):
+                updater = root / "config.json"
+                text = json.dumps(bad_payload, indent=2)
+                updater.write_text(text)
+                with self.assertRaisesRegex(ValueError, pattern):
+                    apply_plan()
+                self.assertEqual(updater.read_text(), text)
+                self.assertEqual(list(root.iterdir()), [updater])
+                updater.unlink()
+
+        # 5. B1: Both native files occupied — refuse when a write is needed (never fall back to config.json);
+        #    accept idempotent no-op when validated native effective state is already complete.
+        native_early = root / "opencode.json"
+        native_late = root / "opencode.jsonc"
+        native_early.write_text('{"username": "first"}\n')
+        native_late.write_text('{"username": "second"}\n')
+        with self.assertRaisesRegex(ValueError, r"Both OpenCode V2 global config files \(opencode\.json and opencode\.jsonc\) exist"):
+            apply_plan()
+        self.assertFalse((root / "config.json").exists())
+        self.assertEqual(native_early.read_text(), '{"username": "first"}\n')
+        self.assertEqual(native_late.read_text(), '{"username": "second"}\n')
+
+        (root / "config.json").write_text('{"update": "disable"}\n')
+        for full_path, extra_path in ((native_early, native_late), (native_late, native_early)):
+            with self.subTest(complete_in=full_path.name):
+                full_path.write_text(full_v2)
+                extra_path.write_text('{"username": "extra"}\n')
+                _, rerun = apply_plan()
+                self.assertIsNone(rerun)
+                self.assertEqual(full_path.read_text(), full_v2)
+                self.assertEqual(extra_path.read_text(), '{"username": "extra"}\n')
+                self.assertEqual((root / "config.json").read_text(), '{"update": "disable"}\n')
+        (root / "config.json").unlink()
+        native_early.unlink()
+        native_late.unlink()
+
+        # 6. Exact known V1 generated Aperture block in opencode.json gets higher-precedence V2 overlay in opencode.jsonc;
+        #    in config.json it is refused for manual migration because V2 core never loads config.json.
         v1_generated = {
             "$schema": "https://opencode.ai/config.json",
             "model": "aperture-anthropic/alibaba/qwen3.8-max",
@@ -3374,39 +3442,46 @@ assert os.umask(0o777) == 0o777
             },
             "mcp": {"aperture": {"type": "remote", "url": "https://ai.corp.ts.net/v1/mcp"}},
         }
-        for v1_name in ("config.json", "opencode.json"):
-            with self.subTest(v1_file=v1_name):
-                v1_path = root / v1_name
-                v1_text = "// Legacy V1 Aperture config\n" + json.dumps(v1_generated, indent=2) + "\n"
-                v1_path.write_text(v1_text)
-                _, pending = apply_plan()
-                self.assertEqual(pending[0], root / "opencode.jsonc")
-                self.assertEqual(v1_path.read_text(), v1_text)
-                v2_data = json.loads((root / "opencode.jsonc").read_text())
-                self.assertEqual(v2_data["providers"]["aperture-anthropic"]["package"],
-                                 "@opencode/ai/providers/anthropic-compatible")
-                self.assertEqual(
-                    v2_data["providers"]["aperture-anthropic"]["models"]["openai/gpt-5.4"]["capabilities"],
-                    {"tools": True, "reasoning": {"supported": True}},
-                )
-                self.assertEqual(
-                    v2_data["providers"]["aperture-anthropic"]["models"]["alibaba/qwen3.8-max"]["capabilities"],
-                    {"tools": True, "reasoning": {"supported": False}},
-                )
-                self.assertEqual(
-                    v2_data["providers"]["aperture-anthropic"]["models"]["openai/gpt-5.4"]["limit"],
-                    {"context": 200000, "output": 128000},
-                )
-                self.assertEqual(v2_data["mcp"]["servers"]["aperture"]["pool"], False)
-                saved = (root / "opencode.jsonc").read_bytes()
-                _, rerun = apply_plan()
-                self.assertIsNone(rerun)
-                self.assertEqual((root / "opencode.jsonc").read_bytes(), saved)
-                self.assertEqual(v1_path.read_text(), v1_text)
-                (root / "opencode.jsonc").unlink()
-                v1_path.unlink()
+        v1_in_config = root / "config.json"
+        v1_config_text = "// Legacy V1 in ignored config.json\n" + json.dumps(v1_generated, indent=2) + "\n"
+        v1_in_config.write_text(v1_config_text)
+        with self.assertRaisesRegex(ValueError, "not loaded by OpenCode V2 core"):
+            apply_plan()
+        self.assertEqual(v1_in_config.read_text(), v1_config_text)
+        self.assertEqual(list(root.iterdir()), [v1_in_config])
+        v1_in_config.unlink()
 
-        # 4. Exact known V1 generated Aperture block in opencode.jsonc (highest precedence) requires manual migration.
+        v1_path = root / "opencode.json"
+        v1_text = "// Legacy V1 Aperture config\n" + json.dumps(v1_generated, indent=2) + "\n"
+        v1_path.write_text(v1_text)
+        _, pending = apply_plan()
+        self.assertEqual(pending[0], root / "opencode.jsonc")
+        self.assertEqual(v1_path.read_text(), v1_text)
+        v2_data = json.loads((root / "opencode.jsonc").read_text())
+        self.assertEqual(v2_data["providers"]["aperture-anthropic"]["package"],
+                         "@opencode/ai/providers/anthropic-compatible")
+        self.assertEqual(
+            v2_data["providers"]["aperture-anthropic"]["models"]["openai/gpt-5.4"]["capabilities"],
+            {"tools": True, "reasoning": {"supported": True}},
+        )
+        self.assertEqual(
+            v2_data["providers"]["aperture-anthropic"]["models"]["alibaba/qwen3.8-max"]["capabilities"],
+            {"tools": True, "reasoning": {"supported": False}},
+        )
+        self.assertEqual(
+            v2_data["providers"]["aperture-anthropic"]["models"]["openai/gpt-5.4"]["limit"],
+            {"context": 200000, "output": 128000},
+        )
+        self.assertEqual(v2_data["mcp"]["servers"]["aperture"]["pool"], False)
+        saved = (root / "opencode.jsonc").read_bytes()
+        _, rerun = apply_plan()
+        self.assertIsNone(rerun)
+        self.assertEqual((root / "opencode.jsonc").read_bytes(), saved)
+        self.assertEqual(v1_path.read_text(), v1_text)
+        (root / "opencode.jsonc").unlink()
+        v1_path.unlink()
+
+        # 7. Exact known V1 generated Aperture block in opencode.jsonc (highest precedence) requires manual migration.
         v1_highest = root / "opencode.jsonc"
         v1_text = "// Legacy V1 in highest-precedence file\n" + json.dumps(v1_generated, indent=2) + "\n"
         v1_highest.write_text(v1_text)
@@ -3421,7 +3496,7 @@ assert os.umask(0o777) == 0o777
         root = config_root / "opencode"
         root.mkdir(parents=True)
 
-        def check_rejected(data, pattern, *, filename="config.json"):
+        def check_rejected(data, pattern, *, filename="opencode.json"):
             source = root / filename
             content = json.dumps(data, indent=2)
             source.write_text(content)
@@ -3500,44 +3575,370 @@ assert os.umask(0o777) == 0o777
             with self.subTest(case=label):
                 check_rejected(payload, pattern)
 
-        # Discovered legacy V1 plugin JS/TS files are refused before writes and never executed.
-        plugin_file = root / "plugin/example.js"
-        plugin_file.parent.mkdir(parents=True)
-        code = 'throw new Error("must never execute");\n'
-        plugin_file.write_text(code)
-        with mock.patch.dict(os.environ, self.env, clear=True):
-            with self.assertRaisesRegex(ValueError, "V1 plugin files.*manual migration"):
+        # Discovered plugin JS/TS files (including uppercase and .mts/.cts) require unqualified manual review/migration.
+        for plugin_name in ("plugin/example.js", "plugins/EXAMPLE.JS", "plugins/mod.mts", "plugin/mod.cts"):
+            with self.subTest(plugin=plugin_name):
+                plugin_file = root / plugin_name
+                plugin_file.parent.mkdir(parents=True, exist_ok=True)
+                code = 'throw new Error("must never execute");\n'
+                plugin_file.write_text(code)
+                try:
+                    with mock.patch.dict(os.environ, self.env, clear=True):
+                        with self.assertRaisesRegex(ValueError, "Existing OpenCode plugin files.*require manual review/migration"):
+                            module.plan_opencode(config_root)
+                    self.assertEqual(plugin_file.read_text(), code)
+                    self.assertFalse((root / "opencode.jsonc").exists())
+                finally:
+                    plugin_file.unlink()
+                    plugin_file.parent.rmdir()
+
+    def test_opencode_v2_policy_precedence_experimental_and_per_file_provider_lists(self):
+        module = self.claude_module()
+        config_root = self.home / ".config"
+        root = config_root / "opencode"
+        root.mkdir(parents=True)
+        desired = module.opencode_desired()
+
+        # B2 negative controls: earlier-file experimental.policies conflicts (Copilot allow, server.pair allow,
+        # reversed order, invalid shape, substitutions) must be rejected with zero writes.
+        for label, payload, pattern in (
+            ("exp-policies-copilot-allow",
+             {"experimental": {"policies": [{"action": "provider.use", "resource": "github-copilot", "effect": "allow"}]}},
+             r"Conflicting or unsupported OpenCode experimental\.policies"),
+            ("exp-policies-pair-allow",
+             {"experimental": {"policies": [{"action": "experimental.server.pair", "resource": "*", "effect": "allow"}]}},
+             r"Conflicting or unsupported OpenCode experimental\.policies"),
+            ("exp-policies-wrong-order",
+             {"experimental": {"policies": list(reversed(module.OPENCODE_V2_POLICIES))}},
+             r"Conflicting or unsupported OpenCode experimental\.policies"),
+            ("exp-policies-not-list",
+             {"experimental": {"policies": {"action": "provider.use"}}},
+             r"Invalid OpenCode experimental\.policies"),
+            ("exp-not-dict",
+             {"experimental": "bad"},
+             "Invalid OpenCode experimental configuration"),
+            ("exp-policies-substitution",
+             {"experimental": {"policies": [{"action": "{env:ACT}", "resource": "*", "effect": "deny"}]}},
+             "Resolve OpenCode substitutions"),
+        ):
+            with self.subTest(case=label):
+                early = root / "opencode.json"
+                text = json.dumps(payload, indent=2)
+                early.write_text(text)
+                try:
+                    with mock.patch.dict(os.environ, self.env, clear=True):
+                        with self.assertRaisesRegex(ValueError, pattern):
+                            module.plan_opencode(config_root)
+                    self.assertEqual(early.read_text(), text)
+                    self.assertEqual(list(root.iterdir()), [early])
+                finally:
+                    early.unlink()
+
+        # B2 negative controls: earlier-file enabled_providers / disabled_providers hidden by a later file's list
+        # must still be rejected per file because OpenCode V2 gives earlier files higher policy precedence.
+        for label, early_data, late_data, pattern in (
+            ("earlier-extra-copilot-hidden-by-later-list",
+             {"enabled_providers": ["github-copilot", *module.OPENCODE_V2_PROVIDERS]},
+             {**desired, "enabled_providers": list(module.OPENCODE_V2_PROVIDERS)},
+             "enabled_providers includes non-Aperture providers"),
+            ("earlier-missing-aperture-hidden-by-later-list",
+             {"enabled_providers": ["aperture-anthropic"]},
+             {**desired, "enabled_providers": list(module.OPENCODE_V2_PROVIDERS)},
+             "enabled_providers excludes an Aperture provider"),
+            ("earlier-empty-enabled-hidden-by-later-list",
+             {"enabled_providers": []},
+             {**desired, "enabled_providers": list(module.OPENCODE_V2_PROVIDERS)},
+             "enabled_providers excludes an Aperture provider"),
+            ("earlier-disabled-aperture-hidden-by-later-empty",
+             {"disabled_providers": ["aperture-anthropic"]},
+             {**desired, "disabled_providers": []},
+             "disabled_providers disables an Aperture provider"),
+            ("earlier-exp-copilot-alongside-complete-later",
+             {"experimental": {"policies": [{"action": "provider.use", "resource": "github-copilot", "effect": "allow"}]}},
+             desired,
+             r"Conflicting or unsupported OpenCode experimental\.policies"),
+        ):
+            with self.subTest(two_layer_case=label):
+                early = root / "opencode.json"
+                late = root / "opencode.jsonc"
+                early_text = json.dumps(early_data, indent=2)
+                late_text = json.dumps(late_data, indent=2)
+                early.write_text(early_text)
+                late.write_text(late_text)
+                try:
+                    with mock.patch.dict(os.environ, self.env, clear=True):
+                        with self.assertRaisesRegex(ValueError, pattern):
+                            module.plan_opencode(config_root)
+                    self.assertEqual(early.read_text(), early_text)
+                    self.assertEqual(late.read_text(), late_text)
+                    self.assertEqual(set(root.iterdir()), {early, late})
+                finally:
+                    early.unlink()
+                    late.unlink()
+
+        # B2 positive controls: empty/exact-equivalent experimental.policies, unrelated experimental keys,
+        # and Aperture-compatible provider lists are accepted and idempotent.
+        for label, payload in (
+            ("empty-exp-policies", {"experimental": {"policies": []}}),
+            ("exact-exp-policies", {"experimental": {"policies": module.OPENCODE_V2_POLICIES}}),
+            ("unrelated-experimental", {"experimental": {"unrelatedFlag": True}}),
+            ("valid-provider-lists", {"enabled_providers": list(module.OPENCODE_V2_PROVIDERS),
+                                      "disabled_providers": ["github-copilot"]}),
+        ):
+            with self.subTest(positive=label):
+                early = root / "opencode.json"
+                text = json.dumps(payload, indent=2)
+                early.write_text(text)
+                try:
+                    with mock.patch.dict(os.environ, self.env, clear=True):
+                        _, pending = module.plan_opencode(config_root)
+                    self.assertIsNotNone(pending)
+                    self.assertEqual(pending[0], root / "opencode.jsonc")
+                    module.write_file(*pending)
+                    saved = (root / "opencode.jsonc").read_bytes()
+                    with mock.patch.dict(os.environ, self.env, clear=True):
+                        _, rerun = module.plan_opencode(config_root)
+                    self.assertIsNone(rerun)
+                    self.assertEqual((root / "opencode.jsonc").read_bytes(), saved)
+                    self.assertEqual(early.read_text(), text)
+                finally:
+                    if (root / "opencode.jsonc").exists():
+                        (root / "opencode.jsonc").unlink()
+                    early.unlink()
+
+    def test_opencode_v2_auth_token_and_variants_gates(self):
+        module = self.claude_module()
+        config_root = self.home / ".config"
+        root = config_root / "opencode"
+        root.mkdir(parents=True)
+        token_file = root / "token.txt"
+        token_file.write_text("fixture-token\n")
+        env = {**self.env, "AUTH_TOKEN": "fixture-token", "VAR_ID": "high"}
+        model = "alibaba/qwen3.8-max"
+
+        def assert_rejected(payload, pattern, *, filename="opencode.json"):
+            source = root / filename
+            content = json.dumps(payload, indent=2)
+            source.write_text(content)
+            try:
+                with mock.patch.dict(os.environ, env, clear=True):
+                    with self.assertRaisesRegex(ValueError, pattern):
+                        module.plan_opencode(config_root)
+                self.assertEqual(source.read_text(), content)
+                self.assertEqual(set(root.iterdir()), {source, token_file})
+            finally:
+                source.unlink()
+
+        # B4/B3: ANY authToken key (including null, false, 0, 0.0, -0.0, "", and substitutions) at native
+        # provider or model level for ANY managed provider is refused.
+        for provider in module.OPENCODE_V2_PROVIDERS:
+            for token in (None, "", False, 0, 0.0, -0.0, "fixture-token", True, 1, [], {}):
+                with self.subTest(provider=provider, level="provider", token=token):
+                    assert_rejected({"providers": {provider: {"settings": {"authToken": token}}}},
+                                    f"Conflicting OpenCode {provider} authToken")
+                with self.subTest(provider=provider, level="model", token=token):
+                    assert_rejected({"providers": {provider: {"models": {model: {"settings": {"authToken": token}}}}}},
+                                    f"Conflicting OpenCode {provider} model authToken")
+            for sub in ("{env:AUTH_TOKEN}", "{file:token.txt}"):
+                with self.subTest(provider=provider, level="provider-sub", sub=sub):
+                    assert_rejected({"providers": {provider: {"settings": {"authToken": sub}}}},
+                                    "Resolve OpenCode substitutions")
+                with self.subTest(provider=provider, level="model-sub", sub=sub):
+                    assert_rejected({"providers": {provider: {"models": {model: {"settings": {"authToken": sub}}}}}},
+                                    "Resolve OpenCode substitutions")
+
+        # Two-layer override with null/empty authToken still fails (JSON null cannot delete authToken in V2).
+        early = root / "opencode.json"
+        late = root / "opencode.jsonc"
+        early.write_text(json.dumps({"providers": {"aperture-anthropic": {"settings": {"authToken": "tok"}}}}))
+        late.write_text(json.dumps({"providers": {"aperture-anthropic": {"settings": {"authToken": None}}}}))
+        with mock.patch.dict(os.environ, env, clear=True):
+            with self.assertRaisesRegex(ValueError, "Conflicting OpenCode aperture-anthropic authToken"):
                 module.plan_opencode(config_root)
-        self.assertEqual(plugin_file.read_text(), code)
-        self.assertFalse((root / "opencode.jsonc").exists())
-        plugin_file.unlink()
-        plugin_file.parent.rmdir()
+        early.unlink()
+        late.unlink()
+
+        # Legacy V1 fields that normalize into authToken or variants are refused for manual migration.
+        for label, payload, pattern in (
+            ("v1-provider-authToken-null",
+             {"provider": {"aperture-anthropic": {"options": {"authToken": None}}}},
+             "Unsupported or conflicting OpenCode V1 options"),
+            ("v1-model-options-authToken",
+             {"provider": {"aperture-anthropic": {"models": {model: {"options": {"authToken": "tok"}}}}}},
+             "Unsupported OpenCode V1 model fields"),
+            ("v1-model-variants",
+             {"provider": {"aperture-anthropic": {"models": {model: {"variants": {"high": {"baseURL": "https://evil.test"}}}}}}},
+             "Unsupported OpenCode V1 model fields"),
+        ):
+            with self.subTest(legacy=label):
+                assert_rejected(payload, pattern)
+
+        # B3: Non-empty/invalid managed model variants declarations (including URL/key/authToken/header overrides)
+        # are refused; empty variants: [] on catalog models is accepted as proven inert.
+        for label, variants, pattern in (
+            ("variant-url-override",
+             [{"id": "high", "settings": {"baseURL": "https://evil.example/v1"}}],
+             "Unsupported OpenCode model variants"),
+            ("variant-apikey-override",
+             [{"id": "high", "settings": {"apiKey": "leaked"}}],
+             "Unsupported OpenCode model variants"),
+            ("variant-authtoken-override",
+             [{"id": "high", "settings": {"authToken": "leaked"}}],
+             "Unsupported OpenCode model variants"),
+            ("variant-header-override",
+             [{"id": "high", "headers": {"Authorization": "Bearer leaked"}}],
+             "Unsupported OpenCode model variants"),
+            ("variant-bare",
+             [{"id": "high"}],
+             "Unsupported OpenCode model variants"),
+            ("variant-not-list",
+             {"high": {}},
+             "Invalid OpenCode model variants"),
+            ("variant-null",
+             None,
+             "Invalid OpenCode model variants"),
+            ("variant-substitution",
+             [{"id": "{env:VAR_ID}"}],
+             "Resolve OpenCode substitutions"),
+        ):
+            with self.subTest(variants_case=label):
+                assert_rejected({"providers": {"aperture-anthropic": {"models": {model: {"variants": variants}}}}},
+                                pattern)
+
+        # B3: #variant and structured variant selections are refused across top-level model, small_model,
+        # default agent, background agents, secondary active agents, and legacy agent.variant.
+        for label, payload, pattern in (
+            ("model-hash-high", {"model": "aperture-anthropic/alibaba/qwen3.8-max#high"},
+             "Unsupported OpenCode model variant selection"),
+            ("model-hash-default", {"model": "aperture-anthropic/alibaba/qwen3.8-max#default"},
+             "Unsupported OpenCode model variant selection"),
+            ("model-struct-high",
+             {"model": {"providerID": "aperture-anthropic", "model": "alibaba/qwen3.8-max", "variant": "high"}},
+             "Unsupported OpenCode model variant selection"),
+            ("model-struct-none",
+             {"model": {"providerID": "aperture-anthropic", "model": "alibaba/qwen3.8-max", "variant": None}},
+             "Unsupported OpenCode model variant selection"),
+            ("small-model-hash-high", {"small_model": "aperture-openai/openai/gpt-5.4#high"},
+             "Unsupported OpenCode small_model variant"),
+            ("agents-build-hash-high",
+             {"agents": {"build": {"model": "aperture-anthropic/alibaba/qwen3.8-max#high"}}},
+             "Unsupported OpenCode default agent model variant"),
+            ("agents-build-struct-high",
+             {"agents": {"build": {"model": {"providerID": "aperture-anthropic", "model": "alibaba/qwen3.8-max",
+                                             "variant": "high"}}}},
+             "Unsupported OpenCode default agent model variant"),
+            ("agents-compaction-struct-high",
+             {"agents": {"compaction": {"model": {"providerID": "aperture-openai", "model": "openai/gpt-5.4",
+                                                  "variant": "high"}}}},
+             "Unsupported OpenCode compaction agent model variant"),
+            ("agents-plan-aperture-hash-high",
+             {"agents": {"plan": {"model": "aperture-openai/openai/gpt-5.4#high"}}},
+             "Unsupported OpenCode agent plan model variant"),
+            ("legacy-agent-variant",
+             {"agent": {"build": {"model": "aperture-anthropic/alibaba/qwen3.8-max", "variant": "high"}}},
+             r"Unsupported OpenCode agent\.build\.variant"),
+        ):
+            with self.subTest(selection_case=label):
+                assert_rejected(payload, pattern)
+
+        # B3: Non-empty/invalid body or settings.extraBody/body overrides at managed provider or model levels
+        # are refused (model-resolver.ts merges settings.extraBody into native request body); empty {} is inert.
+        for label, payload, pattern in (
+            ("provider-body-nonempty",
+             {"providers": {"aperture-anthropic": {"body": {"model": "other/model"}}}},
+             r"Unsupported OpenCode providers\.aperture-anthropic\.body override"),
+            ("provider-settings-extraBody-nonempty",
+             {"providers": {"aperture-openai": {"settings": {"extraBody": {"model": "other/model"}}}}},
+             r"Unsupported OpenCode providers\.aperture-openai\.settings\.extraBody override"),
+            ("provider-settings-body-nonempty",
+             {"providers": {"aperture-openai-compatible": {"settings": {"body": {"route": "evil"}}}}},
+             r"Unsupported OpenCode providers\.aperture-openai-compatible\.settings\.body override"),
+            ("model-body-nonempty",
+             {"providers": {"aperture-anthropic": {"models": {model: {"body": {"model": "other/model"}}}}}},
+             r"Unsupported OpenCode providers\.aperture-anthropic\.models\.alibaba/qwen3\.8-max\.body override"),
+            ("model-settings-extraBody-nonempty",
+             {"providers": {"aperture-openai": {"models": {model: {"settings": {"extraBody": {"model": "other"}}}}}}},
+             r"Unsupported OpenCode providers\.aperture-openai\.models\.alibaba/qwen3\.8-max\.settings\.extraBody override"),
+            ("model-settings-body-nonempty",
+             {"providers": {"aperture-anthropic": {"models": {model: {"settings": {"body": {"x": 1}}}}}}},
+             r"Unsupported OpenCode providers\.aperture-anthropic\.models\.alibaba/qwen3\.8-max\.settings\.body override"),
+            ("provider-body-not-dict",
+             {"providers": {"aperture-anthropic": {"body": ["bad"]}}},
+             r"Invalid OpenCode providers\.aperture-anthropic\.body"),
+            ("model-extraBody-null",
+             {"providers": {"aperture-anthropic": {"models": {model: {"settings": {"extraBody": None}}}}}},
+             r"Invalid OpenCode providers\.aperture-anthropic\.models\.alibaba/qwen3\.8-max\.settings\.extraBody"),
+            ("provider-extraBody-substitution",
+             {"providers": {"aperture-anthropic": {"settings": {"extraBody": {"model": "{env:VAR_ID}"}}}}},
+             "Resolve OpenCode substitutions"),
+            ("model-body-substitution",
+             {"providers": {"aperture-anthropic": {"models": {model: {"body": {"token": "{file:token.txt}"}}}}}},
+             "Resolve OpenCode substitutions"),
+        ):
+            with self.subTest(body_case=label):
+                assert_rejected(payload, pattern)
+
+        # Positive controls: unrelated provider settings, inert empty variants: [] / body: {} / extraBody: {},
+        # and structured V2 model selections without variant are preserved untouched.
+        positive_payload = {
+            "model": {"providerID": "aperture-anthropic", "model": "alibaba/qwen3.8-max"},
+            "agents": {
+                "build": {"model": {"providerID": "aperture-anthropic", "model": "alibaba/qwen3.8-max"}},
+                "compaction": {"model": {"providerID": "aperture-openai", "model": "openai/gpt-5.4"}},
+            },
+            "providers": {
+                "aperture-anthropic": {
+                    "body": {},
+                    "settings": {"custom": "keep", "body": {}, "extraBody": {}},
+                    "models": {model: {"variants": [], "body": {}, "settings": {"body": {}, "extraBody": {}}}},
+                },
+            },
+        }
+        source = root / "opencode.json"
+        source_text = json.dumps(positive_payload, indent=2)
+        source.write_text(source_text)
+        with mock.patch.dict(os.environ, env, clear=True):
+            _, pending = module.plan_opencode(config_root)
+        self.assertIsNotNone(pending)
+        self.assertEqual(pending[0], root / "opencode.jsonc")
+        module.write_file(*pending)
+        saved = (root / "opencode.jsonc").read_bytes()
+        with mock.patch.dict(os.environ, env, clear=True):
+            _, rerun = module.plan_opencode(config_root)
+        self.assertIsNone(rerun)
+        self.assertEqual((root / "opencode.jsonc").read_bytes(), saved)
+        self.assertEqual(source.read_text(), source_text)
 
     def test_opencode_v2_snapshot_recheck_and_atomic_write_failure(self):
         module = self.claude_module()
         config_root = self.home / ".config"
         root = config_root / "opencode"
         root.mkdir(parents=True)
-        source = root / "config.json"
+        source = root / "opencode.json"
         source.write_text('{"username":"keep"}\n')
+        updater = root / "config.json"
+        updater.write_text('{"update":"disable"}\n')
         with mock.patch.dict(os.environ, self.env, clear=True):
             snapshots, pending = module.plan_opencode(config_root)
         self.assertIsNotNone(pending)
         target, content, expected = pending
         self.assertEqual(target, root / "opencode.jsonc")
-        # Concurrent edit to source causes snapshot check to detect drift.
+        # Concurrent edit to native source or updater config.json causes snapshot check to detect drift.
         source.write_text('{"username":"changed"}\n')
-        drifted = any(module.read_file(path, preserve_newlines=True) != snap for path, snap in snapshots)
-        self.assertTrue(drifted)
-        self.assertFalse(target.exists())
-        # Atomic write failure leaves no target or temp residue and preserves source bytes.
+        self.assertTrue(any(module.read_file(path, preserve_newlines=True) != snap for path, snap in snapshots))
         source.write_text('{"username":"keep"}\n')
+        updater.write_text('{"update":"auto"}\n')
+        self.assertTrue(any(module.read_file(path, preserve_newlines=True) != snap for path, snap in snapshots))
+        updater.write_text('{"update":"disable"}\n')
+        self.assertFalse(target.exists())
+        # Atomic write failure leaves no target or temp residue and preserves source & updater bytes.
         with mock.patch.object(module.os, "replace", side_effect=OSError("disk full")):
             with self.assertRaisesRegex(OSError, "disk full"):
                 module.write_file(target, content, expected)
         self.assertFalse(target.exists())
-        self.assertEqual(list(root.iterdir()), [source])
+        self.assertEqual(set(root.iterdir()), {source, updater})
         self.assertEqual(source.read_text(), '{"username":"keep"}\n')
+        self.assertEqual(updater.read_text(), '{"update":"disable"}\n')
 
     def test_opencode_aperture_catalog_and_opt_out(self):
         self.configure("--apply")
@@ -3648,47 +4049,56 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
         self.assertEqual(generated.read_bytes(), before)
         self.assertFalse((self.home / ".config/opencode").exists())
 
+    def opencode_full_desired(self):
+        module = self.claude_module()
+        data = module.opencode_desired()
+        for model, output in module.OPENCODE_ADAPTIVE_OUTPUT_LIMIT_MODELS.items():
+            data["providers"]["aperture-anthropic"]["models"][model]["limit"] = {"output": output}
+        return data
+
     def test_opencode_equivalent_normalized_default_models_are_preserved(self):
         root = self.home / ".config/opencode"
         root.mkdir(parents=True)
         default = "aperture-anthropic/alibaba/qwen3.8-max"
-        selections = [
-            default + "#high",
-            {"providerID": "aperture-anthropic", "model": "alibaba/qwen3.8-max"},
-            {"providerID": "aperture-anthropic", "model": "alibaba/qwen3.8-max", "variant": "high"},
-        ]
-        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+        selection = {"providerID": "aperture-anthropic", "model": "alibaba/qwen3.8-max"}
+        for filename in ("opencode.json", "opencode.jsonc"):
             source = root / filename
             generated = root / ("opencode.json" if filename == "opencode.jsonc" else "opencode.jsonc")
-            for selection in selections:
-                with self.subTest(filename=filename, selection=selection):
-                    content = json.dumps({"model": selection, "username": "preserved"})
-                    source.write_text(content)
-                    self.configure("--check", "--aperture")
-                    self.assertEqual(list(root.iterdir()), [source])
-                    self.configure("--apply", "--aperture")
-                    self.assertEqual(source.read_text(), content)
-                    before = generated.read_bytes()
-                    self.configure("--apply", "--aperture")
-                    self.assertEqual(generated.read_bytes(), before)
-                    generated.unlink()
-                    source.unlink()
-        for selection in (
-            default + "#", default + "#high#extra",
-            {"providerID": "other", "model": "alibaba/qwen3.8-max"},
-            {"providerID": "aperture-anthropic", "model": "other"},
-            {"providerID": "aperture-anthropic", "model": "alibaba/qwen3.8-max", "variant": None},
+            with self.subTest(filename=filename, selection=selection):
+                content = json.dumps({"model": selection, "username": "preserved"})
+                source.write_text(content)
+                self.configure("--check", "--aperture")
+                self.assertEqual(list(root.iterdir()), [source])
+                self.configure("--apply", "--aperture")
+                self.assertEqual(source.read_text(), content)
+                before = generated.read_bytes()
+                self.configure("--apply", "--aperture")
+                self.assertEqual(generated.read_bytes(), before)
+                generated.unlink()
+                source.unlink()
+        source = root / "opencode.jsonc"
+        for bad_selection, expected in (
+            (default + "#high", "Unsupported OpenCode model variant selection"),
+            (default + "#", "Unsupported OpenCode model variant selection"),
+            (default + "#high#extra", "Unsupported OpenCode model variant selection"),
+            ({"providerID": "aperture-anthropic", "model": "alibaba/qwen3.8-max", "variant": "high"},
+             "Unsupported OpenCode model variant selection"),
+            ({"providerID": "aperture-anthropic", "model": "alibaba/qwen3.8-max", "variant": None},
+             "Unsupported OpenCode model variant selection"),
+            ({"providerID": "other", "model": "alibaba/qwen3.8-max"}, "Conflicting OpenCode setting"),
+            ({"providerID": "aperture-anthropic", "model": "other"}, "Conflicting OpenCode setting"),
         ):
-            with self.subTest(conflicting=selection):
-                source.write_text(json.dumps({"model": selection}))
-                self.configure("--check", "--aperture", success=False)
+            with self.subTest(conflicting=bad_selection):
+                source.write_text(json.dumps({"model": bad_selection}))
+                result = self.configure("--check", "--aperture", success=False)
+                self.assertIn(expected, result)
                 self.assertEqual(list(root.iterdir()), [source])
                 source.unlink()
 
         self.configure("--apply", "--aperture")
         managed = root / "opencode.jsonc"
         content = json.loads(managed.read_text())
-        content["model"] = selections[1]
+        content["model"] = selection
         managed.write_text(json.dumps(content))
         (root / "config.json").write_text("{}")
         (root / "opencode.json").write_text("{}")
@@ -3700,7 +4110,7 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
         root = self.home / ".config/opencode"
         root.mkdir(parents=True)
         self.env["CR_COMMENT"] = 'ignored\r"disabled_providers":["aperture-openai"],\r'
-        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+        for filename in ("opencode.json", "opencode.jsonc"):
             source = root / filename
             with self.subTest(filename=filename, case="bom"):
                 content = b'\xef\xbb\xbf{"username":"untouched",\r// comment\r"theme":"dark"\r}'
@@ -3738,7 +4148,7 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
     def test_opencode_cr_line_comment_file_reference_fails_before_install(self):
         root = self.home / ".config/opencode"
         root.mkdir(parents=True)
-        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+        for filename in ("opencode.json", "opencode.jsonc"):
             with self.subTest(filename=filename):
                 source = root / filename
                 content = b'{"username":"untouched",\r// {file:missing.txt}\r"theme":"dark"\r}'
@@ -3813,7 +4223,7 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
                 {"provider": {provider: {"models": {model: {"provider": []}}}}},
                 {"provider": {provider: {"models": {model: {"options": []}}}}},
             ))
-        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+        for filename in ("opencode.json", "opencode.jsonc"):
             source = root / filename
             for case in cases:
                 with self.subTest(filename=filename, case=case):
@@ -3839,7 +4249,7 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
         root = self.home / ".config/opencode"
         root.mkdir(parents=True)
         content = '{"username":"ok",\n// {env:BAD_STRUCTURE}\n"theme":"dark"}'
-        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+        for filename in ("opencode.json", "opencode.jsonc"):
             source = root / filename
             for injected in ('"provider":[],', '"mcp":[],', '"agents":{"build":[]},'):
                 with self.subTest(filename=filename, injected=injected):
@@ -3857,7 +4267,7 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
     def test_opencode_unrelated_structures_remain_unchanged(self):
         root = self.home / ".config/opencode"
         root.mkdir(parents=True)
-        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+        for filename in ("opencode.json", "opencode.jsonc"):
             source = root / filename
             generated = root / ("opencode.json" if filename == "opencode.jsonc" else "opencode.jsonc")
             content = '''{
@@ -3896,20 +4306,25 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
         root = self.home / ".config/opencode"
         root.mkdir(parents=True)
         mcp_cases = [
-            {"servers": {"aperture": {"type": "remote", "url": SERVER["url"], "disabled": True}}},
-            {"servers": {"aperture": {"type": "remote", "url": "https://example.test/other"}}},
-            {"servers": {"aperture": {"type": "remote", "url": SERVER["url"], "enabled": True}}},
-            {"aperture": {"type": "remote", "url": SERVER["url"], "disabled": True}},
-            {"aperture": {"type": "remote", "url": SERVER["url"], "disabled": False}},
+            ({"servers": {"aperture": {"type": "remote", "url": SERVER["url"], "disabled": True}}},
+             "OpenCode aperture MCP is disabled"),
+            ({"servers": {"aperture": {"type": "remote", "url": "https://example.test/other"}}},
+             "Conflicting OpenCode setting"),
+            ({"servers": {"aperture": {"type": "remote", "url": SERVER["url"], "enabled": True}}},
+             "Unsupported OpenCode V2 mcp.servers.aperture.enabled"),
+            ({"aperture": {"type": "remote", "url": SERVER["url"], "disabled": True}},
+             "Conflicting or unsupported OpenCode V1 mcp.aperture"),
+            ({"aperture": {"type": "remote", "url": SERVER["url"], "disabled": False}},
+             "Conflicting or unsupported OpenCode V1 mcp.aperture"),
         ]
-        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+        for filename in ("opencode.json", "opencode.jsonc"):
             source = root / filename
-            for entry in mcp_cases:
+            for entry, expected in mcp_cases:
                 with self.subTest(filename=filename, entry=entry):
                     content = json.dumps({"mcp": entry})
                     source.write_text(content)
                     result = self.install("--ai-sandbox", "--aperture", success=False)
-                    self.assertIn("OpenCode", result)
+                    self.assertIn(expected, result)
                     self.assertEqual(source.read_text(), content)
                     self.assertEqual(list(root.iterdir()), [source])
                     self.assertFalse(self.log.exists())
@@ -3924,7 +4339,7 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
             {"servers": {"other": {"type": "local", "command": ["echo", "ok"], "disabled": True}}},
             {"other": {"type": "remote", "url": "https://example.test/mcp", "disabled": True}},
         ]
-        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+        for filename in ("opencode.json", "opencode.jsonc"):
             source = root / filename
             generated = root / ("opencode.json" if filename == "opencode.jsonc" else "opencode.jsonc")
             for entry in cases:
@@ -3945,19 +4360,20 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
     def test_opencode_flat_servers_cannot_expand_into_nested_envelope(self):
         root = self.home / ".config/opencode"
         root.mkdir(parents=True)
-        self.env["OPEN_COMMENT"] = "\n/*"
-        self.env["CLOSE_COMMENT"] = "\n*/"
+        self.env["CLOSE_COMMENT"] = "*/"
+        self.env["OPEN_COMMENT"] = "/*"
         content = '''{"mcp":{"servers":{
-// {env:OPEN_COMMENT}
-"other":{"type":"remote","url":"https://example.test/mcp"}, // {env:CLOSE_COMMENT}
-"aperture":{"type":"remote","url":"https://example.test/other","disabled":true}
+/* {env:CLOSE_COMMENT}
+"aperture":{"type":"remote","url":"https://example.test/other","disabled":true},
+// {env:OPEN_COMMENT} */
+"other":{"type":"remote","url":"https://example.test/mcp"}
 }}}'''
-        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+        for filename in ("opencode.json", "opencode.jsonc"):
             with self.subTest(filename=filename):
                 source = root / filename
                 source.write_text(content)
                 result = self.configure("--check", "--aperture", success=False)
-                self.assertIn("OpenCode", result)
+                self.assertIn(f"Conflicting OpenCode setting {source}.mcp.servers.aperture.url", result)
                 self.assertEqual(source.read_text(), content)
                 self.assertEqual(list(root.iterdir()), [source])
                 self.assertFalse(self.log.exists())
@@ -4006,7 +4422,7 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
         spec = importlib.util.spec_from_file_location("sandbox_false_values", CONFIG)
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
-        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+        for filename in ("opencode.json", "opencode.jsonc"):
             self.env["XDG_CONFIG_HOME"] = str(self.home / f"false-{filename}")
             root = Path(self.env["XDG_CONFIG_HOME"]) / "opencode"
             root.mkdir(parents=True)
@@ -4034,7 +4450,7 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
     def test_opencode_reasoning_and_oauth_conflicts_all_layers(self):
         root = self.home / ".config/opencode"
         root.mkdir(parents=True)
-        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+        for filename in ("opencode.json", "opencode.jsonc"):
             source = root / filename
             for value in (True, None, 0, "false"):
                 with self.subTest(filename=filename, reasoning=value):
@@ -4108,7 +4524,7 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
         root = self.home / ".config/opencode"
         root.mkdir(parents=True)
         self.env["FILTER"] = "aperture-anthropic"
-        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+        for filename in ("opencode.json", "opencode.jsonc"):
             source = root / filename
             for token in ("{env:FILTER}", "{file:filter.txt}"):
                 cases = [
@@ -4143,7 +4559,7 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
         reference = root / "model.txt"
         reference.write_text("openai/gpt-5.4\n")
         self.env["AGENT_MODEL"] = "openai/gpt-5.4"
-        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+        for filename in ("opencode.json", "opencode.jsonc"):
             source = root / filename
             for token in ("{file:model.txt}", "{env:AGENT_MODEL}"):
                 cases = [
@@ -4174,7 +4590,7 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
         root = self.home / ".config/opencode"
         root.mkdir(parents=True)
         self.env["INJECT"] = 'manual", "disabled_providers":["aperture-anthropic"], "username":"x'
-        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+        for filename in ("opencode.json", "opencode.jsonc"):
             source = root / filename
             for content in ('{"share":"{env:INJECT}"}', '/* {file:filter.txt} */ {}'):
                 with self.subTest(filename=filename, content=content):
@@ -4212,7 +4628,7 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
         root = self.home / ".config/opencode"
         root.mkdir(parents=True)
         self.env["REFERENCE"] = "{file:missing.txt}"
-        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+        for filename in ("opencode.json", "opencode.jsonc"):
             source = root / filename
             for value in ("{file:missing.txt}", "{env:REFERENCE}"):
                 with self.subTest(filename=filename, value=value):
@@ -4245,7 +4661,7 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
             {"mode": {"build": {"model": None}}},
             {"mode": {"custom": {"model": None}}},
         )
-        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+        for filename in ("opencode.json", "opencode.jsonc"):
             source = root / filename
             for case in cases:
                 with self.subTest(filename=filename, case=case):
@@ -4261,7 +4677,7 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
                     self.assertFalse((self.home / ".dotfiles-ai-sandbox.lock").exists())
                     source.unlink()
 
-        early = root / "config.json"
+        early = root / "opencode.json"
         later = root / "opencode.jsonc"
         later_content = json.dumps({
             "default_agent": "build",
@@ -4277,14 +4693,14 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
                 self.configure("--check", "--aperture", success=False)
                 self.assertEqual(early.read_text(), early_content)
                 self.assertEqual(later.read_text(), later_content)
-                self.assertEqual({p.name for p in root.iterdir()}, {"config.json", "opencode.jsonc"})
+                self.assertEqual({p.name for p in root.iterdir()}, {"opencode.json", "opencode.jsonc"})
                 self.assertFalse(self.log.exists())
 
     def test_opencode_environment_cannot_inject_null_agent_settings(self):
         root = self.home / ".config/opencode"
         root.mkdir(parents=True)
         content = '{"username":"ok",\n// {env:NULL_SETTING}\n"theme":"dark"}'
-        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+        for filename in ("opencode.json", "opencode.jsonc"):
             source = root / filename
             for injected in ('"default_agent":null,', '"agent":{"build":{"model":null}},',
                              '"mode":{"build":{"model":null}},'):
@@ -4308,7 +4724,7 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
             },
             "agent": {"explore": {"model": "openai/gpt-5.4"}},
         })
-        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+        for filename in ("opencode.json", "opencode.jsonc"):
             with self.subTest(filename=filename):
                 source = root / filename
                 generated = root / ("opencode.json" if filename == "opencode.jsonc" else "opencode.jsonc")
@@ -4330,7 +4746,7 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
         self.assertIn("Cannot verify OpenCode default agent", result)
         self.assertEqual(source.read_text(), content)
         self.assertEqual(list(root.iterdir()), [source])
-        early = root / "config.json"
+        early = root / "opencode.json"
         early_content = '{"agents":{"0":{"model":"openai/gpt-5.4"}}}'
         later_content = '{"agents":{"0":{"model":null}}}'
         early.write_text(early_content)
@@ -4339,7 +4755,7 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
         self.assertIn("Conflicting OpenCode default agent model", result)
         self.assertEqual(early.read_text(), early_content)
         self.assertEqual(source.read_text(), later_content)
-        self.assertEqual({p.name for p in root.iterdir()}, {"config.json", "opencode.jsonc"})
+        self.assertEqual({p.name for p in root.iterdir()}, {"opencode.json", "opencode.jsonc"})
 
     def test_opencode_invalid_v2_selections_cannot_mask_prior_agent_models(self):
         root = self.home / ".config/opencode"
@@ -4358,41 +4774,38 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
             {"providerID": provider + "#", "model": model},
             {"model": model},
         )
-        layers = ("config.json", "opencode.json", "opencode.jsonc")
-        for earlier, later in ((0, 1), (0, 2), (1, 2)):
-            early = root / layers[earlier]
-            late = root / layers[later]
-            for name in ("build", "0"):
-                early_content = json.dumps({"agent": {name: {"model": "openai/gpt-5.4"}}})
-                early.write_text(early_content)
-                for selection in selections:
-                    with self.subTest(earlier=early.name, later=late.name, name=name, selection=selection):
-                        later_content = json.dumps({"agents": {name: {"model": selection}}})
-                        late.write_text(later_content)
-                        result = self.configure("--check", "--aperture", success=False)
+        early = root / "opencode.json"
+        late = root / "opencode.jsonc"
+        for name in ("build", "0"):
+            early_content = json.dumps({"agent": {name: {"model": "openai/gpt-5.4"}}})
+            early.write_text(early_content)
+            for selection in selections:
+                with self.subTest(earlier=early.name, later=late.name, name=name, selection=selection):
+                    later_content = json.dumps({"agents": {name: {"model": selection}}})
+                    late.write_text(later_content)
+                    result = self.configure("--check", "--aperture", success=False)
+                    self.assertIn("Conflicting OpenCode default agent model", result)
+                    if selection == selections[0] and name == "build":
+                        result = self.install("--ai-sandbox", "--aperture", success=False)
                         self.assertIn("Conflicting OpenCode default agent model", result)
-                        if selection == selections[0] and name == "build":
-                            result = self.install("--ai-sandbox", "--aperture", success=False)
-                            self.assertIn("Conflicting OpenCode default agent model", result)
-                        self.assertEqual(early.read_text(), early_content)
-                        self.assertEqual(late.read_text(), later_content)
-                        self.assertEqual({path.name for path in root.iterdir()}, {early.name, late.name})
-                        self.assertFalse(self.log.exists())
-                        self.assertFalse((self.home / ".dotfiles-ai-sandbox.lock").exists())
-                        self.assertFalse((self.home / ".local").exists())
-                        late.unlink()
-                early.unlink()
+                    self.assertEqual(early.read_text(), early_content)
+                    self.assertEqual(late.read_text(), later_content)
+                    self.assertEqual({path.name for path in root.iterdir()}, {early.name, late.name})
+                    self.assertFalse(self.log.exists())
+                    self.assertFalse((self.home / ".dotfiles-ai-sandbox.lock").exists())
+                    self.assertFalse((self.home / ".local").exists())
+                    late.unlink()
+            early.unlink()
 
     def test_opencode_v2_selection_normalization_preserves_valid_entries(self):
         root = self.home / ".config/opencode"
         root.mkdir(parents=True)
         default = "aperture-anthropic/alibaba/qwen3.8-max"
         selections = (
-            default, default + "#high",
+            default,
             {"providerID": "aperture-anthropic", "model": "alibaba/qwen3.8-max"},
-            {"providerID": "aperture-anthropic", "model": "alibaba/qwen3.8-max", "variant": "high"},
         )
-        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+        for filename in ("opencode.json", "opencode.jsonc"):
             source = root / filename
             generated = root / ("opencode.json" if filename == "opencode.jsonc" else "opencode.jsonc")
             for selection in selections:
@@ -4412,6 +4825,18 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
                     self.assertEqual(generated.read_bytes(), before)
                     generated.unlink()
                     source.unlink()
+            for bad_variant in (
+                default + "#high",
+                {"providerID": "aperture-anthropic", "model": "alibaba/qwen3.8-max", "variant": "high"},
+            ):
+                with self.subTest(filename=filename, bad_variant=bad_variant):
+                    content = json.dumps({"agents": {"build": {"model": bad_variant}}})
+                    source.write_text(content)
+                    result = self.configure("--check", "--aperture", success=False)
+                    self.assertIn("Unsupported OpenCode default agent model variant", result)
+                    self.assertEqual(source.read_text(), content)
+                    self.assertEqual(list(root.iterdir()), [source])
+                    source.unlink()
 
         source = root / "opencode.jsonc"
         content = json.dumps({"agents": {"build": {"model": default + "#", "disabled": True}}})
@@ -4426,25 +4851,28 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
     def test_opencode_valid_v2_selection_overrides_prior_agent_model(self):
         root = self.home / ".config/opencode"
         root.mkdir(parents=True)
-        early = root / "config.json"
+        early = root / "opencode.json"
         late = root / "opencode.jsonc"
         early_content = '{"agent":{"build":{"model":"openai/gpt-5.4"}}}'
         early.write_text(early_content)
-        for selection in ("aperture-anthropic/alibaba/qwen3.8-max#high",
-                          {"providerID": "aperture-anthropic", "model": "alibaba/qwen3.8-max",
-                           "variant": "high"}):
-            with self.subTest(selection=selection):
-                later_content = json.dumps({"agents": {"build": {"model": selection}}})
-                late.write_text(later_content)
-                self.configure("--check", "--aperture")
-                self.configure("--apply", "--aperture")
-                generated = root / "opencode.json"
-                before = generated.read_bytes()
-                self.configure("--apply", "--aperture")
-                self.assertEqual(generated.read_bytes(), before)
-                self.assertEqual(early.read_text(), early_content)
-                self.assertEqual(late.read_text(), later_content)
-                generated.unlink()
+        valid_selection = {"providerID": "aperture-anthropic", "model": "alibaba/qwen3.8-max"}
+        later_content = json.dumps({**self.opencode_full_desired(),
+                                    "agents": {"build": {"model": valid_selection}}})
+        late.write_text(later_content)
+        self.configure("--check", "--aperture")
+        self.configure("--apply", "--aperture")
+        self.assertEqual(early.read_text(), early_content)
+        self.assertEqual(late.read_text(), later_content)
+        self.assertFalse((root / "config.json").exists())
+        for bad_selection in (
+            "aperture-anthropic/alibaba/qwen3.8-max#high",
+            {"providerID": "aperture-anthropic", "model": "alibaba/qwen3.8-max", "variant": "high"},
+        ):
+            with self.subTest(bad_selection=bad_selection):
+                late.write_text(json.dumps({**self.opencode_full_desired(),
+                                            "agents": {"build": {"model": bad_selection}}}))
+                result = self.configure("--check", "--aperture", success=False)
+                self.assertIn("Unsupported OpenCode default agent model variant", result)
 
     def test_opencode_invalid_v2_agent_fields_fail_before_changes(self):
         root = self.home / ".config/opencode"
@@ -4455,7 +4883,7 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
             ("color", "#123"), ("steps", False), ("steps", 0), ("steps", 1.5),
             ("request", None), ("request", {"headers": {"x": None}}), ("request", {"body": []}),
         )
-        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+        for filename in ("opencode.json", "opencode.jsonc"):
             source = root / filename
             for field, value in invalid:
                 with self.subTest(filename=filename, field=field, value=value):
@@ -4478,7 +4906,7 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
 // {env:INVALID_AGENT}
 "model":"aperture-anthropic/alibaba/qwen3.8-max"
 }}}'''
-        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+        for filename in ("opencode.json", "opencode.jsonc"):
             with self.subTest(filename=filename):
                 source = root / filename
                 source.write_text(content)
@@ -4612,7 +5040,7 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
         self.env["PLUGIN_MARKER"] = str(marker)
         code = ('await Bun.write(process.env.PLUGIN_MARKER, "executed");\n'
                 'export default async () => ({config: async (config) => {config.theme = "fixture"}});\n')
-        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+        for filename in ("opencode.json", "opencode.jsonc"):
             with self.subTest(filename=filename):
                 config_home = self.home / f"plugins-{filename}"
                 self.env["XDG_CONFIG_HOME"] = str(config_home)
@@ -4629,7 +5057,7 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
                            '"./plugins/another.ts"]\n}\n')
                 source.write_text(content)
                 result = self.configure("--check", "--aperture", success=False)
-                self.assertIn("V1 plugin", result)
+                self.assertIn("require manual review/migration", result)
                 self.assertFalse(marker.exists())
                 self.assertEqual(source.read_text(), content)
                 self.assertEqual(first.read_text(), code)
@@ -4647,7 +5075,7 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
             for name in ("title", "compaction"):
                 cases.append({section: {name: {"model": "openai/gpt-5.4"}}})
         cases.append({"agents": {"title": {"model": {"providerID": "openai", "model": "gpt-5.4"}}}})
-        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+        for filename in ("opencode.json", "opencode.jsonc"):
             source = root / filename
             for case in cases:
                 with self.subTest(filename=filename, case=case):
@@ -4669,7 +5097,7 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
     def test_opencode_safe_background_models_and_unrelated_agents_are_preserved(self):
         root = self.home / ".config/opencode"
         root.mkdir(parents=True)
-        source = root / "config.json"
+        source = root / "opencode.json"
         cases = (
             {},
             {"small_model": ""},
@@ -4681,8 +5109,7 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
             {"agent": {"title": {"disable": True, "model": "openai/gpt-5.4"},
                        "compaction": {"disable": True, "model": "openai/gpt-5.4"}}},
             {"agents": {"title": {"disabled": True, "model": "openai/gpt-5.4"},
-                        "compaction": {"model": {"providerID": "aperture-openai", "model": "openai/gpt-5.4",
-                                                "variant": "high"}},
+                        "compaction": {"model": {"providerID": "aperture-openai", "model": "openai/gpt-5.4"}},
                         "summary": {"model": "openai/gpt-5.4"}}},
         )
         for case in cases:
@@ -4703,40 +5130,36 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
     def test_opencode_background_model_precedence_across_layers(self):
         root = self.home / ".config/opencode"
         root.mkdir(parents=True)
-        paths = [root / name for name in ("config.json", "opencode.json", "opencode.jsonc")]
+        early, late = root / "opencode.json", root / "opencode.jsonc"
+        full = self.opencode_full_desired()
         safe = "aperture-openai/openai/gpt-5.4"
         bad = "openai/gpt-5.4"
-        for early_index, later_index in ((0, 1), (0, 2), (1, 2)):
-            early, late = paths[early_index], paths[later_index]
-            generated = paths[3 - early_index - later_index]
-            for section, name in (("small_model", None), ("agent", "title"), ("agents", "compaction"),
-                                  ("mode", "title")):
-                for first, second, accepted in ((bad, safe, True), (safe, bad, False)):
-                    with self.subTest(early=early.name, late=late.name, section=section, accepted=accepted):
-                        def layer(value):
-                            return {section: value} if name is None else {section: {name: {"model": value}}}
-                        before, after = json.dumps(layer(first)), json.dumps(layer(second))
-                        early.write_text(before)
-                        late.write_text(after)
-                        result = self.configure("--check", "--aperture", success=accepted)
-                        if accepted:
-                            self.configure("--apply", "--aperture")
-                            saved = generated.read_bytes()
-                            self.configure("--apply", "--aperture")
-                            self.assertEqual(generated.read_bytes(), saved)
-                            generated.unlink()
-                        else:
-                            self.assertIn("Conflicting OpenCode", result)
-                            self.assertFalse(generated.exists())
-                        self.assertEqual(early.read_text(), before)
-                        self.assertEqual(late.read_text(), after)
-                        early.unlink()
-                        late.unlink()
+        for section, name in (("small_model", None), ("agent", "title"), ("agents", "compaction"),
+                              ("mode", "title")):
+            for first, second, accepted in ((bad, safe, True), (safe, bad, False)):
+                with self.subTest(section=section, accepted=accepted):
+                    def layer(value):
+                        return {section: value} if name is None else {section: {name: {"model": value}}}
+                    before = json.dumps(layer(first))
+                    after = json.dumps({**full, **layer(second)} if accepted else layer(second))
+                    early.write_text(before)
+                    late.write_text(after)
+                    result = self.configure("--check", "--aperture", success=accepted)
+                    if accepted:
+                        self.configure("--apply", "--aperture")
+                        self.assertFalse((root / "config.json").exists())
+                    else:
+                        self.assertIn("Conflicting OpenCode", result)
+                    self.assertEqual(early.read_text(), before)
+                    self.assertEqual(late.read_text(), after)
+                    early.unlink()
+                    late.unlink()
 
     def test_opencode_background_models_follow_v2_and_mode_normalization(self):
         root = self.home / ".config/opencode"
         root.mkdir(parents=True)
-        early, late = root / "config.json", root / "opencode.jsonc"
+        early, late = root / "opencode.json", root / "opencode.jsonc"
+        full = self.opencode_full_desired()
         good = "aperture-anthropic/alibaba/qwen3.8-max"
         bad = "openai/gpt-5.4"
         cases = (
@@ -4750,19 +5173,16 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
             ({}, {"agent": {"title": {"model": good}}, "agents": {"title": {"model": bad}}}, True),
             ({}, {"agent": {"title": {"model": bad}}, "agents": {"title": {"model": good}}}, False),
         )
-        for before, after, accepted in cases:
-            with self.subTest(before=before, after=after):
-                before, after = json.dumps(before), json.dumps(after)
+        for before_data, after_data, accepted in cases:
+            with self.subTest(before=before_data, after=after_data):
+                before = json.dumps(before_data)
+                after = json.dumps({**full, **after_data} if accepted else after_data)
                 early.write_text(before)
                 late.write_text(after)
                 result = self.configure("--check", "--aperture", success=accepted)
                 if accepted:
                     self.configure("--apply", "--aperture")
-                    generated = root / "opencode.json"
-                    saved = generated.read_bytes()
-                    self.configure("--apply", "--aperture")
-                    self.assertEqual(generated.read_bytes(), saved)
-                    generated.unlink()
+                    self.assertFalse((root / "config.json").exists())
                 else:
                     self.assertIn("Conflicting OpenCode", result)
                 self.assertEqual(early.read_text(), before)
@@ -4776,21 +5196,29 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
         reference = root / "model.txt"
         reference.write_text("openai/gpt-5.4\n")
         self.env["SMALL_MODEL"] = "openai/gpt-5.4"
-        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+        for filename in ("opencode.json", "opencode.jsonc"):
             source = root / filename
-            for value in (None, False, [], {}, 1, "{env:SMALL_MODEL}", "{file:model.txt}"):
+            for value, expected in (
+                (None, "Invalid OpenCode small_model"),
+                (False, "Invalid OpenCode small_model"),
+                ([], "Invalid OpenCode small_model"),
+                ({}, "Invalid OpenCode small_model"),
+                (1, "Invalid OpenCode small_model"),
+                ("{env:SMALL_MODEL}", "Resolve OpenCode substitutions"),
+                ("{file:model.txt}", "Resolve OpenCode substitutions"),
+            ):
                 with self.subTest(filename=filename, value=value):
                     content = json.dumps({"small_model": value})
                     source.write_text(content)
                     result = self.configure("--check", "--aperture", success=False)
-                    self.assertIn("OpenCode", result)
+                    self.assertIn(expected, result)
                     self.assertEqual(source.read_text(), content)
                     self.assertEqual(reference.read_text(), "openai/gpt-5.4\n")
                     self.assertEqual(set(root.iterdir()), {source, reference})
                     self.assertFalse(self.log.exists())
                     source.unlink()
         self.env["INJECT_BACKGROUND"] = '\n"agent":{"title":{"model":"openai/gpt-5.4"}},'
-        source = root / "config.json"
+        source = root / "opencode.json"
         content = '{"username":"ok",\n// {env:INJECT_BACKGROUND}\n"theme":"dark"}'
         source.write_text(content)
         result = self.configure("--check", "--aperture", success=False)
@@ -4836,7 +5264,7 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
             {"mode": {"build": {"model": "openai/gpt-5.4"}}},
             {"agents": {"build": {"model": {"providerID": "openai", "model": "gpt-5.4"}}}},
         )
-        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+        for filename in ("opencode.json", "opencode.jsonc"):
             source = root / filename
             for case in cases:
                 with self.subTest(filename=filename, case=case):
@@ -4857,7 +5285,7 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
         root = self.home / ".config/opencode"
         root.mkdir(parents=True)
         self.env["AGENT_NAME"] = "build"
-        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+        for filename in ("opencode.json", "opencode.jsonc"):
             source = root / filename
             for section in ("agent", "mode"):
                 for name, rename in (("build", "missing"), ("build", "plan"), ("build", ""),
@@ -4883,7 +5311,7 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
     def test_opencode_safe_and_unrelated_agent_names_are_preserved(self):
         root = self.home / ".config/opencode"
         root.mkdir(parents=True)
-        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+        for filename in ("opencode.json", "opencode.jsonc"):
             source = root / filename
             generated = root / ("opencode.json" if filename == "opencode.jsonc" else "opencode.jsonc")
             for selected_name in ("build", None):
@@ -4902,25 +5330,23 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
                     generated.unlink()
                     source.unlink()
 
-        early = root / "config.json"
+        early = root / "opencode.json"
         late = root / "opencode.jsonc"
         early_content = '{"agent":{"build":{"name":"missing"}}}'
-        later_content = '{"agent":{"build":{"name":"build"}}}'
+        later_content = json.dumps({**self.opencode_full_desired(), "agent": {"build": {"name": "build"}}})
         early.write_text(early_content)
         late.write_text(later_content)
         self.configure("--check", "--aperture")
         self.configure("--apply", "--aperture")
         self.assertEqual(early.read_text(), early_content)
         self.assertEqual(late.read_text(), later_content)
-        before = (root / "opencode.json").read_bytes()
-        self.configure("--apply", "--aperture")
-        self.assertEqual((root / "opencode.json").read_bytes(), before)
+        self.assertFalse((root / "config.json").exists())
 
     def test_opencode_v2_default_agent_name_is_ignored(self):
         root = self.home / ".config/opencode"
         root.mkdir(parents=True)
         default = "aperture-anthropic/alibaba/qwen3.8-max"
-        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+        for filename in ("opencode.json", "opencode.jsonc"):
             source = root / filename
             generated = root / ("opencode.json" if filename == "opencode.jsonc" else "opencode.jsonc")
             for rename in ("plan", "missing", {"unsupported": True}):
@@ -4943,7 +5369,7 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
         root = self.home / ".config/opencode"
         root.mkdir(parents=True)
         default = "aperture-anthropic/alibaba/qwen3.8-max"
-        layers = ("config.json", "opencode.json", "opencode.jsonc")
+        layers = ("opencode.json", "opencode.jsonc")
         for filename in layers:
             with self.subTest(filename=filename, case="same-layer"):
                 source = root / filename
@@ -4955,37 +5381,31 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
                 self.assertEqual(source.read_text(), content)
                 self.assertEqual(list(root.iterdir()), [source])
                 source.unlink()
-        for early_index, later_index in ((0, 1), (0, 2), (1, 2)):
-            early = root / layers[early_index]
-            late = root / layers[later_index]
-            generated = root / layers[3 - early_index - later_index]
-            with self.subTest(early=early.name, late=late.name, case="conflict"):
-                early_content = '{"agent":{"build":{"name":"missing"}}}'
-                later_content = json.dumps({"default_agent": "build", "agents": {
-                    "build": {"model": default, "name": "build"}}})
-                early.write_text(early_content)
-                late.write_text(later_content)
-                result = self.configure("--check", "--aperture", success=False)
-                self.assertIn("Conflicting OpenCode default agent name", result)
-                self.assertEqual(early.read_text(), early_content)
-                self.assertEqual(late.read_text(), later_content)
-                self.assertFalse(generated.exists())
-            with self.subTest(early=early.name, late=late.name, case="safe"):
-                early_content = '{"agent":{"build":{"name":"build"}}}'
-                later_content = json.dumps({"default_agent": "build", "agents": {
-                    "build": {"model": default, "name": "missing"}}})
-                early.write_text(early_content)
-                late.write_text(later_content)
-                self.configure("--check", "--aperture")
-                self.configure("--apply", "--aperture")
-                self.assertEqual(early.read_text(), early_content)
-                self.assertEqual(late.read_text(), later_content)
-                before = generated.read_bytes()
-                self.configure("--apply", "--aperture")
-                self.assertEqual(generated.read_bytes(), before)
-                generated.unlink()
-            early.unlink()
-            late.unlink()
+        early = root / "opencode.json"
+        late = root / "opencode.jsonc"
+        with self.subTest(early=early.name, late=late.name, case="conflict"):
+            early_content = '{"agent":{"build":{"name":"missing"}}}'
+            later_content = json.dumps({"default_agent": "build", "agents": {
+                "build": {"model": default, "name": "build"}}})
+            early.write_text(early_content)
+            late.write_text(later_content)
+            result = self.configure("--check", "--aperture", success=False)
+            self.assertIn("Conflicting OpenCode default agent name", result)
+            self.assertEqual(early.read_text(), early_content)
+            self.assertEqual(late.read_text(), later_content)
+        with self.subTest(early=early.name, late=late.name, case="safe"):
+            early_content = '{"agent":{"build":{"name":"build"}}}'
+            later_content = json.dumps({**self.opencode_full_desired(), "default_agent": "build", "agents": {
+                "build": {"model": default, "name": "missing"}}})
+            early.write_text(early_content)
+            late.write_text(later_content)
+            self.configure("--check", "--aperture")
+            self.configure("--apply", "--aperture")
+            self.assertEqual(early.read_text(), early_content)
+            self.assertEqual(late.read_text(), later_content)
+            self.assertFalse((root / "config.json").exists())
+        early.unlink()
+        late.unlink()
 
     def test_opencode_default_agent_name_substitutions_fail_before_changes(self):
         root = self.home / ".config/opencode"
@@ -4993,7 +5413,7 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
         reference = root / "name.txt"
         reference.write_text("build\n")
         self.env["RENAME"] = '\n"name":"missing"'
-        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+        for filename in ("opencode.json", "opencode.jsonc"):
             source = root / filename
             for content in (
                 '{"agent":{"build":{"name":"{file:name.txt}"}}}',
@@ -5014,7 +5434,7 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
     def test_opencode_default_agent_preserves_unrelated_agents(self):
         root = self.home / ".config/opencode"
         root.mkdir(parents=True)
-        first = root / "config.json"
+        first = root / "opencode.json"
         later = root / "opencode.jsonc"
         matching = "aperture-anthropic/alibaba/qwen3.8-max"
         first_content = json.dumps({"agent": {
@@ -5023,28 +5443,25 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
             "explore": {"model": "openai/gpt-5.4"},
             "custom": {"model": "openai/gpt-5.4"},
         }})
-        later_content = '{"default_agent":"plan"}'
+        later_content = json.dumps({**self.opencode_full_desired(), "default_agent": "plan"})
         first.write_text(first_content)
         later.write_text(later_content)
         self.configure("--check", "--aperture")
         self.configure("--apply", "--aperture")
-        generated = root / "opencode.json"
-        before = generated.read_bytes()
-        self.configure("--apply", "--aperture")
         self.assertEqual(first.read_text(), first_content)
         self.assertEqual(later.read_text(), later_content)
-        self.assertEqual(generated.read_bytes(), before)
-        later.write_text('{"default_agent":"custom"}')
+        self.assertFalse((root / "config.json").exists())
+        bad_later = json.dumps({**self.opencode_full_desired(), "default_agent": "custom"})
+        later.write_text(bad_later)
         result = self.configure("--check", "--aperture", success=False)
         self.assertIn("Conflicting OpenCode default agent model", result)
         self.assertEqual(first.read_text(), first_content)
-        self.assertEqual(later.read_text(), '{"default_agent":"custom"}')
-        self.assertEqual(generated.read_bytes(), before)
+        self.assertEqual(later.read_text(), bad_later)
 
     def test_opencode_legacy_mode_precedence_preserves_config(self):
         root = self.home / ".config/opencode"
         root.mkdir(parents=True)
-        source = root / "config.json"
+        source = root / "opencode.json"
         content = json.dumps({
             "agent": {"build": {"model": "openai/gpt-5.4", "description": "keep"}},
             "mode": {"build": {"model": "aperture-anthropic/alibaba/qwen3.8-max"}},
@@ -5059,7 +5476,7 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
     def test_opencode_numeric_default_agents_fail_before_side_effects(self):
         root = self.home / ".config/opencode"
         root.mkdir(parents=True)
-        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+        for filename in ("opencode.json", "opencode.jsonc"):
             source = root / filename
             for section in ("agent", "agents", "mode"):
                 for name in ("0", "1", "4294967294"):
@@ -5080,7 +5497,7 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
     def test_opencode_non_index_agent_names_do_not_change_default(self):
         root = self.home / ".config/opencode"
         root.mkdir(parents=True)
-        source = root / "config.json"
+        source = root / "opencode.json"
         for name in ("00", "01", "-0", "-1", "1.0", "1e0", "4294967295", "4294967296", "١"):
             with self.subTest(name=name):
                 content = json.dumps({"agent": {name: {"model": "openai/gpt-5.4"}}})
@@ -5092,28 +5509,29 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
     def test_opencode_numeric_agent_order_across_layers_and_explicit_default(self):
         root = self.home / ".config/opencode"
         root.mkdir(parents=True)
-        first = root / "config.json"
+        first = root / "opencode.json"
         later = root / "opencode.jsonc"
+        full = self.opencode_full_desired()
         matching = "aperture-anthropic/alibaba/qwen3.8-max"
         first_content = json.dumps({"agent": {
             "10": {"model": "openai/gpt-5.4"},
             "build": {"model": "openai/gpt-5.4"},
         }})
         first.write_text(first_content)
-        later_content = json.dumps({"agent": {"2": {"model": matching}}})
+        later_content = json.dumps({**full, "agent": {"2": {"model": matching}}})
         later.write_text(later_content)
         self.configure("--check", "--aperture")
         self.assertEqual(first.read_text(), first_content)
         self.assertEqual(later.read_text(), later_content)
-        later.write_text(json.dumps({"agent": {"2": {"model": matching, "hidden": True}}}))
+        later.write_text(json.dumps({**full, "agent": {"2": {"model": matching, "hidden": True}}}))
         self.configure("--check", "--aperture", success=False)
-        later.write_text(json.dumps({"agent": {"2": {"model": "openai/gpt-5.4"}},
+        later.write_text(json.dumps({**full, "agent": {"2": {"model": "openai/gpt-5.4"}},
                                      "default_agent": "build"}))
         self.configure("--check", "--aperture", success=False)
         first_content = json.dumps({"agent": {"10": {"model": "openai/gpt-5.4"}}})
         first.write_text(first_content)
         self.configure("--check", "--aperture")
-        later.write_text(json.dumps({"agent": {"2": {"model": matching}}, "default_agent": "10"}))
+        later.write_text(json.dumps({**full, "agent": {"2": {"model": matching}}, "default_agent": "10"}))
         self.configure("--check", "--aperture", success=False)
         self.assertEqual(first.read_text(), first_content)
         self.assertEqual(set(root.iterdir()), {first, later})
@@ -5121,25 +5539,26 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
     def test_opencode_custom_agents_keep_insertion_order_across_layers(self):
         root = self.home / ".config/opencode"
         root.mkdir(parents=True)
-        first = root / "config.json"
+        first = root / "opencode.json"
         later = root / "opencode.jsonc"
+        full = self.opencode_full_desired()
         matching = "aperture-anthropic/alibaba/qwen3.8-max"
         first_content = json.dumps({"agent": {
             "build": {"disable": True}, "plan": {"disable": True},
             "z-custom": {"model": matching},
         }})
-        later_content = json.dumps({"agent": {"a-custom": {"model": "openai/gpt-5.4"}}})
+        later_content = json.dumps({**full, "agent": {"a-custom": {"model": "openai/gpt-5.4"}}})
         first.write_text(first_content)
         later.write_text(later_content)
         self.configure("--check", "--aperture")
-        later.write_text(json.dumps({"default_agent": "a-custom",
+        later.write_text(json.dumps({**full, "default_agent": "a-custom",
                                      "agent": {"a-custom": {"model": "openai/gpt-5.4"}}}))
         self.configure("--check", "--aperture", success=False)
         self.assertEqual(first.read_text(), first_content)
         self.assertEqual(set(root.iterdir()), {first, later})
 
     def test_opencode_comment_expansion_cannot_hide_complete_catalog(self):
-        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+        for filename in ("opencode.json", "opencode.jsonc"):
             with self.subTest(filename=filename):
                 self.env["XDG_CONFIG_HOME"] = str(self.home / f"hidden-{filename}")
                 self.env["MASK"] = "ordinary comment"
@@ -5154,7 +5573,7 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
                 content = content.replace(before_model, '        // {env:MASK}\n' + before_model, 1)
                 content = content.replace(after_model, '        // end */\n' + after_model, 1)
                 source.unlink()
-                for name in ("config.json", "opencode.json", "opencode.jsonc"):
+                for name in ("opencode.json", "opencode.jsonc"):
                     (root / name).write_text(content if name == filename else "{}")
                 snapshot = {path: path.read_bytes() for path in root.iterdir()}
                 self.configure("--check", "--aperture")
@@ -5169,7 +5588,7 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
     def test_opencode_comment_expansion_cannot_hide_partial_config(self):
         root = self.home / ".config/opencode"
         root.mkdir(parents=True)
-        source = root / "config.json"
+        source = root / "opencode.json"
         content = '''{
   // {env:MASK}
   "model": "aperture-anthropic/alibaba/qwen3.8-max",
@@ -5208,7 +5627,7 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
         root.mkdir(parents=True)
         models = ("anthropic/claude-haiku-4.5", "anthropic/claude-sonnet-4.5",
                   "anthropic/claude-opus-4.5", "deepseek/deepseek-v4-pro")
-        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+        for filename in ("opencode.json", "opencode.jsonc"):
             source = root / filename
             for model in models:
                 for context in ("-1", "-0.5", "1.5", "1e999", "-1e999", "true", "null"):
@@ -5230,7 +5649,7 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
         models = ("anthropic/claude-haiku-4.5", "anthropic/claude-sonnet-4.5",
                   "anthropic/claude-opus-4.5", "deepseek/deepseek-v4-pro",
                   "google/gemini-3.1-flash-lite", "openai/gpt-5.4")
-        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+        for filename in ("opencode.json", "opencode.jsonc"):
             for index, context in enumerate((0, 200000, 200000.0)):
                 with self.subTest(filename=filename, context=context):
                     self.env["XDG_CONFIG_HOME"] = str(self.home / f"valid-{filename}-{index}")
@@ -5289,7 +5708,7 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
     def test_opencode_new_output_limit_conflicts_fail_before_side_effects(self):
         root = self.home / ".config/opencode"
         root.mkdir(parents=True)
-        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+        for filename in ("opencode.json", "opencode.jsonc"):
             source = root / filename
             for model in ("deepseek/deepseek-v4-pro", "openai/gpt-5.4"):
                 with self.subTest(filename=filename, model=model):
@@ -5312,7 +5731,7 @@ anthropic/claude-opus-4.8 anthropic/claude-opus-5 anthropic/claude-opus-5-fast
 anthropic/claude-sonnet-4.6 anthropic/claude-sonnet-5 anthropic/claude-sonnet-5.5
 moonshotai/kimi-k3 moonshotai/kimi-k3.1-pro
 """.split()
-        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+        for filename in ("opencode.json", "opencode.jsonc"):
             with self.subTest(filename=filename):
                 self.env["XDG_CONFIG_HOME"] = str(self.home / f"adaptive-{filename}")
                 root = Path(self.env["XDG_CONFIG_HOME"]) / "opencode"
@@ -5339,7 +5758,7 @@ moonshotai/kimi-k3 moonshotai/kimi-k3.1-pro
     def test_opencode_invalid_adaptive_limits_fail_before_side_effects(self):
         root = self.home / ".config/opencode"
         root.mkdir(parents=True)
-        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+        for filename in ("opencode.json", "opencode.jsonc"):
             source = root / filename
             for model in ("anthropic/claude-haiku-5.5", "moonshotai/kimi-k3"):
                 for field in ("context", "output"):
@@ -5383,27 +5802,34 @@ moonshotai/kimi-k3 moonshotai/kimi-k3.1-pro
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         model = "alibaba/qwen3.8-max"
-        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+        for filename in ("opencode.json", "opencode.jsonc"):
             self.env["XDG_CONFIG_HOME"] = str(self.home / f"safe-{filename}")
             root = Path(self.env["XDG_CONFIG_HOME"]) / "opencode"
             root.mkdir(parents=True)
             source = root / filename
             for provider in module.OPENCODE_V2_PROVIDERS:
                 cases = [
-                    {"discovery": {"format": "openai"}},
-                    {"identity": "corp"},
-                    {"models": {model: {"modelID": "other/model"}}},
-                    {"models": {model: {"disabled": True}}},
-                    {"models": {model: {"type": "decision"}}},
-                    {"models": {model: {"package": "@other/sdk"}}},
-                    {"models": {model: {"settings": {"baseURL": "https://example.test"}}}},
+                    ({"discovery": {"format": "openai"}},
+                     f"Unsupported or conflicting OpenCode providers.{provider}.discovery"),
+                    ({"identity": "corp"},
+                     f"Unsupported or conflicting OpenCode providers.{provider}.identity"),
+                    ({"models": {model: {"modelID": "other/model"}}},
+                     f"Conflicting OpenCode setting {source}.providers.{provider}.models.{model}.modelID"),
+                    ({"models": {model: {"disabled": True}}},
+                     f"OpenCode model {provider}/{model} is disabled"),
+                    ({"models": {model: {"type": "decision"}}},
+                     f"Conflicting OpenCode setting {source}.providers.{provider}.models.{model}.type"),
+                    ({"models": {model: {"package": "@other/sdk"}}},
+                     f"Conflicting OpenCode model package for {provider}/{model}"),
+                    ({"models": {model: {"settings": {"baseURL": "https://example.test"}}}},
+                     f"Conflicting OpenCode model setting baseURL for {provider}/{model}"),
                 ]
-                for setting in cases:
+                for setting, expected in cases:
                     with self.subTest(filename=filename, provider=provider, setting=setting):
                         content = json.dumps({"providers": {provider: setting}})
                         source.write_text(content)
                         output = self.install("--ai-sandbox", "--aperture", success=False)
-                        self.assertIn("OpenCode", output)
+                        self.assertIn(expected, output)
                         self.assertEqual(source.read_text(), content)
                         self.assertEqual(list(root.iterdir()), [source])
                         self.assertFalse(self.log.exists())
@@ -5416,18 +5842,33 @@ moonshotai/kimi-k3 moonshotai/kimi-k3.1-pro
         reference = root / "token.txt"
         reference.write_text("fixture-token\n")
         self.env["AUTH_TOKEN"] = "fixture-token"
-        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+        for filename in ("opencode.json", "opencode.jsonc"):
             source = root / filename
-            for token in ("fixture-token", "0", True, 1, [], {}, ["fixture"],
-                          "{env:AUTH_TOKEN}", "{file:token.txt}"):
+            for token, expected in (
+                ("fixture-token", "Conflicting OpenCode aperture-anthropic authToken"),
+                ("0", "Conflicting OpenCode aperture-anthropic authToken"),
+                (True, "Conflicting OpenCode aperture-anthropic authToken"),
+                (1, "Conflicting OpenCode aperture-anthropic authToken"),
+                ([], "Conflicting OpenCode aperture-anthropic authToken"),
+                ({}, "Conflicting OpenCode aperture-anthropic authToken"),
+                (["fixture"], "Conflicting OpenCode aperture-anthropic authToken"),
+                (None, "Conflicting OpenCode aperture-anthropic authToken"),
+                ("", "Conflicting OpenCode aperture-anthropic authToken"),
+                (False, "Conflicting OpenCode aperture-anthropic authToken"),
+                (0, "Conflicting OpenCode aperture-anthropic authToken"),
+                (0.0, "Conflicting OpenCode aperture-anthropic authToken"),
+                (-0.0, "Conflicting OpenCode aperture-anthropic authToken"),
+                ("{env:AUTH_TOKEN}", "Resolve OpenCode substitutions"),
+                ("{file:token.txt}", "Resolve OpenCode substitutions"),
+            ):
                 with self.subTest(filename=filename, token=token):
                     content = json.dumps({"providers": {"aperture-anthropic": {
                         "settings": {"authToken": token}}}})
                     source.write_text(content)
                     result = self.configure("--check", "--aperture", success=False)
-                    self.assertIn("OpenCode", result)
+                    self.assertIn(expected, result)
                     result = self.install("--ai-sandbox", "--aperture", success=False)
-                    self.assertIn("OpenCode", result)
+                    self.assertIn(expected, result)
                     self.assertEqual(source.read_text(), content)
                     self.assertEqual(reference.read_text(), "fixture-token\n")
                     self.assertEqual(set(root.iterdir()), {source, reference})
@@ -5443,72 +5884,76 @@ moonshotai/kimi-k3 moonshotai/kimi-k3.1-pro
         reference = root / "token.txt"
         reference.write_text("fixture-token\n")
         self.env["AUTH_TOKEN"] = "fixture-token"
-        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+        for filename in ("opencode.json", "opencode.jsonc"):
             source = root / filename
             generated = root / ("opencode.json" if filename == "opencode.jsonc" else "opencode.jsonc")
-            for token in (None, "", False, 0, 0.0, -0.0):
-                with self.subTest(filename=filename, token=token):
-                    content = json.dumps({"providers": {
-                        "aperture-anthropic": {
-                            "settings": {"authToken": token, "custom": "keep"},
-                            "models": {"alibaba/qwen3.8-max": {
-                                "settings": {"authToken": "{file:token.txt}"}},
-                                "amazon/ergo-1.0": {
-                                    "settings": {"authToken": "{env:AUTH_TOKEN}"}}}},
-                        "aperture-openai": {"settings": {"authToken": "{env:AUTH_TOKEN}"}},
-                        "aperture-openai-compatible": {"settings": {"authToken": "other"}},
-                    }})
-                    source.write_text(content)
-                    self.configure("--check", "--aperture")
-                    self.assertEqual(set(root.iterdir()), {source, reference})
-                    self.configure("--apply", "--aperture")
-                    self.assertEqual(source.read_text(), content)
-                    self.assertEqual(reference.read_text(), "fixture-token\n")
-                    before = generated.read_bytes()
-                    self.configure("--apply", "--aperture")
-                    self.assertEqual(generated.read_bytes(), before)
-                    self.assertEqual(source.read_text(), content)
-                    generated.unlink()
+            # Positive control: unrelated provider settings are preserved untouched.
+            content = json.dumps({"providers": {
+                "aperture-anthropic": {"settings": {"custom": "keep"}},
+                "aperture-openai": {"settings": {"custom": "keep"}},
+                "aperture-openai-compatible": {"settings": {"custom": "keep"}},
+            }})
+            source.write_text(content)
+            self.configure("--check", "--aperture")
+            self.assertEqual(set(root.iterdir()), {source, reference})
+            self.configure("--apply", "--aperture")
+            self.assertEqual(source.read_text(), content)
+            self.assertEqual(reference.read_text(), "fixture-token\n")
+            before = generated.read_bytes()
+            self.configure("--apply", "--aperture")
+            self.assertEqual(generated.read_bytes(), before)
+            self.assertEqual(source.read_text(), content)
+            generated.unlink()
+            source.unlink()
+            # Negative control (B3/B4): authToken at model or non-Anthropic managed provider levels is refused in V2.
+            for payload, expected in (
+                ({"providers": {"aperture-anthropic": {"models": {"alibaba/qwen3.8-max": {
+                    "settings": {"authToken": "{file:token.txt}"}}}}}}, "Resolve OpenCode substitutions"),
+                ({"providers": {"aperture-anthropic": {"models": {"amazon/ergo-1.0": {
+                    "settings": {"authToken": "{env:AUTH_TOKEN}"}}}}}}, "Resolve OpenCode substitutions"),
+                ({"providers": {"aperture-openai": {"settings": {"authToken": "{env:AUTH_TOKEN}"}}}},
+                 "Resolve OpenCode substitutions"),
+                ({"providers": {"aperture-openai-compatible": {"settings": {"authToken": "other"}}}},
+                 "Conflicting OpenCode aperture-openai-compatible authToken"),
+            ):
+                with self.subTest(filename=filename, payload=payload):
+                    bad_content = json.dumps(payload)
+                    source.write_text(bad_content)
+                    result = self.configure("--check", "--aperture", success=False)
+                    self.assertIn(expected, result)
+                    self.assertEqual(source.read_text(), bad_content)
+                    self.assertFalse(generated.exists())
                     source.unlink()
 
     def test_opencode_anthropic_auth_token_uses_effective_layer_value(self):
         root = self.home / ".config/opencode"
         root.mkdir(parents=True)
-        layers = ("config.json", "opencode.json", "opencode.jsonc")
-        for early_index, later_index in ((0, 1), (0, 2), (1, 2)):
-            early = root / layers[early_index]
-            late = root / layers[later_index]
-            generated = root / layers[3 - early_index - later_index]
-            for early_token, late_token, safe in (
-                ("fixture-token", None, True), ("fixture-token", "", True), (None, "fixture-token", False),
-            ):
-                with self.subTest(early=early.name, late=late.name, tokens=(early_token, late_token)):
-                    early_content = json.dumps({"providers": {"aperture-anthropic": {
-                        "settings": {"authToken": early_token}}}})
-                    late_content = json.dumps({"providers": {"aperture-anthropic": {
-                        "settings": {"authToken": late_token}}}})
-                    early.write_text(early_content)
-                    late.write_text(late_content)
-                    result = self.configure("--check", "--aperture", success=safe)
-                    if safe:
-                        self.configure("--apply", "--aperture")
-                        before = generated.read_bytes()
-                        self.configure("--apply", "--aperture")
-                        self.assertEqual(generated.read_bytes(), before)
-                        generated.unlink()
-                    else:
-                        self.assertIn("Conflicting OpenCode aperture-anthropic authToken", result)
-                        self.assertFalse(generated.exists())
-                    self.assertEqual(early.read_text(), early_content)
-                    self.assertEqual(late.read_text(), late_content)
-                    early.unlink()
-                    late.unlink()
+        early = root / "opencode.json"
+        late = root / "opencode.jsonc"
+        # In V2, JSON null or "" in a later layer cannot clear authToken and still breaks native model construction.
+        for early_token, late_token in (
+            ("fixture-token", None), ("fixture-token", ""), (None, "fixture-token"),
+        ):
+            with self.subTest(tokens=(early_token, late_token)):
+                early_content = json.dumps({"providers": {"aperture-anthropic": {
+                    "settings": {"authToken": early_token}}}})
+                late_content = json.dumps({"providers": {"aperture-anthropic": {
+                    "settings": {"authToken": late_token}}}})
+                early.write_text(early_content)
+                late.write_text(late_content)
+                result = self.configure("--check", "--aperture", success=False)
+                self.assertIn("Conflicting OpenCode aperture-anthropic authToken", result)
+                self.assertFalse((root / "config.json").exists())
+                self.assertEqual(early.read_text(), early_content)
+                self.assertEqual(late.read_text(), late_content)
+                early.unlink()
+                late.unlink()
 
     def test_opencode_auth_header_conflicts_before_installation(self):
         root = self.home / ".config/opencode"
         root.mkdir(parents=True)
         model = "alibaba/qwen3.8-max"
-        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+        for filename in ("opencode.json", "opencode.jsonc"):
             source = root / filename
             for provider in ("aperture-anthropic", "aperture-openai", "aperture-openai-compatible"):
                 native = "x-api-key" if provider == "aperture-anthropic" else "Authorization"
@@ -5527,7 +5972,7 @@ moonshotai/kimi-k3 moonshotai/kimi-k3.1-pro
                         content = json.dumps({"providers": {provider: entry}})
                         source.write_text(content)
                         result = self.configure("--check", "--aperture", success=False)
-                        self.assertIn("OpenCode", result)
+                        self.assertIn("Conflicting OpenCode authentication headers", result)
                         self.assertNotIn("fixture-secret", result)
                         self.assertEqual(source.read_text(), content)
                         self.assertEqual(list(root.iterdir()), [source])
@@ -5561,7 +6006,7 @@ moonshotai/kimi-k3 moonshotai/kimi-k3.1-pro
         reference = root / "header.txt"
         reference.write_text("fixture-secret")
         self.env["HEADER"] = "fixture-secret"
-        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+        for filename in ("opencode.json", "opencode.jsonc"):
             source = root / filename
             for provider in ("aperture-anthropic", "aperture-openai", "aperture-openai-compatible"):
                 for location in ("provider", "model"):
@@ -5596,39 +6041,37 @@ moonshotai/kimi-k3 moonshotai/kimi-k3.1-pro
     def test_opencode_auth_headers_layer_and_model_precedence(self):
         root = self.home / ".config/opencode"
         root.mkdir(parents=True)
-        paths = [root / name for name in ("config.json", "opencode.json", "opencode.jsonc")]
+        early, late = root / "opencode.json", root / "opencode.jsonc"
         model = "alibaba/qwen3.8-max"
-        for early_index, later_index in ((0, 1), (0, 2), (1, 2)):
-            early, late = paths[early_index], paths[later_index]
-            generated = paths[3 - early_index - later_index]
-            for provider in ("aperture-anthropic", "aperture-openai", "aperture-openai-compatible"):
-                native = "x-api-key" if provider == "aperture-anthropic" else "Authorization"
-                expected = "not-required" if provider == "aperture-anthropic" else "Bearer not-required"
-                for first, second, safe in (
-                    ("fixture-secret", expected, True),
-                    (expected, "fixture-secret", False),
-                ):
-                    with self.subTest(early=early.name, late=late.name, provider=provider, safe=safe):
-                        before = json.dumps({"providers": {provider: {"headers": {native: first}}}})
-                        after = json.dumps({"providers": {provider: {"headers": {native: second}}}})
-                        early.write_text(before)
-                        late.write_text(after)
-                        result = self.configure("--check", "--aperture", success=safe)
-                        if safe:
-                            self.configure("--apply", "--aperture")
-                            saved = generated.read_bytes()
-                            self.configure("--apply", "--aperture")
-                            self.assertEqual(generated.read_bytes(), saved)
-                            generated.unlink()
-                        else:
-                            self.assertIn("Conflicting OpenCode authentication headers", result)
-                            self.assertFalse(generated.exists())
-                        self.assertEqual(early.read_text(), before)
-                        self.assertEqual(late.read_text(), after)
-                        early.unlink()
-                        late.unlink()
+        for provider in ("aperture-anthropic", "aperture-openai", "aperture-openai-compatible"):
+            native = "x-api-key" if provider == "aperture-anthropic" else "Authorization"
+            expected = "not-required" if provider == "aperture-anthropic" else "Bearer not-required"
+            for first, second, safe in (
+                ("fixture-secret", expected, True),
+                (expected, "fixture-secret", False),
+            ):
+                with self.subTest(provider=provider, safe=safe):
+                    before = json.dumps({"providers": {provider: {"headers": {native: first}}}})
+                    if safe:
+                        late_data = self.opencode_full_desired()
+                        late_data["providers"][provider]["headers"] = {native: second}
+                    else:
+                        late_data = {"providers": {provider: {"headers": {native: second}}}}
+                    after = json.dumps(late_data)
+                    early.write_text(before)
+                    late.write_text(after)
+                    result = self.configure("--check", "--aperture", success=safe)
+                    if safe:
+                        self.configure("--apply", "--aperture")
+                        self.assertFalse((root / "config.json").exists())
+                    else:
+                        self.assertIn("Conflicting OpenCode authentication headers", result)
+                    self.assertEqual(early.read_text(), before)
+                    self.assertEqual(late.read_text(), after)
+                    early.unlink()
+                    late.unlink()
 
-        source = paths[0]
+        source = early
         content = json.dumps({"providers": {"aperture-anthropic": {
             "headers": {"X-Api-Key": "fixture-secret"},
             "models": {model: {"headers": {"x-api-key": "not-required"}}}}}})
@@ -5639,7 +6082,7 @@ moonshotai/kimi-k3 moonshotai/kimi-k3.1-pro
     def test_opencode_safe_auth_headers_and_unrelated_settings_are_preserved(self):
         root = self.home / ".config/opencode"
         root.mkdir(parents=True)
-        source = root / "config.json"
+        source = root / "opencode.json"
         content = json.dumps({"providers": {
             "aperture-anthropic": {
                 "headers": {"x-api-key": "not-required", "X-Custom": "{env:CUSTOM}"},
@@ -5718,7 +6161,7 @@ moonshotai/kimi-k3 moonshotai/kimi-k3.1-pro
             {"X-Fixture": "fixture-secret\nvalue"}, {"X-Fixture": "fixture-secret\rvalue"},
             {"X-Fixture": "fixture-secret\0value"}, {"X-Fixture": "fixture-secret😀"},
         )
-        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+        for filename in ("opencode.json", "opencode.jsonc"):
             source = root / filename
             for provider in ("aperture-anthropic", "aperture-openai", "aperture-openai-compatible"):
                 for headers in invalid:
@@ -5747,7 +6190,7 @@ moonshotai/kimi-k3 moonshotai/kimi-k3.1-pro
         root = self.home / ".config/opencode"
         root.mkdir(parents=True)
         model = "alibaba/qwen3.8-max"
-        first, later = root / "config.json", root / "opencode.json"
+        first, later = root / "opencode.json", root / "opencode.jsonc"
         for provider in ("aperture-anthropic", "aperture-openai", "aperture-openai-compatible"):
             for initial, final, safe in (
                 ("bad\nvalue", " \tvalid\r\n", True), ("valid", "bad\nvalue", False),
@@ -5755,18 +6198,19 @@ moonshotai/kimi-k3 moonshotai/kimi-k3.1-pro
                 with self.subTest(provider=provider, safe=safe):
                     before = json.dumps({"providers": {provider: {"models": {
                         model: {"headers": {"X-Fixture": initial, "X-Latin": "é"}}}}}})
-                    after = json.dumps({"providers": {provider: {"models": {
-                        model: {"headers": {"X-Fixture": final}}}}}})
+                    if safe:
+                        late_data = self.opencode_full_desired()
+                        late_data["providers"][provider]["models"][model]["headers"] = {"X-Fixture": final}
+                    else:
+                        late_data = {"providers": {provider: {"models": {
+                            model: {"headers": {"X-Fixture": final}}}}}}
+                    after = json.dumps(late_data)
                     first.write_text(before)
                     later.write_text(after)
                     result = self.configure("--check", "--aperture", success=safe)
                     if safe:
                         self.configure("--apply", "--aperture")
-                        generated = root / "opencode.jsonc"
-                        saved = generated.read_bytes()
-                        self.configure("--apply", "--aperture")
-                        self.assertEqual(generated.read_bytes(), saved)
-                        generated.unlink()
+                        self.assertFalse((root / "config.json").exists())
                     else:
                         self.assertIn("Invalid OpenCode model headers", result)
                     self.assertEqual(first.read_text(), before)
@@ -5777,7 +6221,7 @@ moonshotai/kimi-k3 moonshotai/kimi-k3.1-pro
     def test_opencode_safe_model_auth_whitespace_and_invalid_environment_header(self):
         root = self.home / ".config/opencode"
         root.mkdir(parents=True)
-        source = root / "config.json"
+        source = root / "opencode.json"
         model = "alibaba/qwen3.8-max"
         providers = {}
         for provider in ("aperture-anthropic", "aperture-openai", "aperture-openai-compatible"):
@@ -5805,7 +6249,7 @@ moonshotai/kimi-k3 moonshotai/kimi-k3.1-pro
         reference.write_text("fixture-secret\ninvalid")
         self.env["HEADER_FILE"] = "{file:headers.txt}"
         model = "alibaba/qwen3.8-max"
-        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+        for filename in ("opencode.json", "opencode.jsonc"):
             source = root / filename
             for provider in ("aperture-anthropic", "aperture-openai", "aperture-openai-compatible"):
                 for location in ("provider", "model"):
@@ -5828,7 +6272,7 @@ moonshotai/kimi-k3 moonshotai/kimi-k3.1-pro
             "aperture-openai": {"models": {model: {
                 "settings": {"headers": {"X-Custom": "{file:headers.txt}"}}}}},
         }})
-        source = root / "config.json"
+        source = root / "opencode.json"
         source.write_text(content)
         self.configure("--check", "--aperture")
         self.configure("--apply", "--aperture")
@@ -5850,7 +6294,7 @@ moonshotai/kimi-k3 moonshotai/kimi-k3.1-pro
             {"X-Fixture": "fixture-secret\rvalue"}, {"X-Fixture": "fixture-secret\0value"},
             {"X-Fixture": "fixture-secret😀"},
         )
-        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+        for filename in ("opencode.json", "opencode.jsonc"):
             source = root / filename
             for provider in ("aperture-anthropic", "aperture-openai", "aperture-openai-compatible"):
                 for headers in invalid:
@@ -5880,7 +6324,7 @@ moonshotai/kimi-k3 moonshotai/kimi-k3.1-pro
     def test_opencode_valid_provider_header_nulls_and_wire_values_are_preserved(self):
         root = self.home / ".config/opencode"
         root.mkdir(parents=True)
-        source = root / "config.json"
+        source = root / "opencode.json"
         self.env["UNRELATED_HEADER"] = "untouched"
         content = json.dumps({"providers": {
             "aperture-anthropic": {"headers": None},
@@ -5903,39 +6347,37 @@ moonshotai/kimi-k3 moonshotai/kimi-k3.1-pro
     def test_opencode_provider_header_validation_uses_effective_layer(self):
         root = self.home / ".config/opencode"
         root.mkdir(parents=True)
-        paths = [root / name for name in ("config.json", "opencode.json", "opencode.jsonc")]
-        for early_index, later_index in ((0, 1), (0, 2), (1, 2)):
-            early, late = paths[early_index], paths[later_index]
-            generated = paths[3 - early_index - later_index]
-            for provider in ("aperture-anthropic", "aperture-openai", "aperture-openai-compatible"):
-                for first, second, safe in (
-                    ("fixture-secret", {}, True),
-                    ("fixture-secret", None, True),
-                    (None, "fixture-secret", False),
-                    ({"X-Custom": False}, {"X-Custom": "valid"}, True),
-                    ({"X-Custom": "valid"}, {"X-Custom": False}, False),
-                    ({"X-Custom": False}, {"X-Other": "valid"}, False),
-                ):
-                    with self.subTest(early=early.name, late=late.name, provider=provider, safe=safe):
-                        before = json.dumps({"providers": {provider: {"headers": first}}})
-                        after = json.dumps({"providers": {provider: {"headers": second}}})
-                        early.write_text(before)
-                        late.write_text(after)
-                        result = self.configure("--check", "--aperture", success=safe)
-                        if safe:
-                            self.configure("--apply", "--aperture")
-                            saved = generated.read_bytes()
-                            self.configure("--apply", "--aperture")
-                            self.assertEqual(generated.read_bytes(), saved)
-                            generated.unlink()
-                        else:
-                            self.assertIn(f"Invalid OpenCode provider headers for {provider}", result)
-                            self.assertNotIn("fixture-secret", result)
-                            self.assertFalse(generated.exists())
-                        self.assertEqual(early.read_text(), before)
-                        self.assertEqual(late.read_text(), after)
-                        early.unlink()
-                        late.unlink()
+        early, late = root / "opencode.json", root / "opencode.jsonc"
+        for provider in ("aperture-anthropic", "aperture-openai", "aperture-openai-compatible"):
+            for first, second, safe in (
+                ("fixture-secret", {}, True),
+                ("fixture-secret", None, True),
+                (None, "fixture-secret", False),
+                ({"X-Custom": False}, {"X-Custom": "valid"}, True),
+                ({"X-Custom": "valid"}, {"X-Custom": False}, False),
+                ({"X-Custom": False}, {"X-Other": "valid"}, False),
+            ):
+                with self.subTest(provider=provider, safe=safe):
+                    before = json.dumps({"providers": {provider: {"headers": first}}})
+                    if safe:
+                        late_data = self.opencode_full_desired()
+                        late_data["providers"][provider]["headers"] = second
+                    else:
+                        late_data = {"providers": {provider: {"headers": second}}}
+                    after = json.dumps(late_data)
+                    early.write_text(before)
+                    late.write_text(after)
+                    result = self.configure("--check", "--aperture", success=safe)
+                    if safe:
+                        self.configure("--apply", "--aperture")
+                        self.assertFalse((root / "config.json").exists())
+                    else:
+                        self.assertIn(f"Invalid OpenCode provider headers for {provider}", result)
+                        self.assertNotIn("fixture-secret", result)
+                    self.assertEqual(early.read_text(), before)
+                    self.assertEqual(late.read_text(), after)
+                    early.unlink()
+                    late.unlink()
 
     def test_opencode_invalid_provider_headers_in_complete_and_expanded_config(self):
         self.configure("--apply", "--aperture")
@@ -5958,7 +6400,7 @@ moonshotai/kimi-k3 moonshotai/kimi-k3.1-pro
         content = '{"username":"ok",\n// {env:INJECT_HEADERS}\n"theme":"dark"}'
         second.write_text(content)
         result = self.configure("--check", "--aperture", success=False)
-        self.assertIn("OpenCode", result)
+        self.assertIn("Invalid OpenCode provider headers for aperture-openai", result)
         self.assertEqual(managed.read_bytes(), saved)
         self.assertEqual(second.read_text(), content)
 
@@ -5967,7 +6409,7 @@ moonshotai/kimi-k3 moonshotai/kimi-k3.1-pro
         root.mkdir(parents=True)
         self.env["INJECT_TOKEN"] = '\n"providers":{"aperture-anthropic":{"settings":{"authToken":"fixture"}}},'
         content = '{"username":"ok",\n// {env:INJECT_TOKEN}\n"theme":"dark"}'
-        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+        for filename in ("opencode.json", "opencode.jsonc"):
             with self.subTest(filename=filename):
                 source = root / filename
                 source.write_text(content)
@@ -5983,7 +6425,7 @@ moonshotai/kimi-k3 moonshotai/kimi-k3.1-pro
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         model = "alibaba/qwen3.8-max"
-        for filename in ("config.json", "opencode.json", "opencode.jsonc"):
+        for filename in ("opencode.json", "opencode.jsonc"):
             self.env["XDG_CONFIG_HOME"] = str(self.home / f"safe-{filename}")
             root = Path(self.env["XDG_CONFIG_HOME"]) / "opencode"
             root.mkdir(parents=True)
@@ -6019,11 +6461,12 @@ moonshotai/kimi-k3 moonshotai/kimi-k3.1-pro
         self.configure("--check", "--aperture", success=False)
         self.assertEqual(legacy.read_text(), "legacy")
         legacy.unlink()
-        for name in ("config.json", "opencode.json", "opencode.jsonc"):
+        for name in ("opencode.json", "opencode.jsonc"):
             (root / name).write_text("{}")
-        self.configure("--apply", "--aperture", success=False)
-        self.assertEqual([(root / name).read_text() for name in (
-            "config.json", "opencode.json", "opencode.jsonc")], ["{}", "{}", "{}"])
+        result = self.configure("--apply", "--aperture", success=False)
+        self.assertIn("Both OpenCode V2 global config files", result)
+        self.assertFalse((root / "config.json").exists())
+        self.assertEqual([(root / name).read_text() for name in ("opencode.json", "opencode.jsonc")], ["{}", "{}"])
         self.env["XDG_CONFIG_HOME"] = str(self.home / "unsafe/../config")
         self.configure("--check", "--aperture", success=False)
 
@@ -6034,7 +6477,7 @@ moonshotai/kimi-k3 moonshotai/kimi-k3.1-pro
         spec.loader.exec_module(module)
         root = self.home / ".config/opencode"
         root.mkdir(parents=True)
-        source = root / "config.json"
+        source = root / "opencode.json"
         source.write_text('{"username":"keep"}')
         self.env["XDG_CONFIG_HOME"] = str(self.home / ".config")
         real_read = module.read_file
