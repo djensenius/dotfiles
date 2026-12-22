@@ -543,6 +543,7 @@ test("REAL native @opencode/ai SDK over 127.0.0.1 ephemeral stub (real fetch): s
 
 test("validateDecisionResponse rejects malformed or inconsistent answer shapes atomically", () => {
   const valid = () => ({
+    native: { openai: { model: "gpt-6-luna" } },
     answers: [
       {
         name: "route",
@@ -560,8 +561,36 @@ test("validateDecisionResponse rejects malformed or inconsistent answer shapes a
     ],
   });
   assert.equal(validateDecisionResponse(valid()).ok, true);
+  assert.equal(
+    validateDecisionResponse({
+      ...valid(),
+      native: { openai: { model: "gpt-6-luna", usage: { input_tokens: 38, output_tokens: 4, total_tokens: 42 } } },
+    }).ok,
+    true,
+  );
 
   const mutations = [
+    (v) => { delete v.native; },
+    (v) => { v.native = null; },
+    (v) => { v.native = []; },
+    (v) => { delete v.native.openai; },
+    (v) => { v.native.openai = null; },
+    (v) => { v.native.openai = "gpt-6-luna"; },
+    (v) => { delete v.native.openai.model; },
+    (v) => { v.native.openai.model = null; },
+    (v) => { v.native.openai.model = 123; },
+    (v) => { v.native.openai.model = ""; },
+    (v) => { v.native.openai.model = "   "; },
+    (v) => { v.native.openai.model = "SECRET_MISMATCHED_MODEL"; },
+    (v) => { v.native.openai.model = "gpt-6-luna-2026-01-01"; },
+    (v) => { v.native.openai.model = "openai/gpt-6-luna"; },
+    (v) => { v.native.openai.model = "GPT-6-LUNA"; },
+    (v) => { v.native.openai.model = " gpt-6-luna "; },
+    (v) => { delete v.native; v.model = "gpt-6-luna"; },
+    (v) => { v.native = { anthropic: { model: "gpt-6-luna" } }; },
+    (v) => { v.native.openai = Object.create({ model: "gpt-6-luna" }); },
+    (v) => { v.native = Object.create({ openai: { model: "gpt-6-luna" } }); },
+    (v) => { v.native.openai.model = "gpt-5"; v.answers[0] = { name: "route", type: "error", reason: "refusal" }; },
     (v) => { v.answers.pop(); },
     (v) => { v.answers[0].choice = "shell"; },
     (v) => { v.answers[0].choice = "scout"; }, // not max probability
@@ -581,6 +610,8 @@ test("validateDecisionResponse rejects malformed or inconsistent answer shapes a
     const result = validateDecisionResponse(candidate);
     assert.equal(result.ok, false);
     assert.equal(result.reason, "invalid_response");
+    assert.equal(result.answers, undefined);
+    assert.equal(JSON.stringify(result).includes("SECRET_MISMATCHED_MODEL"), false);
   }
   for (const bad of [null, undefined, [], "string", {}]) {
     assert.equal(validateDecisionResponse(bad).reason, "invalid_response");
@@ -688,6 +719,184 @@ test("CLI subprocess fails closed with sanitized JSON when process.cwd() is dele
     assert.equal(res.stdout.includes("sk-synthetic-secret"), false);
   } finally {
     rmSync(ephemeralCwd, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("REAL native @opencode/ai SDK injected-fetch fails closed on mismatched, suffixed/aliased, or missing response model with zero retries or fallback", async () => {
+  const home = makeTempHome();
+  const prevKey = process.env.OPENAI_API_KEY;
+  process.env.OPENAI_API_KEY = "sk-synthetic-mismatch-never-sent";
+  try {
+    const cases = [
+      { label: "different-model", wire: makeWireResponse({ model: "gpt-5" }), leaked: "gpt-5" },
+      { label: "secret-model", wire: makeWireResponse({ model: "SECRET_UPSTREAM_MODEL_ID" }), leaked: "SECRET_UPSTREAM_MODEL_ID" },
+      { label: "suffixed-snapshot", wire: makeWireResponse({ model: "gpt-6-luna-2026-01-01" }), leaked: "gpt-6-luna-2026-01-01" },
+      { label: "aliased-prefix", wire: makeWireResponse({ model: "openai/gpt-6-luna" }), leaked: "openai/gpt-6-luna" },
+      { label: "case-variant", wire: makeWireResponse({ model: "GPT-6-LUNA" }), leaked: "GPT-6-LUNA" },
+      { label: "whitespace-padded", wire: makeWireResponse({ model: " gpt-6-luna " }), leaked: " gpt-6-luna " },
+      { label: "empty-model", wire: makeWireResponse({ model: "" }), leaked: null },
+      { label: "missing-model", wire: (() => { const w = makeWireResponse(); delete w.model; return w; })(), leaked: null },
+      { label: "null-model", wire: makeWireResponse({ model: null }), leaked: null },
+      { label: "numeric-model", wire: makeWireResponse({ model: 42 }), leaked: null },
+      {
+        label: "mismatched-refusal",
+        wire: {
+          model: "SECRET_REFUSAL_MODEL",
+          answers: [
+            { type: "refusal", name: "route", message: "INTERNAL_MISMATCH_REFUSAL_DIAGNOSTIC" },
+            { type: "predicate", name: "delegation_useful", probability: 0.5 },
+          ],
+        },
+        leaked: "SECRET_REFUSAL_MODEL",
+      },
+    ];
+
+    for (const item of cases) {
+      let calls = 0;
+      let captured;
+      const res = await adviseDelegation({
+        personal: true,
+        send: true,
+        summary: SUMMARY,
+        env: { HOME: home },
+        cwd: CLEAN_CWD,
+        fetch: async (input, init) => {
+          calls++;
+          const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+          const method = init?.method ?? (typeof input === "object" ? input.method : undefined);
+          const rawBody = init?.body ?? (input instanceof Request ? await input.text() : undefined);
+          captured = {
+            url,
+            method,
+            redirect: init?.redirect,
+            auth: getHeader(input, init, "authorization"),
+            body: JSON.parse(typeof rawBody === "string" ? rawBody : Buffer.from(rawBody).toString("utf8")),
+          };
+          return new Response(JSON.stringify(item.wire), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        },
+      });
+
+      assert.equal(calls, 1, `${item.label}: expected single POST with no retry/fallback`);
+      assert.equal(captured.url, "http://ai/v1/decisions", `${item.label}: unexpected URL`);
+      assert.equal(captured.method, "POST", `${item.label}: unexpected method`);
+      assert.equal(captured.redirect, "error", `${item.label}: expected redirect error`);
+      assert.equal(captured.auth, undefined, `${item.label}: must not send Authorization`);
+      assert.equal(captured.body.model, "gpt-6-luna", `${item.label}: request must stay pinned to gpt-6-luna`);
+
+      assert.deepEqual(res, {
+        ok: false,
+        reason: "invalid_response",
+        advisory: true,
+        route: POLICY.route,
+        model: POLICY.model,
+        sdk: POLICY.sdk,
+        caveat: POLICY.caveat,
+      }, `${item.label}: expected sanitized invalid_response envelope`);
+      assert.equal(res.answers, undefined);
+
+      const serialized = JSON.stringify(res);
+      assert.equal(serialized.includes(SUMMARY), false);
+      assert.equal(serialized.includes("sk-synthetic-mismatch-never-sent"), false);
+      assert.equal(serialized.includes("INTERNAL_MISMATCH_REFUSAL_DIAGNOSTIC"), false);
+      if (item.leaked !== null) {
+        assert.equal(serialized.includes(item.leaked), false, `${item.label}: leaked reported model`);
+      }
+    }
+  } finally {
+    if (prevKey === undefined) delete process.env.OPENAI_API_KEY;
+    else process.env.OPENAI_API_KEY = prevKey;
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("REAL native @opencode/ai SDK over 127.0.0.1 loopback fails closed on mismatched or missing response model with single POST and sanitized output", async () => {
+  const home = makeTempHome();
+  const prevKey = process.env.OPENAI_API_KEY;
+  process.env.OPENAI_API_KEY = "sk-synthetic-loopback-mismatch-never-sent";
+  try {
+    const cases = [
+      { label: "loopback-different-model", wire: makeWireResponse({ model: "SECRET_LOOPBACK_MODEL" }), leaked: "SECRET_LOOPBACK_MODEL" },
+      { label: "loopback-suffixed-model", wire: makeWireResponse({ model: "gpt-6-luna-2026-01-01" }), leaked: "gpt-6-luna-2026-01-01" },
+      { label: "loopback-aliased-model", wire: makeWireResponse({ model: "openai/gpt-6-luna" }), leaked: "openai/gpt-6-luna" },
+      { label: "loopback-empty-model", wire: makeWireResponse({ model: "" }), leaked: null },
+      { label: "loopback-missing-model", wire: (() => { const w = makeWireResponse(); delete w.model; return w; })(), leaked: null },
+      { label: "loopback-null-model", wire: makeWireResponse({ model: null }), leaked: null },
+      {
+        label: "loopback-mismatched-refusal",
+        wire: {
+          model: "SECRET_LOOPBACK_REFUSAL_MODEL",
+          answers: [
+            { type: "refusal", name: "route", message: "INTERNAL_LOOPBACK_REFUSAL_DIAGNOSTIC" },
+            { type: "predicate", name: "delegation_useful", probability: 0.5 },
+          ],
+        },
+        leaked: "SECRET_LOOPBACK_REFUSAL_MODEL",
+      },
+    ];
+
+    for (const item of cases) {
+      const received = [];
+      const stub = await startStubServer((req, res) => {
+        const chunks = [];
+        req.on("data", (c) => chunks.push(c));
+        req.on("end", () => {
+          received.push({
+            method: req.method,
+            url: req.url,
+            authorization: req.headers.authorization,
+            body: JSON.parse(Buffer.concat(chunks).toString("utf8")),
+          });
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify(item.wire));
+        });
+      });
+      try {
+        const result = await adviseDelegation({
+          personal: true,
+          send: true,
+          summary: SUMMARY,
+          env: { HOME: home },
+          cwd: CLEAN_CWD,
+          baseURL: stub.baseURL,
+        });
+
+        assert.equal(received.length, 1, `${item.label}: expected single loopback POST with no retry/fallback`);
+        assert.equal(received[0].method, "POST");
+        assert.equal(received[0].url, "/v1/decisions");
+        assert.equal(received[0].authorization, undefined);
+        assert.deepEqual(Object.keys(received[0].body).sort(), ["input", "model", "questions"]);
+        assert.equal(received[0].body.model, "gpt-6-luna");
+
+        assert.deepEqual(result, {
+          ok: false,
+          reason: "invalid_response",
+          advisory: true,
+          route: POLICY.route,
+          model: POLICY.model,
+          sdk: POLICY.sdk,
+          caveat: POLICY.caveat,
+        }, `${item.label}: expected sanitized invalid_response envelope`);
+        assert.equal(result.answers, undefined);
+
+        const serialized = JSON.stringify(result);
+        assert.equal(serialized.includes("127.0.0.1"), false);
+        assert.equal(serialized.includes(SUMMARY), false);
+        assert.equal(serialized.includes("sk-synthetic-loopback-mismatch-never-sent"), false);
+        assert.equal(serialized.includes("INTERNAL_LOOPBACK_REFUSAL_DIAGNOSTIC"), false);
+        if (item.leaked !== null) {
+          assert.equal(serialized.includes(item.leaked), false, `${item.label}: leaked reported model`);
+        }
+      } finally {
+        await stub.close();
+      }
+    }
+  } finally {
+    if (prevKey === undefined) delete process.env.OPENAI_API_KEY;
+    else process.env.OPENAI_API_KEY = prevKey;
     rmSync(home, { recursive: true, force: true });
   }
 });
