@@ -48,13 +48,13 @@ const WORK_PATH_ENV_VARS = Object.freeze([
   "OPENCODE_CONFIG_DIR", "OPENCODE_HOME", "XDG_CONFIG_HOME", "RAILS_ROOT",
 ]);
 const WORK_TOKEN_RE = /(?:^|[/\\._-])work(?:$|[/\\._-])/i;
-const WORK_DIR_RE = /(?:^|[/\\])work(?:$|[/\\])/i;
+const WORK_DIR_SEGMENTS = new Set(["work", "workspaces", "pi-work", ".pi-work"]);
 const TRUTHY = new Set(["1", "true", "yes"]);
 const PROFILE_SELECTION_MAX_BYTES = 64 * 1024;
 
 const isRecord = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
 const isUnit = (v) => typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= 1;
-const isWorkspacePath = (v) => v === "/workspaces" || v.startsWith("/workspaces/");
+const hasWorkDirSegment = (v) => v.split(/[/\\]+/u).some((segment) => WORK_DIR_SEGMENTS.has(segment.toLowerCase()));
 const baseEnvelope = () => ({ advisory: true, route: POLICY.route, model: POLICY.model, sdk: POLICY.sdk, caveat: POLICY.caveat });
 const fail = (reason) => ({ ok: false, reason, ...baseEnvelope() });
 
@@ -107,12 +107,12 @@ export function detectWorkSignals({ env = process.env, cwd = "" } = {}) {
         env.GITHUB_CODESPACES_PORT_FORWARDING_DOMAIN.trim() !== "") return true;
     for (const key of WORK_PATH_ENV_VARS) {
       const value = typeof env[key] === "string" ? env[key].trim() : "";
-      if (value !== "" && (WORK_TOKEN_RE.test(value) || isWorkspacePath(value))) return true;
+      if (value !== "" && (WORK_TOKEN_RE.test(value) || hasWorkDirSegment(value))) return true;
     }
     if (hasBlockedProfileSelection(env)) return true;
   }
   const dir = typeof cwd === "string" ? cwd.trim() : "";
-  return dir !== "" && (isWorkspacePath(dir) || WORK_DIR_RE.test(dir));
+  return dir !== "" && hasWorkDirSegment(dir);
 }
 
 export function parseCliArgs(argv) {

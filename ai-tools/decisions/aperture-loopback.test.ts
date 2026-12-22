@@ -2,9 +2,10 @@
 // Runs the installed Pi binary in isolated RPC mode against local stub servers only.
 // Run: node --test ai-tools/decisions/aperture-loopback.test.ts
 import assert from "node:assert/strict";
-import { spawn, spawnSync } from "node:child_process";
+import { type ChildProcessByStdio, spawn, spawnSync } from "node:child_process";
 import { createServer } from "node:http";
 import type { Socket } from "node:net";
+import type { Readable, Writable } from "node:stream";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -61,6 +62,66 @@ function decisionResponse(
 		],
 		usage: { input_tokens: 24, output_tokens: 0 },
 	};
+}
+
+function createChildCloser(child: ChildProcessByStdio<Writable, Readable, Readable>, killTimeoutMs = 5000) {
+	let closed = false;
+	let settledCode: number | null = null;
+	const closedPromise = new Promise<number | null>((resolveClose) => {
+		const finish = (code: number | null) => {
+			if (closed) return;
+			closed = true;
+			settledCode = code;
+			resolveClose(code);
+		};
+		child.once("close", (code) => finish(code));
+		child.once("error", () => finish(child.exitCode ?? null));
+		if (
+			(child.exitCode !== null || child.signalCode !== null) &&
+			(child.stdout.destroyed || child.stdout.readableEnded) &&
+			(child.stderr.destroyed || child.stderr.readableEnded)
+		) {
+			finish(child.exitCode);
+		}
+	});
+	child.stdin.on("error", () => {});
+
+	const close = async (): Promise<number | null> => {
+		if (!closed) {
+			if (!child.stdin.destroyed && !child.stdin.writableEnded) {
+				try { child.stdin.end(); } catch { /* ignore already-closed stdin */ }
+			}
+			if (child.exitCode !== null || child.signalCode !== null) {
+				child.stdout.resume();
+				child.stderr.resume();
+			}
+			let timer: ReturnType<typeof setTimeout> | undefined;
+			try {
+				await Promise.race([
+					closedPromise,
+					new Promise<void>((resolveTimer) => {
+						timer = setTimeout(() => {
+							if (!closed) {
+								if (child.exitCode === null && child.signalCode === null) {
+									try { child.kill("SIGKILL"); } catch { /* already exited */ }
+								} else {
+									child.stdin.destroy();
+									child.stdout.destroy();
+									child.stderr.destroy();
+								}
+							}
+							resolveTimer();
+						}, killTimeoutMs);
+					}),
+				]);
+			} finally {
+				if (timer !== undefined) clearTimeout(timer);
+			}
+		}
+		return closed ? settledCode : await closedPromise;
+	};
+
+	return { close, closedPromise, isClosed: () => closed };
 }
 
 async function startRpcSession(opts: {
@@ -143,6 +204,7 @@ async function startRpcSession(opts: {
 		],
 		{ cwd: sessionCwd, env, stdio: ["pipe", "pipe", "pipe"] },
 	);
+	const childCloser = createChildCloser(child);
 
 	const records: RpcRecord[] = [];
 	let stdoutBuffer = "";
@@ -162,7 +224,9 @@ async function startRpcSession(opts: {
 	const request = async (command: Record<string, unknown>) => {
 		const id = `req-${++seq}`;
 		const beforeNotifications = records.filter((r) => r.type === "extension_ui_request" && r.method === "notify").length;
-		child.stdin.write(`${JSON.stringify({ id, ...command })}\n`);
+		if (!childCloser.isClosed() && !child.stdin.destroyed && !child.stdin.writableEnded) {
+			child.stdin.write(`${JSON.stringify({ id, ...command })}\n`);
+		}
 		for (let i = 0; i < 400; i++) {
 			const response = records.find((r) => r.id === id && r.type === "response");
 			if (response) {
@@ -171,22 +235,21 @@ async function startRpcSession(opts: {
 					.slice(beforeNotifications);
 				return { response, notifications };
 			}
+			if (childCloser.isClosed()) {
+				throw new Error(`RPC child exited before responding to ${id}; stderr=${stderr}`);
+			}
 			await new Promise((r) => setTimeout(r, 25));
 		}
 		throw new Error(`Timed out waiting for RPC response ${id}; stderr=${stderr}`);
 	};
 
 	const close = async () => {
-		child.stdin.end();
-		const exitCode = await new Promise<number | null>((resolveClose) => {
-			const timer = setTimeout(() => child.kill("SIGKILL"), 5000);
-			child.once("close", (code) => {
-				clearTimeout(timer);
-				resolveClose(code);
-			});
-		});
-		rmSync(scratch, { recursive: true, force: true });
-		return { exitCode, stderr, records };
+		try {
+			const exitCode = await childCloser.close();
+			return { exitCode, stderr, records };
+		} finally {
+			rmSync(scratch, { recursive: true, force: true });
+		}
 	};
 
 	return { request, close, records };
@@ -690,55 +753,64 @@ test("Pi 1.10 native adapter refuses known work ctx.cwd when PI_CODING_AGENT_DIR
 	const proxyUrl = `http://127.0.0.1:${spyPort}`;
 
 	try {
-		const session = await startRpcSession({
-			baseUrl,
-			proxyUrl,
-			cwdSubdir: join("work", "repo"),
-			sessionDirSubdir: "separate-sessions",
-		});
-		try {
-			const refused = await session.request({
-				type: "prompt",
-				message: "/aperture-decision --personal --send Locate tests in work repo",
+		for (const workSubdir of [
+			join("work", "repo"),
+			join("workspaces", "repo"),
+			join("pi-work", "repo"),
+			join(".pi-work", "repo"),
+		]) {
+			const session = await startRpcSession({
+				baseUrl,
+				proxyUrl,
+				cwdSubdir: workSubdir,
+				sessionDirSubdir: "separate-sessions",
 			});
-			assert.equal(refused.response.success, true);
-			assert.equal(refused.response.data?.disposition, "handled");
-			assert.equal(requests.length, 0, "work ctx.cwd must refuse with zero classifier requests");
-			assert.equal(refused.notifications.length, 1);
-			assert.equal(refused.notifications[0].notifyType, "error");
-			assert.match(refused.notifications[0].message ?? "", /personal-only/);
-			assert.doesNotMatch(refused.notifications[0].message ?? "", /work\/repo/);
+			try {
+				const refused = await session.request({
+					type: "prompt",
+					message: "/aperture-decision --personal --send Locate tests in work repo",
+				});
+				assert.equal(refused.response.success, true, workSubdir);
+				assert.equal(refused.response.data?.disposition, "handled", workSubdir);
+				assert.equal(requests.length, 0, `${workSubdir}: work ctx.cwd must refuse with zero classifier requests`);
+				assert.equal(refused.notifications.length, 1, workSubdir);
+				assert.equal(refused.notifications[0].notifyType, "error", workSubdir);
+				assert.match(refused.notifications[0].message ?? "", /personal-only/, workSubdir);
+				assert.equal((refused.notifications[0].message ?? "").includes(workSubdir), false, workSubdir);
 
-			const chatEvents = session.records.filter((r) =>
-				r.type === "agent_start" || r.type === "turn_start" || r.type === "message_start",
-			);
-			assert.deepEqual(chatEvents, []);
-		} finally {
-			const closed = await session.close();
-			assert.equal(closed.exitCode, 0, `pi exited non-zero: ${closed.stderr}`);
+				const chatEvents = session.records.filter((r) =>
+					r.type === "agent_start" || r.type === "turn_start" || r.type === "message_start",
+				);
+				assert.deepEqual(chatEvents, [], workSubdir);
+			} finally {
+				const closed = await session.close();
+				assert.equal(closed.exitCode, 0, `pi exited non-zero for ${workSubdir}: ${closed.stderr}`);
+			}
 		}
 
-		// Control: non-work cwd substring ("worker-repo") with the same separate non-work session storage succeeds.
-		const controlSession = await startRpcSession({
-			baseUrl,
-			proxyUrl,
-			cwdSubdir: "worker-repo",
-			sessionDirSubdir: "separate-sessions",
-		});
-		try {
-			const allowed = await controlSession.request({
-				type: "prompt",
-				message: "/aperture-decision --personal --send Locate tests in worker-repo",
+		// Controls: non-work cwd controls ("worker-repo" and "dotfiles-worktree") with separate non-work session storage succeed.
+		for (const [index, controlSubdir] of (["worker-repo", "dotfiles-worktree"] as const).entries()) {
+			const controlSession = await startRpcSession({
+				baseUrl,
+				proxyUrl,
+				cwdSubdir: controlSubdir,
+				sessionDirSubdir: "separate-sessions",
 			});
-			assert.equal(allowed.response.success, true);
-			assert.equal(allowed.response.data?.disposition, "handled");
-			assert.equal(requests.length, 1);
-			assert.equal(allowed.notifications.length, 1);
-			assert.equal(allowed.notifications[0].notifyType, "info");
-			assert.match(allowed.notifications[0].message ?? "", /openai\/gpt-6-luna\): scout/);
-		} finally {
-			const closed = await controlSession.close();
-			assert.equal(closed.exitCode, 0, `pi exited non-zero: ${closed.stderr}`);
+			try {
+				const allowed = await controlSession.request({
+					type: "prompt",
+					message: `/aperture-decision --personal --send Locate tests in ${controlSubdir}`,
+				});
+				assert.equal(allowed.response.success, true, controlSubdir);
+				assert.equal(allowed.response.data?.disposition, "handled", controlSubdir);
+				assert.equal(requests.length, index + 1, controlSubdir);
+				assert.equal(allowed.notifications.length, 1, controlSubdir);
+				assert.equal(allowed.notifications[0].notifyType, "info", controlSubdir);
+				assert.match(allowed.notifications[0].message ?? "", /openai\/gpt-6-luna\): scout/, controlSubdir);
+			} finally {
+				const closed = await controlSession.close();
+				assert.equal(closed.exitCode, 0, `pi exited non-zero for ${controlSubdir}: ${closed.stderr}`);
+			}
 		}
 
 		assert.deepEqual(proxySpyHits, [], `unexpected HTTP(S)_PROXY spy traffic: ${proxySpyHits.join(", ")}`);
@@ -1070,5 +1142,321 @@ test("Pi 1.10 native adapter aborts post-header stalled 200 response body under 
 		for (const socket of openSockets) socket.destroy();
 		await new Promise<void>((r) => stubServer.close(() => r()));
 		await new Promise<void>((r) => proxySpyServer.close(() => r()));
+	}
+});
+
+test("Pi 1.10 native adapter rejects duplicate answer names, refusal-plus-valid entries, extra answers, and duplicate probability values before decode while valid controls succeed", async () => {
+	const requests: CapturedRequest[] = [];
+	const proxySpyHits: string[] = [];
+	let nextRawBody = "";
+
+	const stubServer = createServer((req, res) => {
+		const chunks: Buffer[] = [];
+		req.on("data", (chunk: Buffer) => chunks.push(chunk));
+		req.on("end", () => {
+			requests.push({
+				method: req.method ?? "",
+				url: req.url ?? "",
+				headers: req.headers,
+				body: JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>,
+			});
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(nextRawBody);
+		});
+	});
+	const proxySpyServer = createServer((req, res) => {
+		proxySpyHits.push(`${req.method} ${req.url}`);
+		res.writeHead(502).end("unexpected HTTP(S)_PROXY spy traffic");
+	});
+	proxySpyServer.on("connect", (req, socket) => {
+		proxySpyHits.push(`CONNECT ${req.url}`);
+		socket.end("HTTP/1.1 502 Bad Gateway\r\n\r\n");
+	});
+
+	await new Promise<void>((r) => stubServer.listen(0, "127.0.0.1", r));
+	await new Promise<void>((r) => proxySpyServer.listen(0, "127.0.0.1", r));
+
+	const stubPort = (stubServer.address() as { port: number }).port;
+	const spyPort = (proxySpyServer.address() as { port: number }).port;
+	const baseUrl = `http://127.0.0.1:${stubPort}/v1`;
+	const proxyUrl = `http://127.0.0.1:${spyPort}`;
+
+	const validRoute = {
+		name: "route",
+		type: "choice",
+		choice: "scout",
+		confidence: 0.9,
+		probabilities: [
+			{ value: "scout", probability: 0.94 },
+			{ value: "planner", probability: 0.02 },
+			{ value: "worker", probability: 0.02 },
+			{ value: "reviewer", probability: 0.02 },
+		],
+	};
+	const validRouteWorker = {
+		name: "route",
+		type: "choice",
+		choice: "worker",
+		confidence: 0.9,
+		probabilities: [
+			{ value: "scout", probability: 0.02 },
+			{ value: "planner", probability: 0.02 },
+			{ value: "worker", probability: 0.94 },
+			{ value: "reviewer", probability: 0.02 },
+		],
+	};
+	const validUseful = { name: "delegation_useful", type: "predicate", probability: 0.95 };
+	const validUsefulLow = { name: "delegation_useful", type: "predicate", probability: 0.1 };
+	const expectedError = "Aperture decision failed closed: malformed classifier result (no fallback).";
+
+	// Every bad case is an otherwise-valid HTTP 200 payload that would pass after last-wins collapse (plus both orderings).
+	const badCases: Array<{ label: string; rawBody: string; leaked?: string }> = [
+		{
+			label: "route-refusal-before-valid",
+			rawBody: JSON.stringify({
+				model: "gpt-6-luna",
+				answers: [{ name: "route", type: "refusal", message: "SECRET_ROUTE_REFUSAL_BEFORE" }, validRoute, validUseful],
+				usage: { input_tokens: 24, output_tokens: 0 },
+			}),
+			leaked: "SECRET_ROUTE_REFUSAL_BEFORE",
+		},
+		{
+			label: "route-valid-before-refusal",
+			rawBody: JSON.stringify({
+				model: "gpt-6-luna",
+				answers: [validRoute, { name: "route", type: "refusal", message: "SECRET_ROUTE_REFUSAL_AFTER" }, validUseful],
+				usage: { input_tokens: 24, output_tokens: 0 },
+			}),
+			leaked: "SECRET_ROUTE_REFUSAL_AFTER",
+		},
+		{
+			label: "duplicate-valid-route",
+			rawBody: JSON.stringify({
+				model: "gpt-6-luna",
+				answers: [validRouteWorker, validRoute, validUseful],
+				usage: { input_tokens: 24, output_tokens: 0 },
+			}),
+		},
+		{
+			label: "useful-refusal-before-valid",
+			rawBody: JSON.stringify({
+				model: "gpt-6-luna",
+				answers: [validRoute, { name: "delegation_useful", type: "refusal", message: "SECRET_USEFUL_REFUSAL_BEFORE" }, validUseful],
+				usage: { input_tokens: 24, output_tokens: 0 },
+			}),
+			leaked: "SECRET_USEFUL_REFUSAL_BEFORE",
+		},
+		{
+			label: "useful-valid-before-refusal",
+			rawBody: JSON.stringify({
+				model: "gpt-6-luna",
+				answers: [validRoute, validUseful, { name: "delegation_useful", type: "refusal", message: "SECRET_USEFUL_REFUSAL_AFTER" }],
+				usage: { input_tokens: 24, output_tokens: 0 },
+			}),
+			leaked: "SECRET_USEFUL_REFUSAL_AFTER",
+		},
+		{
+			label: "duplicate-valid-useful",
+			rawBody: JSON.stringify({
+				model: "gpt-6-luna",
+				answers: [validRoute, validUsefulLow, validUseful],
+				usage: { input_tokens: 24, output_tokens: 0 },
+			}),
+		},
+		{
+			label: "extra-answer-alongside-valid-two",
+			rawBody: JSON.stringify({
+				model: "gpt-6-luna",
+				answers: [validRoute, validUseful, { name: "SECRET_EXTRA_ANSWER", type: "predicate", probability: 0.5 }],
+				usage: { input_tokens: 24, output_tokens: 0 },
+			}),
+			leaked: "SECRET_EXTRA_ANSWER",
+		},
+		{
+			label: "duplicate-prob-adjacent-with-all-roles",
+			rawBody: JSON.stringify({
+				model: "gpt-6-luna",
+				answers: [
+					{
+						name: "route",
+						type: "choice",
+						choice: "scout",
+						confidence: 0.9,
+						probabilities: [
+							{ value: "scout", probability: 0.1 },
+							{ value: "scout", probability: 0.94 },
+							{ value: "planner", probability: 0.02 },
+							{ value: "worker", probability: 0.02 },
+							{ value: "reviewer", probability: 0.02 },
+						],
+					},
+					validUseful,
+				],
+				usage: { input_tokens: 24, output_tokens: 0 },
+			}),
+		},
+		{
+			label: "duplicate-prob-non-adjacent-with-all-roles",
+			rawBody: JSON.stringify({
+				model: "gpt-6-luna",
+				answers: [
+					{
+						name: "route",
+						type: "choice",
+						choice: "scout",
+						confidence: 0.9,
+						probabilities: [
+							{ value: "scout", probability: 0.1 },
+							{ value: "planner", probability: 0.02 },
+							{ value: "worker", probability: 0.02 },
+							{ value: "reviewer", probability: 0.02 },
+							{ value: "scout", probability: 0.94 },
+						],
+					},
+					validUseful,
+				],
+				usage: { input_tokens: 24, output_tokens: 0 },
+			}),
+		},
+		{
+			label: "duplicate-non-top-prob-with-all-roles",
+			rawBody: JSON.stringify({
+				model: "gpt-6-luna",
+				answers: [
+					{
+						name: "route",
+						type: "choice",
+						choice: "scout",
+						confidence: 0.9,
+						probabilities: [
+							{ value: "planner", probability: 0.8 },
+							{ value: "scout", probability: 0.94 },
+							{ value: "planner", probability: 0.02 },
+							{ value: "worker", probability: 0.02 },
+							{ value: "reviewer", probability: 0.02 },
+						],
+					},
+					validUseful,
+				],
+				usage: { input_tokens: 24, output_tokens: 0 },
+			}),
+		},
+	];
+
+	try {
+		const session = await startRpcSession({ baseUrl, proxyUrl });
+		try {
+			for (const [index, item] of badCases.entries()) {
+				nextRawBody = item.rawBody;
+				const summary = `SECRET_DUP_SUMMARY_${item.label}`;
+				const res = await session.request({
+					type: "prompt",
+					message: `/aperture-decision --personal --send ${summary}`,
+				});
+				assert.equal(res.response.success, true, item.label);
+				assert.equal(res.response.data?.disposition, "handled", item.label);
+				assert.equal(requests.length, index + 1, `${item.label}: expected strictly one POST with zero retries`);
+				assert.equal(requests[index].method, "POST", item.label);
+				assert.equal(requests[index].url, "/v1/decisions", item.label);
+				assert.equal(requests[index].headers.authorization, "Bearer not-required", item.label);
+				assert.equal(requests[index].body.model, "gpt-6-luna", item.label);
+				assert.equal(res.notifications.length, 1, item.label);
+				assert.equal(res.notifications[0].notifyType, "error", item.label);
+				assert.equal(res.notifications[0].message, expectedError, item.label);
+				assert.equal((res.notifications[0].message ?? "").includes(summary), false, `${item.label}: leaked summary`);
+				if (item.leaked) {
+					assert.equal((res.notifications[0].message ?? "").includes(item.leaked), false, `${item.label}: leaked raw response`);
+				}
+			}
+
+			// Valid controls in both answer orderings still succeed after the rejection cases.
+			const controlCases: Array<{ label: string; rawBody: string; expectedRole: string }> = [
+				{
+					label: "valid-canonical-order",
+					rawBody: JSON.stringify({ model: "gpt-6-luna", answers: [validRoute, validUseful], usage: { input_tokens: 24, output_tokens: 0 } }),
+					expectedRole: "scout",
+				},
+				{
+					label: "valid-reversed-order",
+					rawBody: JSON.stringify({ model: "gpt-6-luna", answers: [validUseful, validRouteWorker], usage: { input_tokens: 24, output_tokens: 0 } }),
+					expectedRole: "worker",
+				},
+			];
+			for (const [offset, control] of controlCases.entries()) {
+				nextRawBody = control.rawBody;
+				const res = await session.request({
+					type: "prompt",
+					message: `/aperture-decision --personal --send Valid control ${control.label}`,
+				});
+				assert.equal(res.response.success, true, control.label);
+				assert.equal(res.response.data?.disposition, "handled", control.label);
+				assert.equal(requests.length, badCases.length + offset + 1, control.label);
+				assert.equal(res.notifications.length, 1, control.label);
+				assert.equal(res.notifications[0].notifyType, "info", control.label);
+				assert.match(res.notifications[0].message ?? "", new RegExp(`openai/gpt-6-luna\\): ${control.expectedRole}`), control.label);
+			}
+
+			const chatEvents = session.records.filter((r) =>
+				r.type === "agent_start" || r.type === "turn_start" || r.type === "message_start",
+			);
+			assert.deepEqual(chatEvents, []);
+		} finally {
+			const closed = await session.close();
+			assert.equal(closed.exitCode, 0, `pi exited non-zero: ${closed.stderr}`);
+		}
+
+		assert.deepEqual(proxySpyHits, [], `unexpected HTTP(S)_PROXY spy traffic: ${proxySpyHits.join(", ")}`);
+	} finally {
+		await new Promise<void>((r) => stubServer.close(() => r()));
+		await new Promise<void>((r) => proxySpyServer.close(() => r()));
+	}
+});
+
+test("loopback child closer resolves deterministically after early child exit, pre-exited attachment, paused streams, and owned-child SIGKILL fallback", async () => {
+	// 1. Child exits early BEFORE close() is called: cached close promise resolves immediately with no hang.
+	{
+		const child = spawn(process.execPath, ["-e", "process.exit(42)"], { stdio: ["pipe", "pipe", "pipe"] });
+		const closer = createChildCloser(child);
+		child.stdout.resume();
+		child.stderr.resume();
+		const earlyCode = await closer.closedPromise;
+		assert.equal(earlyCode, 42);
+		assert.equal(closer.isClosed(), true);
+		assert.equal(await closer.close(), 42);
+		assert.equal(await closer.close(), 42);
+	}
+
+	// 2. Child already emitted close BEFORE createChildCloser is attached: close() still resolves without hanging.
+	{
+		const child = spawn(process.execPath, ["-e", "process.exit(7)"], { stdio: ["pipe", "pipe", "pipe"] });
+		const alreadyClosed = new Promise<number | null>((resolveClose) => {
+			child.once("close", (code) => resolveClose(code));
+		});
+		child.stdout.resume();
+		child.stderr.resume();
+		assert.equal(await alreadyClosed, 7);
+		const closer = createChildCloser(child);
+		assert.equal(closer.isClosed(), true);
+		assert.equal(await closer.close(), 7);
+	}
+
+	// 3. Child exited with unread/paused stdout before close(): close() drains and resolves without hanging.
+	{
+		const child = spawn(process.execPath, ["-e", "console.log('buffered'); process.exit(9)"], { stdio: ["pipe", "pipe", "pipe"] });
+		const closer = createChildCloser(child);
+		await new Promise<void>((resolveExit) => child.once("exit", () => resolveExit()));
+		assert.equal(await closer.close(), 9);
+	}
+
+	// 4. Owned child ignoring stdin.end() is killed by SIGKILL fallback (owned child only, never process-global).
+	{
+		const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: ["pipe", "pipe", "pipe"] });
+		const closer = createChildCloser(child, 50);
+		child.stdout.resume();
+		child.stderr.resume();
+		const exitCode = await closer.close();
+		assert.equal(exitCode, null);
+		assert.equal(child.signalCode, "SIGKILL");
+		assert.equal(closer.isClosed(), true);
 	}
 });

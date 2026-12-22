@@ -67,6 +67,32 @@ function makeValidResult(
 	};
 }
 
+function makeValidWireResponse(
+	role: (typeof DELEGATION_ROLES)[number] = "scout",
+	topProb = 0.94,
+	usefulProb = 0.95,
+	confidence = 0.9,
+) {
+	const rest = (1 - topProb) / (DELEGATION_ROLES.length - 1);
+	return {
+		model: PINNED_MODEL_ID,
+		answers: [
+			{
+				name: "route",
+				type: "choice",
+				choice: role,
+				confidence,
+				probabilities: DELEGATION_ROLES.map((value) => ({ value, probability: value === role ? topProb : rest })),
+			},
+			{
+				name: "delegation_useful",
+				type: "predicate",
+				probability: usefulProb,
+			},
+		],
+	};
+}
+
 function createFakePi(extensionFactory = apertureDecisionDefault) {
 	const commands = new Map<string, { description?: string; handler: (args: string, ctx: unknown) => Promise<void> }>();
 	const forbiddenCalls: string[] = [];
@@ -221,6 +247,7 @@ test("known work profile environment variables and work Pi directories fail clos
 		{ PI_WORK_PROFILE: "true" },
 		{ PI_CODING_AGENT_DIR: "/tmp/profiles/pi-work" },
 		{ PI_CODING_AGENT_DIR: "/Users/synthetic/.pi-work/agent" },
+		{ PI_CODING_AGENT_DIR: "/workspaces/agent" },
 	];
 
 	for (const env of workEnvs) {
@@ -437,6 +464,7 @@ test("provider errors, aborts, throws, and malformed results fail closed atomica
 		(v) => { ((v.answers as Record<string, Record<string, Record<string, unknown>>>).route.probabilities).extra = 0; },
 		(v) => { ((v.answers as Record<string, Record<string, Record<string, unknown>>>).route.probabilities).scout = 0.5; },
 		(v) => { ((v.answers as Record<string, Record<string, unknown>>).route).choice = "planner"; },
+		(v) => { (v.answers as Record<string, unknown>).extra = { type: "bool", probability: 0.5 }; },
 	];
 
 	for (const mutate of mutations) {
@@ -558,7 +586,7 @@ test("per-call fetch wrapper enforces redirect: error without mutating globalThi
 	const originals: Response[] = [];
 	globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
 		forwarded.push({ input, init });
-		const response = new Response(JSON.stringify({ model: PINNED_MODEL_ID }), {
+		const response = new Response(JSON.stringify(makeValidWireResponse()), {
 			status: 200,
 			headers: { "content-type": "application/json" },
 		});
@@ -597,9 +625,14 @@ test("known work ctx.cwd fails closed even when PI_CODING_AGENT_DIR and sessionD
 
 	for (const workCwd of [
 		"/Users/synthetic/work/repo",
+		"/workspaces",
+		"/workspaces/repo",
+		"/Users/synthetic/workspaces/repo",
+		"C:\\Users\\synthetic\\Workspaces\\repo",
 		"/Users/synthetic/pi-work/repo",
 		"/Users/synthetic/.pi-work/repo",
 		"C:\\Users\\synthetic\\Work\\repo",
+		"C:\\Users\\synthetic\\.PI-WORK\\repo",
 	]) {
 		const res = await harness.invoke("--personal --send Locate tests", {
 			cwd: workCwd,
@@ -613,13 +646,15 @@ test("known work ctx.cwd fails closed even when PI_CODING_AGENT_DIR and sessionD
 		assert.doesNotMatch(res.notifications[0].text, /synthetic|repo/i);
 	}
 
-	// Non-work cwd substring control succeeds when agent dir and session dir are non-work.
-	const okRes = await harness.invoke("--personal --send Locate tests", {
-		cwd: "/Users/synthetic/worker-repo",
-		sessionDir: nonWorkSessionDir,
-	});
-	assert.equal(okRes.classifyCalls.length, 1);
-	assert.equal(okRes.notifications[0].level, "info");
+	// Non-work cwd controls succeed when agent dir and session dir are non-work.
+	for (const nonWorkCwd of ["/Users/synthetic/worker-repo", "/Users/synthetic/Developer/dotfiles-worktree"]) {
+		const okRes = await harness.invoke("--personal --send Locate tests", {
+			cwd: nonWorkCwd,
+			sessionDir: nonWorkSessionDir,
+		});
+		assert.equal(okRes.classifyCalls.length, 1, `expected classify call for ${nonWorkCwd}`);
+		assert.equal(okRes.notifications[0].level, "info", `expected info for ${nonWorkCwd}`);
+	}
 });
 
 test("explicit WORK_CONTEXT, IS_WORK, and CODESPACES truthy signals fail closed with zero lookups/calls while false or unset controls succeed", async () => {
@@ -672,7 +707,7 @@ test("per-call fetch wrapper validates own top-level model on 2xx clone, returns
 	// 1. Valid 200 JSON returns the exact original unmodified Response with body unread.
 	{
 		const harness = createFakePi(createApertureDecisionExtension({ env: {} }));
-		const payload = { model: PINNED_MODEL_ID, answers: [] };
+		const payload = makeValidWireResponse("scout", 0.95, 0.95);
 		const expected = new Response(JSON.stringify(payload), {
 			status: 200,
 			headers: { "content-type": "application/json", "x-test-orig": "preserved" },
@@ -836,6 +871,157 @@ test("per-call fetch wrapper validates own top-level model on 2xx clone, returns
 			});
 			assert.equal(abortRes.notifications[0].level, "error");
 			assert.equal(abortRes.notifications[0].text, "Aperture decision aborted (fail closed; no retry or fallback).");
+		} finally {
+			globalThis.fetch = originalFetch;
+		}
+	}
+
+	assert.equal(globalThis.fetch, originalFetch, "extension must never mutate globalThis.fetch");
+});
+
+test("per-call fetch wrapper rejects duplicate answer names, refusal-plus-valid entries, extra answers, and duplicate probability values before decode while accepting both valid answer orders", async () => {
+	const originalFetch = globalThis.fetch;
+	const validRoute = makeValidWireResponse("scout", 0.94, 0.95).answers[0];
+	const validRouteWorker = makeValidWireResponse("worker", 0.94, 0.95).answers[0];
+	const validUseful = makeValidWireResponse("scout", 0.94, 0.95).answers[1];
+	const validUsefulLow = { name: "delegation_useful", type: "predicate", probability: 0.1 };
+	const expectedError = "Aperture decision failed closed: malformed classifier result (no fallback).";
+
+	const badPayloads: Array<{ label: string; body: string; leaked?: string }> = [
+		{ label: "missing-answers", body: JSON.stringify({ model: PINNED_MODEL_ID }) },
+		{ label: "empty-answers", body: JSON.stringify({ model: PINNED_MODEL_ID, answers: [] }) },
+		{ label: "proto-answers", body: `{"model":"${PINNED_MODEL_ID}","__proto__":{"answers":${JSON.stringify([validRoute, validUseful])}}}` },
+		{ label: "route-refusal-before-valid", body: JSON.stringify({ model: PINNED_MODEL_ID, answers: [{ name: "route", type: "refusal", message: "SECRET_RAW_REFUSAL_1" }, validRoute, validUseful] }), leaked: "SECRET_RAW_REFUSAL_1" },
+		{ label: "route-valid-before-refusal", body: JSON.stringify({ model: PINNED_MODEL_ID, answers: [validRoute, { name: "route", type: "refusal", message: "SECRET_RAW_REFUSAL_2" }, validUseful] }), leaked: "SECRET_RAW_REFUSAL_2" },
+		{ label: "duplicate-valid-route", body: JSON.stringify({ model: PINNED_MODEL_ID, answers: [validRouteWorker, validRoute, validUseful] }) },
+		{ label: "two-routes-no-useful", body: JSON.stringify({ model: PINNED_MODEL_ID, answers: [validRouteWorker, validRoute] }) },
+		{ label: "useful-refusal-before-valid", body: JSON.stringify({ model: PINNED_MODEL_ID, answers: [validRoute, { name: "delegation_useful", type: "refusal", message: "SECRET_RAW_REFUSAL_3" }, validUseful] }), leaked: "SECRET_RAW_REFUSAL_3" },
+		{ label: "useful-valid-before-refusal", body: JSON.stringify({ model: PINNED_MODEL_ID, answers: [validRoute, validUseful, { name: "delegation_useful", type: "refusal", message: "SECRET_RAW_REFUSAL_4" }] }), leaked: "SECRET_RAW_REFUSAL_4" },
+		{ label: "duplicate-valid-useful", body: JSON.stringify({ model: PINNED_MODEL_ID, answers: [validRoute, validUsefulLow, validUseful] }) },
+		{ label: "two-useful-no-route", body: JSON.stringify({ model: PINNED_MODEL_ID, answers: [validUsefulLow, validUseful] }) },
+		{ label: "extra-answer", body: JSON.stringify({ model: PINNED_MODEL_ID, answers: [validRoute, validUseful, { name: "SECRET_EXTRA_ANSWER", type: "predicate", probability: 0.5 }] }), leaked: "SECRET_EXTRA_ANSWER" },
+		{ label: "single-refusal-route", body: JSON.stringify({ model: PINNED_MODEL_ID, answers: [{ name: "route", type: "refusal", message: "SECRET_SINGLE_REFUSAL" }, validUseful] }), leaked: "SECRET_SINGLE_REFUSAL" },
+		{ label: "single-refusal-useful", body: JSON.stringify({ model: PINNED_MODEL_ID, answers: [validRoute, { name: "delegation_useful", type: "refusal", message: "SECRET_SINGLE_USEFUL_REFUSAL" }] }), leaked: "SECRET_SINGLE_USEFUL_REFUSAL" },
+		{
+			label: "duplicate-prob-5-entries-all-roles",
+			body: JSON.stringify({
+				model: PINNED_MODEL_ID,
+				answers: [
+					{
+						name: "route",
+						type: "choice",
+						choice: "scout",
+						confidence: 0.9,
+						probabilities: [
+							{ value: "scout", probability: 0.1 },
+							{ value: "scout", probability: 0.94 },
+							{ value: "planner", probability: 0.02 },
+							{ value: "worker", probability: 0.02 },
+							{ value: "reviewer", probability: 0.02 },
+						],
+					},
+					validUseful,
+				],
+			}),
+		},
+		{
+			label: "duplicate-prob-4-entries-missing-role",
+			body: JSON.stringify({
+				model: PINNED_MODEL_ID,
+				answers: [
+					{
+						name: "route",
+						type: "choice",
+						choice: "scout",
+						confidence: 0.9,
+						probabilities: [
+							{ value: "scout", probability: 0.5 },
+							{ value: "scout", probability: 0.94 },
+							{ value: "planner", probability: 0.03 },
+							{ value: "worker", probability: 0.03 },
+						],
+					},
+					validUseful,
+				],
+			}),
+		},
+		{
+			label: "unknown-prob-role",
+			body: JSON.stringify({
+				model: PINNED_MODEL_ID,
+				answers: [
+					{
+						name: "route",
+						type: "choice",
+						choice: "scout",
+						confidence: 0.9,
+						probabilities: [
+							{ value: "scout", probability: 0.94 },
+							{ value: "planner", probability: 0.02 },
+							{ value: "worker", probability: 0.02 },
+							{ value: "SECRET_ROLE", probability: 0.02 },
+						],
+					},
+					validUseful,
+				],
+			}),
+			leaked: "SECRET_ROLE",
+		},
+		{
+			label: "proto-prob-value",
+			body: `{"model":"${PINNED_MODEL_ID}","answers":[{"name":"route","type":"choice","choice":"scout","confidence":0.9,"probabilities":[{"__proto__":{"value":"scout"},"probability":0.94},{"value":"planner","probability":0.02},{"value":"worker","probability":0.02},{"value":"reviewer","probability":0.02}]},${JSON.stringify(validUseful)}]}`,
+		},
+	];
+
+	for (const item of badPayloads) {
+		const harness = createFakePi(createApertureDecisionExtension({ env: {} }));
+		globalThis.fetch = (async () => new Response(item.body, {
+			status: 200,
+			headers: { "content-type": "application/json" },
+		})) as typeof globalThis.fetch;
+		try {
+			const res = await harness.invoke("--personal --send SECRET_WIRE_SUMMARY", {
+				classifyHandler: async (options) => {
+					const requestFetch = options.fetch as typeof globalThis.fetch;
+					await requestFetch("http://ai/v1/decisions", { method: "POST", body: "{}" });
+					throw new Error(`requestFetch must reject ${item.label}`);
+				},
+			});
+			assert.equal(res.classifyCalls.length, 1, item.label);
+			assert.equal(res.notifications.length, 1, item.label);
+			assert.equal(res.notifications[0].level, "error", item.label);
+			assert.equal(res.notifications[0].text, expectedError, item.label);
+			assert.doesNotMatch(res.notifications[0].text, /SECRET_WIRE_SUMMARY/);
+			if (item.leaked) {
+				assert.equal(res.notifications[0].text.includes(item.leaked), false, `${item.label} leaked raw data`);
+			}
+		} finally {
+			globalThis.fetch = originalFetch;
+		}
+	}
+
+	// Both valid answer orderings succeed and return the original unmodified Response.
+	for (const [label, answers] of [
+		["route-first", [validRoute, validUseful]],
+		["useful-first", [validUseful, validRoute]],
+	] as const) {
+		const harness = createFakePi(createApertureDecisionExtension({ env: {} }));
+		const expected = new Response(JSON.stringify({ model: PINNED_MODEL_ID, answers }), {
+			status: 200,
+			headers: { "content-type": "application/json" },
+		});
+		globalThis.fetch = (async () => expected) as typeof globalThis.fetch;
+		try {
+			const res = await harness.invoke("--personal --send Valid wire order control", {
+				classifyHandler: async (options) => {
+					const requestFetch = options.fetch as typeof globalThis.fetch;
+					const got = await requestFetch("http://ai/v1/decisions", { method: "POST", body: "{}" });
+					assert.equal(got, expected, label);
+					assert.equal(got.bodyUsed, false, label);
+					return makeValidResult("scout", 0.94, 0.95);
+				},
+			});
+			assert.equal(res.notifications[0].level, "info", label);
 		} finally {
 			globalThis.fetch = originalFetch;
 		}

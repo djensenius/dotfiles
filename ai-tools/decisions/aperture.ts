@@ -22,7 +22,7 @@ export const DEFAULT_TIMEOUT_MS = 10_000;
 export const ADVISORY_THRESHOLD = 0.9;
 const PROBABILITY_SUM_TOLERANCE = 1e-4;
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]"]);
-const WORK_DIR_SEGMENTS = new Set(["work", "pi-work", ".pi-work"]);
+const WORK_DIR_SEGMENTS = new Set(["work", "workspaces", "pi-work", ".pi-work"]);
 const WORK_FLAG_ENV_VARS = ["WORK_CONTEXT", "IS_WORK", "CODESPACES"] as const;
 const TRUTHY_WORK_FLAGS = new Set(["1", "true", "yes"]);
 const MAX_SELECTION_BYTES = 64 * 1024;
@@ -118,6 +118,36 @@ async function readCloneJsonAbortable(clone: Response, signal: AbortSignal): Pro
 	finally { signal.removeEventListener("abort", onAbort); }
 }
 
+function hasValidRawDecisionAnswers(parsed: Record<string, unknown>): boolean {
+	if (!Object.hasOwn(parsed, "answers") || !Array.isArray(parsed.answers) || parsed.answers.length !== 2) return false;
+	let sawRoute = false;
+	let sawUseful = false;
+	for (const answer of parsed.answers) {
+		if (!isRecord(answer) || !Object.hasOwn(answer, "name") || !Object.hasOwn(answer, "type")) return false;
+		if (answer.name === "route") {
+			if (sawRoute || answer.type !== "choice") return false;
+			if (!Object.hasOwn(answer, "probabilities") || !Array.isArray(answer.probabilities) || answer.probabilities.length !== DELEGATION_ROLES.length) {
+				return false;
+			}
+			const seenRoles = new Set<string>();
+			for (const entry of answer.probabilities) {
+				if (!isRecord(entry) || !Object.hasOwn(entry, "value") || !isDelegationRole(entry.value) || seenRoles.has(entry.value)) {
+					return false;
+				}
+				seenRoles.add(entry.value);
+			}
+			if (seenRoles.size !== DELEGATION_ROLES.length) return false;
+			sawRoute = true;
+		} else if (answer.name === "delegation_useful") {
+			if (sawUseful || answer.type !== "predicate") return false;
+			sawUseful = true;
+		} else {
+			return false;
+		}
+	}
+	return sawRoute && sawUseful;
+}
+
 function createValidatedFetch(
 	deadlineSignal: AbortSignal,
 	onValidationFailure: (message: string) => void,
@@ -144,6 +174,7 @@ function createValidatedFetch(
 		}
 		if (!isRecord(parsed)) throw failResponse(INVALID_RESPONSE_ERROR_MESSAGE);
 		if (!Object.hasOwn(parsed, "model") || parsed.model !== PINNED_MODEL_ID) throw failResponse(UNEXPECTED_MODEL_ERROR_MESSAGE);
+		if (!hasValidRawDecisionAnswers(parsed)) throw failResponse(INVALID_RESPONSE_ERROR_MESSAGE);
 		return response;
 	};
 }
@@ -272,6 +303,7 @@ export function validateDecisionResult(result: unknown, endpoint: string): Decis
 	const { route, delegation_useful: useful } = answers;
 	const probs = route.probabilities;
 	if (
+		Object.keys(answers).length !== 2 ||
 		route.type !== "choice" || !isDelegationRole(route.choice) || !isUnitNumber(route.confidence) ||
 		!isRecord(probs) || Object.keys(probs).length !== DELEGATION_ROLES.length ||
 		!DELEGATION_ROLES.every((role) => Object.hasOwn(probs, role) && isUnitNumber(probs[role])) ||

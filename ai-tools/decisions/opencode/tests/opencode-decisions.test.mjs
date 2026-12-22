@@ -245,15 +245,33 @@ test("best-effort work signals and ~/.pi/profiles/selection.json fail closed wit
       assert.equal(res.reason, "work_context_refused");
     }
 
-    for (const workCwd of ["/workspaces", "/workspaces/repo", "/Users/test/work", "/Users/test/work/project"]) {
-      assert.equal(detectWorkSignals({ env: { HOME: baseHome }, cwd: workCwd }), true);
+    for (const workCwd of [
+      "/workspaces",
+      "/workspaces/repo",
+      "/Users/test/workspaces/repo",
+      "C:\\Workspaces\\repo",
+      "/Users/test/work",
+      "/Users/test/work/project",
+      "/Users/test/pi-work",
+      "/Users/test/pi-work/repo",
+      "/Users/test/.pi-work",
+      "/Users/test/.pi-work/repo",
+      "C:\\Users\\test\\PI-WORK\\repo",
+      "C:\\Users\\test\\.Pi-Work\\repo",
+    ]) {
+      assert.equal(detectWorkSignals({ env: { HOME: baseHome }, cwd: workCwd }), true, workCwd);
       const res = await adviseDelegation({ personal: true, send: true, summary: SUMMARY, env: { HOME: baseHome }, cwd: workCwd, fetch });
-      assert.equal(res.ok, false);
-      assert.equal(res.reason, "work_context_refused");
+      assert.equal(res.ok, false, workCwd);
+      assert.equal(res.reason, "work_context_refused", workCwd);
     }
 
-    // Non-work personal paths and worktree names must not false-positive.
-    assert.equal(detectWorkSignals({ env: { HOME: baseHome, DOTFILES_PROFILE: "personal" }, cwd: "/Users/test/Developer/dotfiles-worktree" }), false);
+    // Non-work personal paths and worktree/worker names must not false-positive.
+    for (const nonWorkCwd of [
+      "/Users/test/Developer/dotfiles-worktree",
+      "/Users/test/Developer/worker-repo",
+    ]) {
+      assert.equal(detectWorkSignals({ env: { HOME: baseHome, DOTFILES_PROFILE: "personal" }, cwd: nonWorkCwd }), false, nonWorkCwd);
+    }
 
     // ~/.pi/profiles/selection.json interop: personal allowed; work/malformed/unknown/symlink fail closed.
     const profilesDir = join(baseHome, ".pi", "profiles");
@@ -897,6 +915,92 @@ test("REAL native @opencode/ai SDK over 127.0.0.1 loopback fails closed on misma
   } finally {
     if (prevKey === undefined) delete process.env.OPENAI_API_KEY;
     else process.env.OPENAI_API_KEY = prevKey;
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("REAL native @opencode/ai SDK refuses pi-work, .pi-work, work, and workspaces cwd segments with zero requests while dotfiles-worktree and worker-repo succeed", async () => {
+  const home = makeTempHome();
+  const cliPath = new URL("../cli.mjs", import.meta.url);
+  const received = [];
+  const stub = await startStubServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      received.push({
+        method: req.method,
+        url: req.url,
+        authorization: req.headers.authorization,
+        body: JSON.parse(Buffer.concat(chunks).toString("utf8")),
+      });
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify(makeWireResponse({ role: "scout", topProb: 0.95, confidence: 0.92, usefulProb: 0.94 })));
+    });
+  });
+
+  try {
+    // 1. Real SDK loopback refusal with clean env (no profile env vars, no selection.json).
+    for (const workCwd of [
+      "/Users/test/work/repo",
+      "/Users/test/workspaces/repo",
+      "/Users/test/pi-work/repo",
+      "/Users/test/.pi-work/repo",
+      "C:\\Users\\test\\PI-WORK\\repo",
+      "C:\\Users\\test\\.Pi-Work\\repo",
+      "C:\\Workspaces\\repo",
+    ]) {
+      const result = await adviseDelegation({
+        personal: true,
+        send: true,
+        summary: SUMMARY,
+        env: { HOME: home },
+        cwd: workCwd,
+        baseURL: stub.baseURL,
+      });
+      assert.equal(received.length, 0, `${workCwd}: must refuse with zero HTTP requests`);
+      assert.equal(result.ok, false, workCwd);
+      assert.equal(result.reason, "work_context_refused", workCwd);
+      assert.equal(JSON.stringify(result).includes(SUMMARY), false, workCwd);
+    }
+
+    // 2. CLI subprocess from actual pi-work/repo and .pi-work/repo directories with no profile env or selection marker.
+    for (const subdir of [join("pi-work", "repo"), join(".pi-work", "repo"), join("workspaces", "repo")]) {
+      const dir = join(home, subdir);
+      mkdirSync(dir, { recursive: true });
+      const res = spawnSync(process.execPath, [cliPath.pathname, "--personal", "--send", "--summary", SUMMARY], {
+        encoding: "utf8",
+        cwd: dir,
+        env: { PATH: process.env.PATH, HOME: home },
+        timeout: 3000,
+      });
+      assert.equal(res.status, 1, subdir);
+      assert.equal(res.stderr, "", subdir);
+      const output = JSON.parse(res.stdout);
+      assert.equal(output.ok, false, subdir);
+      assert.equal(output.reason, "work_context_refused", subdir);
+      assert.equal(res.stdout.includes(SUMMARY), false, subdir);
+    }
+    assert.equal(received.length, 0);
+
+    // 3. Non-work controls ("dotfiles-worktree" and "worker-repo") succeed over real loopback.
+    for (const [index, controlCwd] of [
+      "/Users/test/Developer/dotfiles-worktree",
+      "/Users/test/Developer/worker-repo",
+    ].entries()) {
+      const result = await adviseDelegation({
+        personal: true,
+        send: true,
+        summary: SUMMARY,
+        env: { HOME: home },
+        cwd: controlCwd,
+        baseURL: stub.baseURL,
+      });
+      assert.equal(received.length, index + 1, controlCwd);
+      assert.equal(result.ok, true, controlCwd);
+      assert.equal(result.answers.route.choice, "scout", controlCwd);
+    }
+  } finally {
+    await stub.close();
     rmSync(home, { recursive: true, force: true });
   }
 });
