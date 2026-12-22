@@ -84,9 +84,15 @@ for full output schema and details):
   - Pi extension looks up `classifier/openai/gpt-6-luna` (`api: "openai-decisions"`)
     and calls `ctx.modelRegistry.classify()` on a per-call clone with `baseUrl`
     pinned to `http://ai/v1`, inherited headers stripped, placeholder
-    `apiKey: "not-required"`, and a per-call `fetch` wrapper enforcing
-    `redirect: "error"` (actual observed route pinning and `307`/`308` redirect
-    refusal with zero requests to the redirect target are proved by the native
+    `apiKey: "not-required"`, and a per-call `fetch` wrapper that enforces
+    `redirect: "error"` and, on 2xx responses, inspects a clone of the JSON body
+    to require an own top-level `model === "gpt-6-luna"` before returning the
+    original unmodified `Response` to Pi (missing, mismatched, aliased, or
+    invalid JSON fails closed with fixed sanitized errors while non-2xx
+    responses preserve generic failure/no-retry behavior and post-header body
+    inspection remains abortable under the 10-second deadline; actual observed
+    route pinning, `307`/`308` redirect refusal with zero requests to the
+    redirect target, and raw response model validation are proved by the native
     Pi 1.10 loopback tests; `onPayload` is defence-in-depth only and does not
     protect against HTTP redirects).
   - OpenCode SDK CLI uses `openai({ baseURL: "http://ai/v1", apiKey: false })`
@@ -106,8 +112,10 @@ for full output schema and details):
     response fails closed with sanitized messages (never echoing raw unknown
     flags, summaries, or upstream error bodies) and **never falls back** to
     direct cloud OpenAI, Jev, chat completions, or another model.
-  - Note: the `@opencode/ai` SDK buffers HTTP response bodies with no byte cap
-    other than the 10-second deadline (see [`opencode/README.md`](./opencode/README.md)).
+  - Note: both adapters (Pi's per-call response-clone validation and the
+    `@opencode/ai` SDK) buffer trusted gateway JSON response bodies with no
+    response-byte cap other than the 10-second deadline (see
+    [`opencode/README.md`](./opencode/README.md)).
 - **Advisory only**: output explicitly identifies Aperture as the route (and
   for Pi, also discloses Pi's `openai/gpt-6-luna` adapter identity).
   Probabilities are advisory scores, **not calibrated accuracy guarantees**.
@@ -124,9 +132,10 @@ Work profiles are **not supported**. Each invocation requires explicit
 including:
 
 - `--work` (and `--work=...`; Pi also rejects `--profile=work`),
-- non-personal profile environment variables (`PI_PROFILE`, `DOTFILES_PROFILE`,
-  `AI_PROFILE`, and Pi's `PI_WORK_PROFILE` / SDK's `OPENCODE_PROFILE`,
-  `WORK_CONTEXT`, `IS_WORK`, `CODESPACES`),
+- non-personal profile and explicit work-signal environment variables
+  (`PI_PROFILE`, `DOTFILES_PROFILE`, `AI_PROFILE`, `WORK_CONTEXT`, `IS_WORK`,
+  `CODESPACES` with truthy values `1`/`true`/`yes`, plus Pi's
+  `PI_WORK_PROFILE` and SDK's `OPENCODE_PROFILE`),
 - known work directories (`work`, `pi-work`, `.pi-work` across Pi's
   `PI_CODING_AGENT_DIR`, session storage directory, and `ctx.cwd`; SDK also
   checks `/workspaces` and work-named config paths), and
@@ -153,27 +162,33 @@ register or alter providers, or intercept requests via lifecycle hooks. Prefer
 
 ## Combined Offline Testing and CI
 
-All 30 tests run completely offline against synthetic data and local loopback
+All 35 tests run completely offline against synthetic data and local loopback
 stubs only (zero live Aperture or external gateway requests).
 
-### 1. Pi Unit + Native Pi 1.10 RPC Loopback Tests (19 tests)
+### 1. Pi Unit + Native Pi 1.10 RPC Loopback Tests (24 tests)
 
-- Unit tests ([`aperture.test.ts`](./aperture.test.ts), 13 tests): fake Pi
+- Unit tests ([`aperture.test.ts`](./aperture.test.ts), 15 tests): fake Pi
   harness covering registration surface, consent/work guards (including
-  `ctx.cwd` with separate non-work session storage), non-echoing errors,
-  loopback-only deadline seam, `AbortController` + `ctx.signal`, per-call
-  cloning, header stripping, per-call `redirect: "error"` fetch wrapper, and
-  atomic result validation.
+  `WORK_CONTEXT`/`IS_WORK`/`CODESPACES` truthy refusals with false/unset
+  controls and `ctx.cwd` with separate non-work session storage), non-echoing
+  errors, loopback-only deadline seam, `AbortController` + `ctx.signal`,
+  per-call cloning, header stripping, per-call `fetch` wrapper (`redirect:
+  "error"`, 2xx clone `model === "gpt-6-luna"` validation returning the
+  original unmodified `Response`, non-2xx passthrough, and stalled-body abort),
+  and atomic result validation.
 - Native Pi 1.10 loopback tests
-  ([`aperture-loopback.test.ts`](./aperture-loopback.test.ts), 6 tests): runs
+  ([`aperture-loopback.test.ts`](./aperture-loopback.test.ts), 9 tests): runs
   the `pi` binary in isolated RPC mode (`--offline`, `--no-mcp`, `--no-tools`,
   `--no-extensions`, fresh `HOME`/`agent` directories, loopback stubs + local
   `HTTP(S)_PROXY` spy) verifying exact `POST /v1/decisions` traffic, zero
   startup/refusal traffic, zero LLM chat turns, zero retries, `307`/`308`
-  redirect refusal with zero requests to the redirect target, `ctx.cwd` work
-  refusal with separate non-work session storage, native deadline abort, and
-  zero proxy-spy hits (note: the proxy spy observes proxy-aware HTTP(S)
-  traffic only and is not an OS-level network or DLP proof).
+  redirect refusal with zero requests to the redirect target,
+  `WORK_CONTEXT`/`IS_WORK`/`CODESPACES` refusal with false/unset controls,
+  `ctx.cwd` work refusal with separate non-work session storage, wrong/missing/
+  aliased/invalid-JSON raw response model fail-closed handling with a single
+  POST and sanitized errors, native pre-header and post-header stalled-body
+  deadline abort, and zero proxy-spy hits (note: the proxy spy observes
+  proxy-aware HTTP(S) traffic only and is not an OS-level network or DLP proof).
 
 ```sh
 PI_OFFLINE=1 PI_TELEMETRY=0 node --test --test-reporter=spec \
@@ -207,5 +222,5 @@ runs on `pull_request` for `ai-tools/decisions/**` and its own workflow file
 SHA-256-verifies the official Pi `1.10.0` `linux-x64` release archive into
 `RUNNER_TEMP`, prepends the verified archive's `pi/` directory to `PATH` and
 asserts `which pi` resolves to it, runs isolated `npm ci --ignore-scripts` in
-`ai-tools/decisions/opencode`, and executes all 19 Pi tests and all 11 OpenCode
-SDK tests (30 combined) with zero skips.
+`ai-tools/decisions/opencode`, and executes all 24 Pi tests and all 11 OpenCode
+SDK tests (35 combined) with zero skips.
