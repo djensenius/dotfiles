@@ -295,9 +295,11 @@ mise; the dedicated native installer below handles it. Existing non-Fish
 configuration paths are left in place unless `--force` backs them up; a
 conflicting mise configuration blocks tool installation unless replaced or
 `--skip-mise-tools` is used. Existing usable mise, Copilot, Codex, OpenCode, Pi and Claude Code
-executables are reused; OpenCode must report exactly `1.19.6`, the version
-verified for this setup. An incompatible or unrecognizable existing OpenCode
-is preserved and setup stops for manual resolution. Otherwise mise is installed user-locally and the
+executables are reused; OpenCode must report exact `opencode v2.6.7`, the
+native V2 version verified for this setup. An older (such as `1.19.6`),
+incompatible, or unrecognizable existing OpenCode binary is preserved untouched
+and setup stops for manual backup, removal, or package-manager owner migration
+rather than overwriting it automatically. Otherwise mise is installed user-locally and the
 [official Copilot CLI installer](https://docs.github.com/en/copilot/how-tos/copilot-cli/set-up-copilot-cli/install-copilot-cli)
 installs `v1.0.119` to `~/.local/bin`; an existing usable Copilot version is
 not replaced. The [official Codex standalone installer](https://github.com/openai/codex#installing-and-running-codex-cli)
@@ -309,10 +311,13 @@ so it cannot rewrite the user's shell profiles or clean unrelated files in
 replacing an existing path. New installer and common-dotfile linking directories
 use private, usable permissions even under restrictive umasks; existing directory
 modes are unchanged.
-OpenCode uses the official Linux release archives pinned to `v1.19.6`, with
-SHA-256 verification before extraction. It installs to `~/.local/bin/opencode`
-without modifying shell files or replacing an existing path; x86_64 uses the
-baseline binary, and aarch64 is also supported.
+OpenCode uses the official Linux release archives pinned to `v2.6.7`
+(`e78283a2217c8c7501c5b45a4687ab1781f8e8c2`), with SHA-256 verification before
+extraction, a single-member `opencode` archive check, an isolated temporary
+version probe (`HOME`, all four `XDG_*_HOME` roots, `TMPDIR`, and `cwd`), and
+hardlink publication to `~/.local/bin/opencode` without modifying shell files
+or replacing an existing path; x86_64 uses the baseline binary, and aarch64 is
+also supported.
 Pi uses the [official Earendil Works standalone releases](https://github.com/earendil-works/pi/releases/tag/v1.7.0)
 at `v1.7.0`, verified by pinned SHA-256, for Linux x86_64 and aarch64. The
 standalone binary includes its runtime and does not require Node or npm.
@@ -439,9 +444,11 @@ abbreviations, use `sudo -e` explicitly for elevated editing.
 `--aperture` additionally selects the private provider in Fish, merges an
 unauthenticated HTTP MCP server into `${COPILOT_HOME:-~/.copilot}/mcp-config.json`,
 and merges the Aperture provider and MCP server into
-`${CODEX_HOME:-~/.codex}/config.toml`. It also adds OpenCode's three Aperture
-providers, model catalog and remote MCP server under
-`${XDG_CONFIG_HOME:-~/.config}/opencode`. It also merges the supplied Pi
+`${CODEX_HOME:-~/.codex}/config.toml`. It also adds OpenCode V2's three
+Aperture providers, 68-model chat catalog (defaulting to
+`aperture-anthropic/alibaba/qwen3.8-max`), conservative defaults, and remote
+MCP server under `${XDG_CONFIG_HOME:-~/.config}/opencode`, retaining the
+corporate `https://ai.corp.ts.net/v1` boundary without GitHub Copilot. It also merges the supplied Pi
 provider catalog and MCP server into `${PI_CODING_AGENT_DIR:-~/.pi/agent}`.
 It merges the owner-supplied Kilo V1 provider catalog, Pi catalog context/output
 limits and remote MCP server into `${XDG_CONFIG_HOME:-~/.config}/kilo/kilo.jsonc`.
@@ -661,86 +668,154 @@ if neither can import it after package installation, setup stops before
 installing the CLIs. If it is missing during a package-installing run, Codex
 conflict checks happen after the package installation and before CLI
 installation; a dry run warns that those checks could not be performed.
-OpenCode loads global `config.json`, `opencode.json`, then `opencode.jsonc`,
-merging later files over earlier ones. Setup preserves existing JSON/JSONC files
-and comments by adding a separate, unused global filename; if all three exist
-and the requested settings are not already present, it stops for manual
-merging. A legacy `opencode/config` must be migrated manually first. Setup
-rejects non-directory components in the OpenCode config path before CLI
-installation, and before package installation when Python is available.
-It also rejects conflicting values, disabled Aperture providers or MCP, and
-an existing `enabled_providers` allowlist that omits an Aperture provider:
-extend that list explicitly, retaining your other providers, before retrying.
-Provider model whitelists must include every supplied model and blacklists must
-exclude them; provider API and model ID, status, protocol and endpoint
-overrides that conflict with the supplied catalog are rejected.
-A truthy effective `provider.aperture-anthropic.options.authToken` conflicts
-with the supplied API key and must be cleared or removed; `null`, `false`,
-zero, and an empty string are preserved. Model-level options do not configure
-SDK authentication. For all three Aperture protocols, provider and model
-`Authorization` and `x-api-key` headers must not change the supplied no-auth
-placeholder or add the other authentication scheme. Header names are
-case-insensitive; unrelated headers are preserved. Effective provider headers
-must be an object or null. Non-null entries require valid HTTP names and string
-values; null entries are ignored by OpenCode. Other types are rejected rather
-than coerced into unexpected headers.
+
+OpenCode V2 core loads only global `opencode.json` then `opencode.jsonc`,
+merging later ordinary settings over earlier ones. `config.json` is read only
+by the CLI updater for `update`/`autoupdate` preferences (and `$schema`) — it
+is not a third core config fallback and is never written or counted as a core
+config target by setup. Any non-updater settings in `config.json` are refused
+for manual migration to `opencode.json` or `opencode.jsonc`. Setup preserves
+existing JSON/JSONC files and comments by writing native V2 configuration to
+the unused file of `opencode.json` and `opencode.jsonc`; if both exist and the
+validated native effective state does not already contain the required Aperture
+settings, setup stops for manual merging without writing. A legacy
+`opencode/config` file must be migrated manually first. Setup rejects
+non-directory components in the OpenCode config path before CLI installation,
+and before package installation when Python is available.
+
+For `--aperture`, automated Linux OpenCode retains the corporate
+`https://ai.corp.ts.net/v1` gateway and `https://ai.corp.ts.net/v1/mcp` MCP
+endpoint, the three Aperture provider IDs (`aperture-anthropic` with
+`@opencode/ai/providers/anthropic-compatible`, `aperture-openai` with
+`@opencode/ai/providers/openai/responses`, and `aperture-openai-compatible`
+with `@opencode/ai/providers/openai-compatible`), the 68-model owner-supplied
+chat catalog (`type: "chat"`) defaulting to
+`aperture-anthropic/alibaba/qwen3.8-max`, and no GitHub Copilot provider or
+fallback. Fresh setup writes native V2 `providers`, remote MCP under
+`mcp.servers.aperture` with `pool: false`, and conservative defaults:
+`automations: false`, `share: "disabled"`, `warming: false`, `permissions`
+setting `external_directory` `*` to `ask` (V2 otherwise allows external
+directories by default), and `policies` denying `experimental.server.pair`
+(`*`), denying `provider.use` (`*`), and allowing only the three exact Aperture
+provider IDs. For `mcp.servers.aperture`, `enabled` is unsupported in V2 (use
+`disabled: false` or omit it); `disabled: true`, incompatible stdio or header
+fields, or non-false `oauth` are rejected.
+
+In OpenCode V2, `policies` are last-match-wins within one file, but **across
+files the earlier-loaded policy wins** (system/MDM/Group Policy → Console →
+user `opencode.json` → `opencode.jsonc` → project). Setup validates `policies`,
+deprecated `experimental.policies`, `enabled_providers`, and
+`disabled_providers` in **each loaded file** (both raw and environment-expanded)
+so an earlier layer cannot hide a conflicting provider restriction or extra
+provider. Existing non-Aperture providers or conflicting policies are preserved
+untouched and refused for manual migration rather than overridden.
+
+Native V2 SDKs reject **any** presence of `authToken` alongside `apiKey`,
+including `null`, `false`, `0`, `""`, or `{env:...}`/`{file:...}`
+substitutions; setup refuses any `authToken` key across all three managed
+Aperture providers at provider level, model level (including user-added
+models), and V1 `options.authToken` without rewriting user data. Because V2
+model `variants` and request body overlays (`body`, `settings.body`,
+`settings.extraBody`) can override endpoints, authentication, headers, or wire
+model/fallback parameters, setup refuses nonempty or invalid `variants`
+declarations, any `#variant` or structured `{variant}` model selections (global
+`model`, `small_model`, default/background/other Aperture agents, or legacy
+`agent.variant`/`mode`), and nonempty or non-object `body`, `settings.body`, or
+`settings.extraBody` overrides at provider or model levels (empty `{}` and
+`variants: []` are accepted as inert). Under all three managed Aperture
+provider IDs, setup enforces the same transport, package, `type: "chat"`,
+`baseURL`, `apiKey`, `authToken`, authentication-header, `variants`,
+`body`/`extraBody`, and substitution guards on **every model**, not only the 68
+catalog models; minimal user-added chat models with no unsafe overrides may
+remain untouched, while unsafe overrides are refused before writes. For all
+three Aperture protocols, provider and model `Authorization` and `x-api-key`
+headers must not change the supplied no-auth placeholder or add the other
+authentication scheme. Header names are case-insensitive; unrelated headers are
+preserved. Effective provider headers must be an object or null. Non-null
+entries require valid HTTP names and string values; null entries are ignored by
+OpenCode. Other types are rejected rather than coerced into unexpected headers.
+
 Resolve `{env:...}` and `{file:...}` substitutions in managed settings,
-provider/model/MCP keys, provider filters, global agent model selections,
-Aperture authentication header names or values, and file substitutions in any
-managed provider or model header before setup. Unrelated substitutions are
-preserved, but referenced files must be readable regular files. Current
-environment expansion must not add, remove, or change managed settings; later
-environment changes are not monitored. File substitutions in block comments
-are rejected.
+provider/model/MCP keys, provider and policy filters, global agent model
+selections, Aperture authentication header names or values, and file
+substitutions in any managed provider or model header before setup. Unrelated
+substitutions are preserved, but referenced files must be readable regular
+files. Current environment expansion must not add, remove, or change managed
+settings; later environment changes are not monitored. File substitutions in
+block comments are rejected.
+
 An explicit model on the default global JSON-configured agent must match the
 supplied OpenCode default. The `small_model` and enabled `title` and
 `compaction` agent models must use a supplied Aperture provider and catalog
-model: OpenCode can use them for title generation, project-copy naming, and
-automatic or manual compaction. Omitted or empty selections use OpenCode's
-fallbacks. Disabled background agents and other JSON agent models, including
-`summary`, are preserved.
-Setup cannot safely evaluate arbitrary agent frontmatter and refuses global
-`agent` or `agents` Markdown files (including nested files), and top-level
-`mode` or `modes` Markdown files, under the OpenCode config directory or
-`~/.opencode`. It also refuses `~/.opencode/opencode.json` or
+model without variants: OpenCode can use them for title generation,
+project-copy naming, and automatic or manual compaction. Omitted or empty
+selections use OpenCode's fallbacks. Disabled background agents and other JSON
+agent models, including `summary`, are preserved (except Aperture `#variant`
+selections). Setup cannot safely evaluate arbitrary agent frontmatter and
+refuses global `agent` or `agents` Markdown files (including nested files), and
+top-level `mode` or `modes` Markdown files, under the OpenCode config directory
+or `~/.opencode`. It also refuses `~/.opencode/opencode.json` or
 `opencode.jsonc`, which load after global config, and overlapping home and
 global config directories. Resolve their precedence before setup; the files
-are never modified. A legacy `agent` or `mode` default agent's `name` must match
-its configuration key: renaming it can break OpenCode's prompt lookup. OpenCode
-drops `name` from V2 `agents` entries. Non-default agent names are preserved.
-Without an explicit default, OpenCode considers visible,
-primary-capable numeric-index agents before `build`.
-Explicit null `default_agent` and legacy `agent` or `mode` model values are
-invalid, even in an earlier global config layer, and are rejected. OpenCode
-ignores a V2 `agents` entry with an invalid model selection; setup follows
-that behavior when determining the default agent. For other V2 agent entries,
-invalid fields are rejected before setup.
-Equivalent structured global `model` selections are preserved. OpenCode
-v1.19.6 ignores a variant on the global `model` selection; setup accepts it
-only when the underlying provider and model match the supplied default.
-For reasoning-enabled models on the Anthropic API provider, setup uses supplied
-per-model output limits. For adaptive reasoning models, valid existing output
-limits are preserved instead. OpenCode requires a context value with each
-limit; when none exists, setup uses its
-`0` unknown-context default rather than guessing a window. An existing finite,
-non-negative integer context value is preserved. A flat MCP server named
-`servers` is preserved, but legacy nested `mcp.servers` envelopes and
-`disabled` entries for the Aperture MCP server must be migrated to flat
-`enabled` entries first.
-Without an allowlist, setup does not create one. Setup refuses `--aperture`
-when `OPENCODE_CONFIG`, `OPENCODE_CONFIG_DIR` or `OPENCODE_CONFIG_CONTENT` is
-set, or when `OPENCODE_TEST_HOME` is present; it does not change those
-variables. Project, environment and managed
-OpenCode configs, project agent files, resumed sessions and explicit CLI
-choices can override global settings at runtime; check their precedence before
-using the gateway. OpenCode plugins can also change runtime configuration,
-endpoints, and request headers. Setup preserves configured and auto-discovered
-plugins without inspecting or running their code; preflight does not guarantee
-their runtime behavior. Review and trust installed plugins, and verify traffic
-in gateway monitoring. Setup checks JSONC syntax and managed conflicts, not the
-complete OpenCode or Codex schemas; unrelated invalid settings may still
-prevent either CLI from loading. Malformed managed provider, MCP, and agent
-structures fail preflight with file context.
+are never modified. A legacy `agent` or `mode` default agent's `name` must
+match its configuration key: renaming it can break OpenCode's prompt lookup.
+OpenCode drops `name` from V2 `agents` entries. Non-default agent names are
+preserved. Without an explicit default, OpenCode considers visible,
+primary-capable numeric-index agents before `build`. Explicit null
+`default_agent` and legacy `agent` or `mode` model values are invalid, even in
+an earlier global config layer, and are rejected. OpenCode ignores a V2
+`agents` entry with an invalid model selection; setup follows that behavior
+when determining the default agent. For other V2 agent entries, invalid fields
+are rejected before setup. Equivalent structured global `model` selections
+without variants are preserved.
+
+For reasoning-enabled models on the Anthropic API provider, setup writes
+supplied per-model `limit.output` values (and preserves valid existing output
+limits for adaptive reasoning models) without fabricating a `0` context window,
+while preserving any existing finite, non-negative integer `context` value.
+Exact known earlier-layer generated V1 Aperture blocks may receive a separate
+V2 overlay in the higher-precedence unused file without rewriting existing
+bytes, unless higher-precedence V1 config, mixed V1/V2 managed entries,
+conflicting or unknown V1 fields, or V1 `permission`/`plugin` entries are
+present. Existing plugin files under global or `~/.opencode` `plugin`/`plugins`
+directories (`.js`, `.ts`, `.mjs`, `.cjs`, `.mts`, `.cts`) and V1 `plugin`
+config entries are preserved untouched on disk and stop setup for manual
+review/migration. V1 plugin implementations and V1 server API clients are
+runtime-incompatible with V2: preserving legacy files or data on disk does
+**not** port runtime behavior—port plugins and API clients manually before use.
+Preflight snapshots `opencode.json`, `opencode.jsonc`, `config.json`, and
+legacy `config` before any write and rechecks identity and contents immediately
+before atomic replacement so any conflict, symlink, malformed JSONC, or
+concurrent edit fails closed with no writes.
+
+Setup refuses `--aperture` when `OPENCODE_CONFIG`, `OPENCODE_CONFIG_DIR`, or
+`OPENCODE_CONFIG_CONTENT` is set, or when `OPENCODE_TEST_HOME` is present; it
+does not change those variables. These conservative settings are configuration
+defaults, **not** OS sandboxing, DLP, ZDR, or enforcement against
+higher-priority system/MDM/Group Policy (`/etc/opencode`,
+`/Library/Application Support/opencode`,
+`/Library/Managed Preferences/ai.opencode.managed.plist`), project configs,
+project agent files, resumed sessions, plugins, or explicit CLI flags; check
+precedence before using the gateway. OpenCode 2.x's built-in `/goal` command
+is manual-only (setup never starts goals or persistent background services);
+see [`ai-tools/opencode/README.md`](ai-tools/opencode/README.md) for `/goal`
+limits and the lack of dollar/token caps. Setup checks JSONC syntax and managed
+conflicts, not the complete OpenCode or Codex schemas; unrelated invalid
+settings may still prevent either CLI from loading, and offline
+model/schema/config fixture tests plus isolated Linux `--version` checks are
+**not** full upstream runtime or live-gateway validation. Malformed managed
+provider, MCP, and agent structures fail preflight with file context.
+
+For a **separate personal (non-sandbox) workstation** on macOS or Linux—manual
+macOS installation via the official tap `brew install anomalyco/tap/opencode-v2`
+(not core Homebrew `opencode` `2.5.1`, with no `mac/Brewfile` entry or
+automatic default owner change), an isolated profile using all four
+`XDG_*_HOME` roots plus private `TMPDIR` and `--standalone`, unique personal
+provider ID `aperture-personal-anthropic` with Claude Sonnet 5.6 default, and
+manually connected native GitHub Copilot via `/connect` device OAuth (never
+copying Copilot CLI auth files)—see
+[`ai-tools/opencode/README.md`](ai-tools/opencode/README.md).
+
 With `--aperture`, Claude Code user-scope settings in `~/.claude/settings.json`
 are merged with `apiKeyHelper: "echo '-'"`,
 `env.ANTHROPIC_BASE_URL: "https://ai.corp.ts.net"` and
@@ -870,6 +945,12 @@ Herdr plugins from `herdr/plugins.txt`, syncs TPM and Neovim plugins, and then
 runs the AI/coding-agent tooling installer at `./ai-tools/install.sh` directly.
 The Brewfiles are curated from this laptop; `brew bundle dump` is useful for
 read-only drift discovery but raw dumps should not be committed.
+OpenCode V2 (`2.6.7`) is intentionally kept manual on macOS (not added to
+`mac/Brewfile` and without changing any existing binary owner); install it
+explicitly with `brew install anomalyco/tap/opencode-v2` (not core Homebrew
+`opencode` `2.5.1`) after checking existing binaries, and see
+[`ai-tools/opencode/README.md`](ai-tools/opencode/README.md) for the isolated
+personal workstation setup.
 
 When stdin and stdout are a terminal and none of `--only`, `--skip`,
 `--categories`, `--check`, `--dry-run`, `--drift` or `--yes` is given, it shows
