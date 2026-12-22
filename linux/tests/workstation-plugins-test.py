@@ -47,7 +47,7 @@ class WorkstationPluginsTest(unittest.TestCase):
         self.shell_mock("id", 'if [ "${1:-}" = -u ]; then echo 1000; else exec /usr/bin/id "$@"; fi')
         self.shell_mock("fish", 'echo "fish, version 4.9.3"')
         for name, output in (
-            ("copilot", "999.0.0"), ("codex", "codex 1.0"), ("opencode", "1.19.6"),
+            ("copilot", "999.0.0"), ("codex", "codex 1.0"), ("opencode", "opencode v2.6.7"),
             ("pi", "1.7.0"), ("claude", "2.1.335 (Claude Code)"), ("kilo", "7.8.40"),
         ):
             self.shell_mock(name, f"printf '%s\\n' {shlex.quote(output)}")

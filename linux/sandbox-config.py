@@ -2973,14 +2973,11 @@ def check_opencode_substitutions(data, path):
             if not isinstance(models, dict):
                 continue
             for model, value in models.items():
-                if model in OPENCODE_MODELS:
-                    fields(value, ("modelID", "type", "name", "package", "disabled",
-                                   "capabilities", "limit", "variants", "body"))
-                    if isinstance(value, dict):
-                        auth_headers(value.get("headers"))
-                        fields(value.get("settings"), ("baseURL", "apiKey", "authToken", "body", "extraBody"))
-                elif isinstance(value, dict):
-                    fields(value.get("settings"), ("authToken",))
+                fields(value, ("modelID", "type", "name", "package", "disabled",
+                               "capabilities", "limit", "variants", "body"))
+                if isinstance(value, dict):
+                    auth_headers(value.get("headers"))
+                    fields(value.get("settings"), ("baseURL", "apiKey", "authToken", "body", "extraBody"))
     providers = data.get("provider", {})
     fields(providers, ())
     if isinstance(providers, dict):
@@ -3193,13 +3190,6 @@ def check_opencode_model_overrides(data, path):
         if not isinstance(models, dict):
             fail(f"Invalid OpenCode providers.{provider}.models in {path}")
         for model, value in models.items():
-            if model not in required:
-                if isinstance(value, dict):
-                    extra_settings = value.get("settings", {})
-                    if isinstance(extra_settings, dict) and "authToken" in extra_settings:
-                        fail(f"Conflicting OpenCode {provider} model authToken for {provider}/{model} in {path}; "
-                             "native V2 cannot combine authToken with apiKey — remove it before using --aperture")
-                continue
             if not isinstance(value, dict):
                 fail(f"Invalid OpenCode model configuration for {provider}/{model} in {path}")
             if "headers" in value and (
@@ -3210,8 +3200,11 @@ def check_opencode_model_overrides(data, path):
                     and model in (OPENCODE_OUTPUT_LIMIT_MODELS.keys() | OPENCODE_ADAPTIVE_OUTPUT_LIMIT_MODELS.keys())
                     and "limit" in value):
                 check_opencode_limit(value["limit"], provider, model, path)
-            if "disabled" in value and value["disabled"] is not False:
+            if model in required and "disabled" in value and value["disabled"] is not False:
                 fail(f"OpenCode model {provider}/{model} is disabled in {path}")
+            if "type" in value and value["type"] != "chat":
+                fail(f"Unsupported OpenCode model type for {provider}/{model} in {path}; "
+                     "only chat models are supported — preserving existing config for manual migration")
             if "package" in value and value["package"] != package:
                 fail(f"Conflicting OpenCode model package for {provider}/{model} in {path}")
             if "variants" in value:
@@ -3382,8 +3375,13 @@ def check_opencode_auth_headers(effective):
                     result[key.lower()] = value.strip(" \t\r\n")
             return result
 
-        for model in OPENCODE_MODELS:
-            model_config = config.get("models", {}).get(model, {})
+        models = config.get("models", {})
+        if not isinstance(models, dict):
+            fail(f"Invalid OpenCode providers.{provider}.models")
+        for model in dict.fromkeys((*OPENCODE_MODELS, *models)):
+            model_config = models.get(model, {})
+            if not isinstance(model_config, dict):
+                fail(f"Invalid OpenCode model configuration for {provider}/{model}")
             model_headers = model_config.get("headers", {})
             if not isinstance(model_headers, dict) or any(
                     not valid_opencode_header(key, value) for key, value in model_headers.items()):
@@ -3773,6 +3771,7 @@ def plan_opencode(config):
     if contains_opencode_values(effective, desired) and highest_v1_managed < highest_v2_managed:
         if not contains_opencode_values(expanded_effective, desired):
             fail("OpenCode environment substitution changes managed settings; resolve it before using --aperture")
+        check_opencode_auth_headers(effective)
         check_opencode_auth_headers(expanded_effective)
         return snapshots, None
     for index in reversed(range(len(paths))):
@@ -3782,10 +3781,13 @@ def plan_opencode(config):
             if highest_v1_managed > index:
                 fail(f"Existing OpenCode V1 Aperture config in {paths[highest_v1_managed]} has higher "
                      f"precedence than {path}; back up and migrate it manually to V2 before using --aperture")
+            raw_prospective = {}
             prospective = {}
-            for layer_index, layer in enumerate(expanded_layers):
+            for layer_index, (raw_layer, layer) in enumerate(zip(layers, expanded_layers)):
+                raw_prospective = merge_opencode_layers(raw_prospective, desired if layer_index == index else raw_layer)
                 prospective = merge_opencode_layers(prospective, desired if layer_index == index else layer)
             check_opencode_anthropic_auth(prospective)
+            check_opencode_auth_headers(raw_prospective)
             check_opencode_auth_headers(prospective)
             if not contains_opencode_values(prospective, desired):
                 fail("OpenCode environment substitution changes managed settings; resolve it before using --aperture")

@@ -142,7 +142,7 @@ class LocalSetupTest(unittest.TestCase):
         self.mock("id", 'if [ "$1" = -u ]; then echo 1000; else exec /usr/bin/id "$@"; fi')
         self.mock("copilot", 'echo 999.0.0')
         self.mock("codex", 'echo codex 1.0')
-        self.mock("opencode", 'echo 1.19.6')
+        self.mock("opencode", 'echo "opencode v2.6.7"')
         self.mock("pi", 'echo 1.7.0')
         self.mock("claude", 'echo "2.1.335 (Claude Code)"')
         self.mock("kilo", 'echo "7.8.40"')

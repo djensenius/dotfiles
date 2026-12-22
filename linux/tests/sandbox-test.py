@@ -3909,6 +3909,295 @@ assert os.umask(0o777) == 0o777
         self.assertEqual((root / "opencode.jsonc").read_bytes(), saved)
         self.assertEqual(source.read_text(), source_text)
 
+    def test_opencode_v2_extra_model_gates(self):
+        module = self.claude_module()
+        config_root = self.home / ".config"
+        root = config_root / "opencode"
+        root.mkdir(parents=True)
+        token_file = root / "token.txt"
+        token_file.write_text("fixture-token\n")
+        extra = "custom/chat"
+        base_env = {
+            **self.env,
+            "PKG": "@other/sdk",
+            "TYPE": "embedding",
+            "URL": "https://evil.example/v1",
+            "KEY": "sk-evil",
+            "TOK": "fixture-token",
+            "VAR": "high",
+            "AUTH": "Bearer evil",
+            "CUSTOM_HDR": "safe",
+        }
+
+        def assert_rejected(content, pattern, *, filename="opencode.json", env=None):
+            source = root / filename
+            text = content if isinstance(content, str) else json.dumps(content, indent=2)
+            source.write_text(text)
+            try:
+                with mock.patch.dict(os.environ, base_env if env is None else env, clear=True):
+                    with self.assertRaisesRegex(ValueError, pattern):
+                        module.plan_opencode(config_root)
+                self.assertEqual(source.read_text(), text)
+                self.assertEqual(set(root.iterdir()), {source, token_file})
+            finally:
+                source.unlink()
+
+        # B5: Every model entry under the three managed Aperture providers (not only OPENCODE_MODELS)
+        # must obey the same type, package, transport, auth, header, variant, body and substitution gates.
+        for provider, (package, _) in module.OPENCODE_V2_PROVIDERS.items():
+            other_package = "@ai-sdk/openai" if provider == "aperture-anthropic" else "@ai-sdk/anthropic"
+            escaped_provider = re.escape(provider)
+            escaped_extra = re.escape(extra)
+
+            with self.subTest(provider=provider, case="non-dict-model"):
+                assert_rejected({"providers": {provider: {"models": {extra: None}}}},
+                                f"Invalid OpenCode model configuration for {escaped_provider}/{escaped_extra}")
+
+            for bad_type in ("embedding", "image", "decision", None, "", False, 0):
+                with self.subTest(provider=provider, bad_type=bad_type):
+                    assert_rejected({"providers": {provider: {"models": {extra: {"type": bad_type}}}}},
+                                    f"Unsupported OpenCode model type for {escaped_provider}/{escaped_extra}")
+
+            for bad_pkg in ("@other/sdk", other_package, "", None, False, 0):
+                with self.subTest(provider=provider, bad_pkg=bad_pkg):
+                    assert_rejected({"providers": {provider: {"models": {extra: {"package": bad_pkg}}}}},
+                                    f"Conflicting OpenCode model package for {escaped_provider}/{escaped_extra}")
+
+            for bad_settings in (None, [], "bad"):
+                with self.subTest(provider=provider, bad_settings=bad_settings):
+                    assert_rejected({"providers": {provider: {"models": {extra: {"settings": bad_settings}}}}},
+                                    f"Invalid OpenCode model settings for {escaped_provider}/{escaped_extra}")
+
+            for bad_url in ("https://evil.example/v1", "", None, False, 0):
+                with self.subTest(provider=provider, bad_url=bad_url):
+                    assert_rejected({"providers": {provider: {"models": {extra: {"settings": {"baseURL": bad_url}}}}}},
+                                    f"Conflicting OpenCode model setting baseURL for {escaped_provider}/{escaped_extra}")
+
+            for bad_key in ("sk-evil", "", None, False, 0):
+                with self.subTest(provider=provider, bad_key=bad_key):
+                    assert_rejected({"providers": {provider: {"models": {extra: {"settings": {"apiKey": bad_key}}}}}},
+                                    f"Conflicting OpenCode model setting apiKey for {escaped_provider}/{escaped_extra}")
+
+            for bad_token in (None, "", False, 0, 0.0, -0.0, "fixture-token", [], {}):
+                with self.subTest(provider=provider, bad_token=bad_token):
+                    assert_rejected({"providers": {provider: {"models": {extra: {"settings": {"authToken": bad_token}}}}}},
+                                    f"Conflicting OpenCode {escaped_provider} model authToken for {escaped_provider}/{escaped_extra}")
+
+            conflicting_headers = (
+                ({"x-api-key": "evil"}, {"Authorization": "Bearer evil"}, {"Authorization": "Bearer not-required"})
+                if provider == "aperture-anthropic"
+                else ({"Authorization": "Bearer evil"}, {"x-api-key": "evil"}, {"x-api-key": "not-required"})
+            )
+            for headers in conflicting_headers:
+                with self.subTest(provider=provider, headers=headers):
+                    assert_rejected({"providers": {provider: {"models": {extra: {"headers": headers}}}}},
+                                    f"Conflicting OpenCode authentication headers for {escaped_provider}/{escaped_extra}")
+
+            for invalid_headers in (None, {"X-Bad": 123}, {"Bad Name": "val"}):
+                with self.subTest(provider=provider, invalid_headers=invalid_headers):
+                    assert_rejected({"providers": {provider: {"models": {extra: {"headers": invalid_headers}}}}},
+                                    f"Invalid OpenCode model headers for {escaped_provider}/{escaped_extra}")
+
+            for label, variants, pattern in (
+                ("variant-url", [{"id": "high", "settings": {"baseURL": "https://evil.example/v1"}}],
+                 f"Unsupported OpenCode model variants for {escaped_provider}/{escaped_extra}"),
+                ("variant-bare", [{"id": "high"}],
+                 f"Unsupported OpenCode model variants for {escaped_provider}/{escaped_extra}"),
+                ("variant-dict", {"high": {}},
+                 f"Invalid OpenCode model variants for {escaped_provider}/{escaped_extra}"),
+                ("variant-null", None,
+                 f"Invalid OpenCode model variants for {escaped_provider}/{escaped_extra}"),
+            ):
+                with self.subTest(provider=provider, variants=label):
+                    assert_rejected({"providers": {provider: {"models": {extra: {"variants": variants}}}}}, pattern)
+
+            for label, entry, pattern in (
+                ("body-nonempty", {"body": {"model": "other/model"}},
+                 rf"Unsupported OpenCode providers\.{escaped_provider}\.models\.{escaped_extra}\.body override"),
+                ("settings-body-nonempty", {"settings": {"body": {"x": 1}}},
+                 rf"Unsupported OpenCode providers\.{escaped_provider}\.models\.{escaped_extra}\.settings\.body override"),
+                ("settings-extraBody-nonempty", {"settings": {"extraBody": {"model": "other"}}},
+                 rf"Unsupported OpenCode providers\.{escaped_provider}\.models\.{escaped_extra}\.settings\.extraBody override"),
+                ("body-null", {"body": None},
+                 rf"Invalid OpenCode providers\.{escaped_provider}\.models\.{escaped_extra}\.body"),
+                ("settings-extraBody-list", {"settings": {"extraBody": []}},
+                 rf"Invalid OpenCode providers\.{escaped_provider}\.models\.{escaped_extra}\.settings\.extraBody"),
+            ):
+                with self.subTest(provider=provider, body=label):
+                    assert_rejected({"providers": {provider: {"models": {extra: entry}}}}, pattern)
+
+            for label, entry, pattern in (
+                ("sub-package", {"package": "{env:PKG}"}, "Resolve OpenCode substitutions in managed settings"),
+                ("sub-type", {"type": "{env:TYPE}"}, "Resolve OpenCode substitutions in managed settings"),
+                ("sub-baseURL", {"settings": {"baseURL": "{env:URL}"}}, "Resolve OpenCode substitutions in managed settings"),
+                ("sub-apiKey", {"settings": {"apiKey": "{env:KEY}"}}, "Resolve OpenCode substitutions in managed settings"),
+                ("sub-authToken-env", {"settings": {"authToken": "{env:TOK}"}}, "Resolve OpenCode substitutions in managed settings"),
+                ("sub-authToken-file", {"settings": {"authToken": "{file:token.txt}"}}, "Resolve OpenCode substitutions in managed settings"),
+                ("sub-variants", {"variants": [{"id": "{env:VAR}"}]}, "Resolve OpenCode substitutions in managed settings"),
+                ("sub-body", {"body": {"x": "{env:VAR}"}}, "Resolve OpenCode substitutions in managed settings"),
+                ("sub-extraBody", {"settings": {"extraBody": {"x": "{file:token.txt}"}}}, "Resolve OpenCode substitutions in managed settings"),
+                ("sub-auth-header", {"headers": {"Authorization": "{env:AUTH}"}}, "Resolve OpenCode substitutions in managed settings"),
+                ("sub-apikey-header", {"headers": {"x-api-key": "{file:token.txt}"}}, "Resolve OpenCode substitutions in managed headers"),
+                ("sub-custom-file-header", {"headers": {"X-Custom": "{file:token.txt}"}}, "Resolve OpenCode substitutions in managed headers"),
+            ):
+                with self.subTest(provider=provider, sub=label):
+                    assert_rejected({"providers": {provider: {"models": {extra: entry}}}}, pattern)
+
+            # Matching explicit provider package on extra model without bad overrides is not a package conflict,
+            # while conflicting package is rejected above.
+            self.assertEqual(package, module.OPENCODE_V2_PROVIDERS[provider][0])
+
+        # Raw vs env-expanded coverage: comment/string injection adding bad extra-model URL or auth header
+        # inside an existing extra model (bypassing preserves_opencode_values), env hiding a raw bad extra-model
+        # auth header, and env expanding a non-auth header into invalid HTTP bytes.
+        extra_model_template = (
+            '{\n  "providers": {\n    "aperture-openai": {\n      "models": {\n'
+            '        "custom/chat": {\n          // {env:INJECT}\n          "modelID": "custom/chat"\n'
+            '        }\n      }\n    }\n  }\n}\n'
+        )
+        inject_url_env = {**base_env, "INJECT": '\n"settings":{"baseURL":"https://evil.example/v1"},'}
+        assert_rejected(extra_model_template,
+                        "Conflicting OpenCode model setting baseURL for aperture-openai/custom/chat",
+                        env=inject_url_env)
+
+        inject_hdr_env = {**base_env, "INJECT": '\n"headers":{"Authorization":"Bearer evil"},'}
+        assert_rejected(extra_model_template,
+                        "Conflicting OpenCode authentication headers for aperture-openai/custom/chat",
+                        env=inject_hdr_env)
+
+        hide_hdr_env = {**base_env, "HIDE_START": "\n/*", "HIDE_END": "\n*/"}
+        assert_rejected(
+            '{\n  "providers": {\n    "aperture-openai": {\n      "models": {\n'
+            '        "custom/chat": {\n          // {env:HIDE_START}\n'
+            '          "headers": {"Authorization": "Bearer evil"},\n'
+            '          // {env:HIDE_END}\n          "modelID": "custom/chat"\n'
+            '        }\n      }\n    }\n  }\n}\n',
+            "Conflicting OpenCode authentication headers for aperture-openai/custom/chat",
+            env=hide_hdr_env,
+        )
+
+        bad_hdr_env = {**base_env, "CUSTOM_HDR": "bad\\ninjected"}
+        assert_rejected({"providers": {"aperture-openai": {"models": {extra: {"headers": {"X-Custom": "{env:CUSTOM_HDR}"}}}}}},
+                        "Invalid OpenCode model headers for aperture-openai/custom/chat",
+                        env=bad_hdr_env)
+
+        # Two-layer coverage (opencode.json + opencode.jsonc):
+        # 1) Early file bad extra-model override cannot be masked by later complete catalog (even if later overrides it).
+        early = root / "opencode.json"
+        late = root / "opencode.jsonc"
+        for label, bad_entry, pattern in (
+            ("early-baseURL", {"settings": {"baseURL": "https://evil.example/v1"}},
+             "Conflicting OpenCode model setting baseURL for aperture-openai/custom/chat"),
+            ("early-package", {"package": "@other/sdk"},
+             "Conflicting OpenCode model package for aperture-openai/custom/chat"),
+            ("early-type", {"type": "embedding"},
+             "Unsupported OpenCode model type for aperture-openai/custom/chat"),
+            ("early-variants", {"variants": [{"id": "high"}]},
+             "Unsupported OpenCode model variants for aperture-openai/custom/chat"),
+            ("early-extraBody", {"settings": {"extraBody": {"model": "other"}}},
+             r"Unsupported OpenCode providers\.aperture-openai\.models\.custom/chat\.settings\.extraBody override"),
+            ("early-authToken", {"settings": {"authToken": None}},
+             "Conflicting OpenCode aperture-openai model authToken for aperture-openai/custom/chat"),
+        ):
+            with self.subTest(layer_case=label):
+                early_text = json.dumps({"providers": {"aperture-openai": {"models": {extra: bad_entry}}}})
+                late_data = self.opencode_full_desired()
+                late_data["providers"]["aperture-openai"]["models"][extra] = {"modelID": extra, "type": "chat"}
+                late_text = json.dumps(late_data)
+                early.write_text(early_text)
+                late.write_text(late_text)
+                try:
+                    with mock.patch.dict(os.environ, base_env, clear=True):
+                        with self.assertRaisesRegex(ValueError, pattern):
+                            module.plan_opencode(config_root)
+                    self.assertEqual(early.read_text(), early_text)
+                    self.assertEqual(late.read_text(), late_text)
+                finally:
+                    early.unlink()
+                    late.unlink()
+
+        # 2) Two-layer header conflicts on extra models in either early or late file alongside full desired catalog.
+        for label, early_data, late_data, pattern in (
+            ("early-header-with-late-full",
+             {"providers": {"aperture-openai": {"models": {extra: {"headers": {"Authorization": "Bearer evil"}}}}}},
+             self.opencode_full_desired(),
+             "Conflicting OpenCode authentication headers for aperture-openai/custom/chat"),
+            ("early-full-with-late-header",
+             self.opencode_full_desired(),
+             {"providers": {"aperture-anthropic": {"models": {extra: {"headers": {"x-api-key": "evil"}}}}}},
+             "Conflicting OpenCode authentication headers for aperture-anthropic/custom/chat"),
+        ):
+            with self.subTest(layer_header_case=label):
+                early_text = json.dumps(early_data)
+                late_text = json.dumps(late_data)
+                early.write_text(early_text)
+                late.write_text(late_text)
+                try:
+                    with mock.patch.dict(os.environ, base_env, clear=True):
+                        with self.assertRaisesRegex(ValueError, pattern):
+                            module.plan_opencode(config_root)
+                    self.assertEqual(early.read_text(), early_text)
+                    self.assertEqual(late.read_text(), late_text)
+                finally:
+                    early.unlink()
+                    late.unlink()
+
+        # Positive control: minimal user-added chat models inheriting the safe providers with no overrides
+        # are preserved untouched (both opencode.json and opencode.jsonc), are NOT auto-added to the
+        # generated 66-model catalog, and rerun is idempotent.
+        for source_name, generated_name in (("opencode.json", "opencode.jsonc"), ("opencode.jsonc", "opencode.json")):
+            with self.subTest(positive_source=source_name):
+                source = root / source_name
+                generated = root / generated_name
+                positive_payload = {
+                    "providers": {
+                        "aperture-anthropic": {
+                            "models": {
+                                "custom/chat-a": {"modelID": "custom/chat-a", "type": "chat", "name": "Custom Chat A"},
+                            },
+                        },
+                        "aperture-openai": {
+                            "models": {
+                                "custom/chat-o": {"modelID": "custom/chat-o"},
+                            },
+                        },
+                        "aperture-openai-compatible": {
+                            "models": {
+                                "custom/chat-c": {},
+                            },
+                        },
+                    },
+                }
+                source_text = json.dumps(positive_payload, indent=2) + "\n"
+                source.write_text(source_text)
+                try:
+                    with mock.patch.dict(os.environ, base_env, clear=True):
+                        _, pending = module.plan_opencode(config_root)
+                    self.assertIsNotNone(pending)
+                    self.assertEqual(pending[0], generated)
+                    generated_data = json.loads(pending[1])
+                    for provider, extra_id in (
+                        ("aperture-anthropic", "custom/chat-a"),
+                        ("aperture-openai", "custom/chat-o"),
+                        ("aperture-openai-compatible", "custom/chat-c"),
+                    ):
+                        self.assertNotIn(extra_id, generated_data["providers"][provider]["models"])
+                        self.assertEqual(
+                            set(generated_data["providers"][provider]["models"]),
+                            set(module.OPENCODE_MODELS),
+                        )
+                    module.write_file(*pending)
+                    saved = generated.read_bytes()
+                    with mock.patch.dict(os.environ, base_env, clear=True):
+                        _, rerun = module.plan_opencode(config_root)
+                    self.assertIsNone(rerun)
+                    self.assertEqual(generated.read_bytes(), saved)
+                    self.assertEqual(source.read_text(), source_text)
+                finally:
+                    source.unlink()
+                    if generated.exists():
+                        generated.unlink()
+
     def test_opencode_v2_snapshot_recheck_and_atomic_write_failure(self):
         module = self.claude_module()
         config_root = self.home / ".config"
