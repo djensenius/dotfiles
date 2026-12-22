@@ -1,7 +1,7 @@
 // Unit tests for ai-tools/decisions/aperture.ts using a fake Pi harness.
 // Run: node --test ai-tools/decisions/aperture.test.ts
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -1028,4 +1028,184 @@ test("per-call fetch wrapper rejects duplicate answer names, refusal-plus-valid 
 	}
 
 	assert.equal(globalThis.fetch, originalFetch, "extension must never mutate globalThis.fetch");
+});
+
+test("HOME/.pi and HOME/.pi/profiles symlinks, non-directories, and unreadable states fail closed with zero lookups while symlinked HOME ancestor with real subdirectories succeeds", async () => {
+	const root = mkdtempSync(join(tmpdir(), "aperture-selection-parents-"));
+	const restoreModes: Array<{ path: string; mode: number }> = [];
+	const validPersonal = JSON.stringify({ schemaVersion: 1, selectedProfile: "personal", profiles: {} });
+
+	try {
+		// External target directories holding an otherwise-valid personal selection marker.
+		const extPi = join(root, "ext-pi");
+		const extPiProfiles = join(extPi, "profiles");
+		mkdirSync(extPiProfiles, { recursive: true });
+		writeFileSync(join(extPiProfiles, "selection.json"), validPersonal);
+
+		const extProfiles = join(root, "ext-profiles");
+		mkdirSync(extProfiles, { recursive: true });
+		writeFileSync(join(extProfiles, "selection.json"), validPersonal);
+
+		const extMarker = join(root, "ext-selection.json");
+		writeFileSync(extMarker, validPersonal);
+
+		const assertRefused = async (label: string, home: string, expectedPattern: RegExp) => {
+			const harness = createFakePi(createApertureDecisionExtension({ env: { HOME: home } }));
+			const res = await harness.invoke("--personal --send SECRET_PARENT_SUMMARY");
+			assert.equal(res.findCalls.length, 0, `${label}: expected zero model lookups`);
+			assert.equal(res.classifyCalls.length, 0, `${label}: expected zero classify calls`);
+			assert.equal(res.notifications.length, 1, label);
+			assert.equal(res.notifications[0].level, "error", label);
+			assert.match(res.notifications[0].text, expectedPattern, label);
+			assert.match(res.notifications[0].text, /personal-only/, label);
+			assert.doesNotMatch(res.notifications[0].text, /SECRET_PARENT_SUMMARY/, label);
+		};
+
+		const assertAllowed = async (label: string, env: Record<string, string | undefined>) => {
+			const harness = createFakePi(createApertureDecisionExtension({ env }));
+			const res = await harness.invoke("--personal --send Locate personal tests");
+			assert.equal(res.findCalls.length, 1, `${label}: expected model lookup`);
+			assert.equal(res.classifyCalls.length, 1, `${label}: expected classify call`);
+			assert.equal(res.notifications.length, 1, label);
+			assert.equal(res.notifications[0].level, "info", label);
+		};
+
+		// 1. Symlinked .pi directory pointing to external dir with valid personal marker.
+		const piLinkHome = join(root, "pi-link-home");
+		mkdirSync(piLinkHome, { recursive: true });
+		symlinkSync(extPi, join(piLinkHome, ".pi"));
+		await assertRefused("symlink-.pi", piLinkHome, /unsupported profile selection marker/);
+
+		// 2. Symlinked .pi/profiles directory pointing to external dir with valid personal marker.
+		const profilesLinkHome = join(root, "profiles-link-home");
+		mkdirSync(join(profilesLinkHome, ".pi"), { recursive: true });
+		symlinkSync(extProfiles, join(profilesLinkHome, ".pi", "profiles"));
+		await assertRefused("symlink-.pi-profiles", profilesLinkHome, /unsupported profile selection marker/);
+
+		// 3. Dangling .pi and .pi/profiles symlinks fail closed.
+		const danglingPiHome = join(root, "dangling-pi-home");
+		mkdirSync(danglingPiHome, { recursive: true });
+		symlinkSync(join(root, "missing-target"), join(danglingPiHome, ".pi"));
+		await assertRefused("dangling-.pi", danglingPiHome, /unsupported profile selection marker/);
+
+		const danglingProfilesHome = join(root, "dangling-profiles-home");
+		mkdirSync(join(danglingProfilesHome, ".pi"), { recursive: true });
+		symlinkSync(join(root, "missing-target"), join(danglingProfilesHome, ".pi", "profiles"));
+		await assertRefused("dangling-.pi-profiles", danglingProfilesHome, /unsupported profile selection marker/);
+
+		// 4. Non-directory .pi (regular file) and non-directory .pi/profiles (regular file) fail closed.
+		const filePiHome = join(root, "file-pi-home");
+		mkdirSync(filePiHome, { recursive: true });
+		writeFileSync(join(filePiHome, ".pi"), "not-a-directory");
+		await assertRefused("file-.pi", filePiHome, /unsupported profile selection marker/);
+
+		const fileProfilesHome = join(root, "file-profiles-home");
+		mkdirSync(join(fileProfilesHome, ".pi"), { recursive: true });
+		writeFileSync(join(fileProfilesHome, ".pi", "profiles"), "not-a-directory");
+		await assertRefused("file-.pi-profiles", fileProfilesHome, /unsupported profile selection marker/);
+
+		// 5. Unchanged final-file symlink and directory selection.json fail closed.
+		const fileLinkHome = join(root, "file-link-home");
+		mkdirSync(join(fileLinkHome, ".pi", "profiles"), { recursive: true });
+		symlinkSync(extMarker, join(fileLinkHome, ".pi", "profiles", "selection.json"));
+		await assertRefused("symlink-selection.json", fileLinkHome, /unsupported profile selection marker/);
+
+		const dirMarkerHome = join(root, "dir-marker-home");
+		mkdirSync(join(dirMarkerHome, ".pi", "profiles", "selection.json"), { recursive: true });
+		await assertRefused("dir-selection.json", dirMarkerHome, /unsupported profile selection marker/);
+
+		// 6. Unknown profile selection value and unknown schema version fail closed.
+		const unknownValHome = join(root, "unknown-val-home");
+		mkdirSync(join(unknownValHome, ".pi", "profiles"), { recursive: true });
+		writeFileSync(join(unknownValHome, ".pi", "profiles", "selection.json"), JSON.stringify({ schemaVersion: 1, selectedProfile: "unknown-profile" }));
+		await assertRefused("unknown-selectedProfile", unknownValHome, /unknown profile selection marker value/);
+
+		// 7. Unexpected HOME states: regular file, path under regular file (ENOTDIR), symlink loop (ELOOP).
+		const fileHome = join(root, "home-is-file");
+		writeFileSync(fileHome, "not-a-directory");
+		await assertRefused("home-is-file", fileHome, /unsupported profile selection marker/);
+		await assertRefused("home-under-file", join(fileHome, "child"), /unreadable profile selection marker/);
+
+		const loopHome = join(root, "home-loop");
+		symlinkSync(loopHome, loopHome);
+		await assertRefused("home-loop", loopHome, /unreadable profile selection marker/);
+
+		// 8. Unreadable owned directories and marker file fail closed (non-root hosts/CI).
+		if (typeof process.getuid === "function" && process.getuid() !== 0) {
+			const unreadablePiHome = join(root, "unreadable-pi-home");
+			const unreadablePi = join(unreadablePiHome, ".pi");
+			mkdirSync(join(unreadablePi, "profiles"), { recursive: true });
+			writeFileSync(join(unreadablePi, "profiles", "selection.json"), validPersonal);
+			chmodSync(unreadablePi, 0o000);
+			restoreModes.push({ path: unreadablePi, mode: 0o700 });
+			await assertRefused("unreadable-.pi", unreadablePiHome, /unreadable profile selection marker/);
+
+			const unreadableProfilesHome = join(root, "unreadable-profiles-home");
+			const unreadableProfiles = join(unreadableProfilesHome, ".pi", "profiles");
+			mkdirSync(unreadableProfiles, { recursive: true });
+			writeFileSync(join(unreadableProfiles, "selection.json"), validPersonal);
+			chmodSync(unreadableProfiles, 0o000);
+			restoreModes.push({ path: unreadableProfiles, mode: 0o700 });
+			await assertRefused("unreadable-.pi-profiles", unreadableProfilesHome, /unreadable profile selection marker/);
+
+			const unreadableMarkerHome = join(root, "unreadable-marker-home");
+			const unreadableMarker = join(unreadableMarkerHome, ".pi", "profiles", "selection.json");
+			mkdirSync(join(unreadableMarkerHome, ".pi", "profiles"), { recursive: true });
+			writeFileSync(unreadableMarker, validPersonal);
+			chmodSync(unreadableMarker, 0o000);
+			restoreModes.push({ path: unreadableMarker, mode: 0o600 });
+			await assertRefused("unreadable-selection.json", unreadableMarkerHome, /unreadable profile selection marker/);
+		}
+
+		// 9. Symlinked HOME ancestor (OS /var -> /private/var style) with REAL owned subdirectories succeeds.
+		const realAncestor = join(root, "real-ancestor");
+		const realUserHome = join(realAncestor, "user-home");
+		mkdirSync(join(realUserHome, ".pi", "profiles"), { recursive: true });
+		writeFileSync(join(realUserHome, ".pi", "profiles", "selection.json"), validPersonal);
+		const ancestorLink = join(root, "ancestor-link");
+		symlinkSync(realAncestor, ancestorLink);
+		await assertAllowed("symlinked-HOME-ancestor-valid", { HOME: join(ancestorLink, "user-home") });
+
+		const directHomeLink = join(root, "direct-home-link");
+		symlinkSync(realUserHome, directHomeLink);
+		await assertAllowed("direct-symlinked-HOME-valid", { HOME: directHomeLink });
+
+		// Symlinked HOME ancestor with absent metadata succeeds and does NOT create .pi.
+		const realEmptyUserHome = join(realAncestor, "empty-user-home");
+		mkdirSync(realEmptyUserHome, { recursive: true });
+		await assertAllowed("symlinked-HOME-ancestor-absent", { HOME: join(ancestorLink, "empty-user-home") });
+		assert.equal(existsSync(join(realEmptyUserHome, ".pi")), false, "must not create .pi directory");
+
+		// Symlinked HOME ancestor containing a symlinked .pi/profiles still refuses.
+		const realBadUserHome = join(realAncestor, "bad-user-home");
+		mkdirSync(join(realBadUserHome, ".pi"), { recursive: true });
+		symlinkSync(extProfiles, join(realBadUserHome, ".pi", "profiles"));
+		await assertRefused("symlinked-HOME-ancestor-with-symlinked-profiles", join(ancestorLink, "bad-user-home"), /unsupported profile selection marker/);
+
+		// 10. Valid real metadata, absent-metadata, nonexistent HOME, and missing/empty HOME controls succeed.
+		await assertAllowed("valid-real-metadata", { HOME: realUserHome });
+		await assertAllowed("absent-metadata-real-home", { HOME: realEmptyUserHome });
+		assert.equal(existsSync(join(realEmptyUserHome, ".pi")), false);
+
+		const piOnlyHome = join(root, "pi-only-home");
+		mkdirSync(join(piOnlyHome, ".pi"), { recursive: true });
+		await assertAllowed("absent-profiles-dir", { HOME: piOnlyHome });
+		assert.equal(existsSync(join(piOnlyHome, ".pi", "profiles")), false);
+
+		const profilesOnlyHome = join(root, "profiles-only-home");
+		mkdirSync(join(profilesOnlyHome, ".pi", "profiles"), { recursive: true });
+		await assertAllowed("absent-selection-file", { HOME: profilesOnlyHome });
+
+		const nonexistentHome = join(root, "does-not-exist-home");
+		await assertAllowed("nonexistent-HOME", { HOME: nonexistentHome });
+		assert.equal(existsSync(nonexistentHome), false);
+
+		await assertAllowed("missing-HOME", {});
+		await assertAllowed("empty-HOME", { HOME: "   " });
+	} finally {
+		for (const item of restoreModes) {
+			try { chmodSync(item.path, item.mode); } catch { /* ignore cleanup error */ }
+		}
+		rmSync(root, { recursive: true, force: true });
+	}
 });

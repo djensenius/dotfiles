@@ -78,15 +78,24 @@ export function resolveBaseURL(baseURL) {
 function hasBlockedProfileSelection(env) {
   const home = typeof env?.HOME === "string" ? env.HOME.trim() : "";
   if (home === "") return false;
-  for (const dir of [join(home, ".pi"), join(home, ".pi", "profiles")]) {
-    try { if (lstatSync(dir).isSymbolicLink()) return true; }
-    catch (error) { if (error?.code === "ENOENT" || error?.code === "ENOTDIR") return false; return true; }
+  let realHome;
+  try { realHome = realpathSync(home); }
+  catch (error) { return error?.code !== "ENOENT"; }
+  let homeStat;
+  try { homeStat = lstatSync(realHome); }
+  catch { return true; }
+  if (!homeStat.isDirectory()) return true;
+  for (const dir of [join(realHome, ".pi"), join(realHome, ".pi", "profiles")]) {
+    let dirStat;
+    try { dirStat = lstatSync(dir); }
+    catch (error) { return error?.code !== "ENOENT"; }
+    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return true;
   }
-  const selectionPath = join(home, ".pi", "profiles", "selection.json");
+  const selectionPath = join(realHome, ".pi", "profiles", "selection.json");
   let stat;
   try { stat = lstatSync(selectionPath); }
-  catch (error) { return error?.code !== "ENOENT" && error?.code !== "ENOTDIR"; }
-  if (!stat.isFile() || stat.isSymbolicLink() || stat.size > PROFILE_SELECTION_MAX_BYTES) return true;
+  catch (error) { return error?.code !== "ENOENT"; }
+  if (stat.isSymbolicLink() || !stat.isFile() || stat.size > PROFILE_SELECTION_MAX_BYTES) return true;
   try {
     const parsed = JSON.parse(readFileSync(selectionPath, "utf8"));
     return !isRecord(parsed) || parsed.schemaVersion !== 1 || parsed.selectedProfile !== "personal";

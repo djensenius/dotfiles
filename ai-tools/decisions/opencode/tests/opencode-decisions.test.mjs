@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -1002,5 +1002,237 @@ test("REAL native @opencode/ai SDK refuses pi-work, .pi-work, work, and workspac
   } finally {
     await stub.close();
     rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("REAL native @opencode/ai SDK refuses symlinked .pi/.pi/profiles/selection.json, non-directory, and unreadable metadata states with zero requests while symlinked HOME ancestor with real subdirectories succeeds", async () => {
+  const root = makeTempHome();
+  const cliPath = new URL("../cli.mjs", import.meta.url);
+  const restoreModes = [];
+  const validPersonal = JSON.stringify({ schemaVersion: 1, selectedProfile: "personal", profiles: {} });
+  const received = [];
+  const stub = await startStubServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      received.push({
+        method: req.method,
+        url: req.url,
+        authorization: req.headers.authorization,
+        body: JSON.parse(Buffer.concat(chunks).toString("utf8")),
+      });
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify(makeWireResponse({ role: "scout", topProb: 0.95, confidence: 0.92, usefulProb: 0.94 })));
+    });
+  });
+
+  try {
+    // External targets containing an otherwise-valid personal selection marker.
+    const extPi = join(root, "ext-pi");
+    mkdirSync(join(extPi, "profiles"), { recursive: true });
+    writeFileSync(join(extPi, "profiles", "selection.json"), validPersonal);
+
+    const extProfiles = join(root, "ext-profiles");
+    mkdirSync(extProfiles, { recursive: true });
+    writeFileSync(join(extProfiles, "selection.json"), validPersonal);
+
+    const extMarker = join(root, "ext-selection.json");
+    writeFileSync(extMarker, validPersonal);
+
+    const refusedHomes = [];
+
+    // 1. Symlinked .pi directory pointing to external dir with valid personal marker.
+    const piLinkHome = join(root, "pi-link-home");
+    mkdirSync(piLinkHome, { recursive: true });
+    symlinkSync(extPi, join(piLinkHome, ".pi"));
+    refusedHomes.push({ label: "symlink-.pi", home: piLinkHome, checkCli: true });
+
+    // 2. Symlinked .pi/profiles directory pointing to external dir with valid personal marker.
+    const profilesLinkHome = join(root, "profiles-link-home");
+    mkdirSync(join(profilesLinkHome, ".pi"), { recursive: true });
+    symlinkSync(extProfiles, join(profilesLinkHome, ".pi", "profiles"));
+    refusedHomes.push({ label: "symlink-.pi-profiles", home: profilesLinkHome, checkCli: true });
+
+    // 3. Dangling .pi and .pi/profiles symlinks.
+    const danglingPiHome = join(root, "dangling-pi-home");
+    mkdirSync(danglingPiHome, { recursive: true });
+    symlinkSync(join(root, "missing-target"), join(danglingPiHome, ".pi"));
+    refusedHomes.push({ label: "dangling-.pi", home: danglingPiHome });
+
+    const danglingProfilesHome = join(root, "dangling-profiles-home");
+    mkdirSync(join(danglingProfilesHome, ".pi"), { recursive: true });
+    symlinkSync(join(root, "missing-target"), join(danglingProfilesHome, ".pi", "profiles"));
+    refusedHomes.push({ label: "dangling-.pi-profiles", home: danglingProfilesHome });
+
+    // 4. Non-directory .pi (regular file) and non-directory .pi/profiles (regular file).
+    const filePiHome = join(root, "file-pi-home");
+    mkdirSync(filePiHome, { recursive: true });
+    writeFileSync(join(filePiHome, ".pi"), "not-a-directory");
+    refusedHomes.push({ label: "file-.pi", home: filePiHome, checkCli: true });
+
+    const fileProfilesHome = join(root, "file-profiles-home");
+    mkdirSync(join(fileProfilesHome, ".pi"), { recursive: true });
+    writeFileSync(join(fileProfilesHome, ".pi", "profiles"), "not-a-directory");
+    refusedHomes.push({ label: "file-.pi-profiles", home: fileProfilesHome, checkCli: true });
+
+    // 5. Unchanged final-file symlink, directory selection.json, and unknown selectedProfile/schemaVersion.
+    const fileLinkHome = join(root, "file-link-home");
+    mkdirSync(join(fileLinkHome, ".pi", "profiles"), { recursive: true });
+    symlinkSync(extMarker, join(fileLinkHome, ".pi", "profiles", "selection.json"));
+    refusedHomes.push({ label: "symlink-selection.json", home: fileLinkHome, checkCli: true });
+
+    const dirMarkerHome = join(root, "dir-marker-home");
+    mkdirSync(join(dirMarkerHome, ".pi", "profiles", "selection.json"), { recursive: true });
+    refusedHomes.push({ label: "dir-selection.json", home: dirMarkerHome });
+
+    const unknownValHome = join(root, "unknown-val-home");
+    mkdirSync(join(unknownValHome, ".pi", "profiles"), { recursive: true });
+    writeFileSync(join(unknownValHome, ".pi", "profiles", "selection.json"), JSON.stringify({ schemaVersion: 1, selectedProfile: "staging" }));
+    refusedHomes.push({ label: "unknown-selectedProfile", home: unknownValHome });
+
+    // 6. Unexpected HOME states: regular file, path under regular file (ENOTDIR), symlink loop (ELOOP).
+    const fileHome = join(root, "home-is-file");
+    writeFileSync(fileHome, "not-a-directory");
+    refusedHomes.push({ label: "home-is-file", home: fileHome });
+    refusedHomes.push({ label: "home-under-file", home: join(fileHome, "child") });
+
+    const loopHome = join(root, "home-loop");
+    symlinkSync(loopHome, loopHome);
+    refusedHomes.push({ label: "home-loop", home: loopHome });
+
+    // 7. Symlinked HOME ancestor containing a symlinked .pi/profiles still refuses.
+    const realAncestor = join(root, "real-ancestor");
+    const ancestorLink = join(root, "ancestor-link");
+    mkdirSync(realAncestor, { recursive: true });
+    symlinkSync(realAncestor, ancestorLink);
+
+    const badAncestorHome = join(realAncestor, "bad-home");
+    mkdirSync(join(badAncestorHome, ".pi"), { recursive: true });
+    symlinkSync(extProfiles, join(badAncestorHome, ".pi", "profiles"));
+    refusedHomes.push({ label: "symlinked-HOME-ancestor-bad-profiles", home: join(ancestorLink, "bad-home"), checkCli: true });
+
+    // 8. Unreadable owned directories and marker file fail closed (non-root hosts/CI).
+    if (typeof process.getuid === "function" && process.getuid() !== 0) {
+      const unreadablePiHome = join(root, "unreadable-pi-home");
+      const unreadablePi = join(unreadablePiHome, ".pi");
+      mkdirSync(join(unreadablePi, "profiles"), { recursive: true });
+      writeFileSync(join(unreadablePi, "profiles", "selection.json"), validPersonal);
+      chmodSync(unreadablePi, 0o000);
+      restoreModes.push({ path: unreadablePi, mode: 0o700 });
+      refusedHomes.push({ label: "unreadable-.pi", home: unreadablePiHome });
+
+      const unreadableProfilesHome = join(root, "unreadable-profiles-home");
+      const unreadableProfiles = join(unreadableProfilesHome, ".pi", "profiles");
+      mkdirSync(unreadableProfiles, { recursive: true });
+      writeFileSync(join(unreadableProfiles, "selection.json"), validPersonal);
+      chmodSync(unreadableProfiles, 0o000);
+      restoreModes.push({ path: unreadableProfiles, mode: 0o700 });
+      refusedHomes.push({ label: "unreadable-.pi-profiles", home: unreadableProfilesHome });
+
+      const unreadableMarkerHome = join(root, "unreadable-marker-home");
+      const unreadableMarker = join(unreadableMarkerHome, ".pi", "profiles", "selection.json");
+      mkdirSync(join(unreadableMarkerHome, ".pi", "profiles"), { recursive: true });
+      writeFileSync(unreadableMarker, validPersonal);
+      chmodSync(unreadableMarker, 0o000);
+      restoreModes.push({ path: unreadableMarker, mode: 0o600 });
+      refusedHomes.push({ label: "unreadable-selection.json", home: unreadableMarkerHome });
+    }
+
+    for (const item of refusedHomes) {
+      assert.equal(detectWorkSignals({ env: { HOME: item.home }, cwd: CLEAN_CWD }), true, item.label);
+      const res = await adviseDelegation({
+        personal: true,
+        send: true,
+        summary: SUMMARY,
+        env: { HOME: item.home },
+        cwd: CLEAN_CWD,
+        baseURL: stub.baseURL,
+      });
+      assert.equal(received.length, 0, `${item.label}: must refuse with zero HTTP requests`);
+      assert.equal(res.ok, false, item.label);
+      assert.equal(res.reason, "work_context_refused", item.label);
+      assert.equal(JSON.stringify(res).includes(SUMMARY), false, item.label);
+
+      if (item.checkCli) {
+        const cliRes = spawnSync(process.execPath, [cliPath.pathname, "--personal", "--send", "--summary", SUMMARY], {
+          encoding: "utf8",
+          cwd: root,
+          env: { PATH: process.env.PATH, HOME: item.home },
+          timeout: 3000,
+        });
+        assert.equal(cliRes.status, 1, `cli/${item.label}`);
+        assert.equal(cliRes.stderr, "", `cli/${item.label}`);
+        const cliOut = JSON.parse(cliRes.stdout);
+        assert.equal(cliOut.ok, false, `cli/${item.label}`);
+        assert.equal(cliOut.reason, "work_context_refused", `cli/${item.label}`);
+        assert.equal(cliRes.stdout.includes(SUMMARY), false, `cli/${item.label}`);
+      }
+    }
+
+    // Positive controls over real SDK + real loopback stub:
+    // A. Symlinked HOME ancestor (OS /var -> /private/var style) with REAL owned subdirectories succeeds.
+    const validAncestorHome = join(realAncestor, "valid-home");
+    mkdirSync(join(validAncestorHome, ".pi", "profiles"), { recursive: true });
+    writeFileSync(join(validAncestorHome, ".pi", "profiles", "selection.json"), validPersonal);
+
+    const directHomeLink = join(root, "direct-home-link");
+    symlinkSync(validAncestorHome, directHomeLink);
+
+    // B. Symlinked HOME ancestor with absent metadata succeeds without creating .pi.
+    const absentAncestorHome = join(realAncestor, "absent-home");
+    mkdirSync(absentAncestorHome, { recursive: true });
+
+    // C. Real valid metadata, absent metadata, partial dirs, nonexistent HOME, and missing/empty HOME controls.
+    const realValidHome = join(root, "real-valid-home");
+    mkdirSync(join(realValidHome, ".pi", "profiles"), { recursive: true });
+    writeFileSync(join(realValidHome, ".pi", "profiles", "selection.json"), validPersonal);
+
+    const realAbsentHome = join(root, "real-absent-home");
+    mkdirSync(realAbsentHome, { recursive: true });
+
+    const piOnlyHome = join(root, "pi-only-home");
+    mkdirSync(join(piOnlyHome, ".pi"), { recursive: true });
+
+    const profilesOnlyHome = join(root, "profiles-only-home");
+    mkdirSync(join(profilesOnlyHome, ".pi", "profiles"), { recursive: true });
+
+    const nonexistentHome = join(root, "does-not-exist-home");
+
+    const allowedControls = [
+      { label: "symlinked-HOME-ancestor-valid", env: { HOME: join(ancestorLink, "valid-home") } },
+      { label: "direct-symlinked-HOME-valid", env: { HOME: directHomeLink } },
+      { label: "symlinked-HOME-ancestor-absent", env: { HOME: join(ancestorLink, "absent-home") }, expectAbsent: join(absentAncestorHome, ".pi") },
+      { label: "real-valid-metadata", env: { HOME: realValidHome } },
+      { label: "real-absent-metadata", env: { HOME: realAbsentHome }, expectAbsent: join(realAbsentHome, ".pi") },
+      { label: "pi-only-absent-profiles", env: { HOME: piOnlyHome }, expectAbsent: join(piOnlyHome, ".pi", "profiles") },
+      { label: "profiles-only-absent-file", env: { HOME: profilesOnlyHome } },
+      { label: "nonexistent-HOME", env: { HOME: nonexistentHome }, expectAbsent: nonexistentHome },
+      { label: "missing-HOME", env: {} },
+      { label: "empty-HOME", env: { HOME: "   " } },
+    ];
+
+    for (const [index, control] of allowedControls.entries()) {
+      assert.equal(detectWorkSignals({ env: control.env, cwd: CLEAN_CWD }), false, control.label);
+      const res = await adviseDelegation({
+        personal: true,
+        send: true,
+        summary: SUMMARY,
+        env: control.env,
+        cwd: CLEAN_CWD,
+        baseURL: stub.baseURL,
+      });
+      assert.equal(received.length, index + 1, control.label);
+      assert.equal(res.ok, true, control.label);
+      assert.equal(res.answers.route.choice, "scout", control.label);
+      if (control.expectAbsent) {
+        assert.equal(existsSync(control.expectAbsent), false, `${control.label}: must not create ${control.expectAbsent}`);
+      }
+    }
+  } finally {
+    for (const item of restoreModes) {
+      try { chmodSync(item.path, item.mode); } catch { /* ignore cleanup error */ }
+    }
+    await stub.close();
+    rmSync(root, { recursive: true, force: true });
   }
 });

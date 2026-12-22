@@ -6,7 +6,7 @@ import { type ChildProcessByStdio, spawn, spawnSync } from "node:child_process";
 import { createServer } from "node:http";
 import type { Socket } from "node:net";
 import type { Readable, Writable } from "node:stream";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
@@ -1458,5 +1458,201 @@ test("loopback child closer resolves deterministically after early child exit, p
 		assert.equal(exitCode, null);
 		assert.equal(child.signalCode, "SIGKILL");
 		assert.equal(closer.isClosed(), true);
+	}
+});
+
+test("Pi 1.10 native adapter refuses symlinked .pi/.pi/profiles/selection.json and non-directory or unreadable metadata states with zero requests while symlinked HOME ancestor with real subdirectories succeeds", async () => {
+	const requests: CapturedRequest[] = [];
+	const proxySpyHits: string[] = [];
+	const fixtureRoot = mkdtempSync(join(tmpdir(), "pi-aperture-parent-fixtures-"));
+	const restoreModes: Array<{ path: string; mode: number }> = [];
+	const validPersonal = JSON.stringify({ schemaVersion: 1, selectedProfile: "personal", profiles: {} });
+
+	const stubServer = createServer((req, res) => {
+		const chunks: Buffer[] = [];
+		req.on("data", (chunk: Buffer) => chunks.push(chunk));
+		req.on("end", () => {
+			requests.push({
+				method: req.method ?? "",
+				url: req.url ?? "",
+				headers: req.headers,
+				body: JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>,
+			});
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(JSON.stringify(decisionResponse("scout", 0.95, 0.95)));
+		});
+	});
+	const proxySpyServer = createServer((req, res) => {
+		proxySpyHits.push(`${req.method} ${req.url}`);
+		res.writeHead(502).end("unexpected HTTP(S)_PROXY spy traffic");
+	});
+	proxySpyServer.on("connect", (req, socket) => {
+		proxySpyHits.push(`CONNECT ${req.url}`);
+		socket.end("HTTP/1.1 502 Bad Gateway\r\n\r\n");
+	});
+
+	await new Promise<void>((r) => stubServer.listen(0, "127.0.0.1", r));
+	await new Promise<void>((r) => proxySpyServer.listen(0, "127.0.0.1", r));
+
+	const stubPort = (stubServer.address() as { port: number }).port;
+	const spyPort = (proxySpyServer.address() as { port: number }).port;
+	const baseUrl = `http://127.0.0.1:${stubPort}/v1`;
+	const proxyUrl = `http://127.0.0.1:${spyPort}`;
+
+	try {
+		// External targets containing an otherwise-valid personal marker.
+		const extPi = join(fixtureRoot, "ext-pi");
+		mkdirSync(join(extPi, "profiles"), { recursive: true });
+		writeFileSync(join(extPi, "profiles", "selection.json"), validPersonal);
+
+		const extProfiles = join(fixtureRoot, "ext-profiles");
+		mkdirSync(extProfiles, { recursive: true });
+		writeFileSync(join(extProfiles, "selection.json"), validPersonal);
+
+		const extMarker = join(fixtureRoot, "ext-selection.json");
+		writeFileSync(extMarker, validPersonal);
+
+		const refusedHomes: Array<{ label: string; home: string }> = [];
+
+		// 1. .pi symlink pointing to external dir with valid personal marker.
+		const piLinkHome = join(fixtureRoot, "pi-link-home");
+		mkdirSync(piLinkHome, { recursive: true });
+		symlinkSync(extPi, join(piLinkHome, ".pi"));
+		refusedHomes.push({ label: "symlink-.pi", home: piLinkHome });
+
+		// 2. .pi/profiles symlink pointing to external dir with valid personal marker.
+		const profilesLinkHome = join(fixtureRoot, "profiles-link-home");
+		mkdirSync(join(profilesLinkHome, ".pi"), { recursive: true });
+		symlinkSync(extProfiles, join(profilesLinkHome, ".pi", "profiles"));
+		refusedHomes.push({ label: "symlink-.pi-profiles", home: profilesLinkHome });
+
+		// 3. Non-directory .pi (regular file) and non-directory .pi/profiles (regular file).
+		const filePiHome = join(fixtureRoot, "file-pi-home");
+		mkdirSync(filePiHome, { recursive: true });
+		writeFileSync(join(filePiHome, ".pi"), "not-a-directory");
+		refusedHomes.push({ label: "file-.pi", home: filePiHome });
+
+		const fileProfilesHome = join(fixtureRoot, "file-profiles-home");
+		mkdirSync(join(fileProfilesHome, ".pi"), { recursive: true });
+		writeFileSync(join(fileProfilesHome, ".pi", "profiles"), "not-a-directory");
+		refusedHomes.push({ label: "file-.pi-profiles", home: fileProfilesHome });
+
+		// 4. Unchanged final-file symlink, directory selection.json, and unknown selectedProfile value.
+		const fileLinkHome = join(fixtureRoot, "file-link-home");
+		mkdirSync(join(fileLinkHome, ".pi", "profiles"), { recursive: true });
+		symlinkSync(extMarker, join(fileLinkHome, ".pi", "profiles", "selection.json"));
+		refusedHomes.push({ label: "symlink-selection.json", home: fileLinkHome });
+
+		const dirMarkerHome = join(fixtureRoot, "dir-marker-home");
+		mkdirSync(join(dirMarkerHome, ".pi", "profiles", "selection.json"), { recursive: true });
+		refusedHomes.push({ label: "dir-selection.json", home: dirMarkerHome });
+
+		const unknownValHome = join(fixtureRoot, "unknown-val-home");
+		mkdirSync(join(unknownValHome, ".pi", "profiles"), { recursive: true });
+		writeFileSync(join(unknownValHome, ".pi", "profiles", "selection.json"), JSON.stringify({ schemaVersion: 1, selectedProfile: "staging" }));
+		refusedHomes.push({ label: "unknown-selectedProfile", home: unknownValHome });
+
+		// 5. Symlinked HOME ancestor containing a symlinked .pi/profiles still refuses.
+		const realAncestor = join(fixtureRoot, "real-ancestor");
+		const ancestorLink = join(fixtureRoot, "ancestor-link");
+		mkdirSync(realAncestor, { recursive: true });
+		symlinkSync(realAncestor, ancestorLink);
+
+		const badAncestorHome = join(realAncestor, "bad-home");
+		mkdirSync(join(badAncestorHome, ".pi"), { recursive: true });
+		symlinkSync(extProfiles, join(badAncestorHome, ".pi", "profiles"));
+		refusedHomes.push({ label: "symlinked-HOME-ancestor-bad-profiles", home: join(ancestorLink, "bad-home") });
+
+		// 6. Unreadable .pi/profiles directory (non-root hosts/CI).
+		if (typeof process.getuid === "function" && process.getuid() !== 0) {
+			const unreadableHome = join(fixtureRoot, "unreadable-profiles-home");
+			const unreadableProfiles = join(unreadableHome, ".pi", "profiles");
+			mkdirSync(unreadableProfiles, { recursive: true });
+			writeFileSync(join(unreadableProfiles, "selection.json"), validPersonal);
+			chmodSync(unreadableProfiles, 0o000);
+			restoreModes.push({ path: unreadableProfiles, mode: 0o700 });
+			refusedHomes.push({ label: "unreadable-.pi-profiles", home: unreadableHome });
+		}
+
+		for (const item of refusedHomes) {
+			const session = await startRpcSession({ baseUrl, proxyUrl, extraEnv: { HOME: item.home } });
+			try {
+				const refused = await session.request({
+					type: "prompt",
+					message: "/aperture-decision --personal --send SECRET_PARENT_RPC_SUMMARY",
+				});
+				assert.equal(refused.response.success, true, item.label);
+				assert.equal(refused.response.data?.disposition, "handled", item.label);
+				assert.equal(requests.length, 0, `${item.label}: must refuse with zero HTTP requests`);
+				assert.equal(refused.notifications.length, 1, item.label);
+				assert.equal(refused.notifications[0].notifyType, "error", item.label);
+				assert.match(refused.notifications[0].message ?? "", /personal-only/, item.label);
+				assert.doesNotMatch(refused.notifications[0].message ?? "", /SECRET_PARENT_RPC_SUMMARY/, item.label);
+
+				const chatEvents = session.records.filter((r) =>
+					r.type === "agent_start" || r.type === "turn_start" || r.type === "message_start",
+				);
+				assert.deepEqual(chatEvents, [], item.label);
+			} finally {
+				const closed = await session.close();
+				assert.equal(closed.exitCode, 0, `pi exited non-zero for ${item.label}: ${closed.stderr}`);
+			}
+		}
+
+		// Controls that MUST succeed over real Pi RPC + real loopback stub:
+		// A. Symlinked HOME ancestor with REAL owned .pi/.pi/profiles and valid personal marker (OS /var style).
+		const validAncestorHome = join(realAncestor, "valid-home");
+		mkdirSync(join(validAncestorHome, ".pi", "profiles"), { recursive: true });
+		writeFileSync(join(validAncestorHome, ".pi", "profiles", "selection.json"), validPersonal);
+
+		// B. Symlinked HOME ancestor with absent metadata (must not create .pi).
+		const absentAncestorHome = join(realAncestor, "absent-home");
+		mkdirSync(absentAncestorHome, { recursive: true });
+
+		// C. Real valid metadata control and real absent-metadata control.
+		const realValidHome = join(fixtureRoot, "real-valid-home");
+		mkdirSync(join(realValidHome, ".pi", "profiles"), { recursive: true });
+		writeFileSync(join(realValidHome, ".pi", "profiles", "selection.json"), validPersonal);
+
+		const realAbsentHome = join(fixtureRoot, "real-absent-home");
+		mkdirSync(realAbsentHome, { recursive: true });
+
+		const allowedHomes: Array<{ label: string; home: string; expectNoPiDir?: string }> = [
+			{ label: "symlinked-HOME-ancestor-valid", home: join(ancestorLink, "valid-home") },
+			{ label: "symlinked-HOME-ancestor-absent", home: join(ancestorLink, "absent-home"), expectNoPiDir: join(absentAncestorHome, ".pi") },
+			{ label: "real-valid-metadata", home: realValidHome },
+			{ label: "real-absent-metadata", home: realAbsentHome, expectNoPiDir: join(realAbsentHome, ".pi") },
+		];
+
+		for (const [index, item] of allowedHomes.entries()) {
+			const session = await startRpcSession({ baseUrl, proxyUrl, extraEnv: { HOME: item.home } });
+			try {
+				const allowed = await session.request({
+					type: "prompt",
+					message: `/aperture-decision --personal --send Locate tests for ${item.label}`,
+				});
+				assert.equal(allowed.response.success, true, item.label);
+				assert.equal(allowed.response.data?.disposition, "handled", item.label);
+				assert.equal(requests.length, index + 1, item.label);
+				assert.equal(allowed.notifications.length, 1, item.label);
+				assert.equal(allowed.notifications[0].notifyType, "info", item.label);
+				assert.match(allowed.notifications[0].message ?? "", /openai\/gpt-6-luna\): scout/, item.label);
+				if (item.expectNoPiDir) {
+					assert.equal(existsSync(item.expectNoPiDir), false, `${item.label}: must not create .pi`);
+				}
+			} finally {
+				const closed = await session.close();
+				assert.equal(closed.exitCode, 0, `pi exited non-zero for ${item.label}: ${closed.stderr}`);
+			}
+		}
+
+		assert.deepEqual(proxySpyHits, [], `unexpected HTTP(S)_PROXY spy traffic: ${proxySpyHits.join(", ")}`);
+	} finally {
+		for (const item of restoreModes) {
+			try { chmodSync(item.path, item.mode); } catch { /* ignore cleanup error */ }
+		}
+		rmSync(fixtureRoot, { recursive: true, force: true });
+		await new Promise<void>((r) => stubServer.close(() => r()));
+		await new Promise<void>((r) => proxySpyServer.close(() => r()));
 	}
 });

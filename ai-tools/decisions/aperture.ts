@@ -7,7 +7,7 @@
 // process can inspect summaries or alter providers/hooks; prefer
 // `pi --no-extensions -e ...`. Verify tailnet/DNS resolution for plain HTTP `ai`.
 
-import { lstatSync, readFileSync } from "node:fs";
+import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 
@@ -236,20 +236,33 @@ export function parseDecisionArgs(rawArgs: string): ParseResult {
 }
 
 function checkProfileSelectionMarker(homeDir: string | undefined): string | null {
-	const home = homeDir?.trim();
+	const home = typeof homeDir === "string" ? homeDir.trim() : "";
 	if (!home) return null;
-	const markerPath = join(home, ".pi", "profiles", "selection.json");
 	const refuse = (detail: string) => `Refused: ${detail}. /${COMMAND_NAME} is personal-only.`;
-	let stat: ReturnType<typeof lstatSync>;
-	try {
-		stat = lstatSync(markerPath);
-	} catch (error) {
-		const code = (error as NodeJS.ErrnoException | undefined)?.code;
-		return code === "ENOENT" || code === "ENOTDIR" ? null : refuse("unreadable profile selection marker (fail closed)");
+	const isEnoent = (error: unknown) => (error as NodeJS.ErrnoException | undefined)?.code === "ENOENT";
+	let realHome: string;
+	try { realHome = realpathSync(home); }
+	catch (error) { return isEnoent(error) ? null : refuse("unreadable profile selection marker (fail closed)"); }
+	let homeStat: ReturnType<typeof lstatSync>;
+	try { homeStat = lstatSync(realHome); } catch { return refuse("unreadable profile selection marker (fail closed)"); }
+	if (!homeStat.isDirectory()) return refuse("unsupported profile selection marker (fail closed)");
+	for (const dir of [join(realHome, ".pi"), join(realHome, ".pi", "profiles")]) {
+		let dirStat: ReturnType<typeof lstatSync>;
+		try { dirStat = lstatSync(dir); }
+		catch (error) { return isEnoent(error) ? null : refuse("unreadable profile selection marker (fail closed)"); }
+		if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return refuse("unsupported profile selection marker (fail closed)");
 	}
-	if (!stat.isFile() || stat.size > MAX_SELECTION_BYTES) return refuse("unsupported profile selection marker (fail closed)");
+	const markerPath = join(realHome, ".pi", "profiles", "selection.json");
+	let stat: ReturnType<typeof lstatSync>;
+	try { stat = lstatSync(markerPath); }
+	catch (error) { return isEnoent(error) ? null : refuse("unreadable profile selection marker (fail closed)"); }
+	if (stat.isSymbolicLink() || !stat.isFile() || stat.size > MAX_SELECTION_BYTES) {
+		return refuse("unsupported profile selection marker (fail closed)");
+	}
+	let raw: string;
+	try { raw = readFileSync(markerPath, "utf8"); } catch { return refuse("unreadable profile selection marker (fail closed)"); }
 	let parsed: unknown;
-	try { parsed = JSON.parse(readFileSync(markerPath, "utf8")); } catch { return refuse("malformed profile selection marker (fail closed)"); }
+	try { parsed = JSON.parse(raw); } catch { return refuse("malformed profile selection marker (fail closed)"); }
 	if (!isRecord(parsed) || parsed.schemaVersion !== 1 || typeof parsed.selectedProfile !== "string") {
 		return refuse("unknown or malformed profile selection marker (fail closed)");
 	}

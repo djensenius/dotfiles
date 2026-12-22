@@ -148,9 +148,15 @@ including:
   `worker-repo` across Pi's `PI_CODING_AGENT_DIR`, session storage directory,
   and `ctx.cwd`, and across the SDK's `cwd` and work-named config path
   environment variables), and
-- `$HOME/.pi/profiles/selection.json` when present with
-  `selectedProfile: "work"` or with a malformed, symlinked, unreadable, or
-  unknown marker schema (`schemaVersion !== 1` or `selectedProfile !== "personal"`).
+- `$HOME/.pi/profiles/selection.json` when explicit `HOME` is set: both
+  helpers canonicalize `HOME` once (so legitimate OS/`HOME` ancestor symlinks
+  such as macOS `/var` -> `/private/var` still work), then `lstat` the owned
+  `.pi`, `.pi/profiles`, and `selection.json` components before reading
+  metadata, looking up models, or making network calls — refusing symlinked,
+  non-directory/non-file, unreadable, malformed, oversized, `selectedProfile: "work"`,
+  or unknown marker states (`schemaVersion !== 1` or
+  `selectedProfile !== "personal"`), while continuing to allow absent metadata
+  (without creating directories) and missing `HOME`.
 
 Explicit `--personal` represents user intent only. Because profiles (#589) are
 not finalized/merged here, these checks are a **best-effort personal-only
@@ -171,25 +177,29 @@ register or alter providers, or intercept requests via lifecycle hooks. Prefer
 
 ## Combined Offline Testing and CI
 
-All 39 tests run completely offline against synthetic data and local loopback
+All 42 tests run completely offline against synthetic data and local loopback
 stubs only (zero live Aperture or external gateway requests).
 
-### 1. Pi Unit + Native Pi 1.10 RPC Loopback Tests (27 tests)
+### 1. Pi Unit + Native Pi 1.10 RPC Loopback Tests (29 tests)
 
-- Unit tests ([`aperture.test.ts`](./aperture.test.ts), 16 tests): fake Pi
+- Unit tests ([`aperture.test.ts`](./aperture.test.ts), 17 tests): fake Pi
   harness covering registration surface, consent/work guards (including
   `WORK_CONTEXT`/`IS_WORK`/`CODESPACES` truthy refusals with false/unset
   controls, aligned `work`/`workspaces`/`pi-work`/`.pi-work` exact segment
-  refusals with `worker-repo`/`dotfiles-worktree` controls, and `ctx.cwd` with
-  separate non-work session storage), non-echoing errors, loopback-only deadline
-  seam, `AbortController` + `ctx.signal`, per-call cloning, header stripping,
-  per-call `fetch` wrapper (`redirect: "error"`, 2xx clone
-  `model === "gpt-6-luna"` and pre-decode two-question wire contract validation
-  rejecting duplicate/extra/refusal-plus-valid answer names and duplicate
-  probability values while returning the original unmodified `Response`,
-  non-2xx passthrough, and stalled-body abort), and atomic result validation.
+  refusals with `worker-repo`/`dotfiles-worktree` controls, `ctx.cwd` with
+  separate non-work session storage, and canonicalized-`HOME` + `lstat` parent
+  checks refusing symlinked/non-directory/unreadable `.pi`, `.pi/profiles`, and
+  `selection.json` states while allowing symlinked `HOME` ancestors with real
+  owned subdirectories and absent/valid-personal controls), non-echoing errors,
+  loopback-only deadline seam, `AbortController` + `ctx.signal`, per-call
+  cloning, header stripping, per-call `fetch` wrapper (`redirect: "error"`, 2xx
+  clone `model === "gpt-6-luna"` and pre-decode two-question wire contract
+  validation rejecting duplicate/extra/refusal-plus-valid answer names and
+  duplicate probability values while returning the original unmodified
+  `Response`, non-2xx passthrough, and stalled-body abort), and atomic result
+  validation.
 - Native Pi 1.10 loopback tests
-  ([`aperture-loopback.test.ts`](./aperture-loopback.test.ts), 11 tests): runs
+  ([`aperture-loopback.test.ts`](./aperture-loopback.test.ts), 12 tests): runs
   the `pi` binary in isolated RPC mode (`--offline`, `--no-mcp`, `--no-tools`,
   `--no-extensions`, fresh `HOME`/`agent` directories, loopback stubs + local
   `HTTP(S)_PROXY` spy) verifying exact `POST /v1/decisions` traffic, zero
@@ -198,14 +208,16 @@ stubs only (zero live Aperture or external gateway requests).
   `WORK_CONTEXT`/`IS_WORK`/`CODESPACES` refusal with false/unset controls,
   aligned `work`/`workspaces`/`pi-work`/`.pi-work` `ctx.cwd` work refusal with
   `worker-repo`/`dotfiles-worktree` controls and separate non-work session
-  storage, wrong/missing/aliased/invalid-JSON raw response model fail-closed
-  handling and pre-decode duplicate answer-name, refusal-plus-valid, extra
-  answer, and duplicate probability rejection (in both orderings) with a single
-  POST and sanitized errors, native pre-header and post-header stalled-body
-  deadline abort, deterministic child-closer cleanup after early exit/paused
-  streams/SIGKILL fallback, and zero proxy-spy hits (note: the proxy spy
-  observes proxy-aware HTTP(S) traffic only and is not an OS-level network or
-  DLP proof).
+  storage, symlinked/non-directory/unreadable `.pi`, `.pi/profiles`, and
+  `selection.json` zero-request refusals with symlinked-`HOME`-ancestor, valid
+  real metadata, and absent-metadata controls, wrong/missing/aliased/invalid-JSON
+  raw response model fail-closed handling and pre-decode duplicate answer-name,
+  refusal-plus-valid, extra answer, and duplicate probability rejection (in both
+  orderings) with a single POST and sanitized errors, native pre-header and
+  post-header stalled-body deadline abort, deterministic child-closer cleanup
+  after early exit/paused streams/SIGKILL fallback, and zero proxy-spy hits
+  (note: the proxy spy observes proxy-aware HTTP(S) traffic only and is not an
+  OS-level network or DLP proof).
 
 ```sh
 PI_OFFLINE=1 PI_TELEMETRY=0 node --test --test-reporter=spec \
@@ -213,20 +225,23 @@ PI_OFFLINE=1 PI_TELEMETRY=0 node --test --test-reporter=spec \
   ai-tools/decisions/aperture-loopback.test.ts
 ```
 
-### 2. OpenCode SDK Offline Tests (12 tests)
+### 2. OpenCode SDK Offline Tests (13 tests)
 
 - Real `@opencode/ai@2.6.6` SDK tests
   ([`opencode/tests/opencode-decisions.test.mjs`](./opencode/tests/opencode-decisions.test.mjs),
-  12 tests): injected `fetch` and ephemeral `127.0.0.1` loopback stub covering
+  13 tests): injected `fetch` and ephemeral `127.0.0.1` loopback stub covering
   exact pin, consent/work guards (including aligned
   `work`/`workspaces`/`pi-work`/`.pi-work` exact cwd segment refusals with zero
-  requests and `dotfiles-worktree`/`worker-repo` controls), `POST /v1/decisions`
-  request shape, absent `Authorization` header, zero retries, redirect/timeout
-  fail-closed handling, exact native SDK
-  `response.native.openai.model === "gpt-6-luna"` validation (failing closed on
-  mismatched, suffixed/aliased, or missing/invalid native OpenAI model metadata
-  with sanitized output), atomic validation, and side-effect-free CLI/module
-  behavior.
+  requests and `dotfiles-worktree`/`worker-repo` controls, plus
+  canonicalized-`HOME` + `lstat` parent checks refusing symlinked/non-directory/unreadable
+  `.pi`, `.pi/profiles`, and `selection.json` states with zero requests while
+  allowing symlinked `HOME` ancestors with real owned subdirectories, valid real
+  metadata, and absent-metadata controls), `POST /v1/decisions` request shape,
+  absent `Authorization` header, zero retries, redirect/timeout fail-closed
+  handling, exact native SDK `response.native.openai.model === "gpt-6-luna"`
+  validation (failing closed on mismatched, suffixed/aliased, or missing/invalid
+  native OpenAI model metadata with sanitized output), atomic validation, and
+  side-effect-free CLI/module behavior.
 
 ```sh
 cd ai-tools/decisions/opencode
@@ -242,5 +257,5 @@ runs on `pull_request` for `ai-tools/decisions/**` and its own workflow file
 SHA-256-verifies the official Pi `1.10.0` `linux-x64` release archive into
 `RUNNER_TEMP`, prepends the verified archive's `pi/` directory to `PATH` and
 asserts `which pi` resolves to it, runs isolated `npm ci --ignore-scripts` in
-`ai-tools/decisions/opencode`, and executes all 27 Pi tests and all 12 OpenCode
-SDK tests (39 combined) with zero skips.
+`ai-tools/decisions/opencode`, and executes all 29 Pi tests and all 13 OpenCode
+SDK tests (42 combined) with zero skips.
