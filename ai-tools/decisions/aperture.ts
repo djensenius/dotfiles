@@ -23,10 +23,14 @@ export const ADVISORY_THRESHOLD = 0.9;
 const PROBABILITY_SUM_TOLERANCE = 1e-4;
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]"]);
 const WORK_DIR_SEGMENTS = new Set(["work", "pi-work", ".pi-work"]);
+const WORK_FLAG_ENV_VARS = ["WORK_CONTEXT", "IS_WORK", "CODESPACES"] as const;
+const TRUTHY_WORK_FLAGS = new Set(["1", "true", "yes"]);
 const MAX_SELECTION_BYTES = 64 * 1024;
 const ABORTED_ERROR_MESSAGE = "Aperture decision aborted (fail closed; no retry or fallback).";
 const TIMEOUT_ERROR_MESSAGE = "Aperture decision timed out and aborted (fail closed; no retry or fallback).";
 const REQUEST_FAILED_MESSAGE = "Aperture decision request failed (fail closed; no retry or fallback).";
+const INVALID_RESPONSE_ERROR_MESSAGE = "Aperture decision failed closed: malformed classifier result (no fallback).";
+const UNEXPECTED_MODEL_ERROR_MESSAGE = "Aperture decision failed closed: unexpected model identity returned (no fallback).";
 
 export const DELEGATION_ROLES = ["scout", "planner", "worker", "reviewer"] as const;
 export type DelegationRole = (typeof DELEGATION_ROLES)[number];
@@ -102,8 +106,46 @@ function validateLoopbackTimeoutMs(rawTimeoutMs: number, hasLoopbackBaseUrl: boo
 	return rawTimeoutMs;
 }
 
-function noRedirectFetch(input: string | URL | Request, init?: RequestInit): Promise<Response> {
-	return globalThis.fetch(input, { ...init, redirect: "error" });
+async function readCloneJsonAbortable(clone: Response, signal: AbortSignal): Promise<unknown> {
+	const jsonPromise = clone.json();
+	if (signal.aborted) { jsonPromise.catch(() => {}); throw signal.reason ?? new Error("aborted"); }
+	let onAbort!: () => void;
+	const abortPromise = new Promise<never>((_, reject) => {
+		onAbort = () => { jsonPromise.catch(() => {}); reject(signal.reason ?? new Error("aborted")); };
+		signal.addEventListener("abort", onAbort, { once: true });
+	});
+	try { return await Promise.race([jsonPromise, abortPromise]); }
+	finally { signal.removeEventListener("abort", onAbort); }
+}
+
+function createValidatedFetch(
+	deadlineSignal: AbortSignal,
+	onValidationFailure: (message: string) => void,
+): (input: string | URL | Request, init?: RequestInit) => Promise<Response> {
+	return async function validatedFetch(input: string | URL | Request, init?: RequestInit): Promise<Response> {
+		const fetchSignal = init?.signal && init.signal !== deadlineSignal
+			? AbortSignal.any([deadlineSignal, init.signal])
+			: deadlineSignal;
+		const response = await globalThis.fetch(input, { ...init, redirect: "error", signal: fetchSignal });
+		if (!response.ok) return response;
+
+		const failResponse = (message: string): Error => {
+			void response.body?.cancel().catch(() => {});
+			onValidationFailure(message);
+			return new Error(message);
+		};
+		let parsed: unknown;
+		try {
+			parsed = await readCloneJsonAbortable(response.clone(), fetchSignal);
+		} catch (error) {
+			void response.body?.cancel().catch(() => {});
+			if (fetchSignal.aborted) throw error;
+			throw failResponse(INVALID_RESPONSE_ERROR_MESSAGE);
+		}
+		if (!isRecord(parsed)) throw failResponse(INVALID_RESPONSE_ERROR_MESSAGE);
+		if (!Object.hasOwn(parsed, "model") || parsed.model !== PINNED_MODEL_ID) throw failResponse(UNEXPECTED_MODEL_ERROR_MESSAGE);
+		return response;
+	};
 }
 
 function createDeadlineSignal(parentSignal: AbortSignal | undefined, timeoutMs: number) {
@@ -198,6 +240,12 @@ export function detectKnownWorkContext(
 	}
 	const workFlag = env.PI_WORK_PROFILE?.trim().toLowerCase();
 	if (workFlag && workFlag !== "0" && workFlag !== "false") return `Refused: PI_WORK_PROFILE is enabled. /${COMMAND_NAME} is personal-only.`;
+	for (const key of WORK_FLAG_ENV_VARS) {
+		const raw = env[key]?.trim().toLowerCase();
+		if (raw && TRUTHY_WORK_FLAGS.has(raw)) {
+			return `Refused: work environment signal (${key}) is enabled. /${COMMAND_NAME} is personal-only.`;
+		}
+	}
 	for (const dir of [env.PI_CODING_AGENT_DIR, sessionDir, cwd]) {
 		if (dir?.split(/[/\\]+/u).some((segment) => WORK_DIR_SEGMENTS.has(segment.toLowerCase()))) {
 			return `Refused: known work directory detected. /${COMMAND_NAME} is personal-only.`;
@@ -207,14 +255,14 @@ export function detectKnownWorkContext(
 }
 
 export function validateDecisionResult(result: unknown, endpoint: string): DecisionOutcome {
-	if (!isRecord(result)) return fail("invalid_result", "Aperture decision failed closed: malformed classifier result (no fallback).");
+	if (!isRecord(result)) return fail("invalid_result", INVALID_RESPONSE_ERROR_MESSAGE);
 	if (result.stopReason === "aborted") return fail("aborted", ABORTED_ERROR_MESSAGE);
 	if (result.stopReason !== "stop") return fail("request_failed", REQUEST_FAILED_MESSAGE);
 	if (
 		result.provider !== PINNED_PROVIDER || result.model !== PINNED_MODEL_ID ||
 		(result.api !== undefined && result.api !== PINNED_API)
 	) {
-		return fail("invalid_result", "Aperture decision failed closed: unexpected model identity returned (no fallback).");
+		return fail("invalid_result", UNEXPECTED_MODEL_ERROR_MESSAGE);
 	}
 
 	const answers = result.answers;
@@ -296,6 +344,7 @@ export function createApertureDecisionExtension(options: ApertureDecisionOptions
 				const { headers: _droppedHeaders, ...modelWithoutHeaders } = catalogModel as Record<string, unknown>;
 				const requestModel = { ...modelWithoutHeaders, baseUrl };
 				const deadline = createDeadlineSignal(ctx.signal, timeoutMs);
+				let fetchValidationError: string | null = null;
 				let rawResult: unknown;
 				try {
 					rawResult = await ctx.modelRegistry.classify(
@@ -305,7 +354,7 @@ export function createApertureDecisionExtension(options: ApertureDecisionOptions
 							apiKey: API_KEY_PLACEHOLDER,
 							maxRetries: 0,
 							signal: deadline.signal,
-							fetch: noRedirectFetch,
+							fetch: createValidatedFetch(deadline.signal, (message) => { fetchValidationError ??= message; }),
 							transformHeaders: () => ({}),
 							onPayload: (payload: unknown, model: { baseUrl?: string; api?: string; provider?: string; id?: string }) => {
 								if (model.baseUrl !== baseUrl || model.api !== PINNED_API || model.provider !== PINNED_PROVIDER || model.id !== PINNED_MODEL_ID) {
@@ -316,11 +365,19 @@ export function createApertureDecisionExtension(options: ApertureDecisionOptions
 						} as Record<string, unknown>,
 					);
 				} catch {
-					notify(deadline.didTimeout() ? TIMEOUT_ERROR_MESSAGE : deadline.signal.aborted ? ABORTED_ERROR_MESSAGE : REQUEST_FAILED_MESSAGE, "error");
+					notify(
+						deadline.didTimeout()
+							? TIMEOUT_ERROR_MESSAGE
+							: deadline.signal.aborted
+								? ABORTED_ERROR_MESSAGE
+								: (fetchValidationError ?? REQUEST_FAILED_MESSAGE),
+						"error",
+					);
 					return;
 				} finally { deadline.cleanup(); }
 				if (deadline.didTimeout()) { notify(TIMEOUT_ERROR_MESSAGE, "error"); return; }
 				if (deadline.signal.aborted) { notify(ABORTED_ERROR_MESSAGE, "error"); return; }
+				if (fetchValidationError) { notify(fetchValidationError, "error"); return; }
 				const notice = formatDecisionNotice(validateDecisionResult(rawResult, endpoint));
 				notify(notice.text, notice.level);
 			},

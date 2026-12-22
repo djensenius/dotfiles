@@ -555,14 +555,23 @@ test("per-call fetch wrapper enforces redirect: error without mutating globalThi
 
 	const url = new URL("http://ai/v1/decisions");
 	const forwarded: Array<{ input: string | URL | Request; init: RequestInit | undefined }> = [];
+	const originals: Response[] = [];
 	globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
 		forwarded.push({ input, init });
-		return new Response("{}", { status: 200 });
+		const response = new Response(JSON.stringify({ model: PINNED_MODEL_ID }), {
+			status: 200,
+			headers: { "content-type": "application/json" },
+		});
+		originals.push(response);
+		return response;
 	}) as typeof globalThis.fetch;
+	let returned: Response[];
 	try {
-		await requestFetch(url, { method: "POST", body: "{}" });
-		await requestFetch("http://ai/v1/decisions", { method: "POST", redirect: "follow" });
-		await requestFetch("http://ai/v1/decisions");
+		returned = [
+			await requestFetch(url, { method: "POST", body: "{}" }),
+			await requestFetch("http://ai/v1/decisions", { method: "POST", redirect: "follow" }),
+			await requestFetch("http://ai/v1/decisions"),
+		];
 	} finally {
 		globalThis.fetch = originalFetch;
 	}
@@ -574,6 +583,10 @@ test("per-call fetch wrapper enforces redirect: error without mutating globalThi
 	assert.equal(forwarded[0].init?.redirect, "error");
 	assert.equal(forwarded[1].init?.redirect, "error");
 	assert.equal(forwarded[2].init?.redirect, "error");
+	for (let i = 0; i < originals.length; i++) {
+		assert.equal(returned[i], originals[i], "must return the original unmodified Response");
+		assert.equal(returned[i].bodyUsed, false, "must inspect a clone without consuming the original Response body");
+	}
 });
 
 test("known work ctx.cwd fails closed even when PI_CODING_AGENT_DIR and sessionDir are non-work", async () => {
@@ -607,4 +620,226 @@ test("known work ctx.cwd fails closed even when PI_CODING_AGENT_DIR and sessionD
 	});
 	assert.equal(okRes.classifyCalls.length, 1);
 	assert.equal(okRes.notifications[0].level, "info");
+});
+
+test("explicit WORK_CONTEXT, IS_WORK, and CODESPACES truthy signals fail closed with zero lookups/calls while false or unset controls succeed", async () => {
+	const refusedEnvs: Array<Record<string, string | undefined>> = [
+		{ WORK_CONTEXT: "1" },
+		{ WORK_CONTEXT: "true" },
+		{ WORK_CONTEXT: " True " },
+		{ WORK_CONTEXT: "YES" },
+		{ IS_WORK: "yes" },
+		{ IS_WORK: "1" },
+		{ IS_WORK: "true" },
+		{ IS_WORK: " Yes " },
+		{ CODESPACES: "true" },
+		{ CODESPACES: "1" },
+		{ CODESPACES: "yes" },
+		{ CODESPACES: " TRUE " },
+	];
+
+	for (const env of refusedEnvs) {
+		const harness = createFakePi(createApertureDecisionExtension({ env }));
+		const res = await harness.invoke("--personal --send SECRET_SUMMARY_MUST_NOT_ECHO");
+		assert.equal(res.findCalls.length, 0, `expected zero model lookups for ${JSON.stringify(env)}`);
+		assert.equal(res.classifyCalls.length, 0, `expected zero classify calls for ${JSON.stringify(env)}`);
+		assert.equal(res.notifications.length, 1);
+		assert.equal(res.notifications[0].level, "error");
+		assert.match(res.notifications[0].text, /personal-only/);
+		assert.doesNotMatch(res.notifications[0].text, /SECRET_SUMMARY_MUST_NOT_ECHO/);
+	}
+
+	const allowedEnvs: Array<Record<string, string | undefined>> = [
+		{},
+		{ WORK_CONTEXT: "0", IS_WORK: "no", CODESPACES: "false" },
+		{ WORK_CONTEXT: "", IS_WORK: "   ", CODESPACES: "FALSE" },
+		{ WORK_CONTEXT: "false", IS_WORK: "0", CODESPACES: "no" },
+	];
+
+	for (const env of allowedEnvs) {
+		const harness = createFakePi(createApertureDecisionExtension({ env }));
+		const res = await harness.invoke("--personal --send Locate personal tests");
+		assert.equal(res.findCalls.length, 1, `expected model lookup for ${JSON.stringify(env)}`);
+		assert.equal(res.classifyCalls.length, 1, `expected classify call for ${JSON.stringify(env)}`);
+		assert.equal(res.notifications.length, 1);
+		assert.equal(res.notifications[0].level, "info");
+	}
+});
+
+test("per-call fetch wrapper validates own top-level model on 2xx clone, returns original unmodified Response, preserves non-2xx, and aborts stalled bodies", async () => {
+	const originalFetch = globalThis.fetch;
+
+	// 1. Valid 200 JSON returns the exact original unmodified Response with body unread.
+	{
+		const harness = createFakePi(createApertureDecisionExtension({ env: {} }));
+		const payload = { model: PINNED_MODEL_ID, answers: [] };
+		const expected = new Response(JSON.stringify(payload), {
+			status: 200,
+			headers: { "content-type": "application/json", "x-test-orig": "preserved" },
+		});
+		let seenResponse: Response | undefined;
+		globalThis.fetch = (async () => expected) as typeof globalThis.fetch;
+		try {
+			const res = await harness.invoke("--personal --send Valid response passthrough", {
+				classifyHandler: async (options) => {
+					const requestFetch = options.fetch as typeof globalThis.fetch;
+					seenResponse = await requestFetch("http://ai/v1/decisions", { method: "POST", body: "{}" });
+					assert.equal(seenResponse, expected);
+					assert.equal(seenResponse.bodyUsed, false);
+					assert.equal(seenResponse.headers.get("x-test-orig"), "preserved");
+					assert.deepEqual(await seenResponse.json(), payload);
+					return makeValidResult("scout", 0.95, 0.95);
+				},
+			});
+			assert.equal(res.notifications[0].level, "info");
+		} finally {
+			globalThis.fetch = originalFetch;
+		}
+		assert.equal(globalThis.fetch, originalFetch);
+	}
+
+	// 2. Non-2xx responses bypass JSON model inspection and return the original Response unmodified.
+	for (const [status, rawBody] of [
+		[500, JSON.stringify({ error: { message: "SECRET_NON_2XX_ERROR" } })],
+		[429, "not-even-json-SECRET_RATE_LIMIT"],
+	] as const) {
+		const harness = createFakePi(createApertureDecisionExtension({ env: {} }));
+		const expected = new Response(rawBody, { status, headers: { "content-type": "application/json" } });
+		globalThis.fetch = (async () => expected) as typeof globalThis.fetch;
+		try {
+			const res = await harness.invoke("--personal --send Non-2xx passthrough", {
+				classifyHandler: async (options) => {
+					const requestFetch = options.fetch as typeof globalThis.fetch;
+					const got = await requestFetch("http://ai/v1/decisions", { method: "POST", body: "{}" });
+					assert.equal(got, expected);
+					assert.equal(got.bodyUsed, false);
+					assert.equal(await got.text(), rawBody);
+					return {
+						api: PINNED_API, provider: PINNED_PROVIDER, model: PINNED_MODEL_ID,
+						answers: {}, stopReason: "error", errorMessage: rawBody,
+					};
+				},
+			});
+			assert.equal(res.notifications[0].level, "error");
+			assert.equal(res.notifications[0].text, "Aperture decision request failed (fail closed; no retry or fallback).");
+			assert.doesNotMatch(res.notifications[0].text, /SECRET_NON_2XX_ERROR|SECRET_RATE_LIMIT/);
+		} finally {
+			globalThis.fetch = originalFetch;
+		}
+	}
+
+	// 3. Missing, mismatched, aliased, prototype-inherited, non-object, and invalid JSON 200 responses fail closed with fixed sanitized errors.
+	const badCases: Array<{ label: string; body: string; expectedMessage: string; leaked?: string }> = [
+		{ label: "missing-model", body: JSON.stringify({ answers: [] }), expectedMessage: "Aperture decision failed closed: unexpected model identity returned (no fallback)." },
+		{ label: "wrong-model", body: JSON.stringify({ model: "SECRET_WRONG_MODEL", answers: [] }), expectedMessage: "Aperture decision failed closed: unexpected model identity returned (no fallback).", leaked: "SECRET_WRONG_MODEL" },
+		{ label: "suffixed-model", body: JSON.stringify({ model: "gpt-6-luna-2026-01-01", answers: [] }), expectedMessage: "Aperture decision failed closed: unexpected model identity returned (no fallback).", leaked: "gpt-6-luna-2026-01-01" },
+		{ label: "aliased-model", body: JSON.stringify({ model: "openai/gpt-6-luna", answers: [] }), expectedMessage: "Aperture decision failed closed: unexpected model identity returned (no fallback).", leaked: "openai/gpt-6-luna" },
+		{ label: "case-variant", body: JSON.stringify({ model: "GPT-6-LUNA", answers: [] }), expectedMessage: "Aperture decision failed closed: unexpected model identity returned (no fallback).", leaked: "GPT-6-LUNA" },
+		{ label: "whitespace-model", body: JSON.stringify({ model: " gpt-6-luna ", answers: [] }), expectedMessage: "Aperture decision failed closed: unexpected model identity returned (no fallback)." },
+		{ label: "empty-model", body: JSON.stringify({ model: "", answers: [] }), expectedMessage: "Aperture decision failed closed: unexpected model identity returned (no fallback)." },
+		{ label: "null-model", body: JSON.stringify({ model: null, answers: [] }), expectedMessage: "Aperture decision failed closed: unexpected model identity returned (no fallback)." },
+		{ label: "numeric-model", body: JSON.stringify({ model: 42, answers: [] }), expectedMessage: "Aperture decision failed closed: unexpected model identity returned (no fallback)." },
+		{ label: "proto-model", body: '{"__proto__":{"model":"gpt-6-luna"},"answers":[]}', expectedMessage: "Aperture decision failed closed: unexpected model identity returned (no fallback)." },
+		{ label: "null-json", body: "null", expectedMessage: "Aperture decision failed closed: malformed classifier result (no fallback)." },
+		{ label: "array-json", body: "[]", expectedMessage: "Aperture decision failed closed: malformed classifier result (no fallback)." },
+		{ label: "string-json", body: JSON.stringify("gpt-6-luna"), expectedMessage: "Aperture decision failed closed: malformed classifier result (no fallback)." },
+		{ label: "invalid-json", body: "{broken_SECRET_RAW_JSON", expectedMessage: "Aperture decision failed closed: malformed classifier result (no fallback).", leaked: "SECRET_RAW_JSON" },
+		{ label: "empty-body", body: "", expectedMessage: "Aperture decision failed closed: malformed classifier result (no fallback)." },
+	];
+
+	for (const mode of ["rethrow", "return-error-result"] as const) {
+		for (const item of badCases) {
+			const harness = createFakePi(createApertureDecisionExtension({ env: {} }));
+			globalThis.fetch = (async () => new Response(item.body, {
+				status: 200,
+				headers: { "content-type": "application/json" },
+			})) as typeof globalThis.fetch;
+			try {
+				const res = await harness.invoke("--personal --send SECRET_USER_SUMMARY", {
+					classifyHandler: async (options) => {
+						const requestFetch = options.fetch as typeof globalThis.fetch;
+						if (mode === "rethrow") {
+							await requestFetch("http://ai/v1/decisions", { method: "POST", body: "{}" });
+							throw new Error("requestFetch must reject invalid response");
+						}
+						try {
+							await requestFetch("http://ai/v1/decisions", { method: "POST", body: "{}" });
+							throw new Error("requestFetch must reject invalid response");
+						} catch {
+							return {
+								api: PINNED_API, provider: PINNED_PROVIDER, model: PINNED_MODEL_ID,
+								answers: {}, stopReason: "error", errorMessage: "SECRET_INTERNAL_CAUGHT_ERROR",
+							};
+						}
+					},
+				});
+				assert.equal(res.classifyCalls.length, 1, `${mode}/${item.label}`);
+				assert.equal(res.notifications.length, 1, `${mode}/${item.label}`);
+				assert.equal(res.notifications[0].level, "error", `${mode}/${item.label}`);
+				assert.equal(res.notifications[0].text, item.expectedMessage, `${mode}/${item.label}`);
+				assert.doesNotMatch(res.notifications[0].text, /SECRET_USER_SUMMARY|SECRET_INTERNAL_CAUGHT_ERROR/);
+				if (item.leaked) {
+					assert.equal(res.notifications[0].text.includes(item.leaked), false, `${mode}/${item.label} leaked diagnostic`);
+				}
+			} finally {
+				globalThis.fetch = originalFetch;
+			}
+		}
+	}
+
+	// 4. Stalled 200 response body after headers remains abortable under both deadline timeout and parent ctx.signal.
+	{
+		const harness = createFakePi(createApertureDecisionExtension({
+			baseUrl: "http://127.0.0.1:4321/v1",
+			timeoutMs: 40,
+			env: {},
+		}));
+		globalThis.fetch = (async () => new Response(new ReadableStream({ start() {} }), {
+			status: 200,
+			headers: { "content-type": "application/json" },
+		})) as typeof globalThis.fetch;
+		try {
+			const timeoutRes = await harness.invoke("--personal --send Stalled body timeout test", {
+				classifyHandler: async (options) => {
+					const requestFetch = options.fetch as typeof globalThis.fetch;
+					await requestFetch("http://127.0.0.1:4321/v1/decisions", { method: "POST", body: "{}", signal: options.signal as AbortSignal });
+					return makeValidResult();
+				},
+			});
+			assert.equal(timeoutRes.notifications[0].level, "error");
+			assert.equal(timeoutRes.notifications[0].text, "Aperture decision timed out and aborted (fail closed; no retry or fallback).");
+		} finally {
+			globalThis.fetch = originalFetch;
+		}
+
+		const longHarness = createFakePi(createApertureDecisionExtension({
+			baseUrl: "http://127.0.0.1:4321/v1",
+			timeoutMs: 5_000,
+			env: {},
+		}));
+		const parentController = new AbortController();
+		globalThis.fetch = (async () => {
+			queueMicrotask(() => parentController.abort());
+			return new Response(new ReadableStream({ start() {} }), {
+				status: 200,
+				headers: { "content-type": "application/json" },
+			});
+		}) as typeof globalThis.fetch;
+		try {
+			const abortRes = await longHarness.invoke("--personal --send Stalled body cancel test", {
+				signal: parentController.signal,
+				classifyHandler: async (options) => {
+					const requestFetch = options.fetch as typeof globalThis.fetch;
+					await requestFetch("http://127.0.0.1:4321/v1/decisions", { method: "POST", body: "{}", signal: options.signal as AbortSignal });
+					return makeValidResult();
+				},
+			});
+			assert.equal(abortRes.notifications[0].level, "error");
+			assert.equal(abortRes.notifications[0].text, "Aperture decision aborted (fail closed; no retry or fallback).");
+		} finally {
+			globalThis.fetch = originalFetch;
+		}
+	}
+
+	assert.equal(globalThis.fetch, originalFetch, "extension must never mutate globalThis.fetch");
 });

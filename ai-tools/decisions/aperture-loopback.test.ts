@@ -39,10 +39,12 @@ function decisionResponse(
 	choice: "scout" | "planner" | "worker" | "reviewer",
 	topProb: number,
 	usefulProb: number,
+	model: unknown = "gpt-6-luna",
 ) {
 	const roles = ["scout", "planner", "worker", "reviewer"] as const;
 	const rest = (1 - topProb) / (roles.length - 1);
 	return {
+		model,
 		answers: [
 			{
 				name: "route",
@@ -741,6 +743,331 @@ test("Pi 1.10 native adapter refuses known work ctx.cwd when PI_CODING_AGENT_DIR
 
 		assert.deepEqual(proxySpyHits, [], `unexpected HTTP(S)_PROXY spy traffic: ${proxySpyHits.join(", ")}`);
 	} finally {
+		await new Promise<void>((r) => stubServer.close(() => r()));
+		await new Promise<void>((r) => proxySpyServer.close(() => r()));
+	}
+});
+
+test("Pi 1.10 native adapter refuses WORK_CONTEXT=1, IS_WORK=yes, and CODESPACES=true with zero requests while false/unset controls succeed", async () => {
+	const requests: CapturedRequest[] = [];
+	const proxySpyHits: string[] = [];
+
+	const stubServer = createServer((req, res) => {
+		const chunks: Buffer[] = [];
+		req.on("data", (chunk: Buffer) => chunks.push(chunk));
+		req.on("end", () => {
+			requests.push({
+				method: req.method ?? "",
+				url: req.url ?? "",
+				headers: req.headers,
+				body: JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>,
+			});
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(JSON.stringify(decisionResponse("scout", 0.95, 0.95)));
+		});
+	});
+	const proxySpyServer = createServer((req, res) => {
+		proxySpyHits.push(`${req.method} ${req.url}`);
+		res.writeHead(502).end("unexpected HTTP(S)_PROXY spy traffic");
+	});
+	proxySpyServer.on("connect", (req, socket) => {
+		proxySpyHits.push(`CONNECT ${req.url}`);
+		socket.end("HTTP/1.1 502 Bad Gateway\r\n\r\n");
+	});
+
+	await new Promise<void>((r) => stubServer.listen(0, "127.0.0.1", r));
+	await new Promise<void>((r) => proxySpyServer.listen(0, "127.0.0.1", r));
+
+	const stubPort = (stubServer.address() as { port: number }).port;
+	const spyPort = (proxySpyServer.address() as { port: number }).port;
+	const baseUrl = `http://127.0.0.1:${stubPort}/v1`;
+	const proxyUrl = `http://127.0.0.1:${spyPort}`;
+
+	try {
+		for (const extraEnv of [
+			{ WORK_CONTEXT: "1" },
+			{ IS_WORK: "yes" },
+			{ CODESPACES: "true" },
+		]) {
+			const session = await startRpcSession({ baseUrl, proxyUrl, extraEnv });
+			try {
+				const refused = await session.request({
+					type: "prompt",
+					message: "/aperture-decision --personal --send SECRET_WORK_ENV_SUMMARY",
+				});
+				assert.equal(refused.response.success, true);
+				assert.equal(refused.response.data?.disposition, "handled");
+				assert.equal(requests.length, 0, `expected zero HTTP requests for ${JSON.stringify(extraEnv)}`);
+				assert.equal(refused.notifications.length, 1);
+				assert.equal(refused.notifications[0].notifyType, "error");
+				assert.match(refused.notifications[0].message ?? "", /personal-only/);
+				assert.doesNotMatch(refused.notifications[0].message ?? "", /SECRET_WORK_ENV_SUMMARY/);
+
+				const chatEvents = session.records.filter((r) =>
+					r.type === "agent_start" || r.type === "turn_start" || r.type === "message_start",
+				);
+				assert.deepEqual(chatEvents, []);
+			} finally {
+				const closed = await session.close();
+				assert.equal(closed.exitCode, 0, `pi exited non-zero: ${closed.stderr}`);
+			}
+		}
+
+		// Control: explicit false/non-truthy values allow the personal decision call.
+		const controlSession = await startRpcSession({
+			baseUrl,
+			proxyUrl,
+			extraEnv: { WORK_CONTEXT: "0", IS_WORK: "no", CODESPACES: "false" },
+		});
+		try {
+			const allowed = await controlSession.request({
+				type: "prompt",
+				message: "/aperture-decision --personal --send Locate personal tests with false work flags",
+			});
+			assert.equal(allowed.response.success, true);
+			assert.equal(allowed.response.data?.disposition, "handled");
+			assert.equal(requests.length, 1);
+			assert.equal(allowed.notifications.length, 1);
+			assert.equal(allowed.notifications[0].notifyType, "info");
+			assert.match(allowed.notifications[0].message ?? "", /openai\/gpt-6-luna\): scout/);
+		} finally {
+			const closed = await controlSession.close();
+			assert.equal(closed.exitCode, 0, `pi exited non-zero: ${closed.stderr}`);
+		}
+
+		assert.deepEqual(proxySpyHits, [], `unexpected HTTP(S)_PROXY spy traffic: ${proxySpyHits.join(", ")}`);
+	} finally {
+		await new Promise<void>((r) => stubServer.close(() => r()));
+		await new Promise<void>((r) => proxySpyServer.close(() => r()));
+	}
+});
+
+test("Pi 1.10 native adapter fails closed on mismatched, aliased, missing, or invalid JSON response model with single POST, zero retries/fallback, and sanitized errors", async () => {
+	const requests: CapturedRequest[] = [];
+	const proxySpyHits: string[] = [];
+	let nextRawBody = "";
+
+	const stubServer = createServer((req, res) => {
+		const chunks: Buffer[] = [];
+		req.on("data", (chunk: Buffer) => chunks.push(chunk));
+		req.on("end", () => {
+			requests.push({
+				method: req.method ?? "",
+				url: req.url ?? "",
+				headers: req.headers,
+				body: JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>,
+			});
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(nextRawBody);
+		});
+	});
+	const proxySpyServer = createServer((req, res) => {
+		proxySpyHits.push(`${req.method} ${req.url}`);
+		res.writeHead(502).end("unexpected HTTP(S)_PROXY spy traffic");
+	});
+	proxySpyServer.on("connect", (req, socket) => {
+		proxySpyHits.push(`CONNECT ${req.url}`);
+		socket.end("HTTP/1.1 502 Bad Gateway\r\n\r\n");
+	});
+
+	await new Promise<void>((r) => stubServer.listen(0, "127.0.0.1", r));
+	await new Promise<void>((r) => proxySpyServer.listen(0, "127.0.0.1", r));
+
+	const stubPort = (stubServer.address() as { port: number }).port;
+	const spyPort = (proxySpyServer.address() as { port: number }).port;
+	const baseUrl = `http://127.0.0.1:${stubPort}/v1`;
+	const proxyUrl = `http://127.0.0.1:${spyPort}`;
+
+	const cases: Array<{ label: string; rawBody: string; expectedMessage: string; leaked?: string }> = [
+		{
+			label: "wrong-model",
+			rawBody: JSON.stringify(decisionResponse("scout", 0.95, 0.95, "SECRET_LOOPBACK_WRONG_MODEL")),
+			expectedMessage: "Aperture decision failed closed: unexpected model identity returned (no fallback).",
+			leaked: "SECRET_LOOPBACK_WRONG_MODEL",
+		},
+		{
+			label: "suffixed-model",
+			rawBody: JSON.stringify(decisionResponse("scout", 0.95, 0.95, "gpt-6-luna-2026-01-01")),
+			expectedMessage: "Aperture decision failed closed: unexpected model identity returned (no fallback).",
+			leaked: "gpt-6-luna-2026-01-01",
+		},
+		{
+			label: "aliased-model",
+			rawBody: JSON.stringify(decisionResponse("scout", 0.95, 0.95, "openai/gpt-6-luna")),
+			expectedMessage: "Aperture decision failed closed: unexpected model identity returned (no fallback).",
+			leaked: "openai/gpt-6-luna",
+		},
+		{
+			label: "case-variant",
+			rawBody: JSON.stringify(decisionResponse("scout", 0.95, 0.95, "GPT-6-LUNA")),
+			expectedMessage: "Aperture decision failed closed: unexpected model identity returned (no fallback).",
+			leaked: "GPT-6-LUNA",
+		},
+		{
+			label: "whitespace-model",
+			rawBody: JSON.stringify(decisionResponse("scout", 0.95, 0.95, " gpt-6-luna ")),
+			expectedMessage: "Aperture decision failed closed: unexpected model identity returned (no fallback).",
+		},
+		{
+			label: "empty-model",
+			rawBody: JSON.stringify(decisionResponse("scout", 0.95, 0.95, "")),
+			expectedMessage: "Aperture decision failed closed: unexpected model identity returned (no fallback).",
+		},
+		{
+			label: "missing-model",
+			rawBody: JSON.stringify((() => { const body: Record<string, unknown> = decisionResponse("scout", 0.95, 0.95); delete body.model; return body; })()),
+			expectedMessage: "Aperture decision failed closed: unexpected model identity returned (no fallback).",
+		},
+		{
+			label: "null-model",
+			rawBody: JSON.stringify(decisionResponse("scout", 0.95, 0.95, null)),
+			expectedMessage: "Aperture decision failed closed: unexpected model identity returned (no fallback).",
+		},
+		{
+			label: "proto-model",
+			rawBody: '{"__proto__":{"model":"gpt-6-luna"},"answers":[]}',
+			expectedMessage: "Aperture decision failed closed: unexpected model identity returned (no fallback).",
+		},
+		{
+			label: "invalid-json",
+			rawBody: "{not-valid-json_SECRET_LOOPBACK_BODY",
+			expectedMessage: "Aperture decision failed closed: malformed classifier result (no fallback).",
+			leaked: "SECRET_LOOPBACK_BODY",
+		},
+	];
+
+	try {
+		const session = await startRpcSession({ baseUrl, proxyUrl });
+		try {
+			for (const [index, item] of cases.entries()) {
+				nextRawBody = item.rawBody;
+				const summary = `SECRET_SUMMARY_${item.label}`;
+				const res = await session.request({
+					type: "prompt",
+					message: `/aperture-decision --personal --send ${summary}`,
+				});
+				assert.equal(res.response.success, true, item.label);
+				assert.equal(res.response.data?.disposition, "handled", item.label);
+				assert.equal(requests.length, index + 1, `${item.label}: expected strictly one POST with zero retries/fallback`);
+				assert.equal(requests[index].method, "POST", item.label);
+				assert.equal(requests[index].url, "/v1/decisions", item.label);
+				assert.equal(requests[index].headers.authorization, "Bearer not-required", item.label);
+				assert.equal(requests[index].body.model, "gpt-6-luna", item.label);
+				assert.equal(res.notifications.length, 1, item.label);
+				assert.equal(res.notifications[0].notifyType, "error", item.label);
+				assert.equal(res.notifications[0].message, item.expectedMessage, item.label);
+				assert.equal((res.notifications[0].message ?? "").includes(summary), false, `${item.label}: leaked summary`);
+				if (item.leaked) {
+					assert.equal((res.notifications[0].message ?? "").includes(item.leaked), false, `${item.label}: leaked raw response`);
+				}
+			}
+
+			const chatEvents = session.records.filter((r) =>
+				r.type === "agent_start" || r.type === "turn_start" || r.type === "message_start",
+			);
+			assert.deepEqual(chatEvents, []);
+		} finally {
+			const closed = await session.close();
+			assert.equal(closed.exitCode, 0, `pi exited non-zero: ${closed.stderr}`);
+		}
+
+		assert.deepEqual(proxySpyHits, [], `unexpected HTTP(S)_PROXY spy traffic: ${proxySpyHits.join(", ")}`);
+	} finally {
+		await new Promise<void>((r) => stubServer.close(() => r()));
+		await new Promise<void>((r) => proxySpyServer.close(() => r()));
+	}
+});
+
+test("Pi 1.10 native adapter aborts post-header stalled 200 response body under AbortController deadline with single POST and fixed timeout error", async () => {
+	const requests: CapturedRequest[] = [];
+	const proxySpyHits: string[] = [];
+	const openSockets = new Set<Socket>();
+	let resolveStubAborted!: () => void;
+	const stubAborted = new Promise<void>((resolveAbort) => { resolveStubAborted = resolveAbort; });
+
+	const stubServer = createServer((req, res) => {
+		const chunks: Buffer[] = [];
+		res.on("close", () => {
+			if (!res.writableEnded) resolveStubAborted();
+		});
+		req.on("data", (chunk: Buffer) => chunks.push(chunk));
+		req.on("end", () => {
+			requests.push({
+				method: req.method ?? "",
+				url: req.url ?? "",
+				headers: req.headers,
+				body: JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>,
+			});
+			// Send 200 headers and partial JSON chunk, then stall indefinitely so clone.json() must abort under deadline.
+			res.writeHead(200, { "content-type": "application/json" });
+			res.write('{"model":"gpt-6-luna",');
+		});
+	});
+	stubServer.on("connection", (socket: Socket) => {
+		openSockets.add(socket);
+		socket.on("close", () => openSockets.delete(socket));
+	});
+	const proxySpyServer = createServer((req, res) => {
+		proxySpyHits.push(`${req.method} ${req.url}`);
+		res.writeHead(502).end("unexpected HTTP(S)_PROXY spy traffic");
+	});
+	proxySpyServer.on("connect", (req, socket) => {
+		proxySpyHits.push(`CONNECT ${req.url}`);
+		socket.end("HTTP/1.1 502 Bad Gateway\r\n\r\n");
+	});
+
+	await new Promise<void>((r) => stubServer.listen(0, "127.0.0.1", r));
+	await new Promise<void>((r) => proxySpyServer.listen(0, "127.0.0.1", r));
+
+	const stubPort = (stubServer.address() as { port: number }).port;
+	const spyPort = (proxySpyServer.address() as { port: number }).port;
+	const baseUrl = `http://127.0.0.1:${stubPort}/v1`;
+	const proxyUrl = `http://127.0.0.1:${spyPort}`;
+
+	try {
+		const session = await startRpcSession({ baseUrl, timeoutMs: 150, proxyUrl });
+		try {
+			const res = await session.request({
+				type: "prompt",
+				message: "/aperture-decision --personal --send Post-header stalled body deadline verification",
+			});
+			assert.equal(res.response.success, true);
+			assert.equal(res.response.data?.disposition, "handled");
+			assert.equal(requests.length, 1);
+			assert.equal(requests[0].method, "POST");
+			assert.equal(requests[0].url, "/v1/decisions");
+			assert.equal(requests[0].headers.authorization, "Bearer not-required");
+			assert.equal(res.notifications.length, 1);
+			assert.equal(res.notifications[0].notifyType, "error");
+			assert.equal(
+				res.notifications[0].message,
+				"Aperture decision timed out and aborted (fail closed; no retry or fallback).",
+			);
+
+			let abortCheckTimer: ReturnType<typeof setTimeout> | undefined;
+			try {
+				await Promise.race([
+					stubAborted,
+					new Promise<never>((_, reject) => {
+						abortCheckTimer = setTimeout(() => reject(new Error("stalled-body stub did not observe client abort")), 2000);
+					}),
+				]);
+			} finally {
+				if (abortCheckTimer !== undefined) clearTimeout(abortCheckTimer);
+			}
+
+			const chatEvents = session.records.filter((r) =>
+				r.type === "agent_start" || r.type === "turn_start" || r.type === "message_start",
+			);
+			assert.deepEqual(chatEvents, []);
+		} finally {
+			const closed = await session.close();
+			assert.equal(closed.exitCode, 0, `pi exited non-zero: ${closed.stderr}`);
+		}
+
+		assert.deepEqual(proxySpyHits, [], `unexpected HTTP(S)_PROXY spy traffic: ${proxySpyHits.join(", ")}`);
+	} finally {
+		for (const socket of openSockets) socket.destroy();
 		await new Promise<void>((r) => stubServer.close(() => r()));
 		await new Promise<void>((r) => proxySpyServer.close(() => r()));
 	}
