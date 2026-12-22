@@ -1,0 +1,19 @@
+{
+  "name": "dotfiles-opencode-decisions",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Manual opt-in advisory delegation helper using @opencode/ai OpenAI Decisions API.",
+  "engines": {
+    "node": ">=20"
+  },
+  "bin": {
+    "opencode-decisions": "./cli.mjs"
+  },
+  "scripts": {
+    "test": "node --test ./tests/*.test.mjs"
+  },
+  "dependencies": {
+    "@opencode/ai": "2.6.6"
+  }
+}
