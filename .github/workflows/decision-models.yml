@@ -14,9 +14,12 @@ jobs:
   decision-models:
     name: Test Pi and OpenCode SDK Decisions
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Set up Node 24
         uses: actions/setup-node@v4
         with:
@@ -52,6 +55,7 @@ jobs:
         env:
           PI_OFFLINE: '1'
           PI_TELEMETRY: '0'
+          # Keep test scratch paths free of a "work" segment.
           TMPDIR: /tmp
         run: |
           set -euo pipefail
@@ -83,7 +87,7 @@ jobs:
       - name: Run OpenCode SDK decision tests
         working-directory: ai-tools/decisions/opencode
         env:
-          PI_OFFLINE: '1'
+          # Keep test scratch paths free of a "work" segment.
           TMPDIR: /tmp
         run: |
           set -euo pipefail

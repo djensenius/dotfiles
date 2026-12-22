@@ -192,6 +192,7 @@ node --test --test-reporter=spec ./tests/opencode-decisions.test.mjs
 runs on `pull_request` for `ai-tools/decisions/**` and its own workflow file
 (plus `workflow_dispatch`) on `ubuntu-latest` with Node 24, downloads and
 SHA-256-verifies the official Pi `1.10.0` `linux-x64` release archive into
-`RUNNER_TEMP`, isolates `PATH` to the verified archive's `pi/` directory, runs
-isolated `npm ci --ignore-scripts` in `ai-tools/decisions/opencode`, and
-executes all 15 Pi tests and all 9 OpenCode SDK tests with zero skips.
+`RUNNER_TEMP`, prepends the verified archive's `pi/` directory to `PATH` and
+asserts `which pi` resolves to it, runs isolated `npm ci --ignore-scripts` in
+`ai-tools/decisions/opencode`, and executes all 15 Pi tests and all 9 OpenCode
+SDK tests with zero skips.
