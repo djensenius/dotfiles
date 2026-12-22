@@ -61,18 +61,37 @@ overlap() {
     comm -12 "$tmp/mise" "$tmp/brew"
 }
 
+assert_fixture_overlap() {
+    local label="$1"
+    local config="$2"
+    local brewfile="$3"
+    local expected="$4"
+    local actual
+    actual="$(overlap "$config" "$brewfile" | tr '\n' ' ')"
+    if [ "$actual" != "$expected" ]; then
+        printf 'self-check failed (%s): expected "%s", got "%s"\n' "$label" "$expected" "$actual" >&2
+        exit 1
+    fi
+    printf 'ok fixture: %s\n' "$label"
+}
+
 # Self-check: Linux-only entries pass; unrestricted or macOS/darwin-enabled entries fail.
 cat >"$tmp/Brewfile.fixture" <<'EOF'
+brew "atuin"
 brew "bat"
 brew "fd"
+brew "fzf"
 brew "git-delta"
 brew "neovim"
 brew "ripgrep"
+brew "starship"
+brew "zoxide"
 EOF
 cat >"$tmp/linux-only.toml" <<'EOF'
 [tools]
 delta = { version = "latest", os = ["linux"] }
 neovim = { version = "latest", os = ['linux', "windows"] }
+"npm:neovim" = "latest"
 EOF
 cat >"$tmp/unrestricted.toml" <<'EOF'
 [tools]
@@ -82,14 +101,33 @@ ripgrep = { version = "latest" }
 fd = { version = "latest", os = ["linux", "darwin"] }
 bat = { version = "latest", os = ['darwin/arm64'] }
 EOF
-if [ -n "$(overlap "$tmp/linux-only.toml" "$tmp/Brewfile.fixture")" ]; then
-    printf 'self-check failed: Linux-only mise entries were reported as overlaps\n' >&2
-    exit 1
-fi
-if [ "$(overlap "$tmp/unrestricted.toml" "$tmp/Brewfile.fixture" | tr '\n' ' ')" != "bat fd git-delta neovim ripgrep " ]; then
-    printf 'self-check failed: unrestricted mise entries were not reported as overlaps\n' >&2
-    exit 1
-fi
+assert_fixture_overlap "linux-only and npm:neovim" "$tmp/linux-only.toml" "$tmp/Brewfile.fixture" ""
+assert_fixture_overlap "unrestricted and macos/darwin-enabled" "$tmp/unrestricted.toml" "$tmp/Brewfile.fixture" "bat fd git-delta neovim ripgrep "
+
+# Ownership guard for macOS Homebrew-owned CLI apps: Linux-only entries do not
+# overlap, while unrestricted and macOS-enabled entries must be reported.
+for tool in atuin fzf starship zoxide; do
+    cat >"$tmp/${tool}-linux-only.toml" <<EOF
+[tools]
+${tool} = { version = "latest", os = ["linux"] }
+EOF
+    cat >"$tmp/${tool}-unrestricted.toml" <<EOF
+[tools]
+${tool} = "latest"
+EOF
+    cat >"$tmp/${tool}-macos-only.toml" <<EOF
+[tools]
+${tool} = { version = "latest", os = ["macos"] }
+EOF
+    cat >"$tmp/${tool}-macos-enabled.toml" <<EOF
+[tools]
+${tool} = { version = "latest", os = ["linux", "macos"] }
+EOF
+    assert_fixture_overlap "${tool} linux-only" "$tmp/${tool}-linux-only.toml" "$tmp/Brewfile.fixture" ""
+    assert_fixture_overlap "${tool} unrestricted" "$tmp/${tool}-unrestricted.toml" "$tmp/Brewfile.fixture" "${tool} "
+    assert_fixture_overlap "${tool} macos-only" "$tmp/${tool}-macos-only.toml" "$tmp/Brewfile.fixture" "${tool} "
+    assert_fixture_overlap "${tool} macos-enabled" "$tmp/${tool}-macos-enabled.toml" "$tmp/Brewfile.fixture" "${tool} "
+done
 
 if overlap="$(overlap "$ROOT/mise/config.toml" "$ROOT/mac/Brewfile" "$ROOT/mac/Brewfile.apps")" &&
     [ -n "$overlap" ]; then

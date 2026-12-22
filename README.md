@@ -394,11 +394,18 @@ and before Fish migration, links, or login-shell changes, including with
 configuration before linking. `--dry-run` previews changes, and `--yes` skips the installer confirmation. Sudo may still
 prompt. See `./install-linux --agents --help`.
 
-The shared mise manifest installs Starship, zoxide, fzf and Atuin before the
-login-shell change; macOS also uses mise rather than Homebrew for these tools.
-On Linux it also installs the CLI tools listed above, so Fish shortcuts such as
-`vi`/`vim` → `nvim`, `ls` → `eza` and `cat` → `bat` are available after setup.
-Existing Homebrew installations are not automatically removed.
+On Linux, the shared mise manifest installs Starship, zoxide, fzf and Atuin
+before the login-shell change alongside the other `os = ["linux"]` CLI tools
+listed above, so Fish shortcuts such as `vi`/`vim` → `nvim`, `ls` → `eza` and
+`cat` → `bat` are available after setup. Each tool has one package-manager
+owner per platform: on macOS, Homebrew (`mac/Brewfile`) owns these CLI apps
+(including Atuin, fzf, Starship, zoxide, Neovim and Fish), while mise owns
+language runtimes and `os = ["linux"]` CLI apps. Existing installations from
+another manager are not automatically removed. Mise shims are not duplicate
+binaries; if an actual obsolete mise copy remains on macOS, remove only that
+version explicitly with `mise uninstall <tool>@<version>` and `mise reshim`
+after verifying the canonical Homebrew binary, confirming no active process or
+project config references it, and checking command resolution in a fresh shell.
 Skipping mise or its tools leaves them to you to install. Fish initializes each
 integration only when its command is available. Full setup prefers
 `~/.local/bin/mise`, matching Fish startup, over a different mise on PATH. An
@@ -1241,7 +1248,7 @@ Fastfetch is a neofetch-like tool for fetching system information.
 
 ### [fzf](https://github.com/junegunn/fzf)
 Fzf is a command-line fuzzy finder for files, commands, and more.
-- **Installation**: Via mise on local Linux and macOS; Codespaces uses `~/.fzf`.
+- **Installation**: Via Homebrew on macOS and mise on local Linux; Codespaces uses `~/.fzf`.
 
 ### [fd](https://github.com/sharkdp/fd)
 Fd is a simple, fast and user-friendly alternative to find.
