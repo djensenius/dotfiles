@@ -1,0 +1,445 @@
+// True Pi 1.10.0 native-adapter loopback integration tests for ai-tools/decisions/aperture.ts.
+// Runs the installed Pi binary in isolated RPC mode against local stub servers only.
+// Run: node --test ai-tools/decisions/aperture-loopback.test.ts
+import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
+import { createServer } from "node:http";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { test } from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const here = dirname(fileURLToPath(import.meta.url));
+const extensionPath = resolve(here, "aperture.ts");
+const extensionHref = pathToFileURL(extensionPath).href;
+const piLookup = spawnSync("which", ["pi"], { encoding: "utf8" });
+const piPath = piLookup.status === 0 ? piLookup.stdout.trim() : null;
+
+interface CapturedRequest {
+	method: string;
+	url: string;
+	headers: Record<string, string | string[] | undefined>;
+	body: Record<string, unknown>;
+}
+
+interface RpcRecord {
+	id?: string;
+	type?: string;
+	command?: string;
+	success?: boolean;
+	method?: string;
+	message?: string;
+	notifyType?: string;
+	data?: Record<string, unknown>;
+}
+
+function decisionResponse(
+	choice: "scout" | "planner" | "worker" | "reviewer",
+	topProb: number,
+	usefulProb: number,
+) {
+	const roles = ["scout", "planner", "worker", "reviewer"] as const;
+	const rest = (1 - topProb) / (roles.length - 1);
+	return {
+		answers: [
+			{
+				name: "route",
+				type: "choice",
+				choice,
+				confidence: 0.9,
+				probabilities: roles.map((value) => ({ value, probability: value === choice ? topProb : rest })),
+			},
+			{
+				name: "delegation_useful",
+				type: "predicate",
+				probability: usefulProb,
+			},
+		],
+		usage: { input_tokens: 24, output_tokens: 0 },
+	};
+}
+
+async function startRpcSession(opts: {
+	baseUrl?: string;
+	directExtension?: boolean;
+	proxyUrl: string;
+	extraEnv?: Record<string, string>;
+	modelsJson?: Record<string, unknown>;
+	authJson?: Record<string, unknown>;
+	selectionMarkerRaw?: string;
+}) {
+	assert.ok(piPath, "pi executable must be installed to run native loopback verification");
+	const scratch = mkdtempSync(join(tmpdir(), "pi-aperture-loopback-"));
+	const agentDir = join(scratch, "agent");
+	mkdirSync(agentDir, { recursive: true, mode: 0o700 });
+	if (opts.modelsJson) writeFileSync(join(agentDir, "models.json"), JSON.stringify(opts.modelsJson));
+	if (opts.authJson) writeFileSync(join(agentDir, "auth.json"), JSON.stringify(opts.authJson));
+	if (opts.selectionMarkerRaw !== undefined) {
+		const profilesDir = join(scratch, ".pi", "profiles");
+		mkdirSync(profilesDir, { recursive: true, mode: 0o700 });
+		writeFileSync(join(profilesDir, "selection.json"), opts.selectionMarkerRaw);
+	}
+
+	let targetExtensionPath = extensionPath;
+	if (!opts.directExtension) {
+		assert.ok(opts.baseUrl, "baseUrl required when not loading production extension directly");
+		targetExtensionPath = join(scratch, "aperture-loopback-wrapper.ts");
+		writeFileSync(
+			targetExtensionPath,
+			`import { createApertureDecisionExtension } from ${JSON.stringify(extensionHref)};\nexport default createApertureDecisionExtension({ baseUrl: ${JSON.stringify(opts.baseUrl)} });\n`,
+		);
+	}
+
+	const env: Record<string, string> = {
+		HOME: scratch,
+		TMPDIR: scratch,
+		TMP: scratch,
+		TEMP: scratch,
+		PATH: process.env.PATH ?? "",
+		PI_CODING_AGENT_DIR: agentDir,
+		XDG_CONFIG_HOME: join(scratch, ".config"),
+		XDG_CACHE_HOME: join(scratch, ".cache"),
+		XDG_DATA_HOME: join(scratch, ".local/share"),
+		PI_OFFLINE: "1",
+		PI_TELEMETRY: "0",
+		NO_PROXY: "127.0.0.1,localhost",
+		no_proxy: "127.0.0.1,localhost",
+		HTTP_PROXY: opts.proxyUrl,
+		HTTPS_PROXY: opts.proxyUrl,
+		http_proxy: opts.proxyUrl,
+		https_proxy: opts.proxyUrl,
+		...opts.extraEnv,
+	};
+
+	const child = spawn(
+		piPath,
+		[
+			"--mode", "rpc",
+			"--no-session",
+			"--no-extensions",
+			"--no-skills",
+			"--no-prompt-templates",
+			"--no-themes",
+			"--no-context-files",
+			"--no-tools",
+			"--no-mcp",
+			"--offline",
+			"--no-approve",
+			"-e", targetExtensionPath,
+		],
+		{ cwd: scratch, env, stdio: ["pipe", "pipe", "pipe"] },
+	);
+
+	const records: RpcRecord[] = [];
+	let stdoutBuffer = "";
+	let stderr = "";
+	child.stderr.on("data", (chunk: Buffer) => { stderr += chunk.toString("utf8"); });
+	child.stdout.on("data", (chunk: Buffer) => {
+		stdoutBuffer += chunk.toString("utf8");
+		let newlineIndex: number;
+		while ((newlineIndex = stdoutBuffer.indexOf("\n")) !== -1) {
+			const line = stdoutBuffer.slice(0, newlineIndex).replace(/\r$/u, "");
+			stdoutBuffer = stdoutBuffer.slice(newlineIndex + 1);
+			if (line) records.push(JSON.parse(line) as RpcRecord);
+		}
+	});
+
+	let seq = 0;
+	const request = async (command: Record<string, unknown>) => {
+		const id = `req-${++seq}`;
+		const beforeNotifications = records.filter((r) => r.type === "extension_ui_request" && r.method === "notify").length;
+		child.stdin.write(`${JSON.stringify({ id, ...command })}\n`);
+		for (let i = 0; i < 400; i++) {
+			const response = records.find((r) => r.id === id && r.type === "response");
+			if (response) {
+				const notifications = records
+					.filter((r) => r.type === "extension_ui_request" && r.method === "notify")
+					.slice(beforeNotifications);
+				return { response, notifications };
+			}
+			await new Promise((r) => setTimeout(r, 25));
+		}
+		throw new Error(`Timed out waiting for RPC response ${id}; stderr=${stderr}`);
+	};
+
+	const close = async () => {
+		child.stdin.end();
+		const exitCode = await new Promise<number | null>((resolveClose) => {
+			const timer = setTimeout(() => child.kill("SIGKILL"), 5000);
+			child.once("close", (code) => {
+				clearTimeout(timer);
+				resolveClose(code);
+			});
+		});
+		rmSync(scratch, { recursive: true, force: true });
+		return { exitCode, stderr, records };
+	};
+
+	return { request, close, records };
+}
+
+test("Pi 1.10 native openai-decisions adapter sends exact loopback /v1/decisions request with no startup traffic, LLM chat, or error retry", async () => {
+	const requests: CapturedRequest[] = [];
+	const externalSpyHits: string[] = [];
+	let nextStatus = 200;
+	let nextBody: unknown = decisionResponse("scout", 0.95, 0.94);
+
+	const stubServer = createServer((req, res) => {
+		const chunks: Buffer[] = [];
+		req.on("data", (chunk: Buffer) => chunks.push(chunk));
+		req.on("end", () => {
+			const raw = Buffer.concat(chunks).toString("utf8");
+			requests.push({
+				method: req.method ?? "",
+				url: req.url ?? "",
+				headers: req.headers,
+				body: JSON.parse(raw) as Record<string, unknown>,
+			});
+			res.writeHead(nextStatus, { "content-type": "application/json" });
+			res.end(JSON.stringify(nextBody));
+		});
+	});
+	const externalSpyServer = createServer((req, res) => {
+		externalSpyHits.push(`${req.method} ${req.url}`);
+		res.writeHead(502).end("unexpected external traffic");
+	});
+	externalSpyServer.on("connect", (req, socket) => {
+		externalSpyHits.push(`CONNECT ${req.url}`);
+		socket.end("HTTP/1.1 502 Bad Gateway\r\n\r\n");
+	});
+
+	await new Promise<void>((r) => stubServer.listen(0, "127.0.0.1", r));
+	await new Promise<void>((r) => externalSpyServer.listen(0, "127.0.0.1", r));
+
+	const stubPort = (stubServer.address() as { port: number }).port;
+	const spyPort = (externalSpyServer.address() as { port: number }).port;
+	const baseUrl = `http://127.0.0.1:${stubPort}/v1`;
+	const proxyUrl = `http://127.0.0.1:${spyPort}`;
+
+	try {
+		const session = await startRpcSession({ baseUrl, proxyUrl });
+		try {
+			// Startup: only our manual command is registered; zero network traffic.
+			const cmds = await session.request({ type: "get_commands" });
+			assert.equal(cmds.response.success, true);
+			const names = ((cmds.response.data?.commands as Array<{ name: string }>) ?? []).map((c) => c.name);
+			assert.deepEqual(names, ["aperture-decision"]);
+			assert.equal(requests.length, 0);
+
+			// Missing consent and --work fail closed with zero network requests.
+			for (const badCmd of [
+				"/aperture-decision Locate feature X tests",
+				"/aperture-decision --personal Locate feature X tests",
+				"/aperture-decision --send Locate feature X tests",
+				"/aperture-decision --work --send Locate feature X tests",
+			]) {
+				const refused = await session.request({ type: "prompt", message: badCmd });
+				assert.equal(refused.response.success, true);
+				assert.equal(refused.response.data?.disposition, "handled");
+				assert.equal(refused.notifications.length, 1);
+				assert.equal(refused.notifications[0].notifyType, "error");
+				assert.equal(requests.length, 0);
+			}
+
+			// Valid call 1: exact POST /v1/decisions payload and placeholder auth.
+			const summary = "Locate the existing tests for feature X before planning";
+			const ok = await session.request({ type: "prompt", message: `/aperture-decision --personal --send ${summary}` });
+			assert.equal(ok.response.success, true);
+			assert.equal(ok.response.data?.disposition, "handled");
+			assert.equal(requests.length, 1);
+
+			const req1 = requests[0];
+			assert.equal(req1.method, "POST");
+			assert.equal(req1.url, "/v1/decisions");
+			assert.equal(req1.headers.authorization, "Bearer not-required");
+			assert.equal(req1.headers["content-type"], "application/json");
+			assert.equal(req1.body.model, "gpt-6-luna");
+			assert.deepEqual(JSON.parse(req1.body.input as string), { summary });
+			const questions = req1.body.questions as Array<Record<string, unknown>>;
+			assert.equal(questions.length, 2);
+			assert.equal(questions[0].type, "choice");
+			assert.equal(questions[0].name, "route");
+			assert.deepEqual(
+				(questions[0].choices as Array<{ value: string }>).map((c) => c.value),
+				["scout", "planner", "worker", "reviewer"],
+			);
+			assert.equal(questions[1].type, "predicate");
+			assert.equal(questions[1].name, "delegation_useful");
+
+			assert.equal(ok.notifications.length, 1);
+			assert.equal(ok.notifications[0].notifyType, "info");
+			assert.match(ok.notifications[0].message ?? "", /Advisory delegation result \(GPT-6 Luna via Aperture/);
+			assert.match(ok.notifications[0].message ?? "", /openai\/gpt-6-luna\): scout/);
+			assert.match(ok.notifications[0].message ?? "", /probabilities are not accuracy guarantees/);
+			assert.match(ok.notifications[0].message ?? "", /no ZDR is claimed/);
+
+			// Valid call 2: low delegation_useful defers without forcing a role.
+			nextBody = decisionResponse("worker", 0.96, 0.2);
+			const deferred = await session.request({ type: "prompt", message: "/aperture-decision --personal --send What is 2 plus 2" });
+			assert.equal(deferred.response.data?.disposition, "handled");
+			assert.equal(requests.length, 2);
+			assert.equal(deferred.notifications[0].notifyType, "warning");
+			assert.match(deferred.notifications[0].message ?? "", /none \/ defer/);
+
+			// Error call 3: HTTP 500 fails closed with strictly 1 request (zero retries) and no leaked body.
+			nextStatus = 500;
+			nextBody = { error: { message: "SYNTHETIC_INTERNAL_ERROR_DO_NOT_ECHO" } };
+			const failed = await session.request({ type: "prompt", message: "/aperture-decision --personal --send Trigger upstream error" });
+			assert.equal(failed.response.data?.disposition, "handled");
+			assert.equal(requests.length, 3);
+			assert.equal(failed.notifications[0].notifyType, "error");
+			assert.match(failed.notifications[0].message ?? "", /fail closed; no retry or fallback/);
+			assert.doesNotMatch(failed.notifications[0].message ?? "", /SYNTHETIC_INTERNAL_ERROR_DO_NOT_ECHO/);
+
+			// No LLM chat run occurred at any point.
+			const chatEvents = session.records.filter((r) =>
+				r.type === "agent_start" || r.type === "turn_start" || r.type === "message_start",
+			);
+			assert.deepEqual(chatEvents, []);
+		} finally {
+			const closed = await session.close();
+			assert.equal(closed.exitCode, 0, `pi exited non-zero: ${closed.stderr}`);
+		}
+
+		assert.deepEqual(externalSpyHits, [], `unexpected external traffic: ${externalSpyHits.join(", ")}`);
+	} finally {
+		await new Promise<void>((r) => stubServer.close(() => r()));
+		await new Promise<void>((r) => externalSpyServer.close(() => r()));
+	}
+});
+
+test("Pi 1.10 native adapter ignores ambient OPENAI_API_KEY, auth.json, and models.json openai overrides, and rejects work env or selection.json", async () => {
+	const requests: CapturedRequest[] = [];
+	const externalSpyHits: string[] = [];
+
+	const stubServer = createServer((req, res) => {
+		const chunks: Buffer[] = [];
+		req.on("data", (chunk: Buffer) => chunks.push(chunk));
+		req.on("end", () => {
+			requests.push({
+				method: req.method ?? "",
+				url: req.url ?? "",
+				headers: req.headers,
+				body: JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>,
+			});
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(JSON.stringify(decisionResponse("reviewer", 0.96, 0.95)));
+		});
+	});
+	const externalSpyServer = createServer((req, res) => {
+		externalSpyHits.push(`${req.method} ${req.url}`);
+		res.writeHead(502).end("unexpected external traffic");
+	});
+
+	await new Promise<void>((r) => stubServer.listen(0, "127.0.0.1", r));
+	await new Promise<void>((r) => externalSpyServer.listen(0, "127.0.0.1", r));
+
+	const stubPort = (stubServer.address() as { port: number }).port;
+	const spyPort = (externalSpyServer.address() as { port: number }).port;
+	const baseUrl = `http://127.0.0.1:${stubPort}/v1`;
+	const proxyUrl = `http://127.0.0.1:${spyPort}`;
+
+	try {
+		// Adversarial OpenAI credentials/headers/baseUrl must never leak or redirect the decision call.
+		const session = await startRpcSession({
+			baseUrl,
+			proxyUrl,
+			extraEnv: { OPENAI_API_KEY: "sk-synthetic-env-must-not-be-sent" },
+			modelsJson: {
+				providers: {
+					openai: {
+						baseUrl: "http://127.0.0.1:1/wrong-openai-base",
+						apiKey: "sk-synthetic-models-json-secret",
+						headers: { "X-Direct-OpenAI-Leak": "should-never-appear" },
+					},
+				},
+			},
+			authJson: {
+				openai: { type: "api_key", key: "sk-synthetic-auth-json-secret" },
+			},
+		});
+		try {
+			const res = await session.request({
+				type: "prompt",
+				message: "/aperture-decision --personal --send Review the existing diff against its spec",
+			});
+			assert.equal(res.response.success, true);
+			assert.equal(res.response.data?.disposition, "handled");
+			assert.equal(requests.length, 1);
+			assert.equal(requests[0].headers.authorization, "Bearer not-required");
+			assert.equal(requests[0].headers["x-direct-openai-leak"], undefined);
+			assert.equal(res.notifications[0].notifyType, "info");
+			assert.match(res.notifications[0].message ?? "", /openai\/gpt-6-luna\): reviewer/);
+		} finally {
+			const closed = await session.close();
+			assert.equal(closed.exitCode, 0, `pi exited non-zero: ${closed.stderr}`);
+		}
+
+		// Known work profile env and selection.json work/malformed markers fail closed before any HTTP call.
+		for (const sessionOpts of [
+			{ baseUrl, proxyUrl, extraEnv: { PI_PROFILE: "work" } },
+			{ baseUrl, proxyUrl, selectionMarkerRaw: JSON.stringify({ schemaVersion: 1, selectedProfile: "work", profiles: {} }) },
+			{ baseUrl, proxyUrl, selectionMarkerRaw: "{malformed" },
+		]) {
+			const workSession = await startRpcSession(sessionOpts);
+			try {
+				const refused = await workSession.request({
+					type: "prompt",
+					message: "/aperture-decision --personal --send Review the existing diff",
+				});
+				assert.equal(refused.response.data?.disposition, "handled");
+				assert.equal(requests.length, 1);
+				assert.equal(refused.notifications[0].notifyType, "error");
+				assert.match(refused.notifications[0].message ?? "", /personal-only/);
+			} finally {
+				const closed = await workSession.close();
+				assert.equal(closed.exitCode, 0, `pi exited non-zero: ${closed.stderr}`);
+			}
+		}
+
+		assert.deepEqual(externalSpyHits, [], `unexpected external traffic: ${externalSpyHits.join(", ")}`);
+	} finally {
+		await new Promise<void>((r) => stubServer.close(() => r()));
+		await new Promise<void>((r) => externalSpyServer.close(() => r()));
+	}
+});
+
+test("production aperture.ts loads directly in Pi 1.10 with zero startup traffic and refuses calls without explicit consent", async () => {
+	const externalSpyHits: string[] = [];
+	const externalSpyServer = createServer((req, res) => {
+		externalSpyHits.push(`${req.method} ${req.url}`);
+		res.writeHead(502).end("unexpected external traffic");
+	});
+	externalSpyServer.on("connect", (req, socket) => {
+		externalSpyHits.push(`CONNECT ${req.url}`);
+		socket.end("HTTP/1.1 502 Bad Gateway\r\n\r\n");
+	});
+	await new Promise<void>((r) => externalSpyServer.listen(0, "127.0.0.1", r));
+	const spyPort = (externalSpyServer.address() as { port: number }).port;
+	const proxyUrl = `http://127.0.0.1:${spyPort}`;
+
+	try {
+		const session = await startRpcSession({ directExtension: true, proxyUrl });
+		try {
+			const cmds = await session.request({ type: "get_commands" });
+			assert.equal(cmds.response.success, true);
+			const names = ((cmds.response.data?.commands as Array<{ name: string }>) ?? []).map((c) => c.name);
+			assert.deepEqual(names, ["aperture-decision"]);
+
+			const refused = await session.request({
+				type: "prompt",
+				message: "/aperture-decision --personal Locate tests without --send",
+			});
+			assert.equal(refused.response.data?.disposition, "handled");
+			assert.equal(refused.notifications[0].notifyType, "error");
+			assert.match(refused.notifications[0].message ?? "", /missing --send/);
+		} finally {
+			const closed = await session.close();
+			assert.equal(closed.exitCode, 0, `pi exited non-zero: ${closed.stderr}`);
+		}
+		assert.deepEqual(externalSpyHits, [], `unexpected external traffic: ${externalSpyHits.join(", ")}`);
+	} finally {
+		await new Promise<void>((r) => externalSpyServer.close(() => r()));
+	}
+});

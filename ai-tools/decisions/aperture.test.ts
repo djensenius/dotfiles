@@ -1,0 +1,440 @@
+// Unit tests for ai-tools/decisions/aperture.ts using a fake Pi harness.
+// Run: node --test ai-tools/decisions/aperture.test.ts
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import apertureDecisionDefault, {
+	API_KEY_PLACEHOLDER,
+	COMMAND_NAME,
+	createApertureDecisionExtension,
+	DEFAULT_BASE_URL,
+	DELEGATION_QUESTIONS,
+	DELEGATION_ROLES,
+	MAX_SUMMARY_BYTES,
+	PINNED_API,
+	PINNED_MODEL_ID,
+	PINNED_PROVIDER,
+} from "./aperture.ts";
+
+interface RecordedNotification {
+	text: string;
+	level: string;
+}
+
+function makeCatalogModel(overrides: Record<string, unknown> = {}) {
+	return {
+		type: "classifier",
+		provider: PINNED_PROVIDER,
+		id: PINNED_MODEL_ID,
+		name: "GPT-6 Luna",
+		api: PINNED_API,
+		baseUrl: "https://api.openai.com/v1",
+		input: ["text", "image"],
+		cost: { input: 0.1, output: 0, cacheRead: 0.1, cacheWrite: 0.1 },
+		contextWindow: 922_000,
+		headers: { "X-Direct-OpenAI": "must-not-inherit" },
+		...overrides,
+	};
+}
+
+function makeValidResult(
+	role: (typeof DELEGATION_ROLES)[number] = "scout",
+	topProb = 0.94,
+	usefulProb = 0.95,
+	confidence = 0.88,
+) {
+	const rest = (1 - topProb) / (DELEGATION_ROLES.length - 1);
+	return {
+		api: PINNED_API,
+		provider: PINNED_PROVIDER,
+		model: PINNED_MODEL_ID,
+		stopReason: "stop",
+		answers: {
+			route: {
+				type: "choice",
+				choice: role,
+				confidence,
+				probabilities: Object.fromEntries(DELEGATION_ROLES.map((r) => [r, r === role ? topProb : rest])),
+			},
+			delegation_useful: {
+				type: "bool",
+				probability: usefulProb,
+			},
+		},
+	};
+}
+
+function createFakePi(extensionFactory = apertureDecisionDefault) {
+	const commands = new Map<string, { description?: string; handler: (args: string, ctx: unknown) => Promise<void> }>();
+	const forbiddenCalls: string[] = [];
+
+	const pi = {
+		registerCommand(name: string, options: { description?: string; handler: (args: string, ctx: unknown) => Promise<void> }) {
+			commands.set(name, options);
+		},
+		registerTool() { forbiddenCalls.push("registerTool"); },
+		registerProvider() { forbiddenCalls.push("registerProvider"); },
+		registerVirtualModel() { forbiddenCalls.push("registerVirtualModel"); },
+		registerMcpServer() { forbiddenCalls.push("registerMcpServer"); },
+		on(event: string) { forbiddenCalls.push(`on:${event}`); },
+		setActiveTools() { forbiddenCalls.push("setActiveTools"); },
+		sendMessage() { forbiddenCalls.push("sendMessage"); },
+		sendUserMessage() { forbiddenCalls.push("sendUserMessage"); },
+		exec() { forbiddenCalls.push("exec"); },
+	};
+
+	extensionFactory(pi as never);
+
+	return {
+		commands,
+		forbiddenCalls,
+		async invoke(
+			args: string,
+			opts: {
+				catalogModel?: unknown;
+				classifyResult?: unknown;
+				classifyError?: Error;
+				sessionDir?: string;
+				signal?: AbortSignal;
+			} = {},
+		) {
+			const notifications: RecordedNotification[] = [];
+			const findCalls: Array<[string, string, string]> = [];
+			const classifyCalls: Array<{ model: Record<string, unknown>; context: Record<string, unknown>; options: Record<string, unknown> }> = [];
+			const catalogModel = "catalogModel" in opts ? opts.catalogModel : makeCatalogModel();
+
+			const ctx = {
+				hasUI: true,
+				signal: opts.signal,
+				cwd: "/synthetic/cwd/must-not-upload",
+				sessionManager: {
+					getSessionDir: () => opts.sessionDir ?? "/synthetic/home/.pi/agent/sessions",
+					getEntries: () => { throw new Error("must not read session transcript"); },
+					getBranch: () => { throw new Error("must not read session branch"); },
+				},
+				ui: {
+					notify(text: string, level: string) {
+						notifications.push({ text, level });
+					},
+				},
+				modelRegistry: {
+					findOfType(type: string, provider: string, id: string) {
+						findCalls.push([type, provider, id]);
+						return catalogModel;
+					},
+					async classify(model: Record<string, unknown>, context: Record<string, unknown>, options: Record<string, unknown>) {
+						classifyCalls.push({ model, context, options });
+						if (opts.classifyError) throw opts.classifyError;
+						return "classifyResult" in opts ? opts.classifyResult : makeValidResult();
+					},
+				},
+			};
+
+			const cmd = commands.get(COMMAND_NAME);
+			assert.ok(cmd, `command ${COMMAND_NAME} must be registered`);
+			await cmd.handler(args, ctx);
+			return { notifications, findCalls, classifyCalls, catalogModel };
+		},
+	};
+}
+
+test("startup registers only the manual slash command with zero tools, providers, hooks, or calls", () => {
+	const harness = createFakePi();
+	assert.deepEqual([...harness.commands.keys()], [COMMAND_NAME]);
+	assert.deepEqual(harness.forbiddenCalls, []);
+});
+
+test("factory seam accepts only explicit loopback http://<host>:<port>/v1 URLs", () => {
+	for (const valid of [
+		"http://127.0.0.1:4321/v1",
+		"http://127.0.0.1:4321/v1/",
+		"http://localhost:8080/v1",
+		"http://[::1]:9000/v1",
+	]) {
+		assert.doesNotThrow(() => createApertureDecisionExtension({ baseUrl: valid }));
+	}
+	for (const invalid of [
+		"http://ai/v1",
+		"https://api.openai.com/v1",
+		"https://127.0.0.1:4321/v1",
+		"http://127.0.0.1/v1",
+		"http://127.0.0.1:4321/v2",
+		"http://user:pass@127.0.0.1:4321/v1",
+		"http://127.0.0.1:4321/v1?x=1",
+		"http://127.0.0.1:4321/v1#frag",
+		"http://192.168.1.5:4321/v1",
+		"not-a-url",
+	]) {
+		assert.throws(() => createApertureDecisionExtension({ baseUrl: invalid }), /loopback/i);
+	}
+});
+
+test("consent flags, --work, unknown/duplicate flags, and bounded summaries fail closed with zero classify calls", async () => {
+	const harness = createFakePi(createApertureDecisionExtension({ env: {} }));
+	const oversized = "🌱".repeat(Math.floor(MAX_SUMMARY_BYTES / 4) + 1);
+	const cases: Array<[string, RegExp]> = [
+		["", /missing --personal and --send/],
+		["   ", /missing --personal and --send/],
+		["--personal locate tests", /missing --send/],
+		["--send locate tests", /missing --personal/],
+		["locate tests --personal --send", /missing --personal and --send/],
+		["--work --send locate tests", /rejects --work/],
+		["--personal --work --send locate tests", /rejects --work/],
+		["--work=1 --personal --send locate tests", /rejects --work/],
+		["--profile=work --personal --send locate tests", /rejects --work/],
+		["--personal --send --unknown locate tests", /unknown flag "--unknown"/],
+		["--personal --send -x locate tests", /unknown flag "-x"/],
+		["--personal --personal --send locate tests", /duplicate --personal/],
+		["--personal --send --send locate tests", /duplicate --send/],
+		["--personal --send", /non-empty text summary/],
+		["--personal --send   ", /non-empty text summary/],
+		["--personal --send bad\0summary", /NUL/],
+		[`--personal --send ${oversized}`, /exceeds 4096 UTF-8 bytes/],
+	];
+
+	for (const [args, pattern] of cases) {
+		const res = await harness.invoke(args);
+		assert.equal(res.findCalls.length, 0, `expected zero model lookups for: ${args}`);
+		assert.equal(res.classifyCalls.length, 0, `expected zero classify calls for: ${args}`);
+		assert.equal(res.notifications.length, 1);
+		assert.equal(res.notifications[0].level, "error");
+		assert.match(res.notifications[0].text, pattern);
+	}
+	assert.deepEqual(harness.forbiddenCalls, []);
+});
+
+test("known work profile environment variables and work Pi directories fail closed", async () => {
+	const workEnvs: Array<Record<string, string | undefined>> = [
+		{ PI_PROFILE: "work" },
+		{ PI_PROFILE: "enterprise" },
+		{ DOTFILES_PROFILE: "work" },
+		{ AI_PROFILE: "work" },
+		{ PI_WORK_PROFILE: "1" },
+		{ PI_WORK_PROFILE: "true" },
+		{ PI_CODING_AGENT_DIR: "/tmp/profiles/pi-work" },
+		{ PI_CODING_AGENT_DIR: "/Users/synthetic/.pi-work/agent" },
+	];
+
+	for (const env of workEnvs) {
+		const harness = createFakePi(createApertureDecisionExtension({ env }));
+		const res = await harness.invoke("--personal --send Locate auth tests");
+		assert.equal(res.findCalls.length, 0);
+		assert.equal(res.classifyCalls.length, 0);
+		assert.equal(res.notifications[0].level, "error");
+		assert.match(res.notifications[0].text, /personal-only/);
+	}
+
+	const sessionWorkHarness = createFakePi(createApertureDecisionExtension({ env: {} }));
+	const sessionRes = await sessionWorkHarness.invoke("--personal --send Locate auth tests", {
+		sessionDir: "/Users/synthetic/work/sessions",
+	});
+	assert.equal(sessionRes.classifyCalls.length, 0);
+	assert.equal(sessionRes.notifications[0].level, "error");
+	assert.match(sessionRes.notifications[0].text, /personal-only/);
+
+	// Explicit personal env and non-work paths (including substrings like "worker-test") succeed.
+	const personalHarness = createFakePi(createApertureDecisionExtension({
+		env: { PI_PROFILE: "personal", PI_WORK_PROFILE: "0", PI_CODING_AGENT_DIR: "/tmp/worker-test/agent" },
+	}));
+	const okRes = await personalHarness.invoke("--personal --send -- Investigate -v flag");
+	assert.equal(okRes.classifyCalls.length, 1);
+	assert.deepEqual(okRes.classifyCalls[0].context.state, { summary: "Investigate -v flag" });
+	assert.equal(okRes.notifications[0].level, "info");
+});
+
+test("HOME/.pi/profiles/selection.json rejects work, malformed, unknown, and symlink markers and allows personal or absent", async () => {
+	const root = mkdtempSync(join(tmpdir(), "aperture-selection-marker-"));
+	try {
+		const profilesDir = join(root, ".pi", "profiles");
+		const markerPath = join(profilesDir, "selection.json");
+		const harness = createFakePi(createApertureDecisionExtension({ env: { HOME: root } }));
+
+		// Absent selection.json is allowed.
+		const absentRes = await harness.invoke("--personal --send Locate tests");
+		assert.equal(absentRes.classifyCalls.length, 1);
+		assert.equal(absentRes.notifications[0].level, "info");
+
+		mkdirSync(profilesDir, { recursive: true });
+
+		// Valid personal selection.json is allowed.
+		writeFileSync(markerPath, JSON.stringify({ schemaVersion: 1, selectedProfile: "personal", profiles: {} }));
+		const personalRes = await harness.invoke("--personal --send Locate tests");
+		assert.equal(personalRes.classifyCalls.length, 1);
+		assert.equal(personalRes.notifications[0].level, "info");
+
+		// Work, malformed, unknown schemaVersion, and unknown selectedProfile fail closed.
+		const rejectedPayloads: Array<[string, RegExp]> = [
+			[JSON.stringify({ schemaVersion: 1, selectedProfile: "work", profiles: {} }), /selection marker is set to work/],
+			["{broken-json", /malformed profile selection marker/],
+			[JSON.stringify({ schemaVersion: 2, selectedProfile: "personal" }), /unknown or malformed profile selection marker/],
+			[JSON.stringify({ schemaVersion: 1, selectedProfile: "staging" }), /unknown profile selection marker value/],
+		];
+		for (const [content, pattern] of rejectedPayloads) {
+			writeFileSync(markerPath, content);
+			const res = await harness.invoke("--personal --send Locate tests");
+			assert.equal(res.classifyCalls.length, 0);
+			assert.equal(res.notifications[0].level, "error");
+			assert.match(res.notifications[0].text, pattern);
+		}
+
+		// Symlink marker fails closed.
+		rmSync(markerPath);
+		const target = join(root, "real-selection.json");
+		writeFileSync(target, JSON.stringify({ schemaVersion: 1, selectedProfile: "personal" }));
+		symlinkSync(target, markerPath);
+		const symlinkRes = await harness.invoke("--personal --send Locate tests");
+		assert.equal(symlinkRes.classifyCalls.length, 0);
+		assert.equal(symlinkRes.notifications[0].level, "error");
+		assert.match(symlinkRes.notifications[0].text, /unsupported profile selection marker/);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("missing catalog model or wrong model identity/API fails closed without fallback", async () => {
+	const harness = createFakePi(createApertureDecisionExtension({ env: {} }));
+	const badModels = [
+		undefined,
+		makeCatalogModel({ type: "chat" }),
+		makeCatalogModel({ provider: "typesafe" }),
+		makeCatalogModel({ id: "jev-latest" }),
+		makeCatalogModel({ api: "typesafe-system-one" }),
+		makeCatalogModel({ api: "openai-responses" }),
+	];
+
+	for (const catalogModel of badModels) {
+		const res = await harness.invoke("--personal --send Locate tests", { catalogModel });
+		assert.equal(res.findCalls.length, 1);
+		assert.deepEqual(res.findCalls[0], ["classifier", PINNED_PROVIDER, PINNED_MODEL_ID]);
+		assert.equal(res.classifyCalls.length, 0);
+		assert.equal(res.notifications[0].level, "error");
+		assert.match(res.notifications[0].text, /fail closed; no fallback/);
+	}
+});
+
+test("per-call clone pins http://ai/v1, placeholder apiKey, strips inherited headers, and sends text-only summary", async () => {
+	const harness = createFakePi(createApertureDecisionExtension({ env: {} }));
+	const controller = new AbortController();
+	const res = await harness.invoke("--send --personal Review the existing diff against issue spec", {
+		signal: controller.signal,
+		classifyResult: makeValidResult("reviewer", 0.96, 0.95),
+	});
+
+	assert.equal(res.findCalls.length, 1);
+	assert.equal(res.classifyCalls.length, 1);
+	const call = res.classifyCalls[0];
+	const original = res.catalogModel as Record<string, unknown>;
+
+	// Per-call clone overrides baseUrl and drops inherited headers without mutating catalog entry.
+	assert.equal(call.model.baseUrl, DEFAULT_BASE_URL);
+	assert.equal(call.model.provider, PINNED_PROVIDER);
+	assert.equal(call.model.id, PINNED_MODEL_ID);
+	assert.equal(call.model.api, PINNED_API);
+	assert.equal("headers" in call.model, false);
+	assert.equal(original.baseUrl, "https://api.openai.com/v1");
+	assert.deepEqual(original.headers, { "X-Direct-OpenAI": "must-not-inherit" });
+
+	// Text-only bounded state and fixed advisory questions; no transcript/files/images.
+	assert.deepEqual(call.context, {
+		state: { summary: "Review the existing diff against issue spec" },
+		questions: DELEGATION_QUESTIONS,
+	});
+	assert.equal("images" in call.context, false);
+
+	// Explicit non-secret placeholder, zero retries, header clearing, and endpoint pre-flight guard.
+	assert.equal(call.options.apiKey, API_KEY_PLACEHOLDER);
+	assert.equal(call.options.maxRetries, 0);
+	assert.equal(call.options.signal, controller.signal);
+	const transformHeaders = call.options.transformHeaders as (h: Record<string, string>) => Record<string, string>;
+	assert.deepEqual(transformHeaders({ "X-Direct-OpenAI": "leak" }), {});
+	const onPayload = call.options.onPayload as (p: unknown, m: Record<string, unknown>) => unknown;
+	assert.deepEqual(onPayload({ ok: true }, call.model), { ok: true });
+	assert.throws(() => onPayload({ ok: true }, { ...call.model, baseUrl: "https://api.openai.com/v1" }), /unexpected decision endpoint/);
+
+	// Advisory notice discloses Aperture route, Pi identity, no accuracy guarantee, no ZDR, no actions.
+	assert.equal(res.notifications.length, 1);
+	assert.equal(res.notifications[0].level, "info");
+	assert.match(res.notifications[0].text, /Advisory delegation result \(GPT-6 Luna via Aperture http:\/\/ai\/v1\/decisions; Pi adapter identity: openai\/gpt-6-luna\): reviewer/);
+	assert.match(res.notifications[0].text, /probabilities are not accuracy guarantees/);
+	assert.match(res.notifications[0].text, /no ZDR is claimed/);
+	assert.match(res.notifications[0].text, /no agents or CI\/permission\/review\/merge actions were run/);
+	assert.deepEqual(harness.forbiddenCalls, []);
+});
+
+test("advisory threshold defers when role probability or delegation_useful is below 0.9", async () => {
+	const harness = createFakePi(createApertureDecisionExtension({ env: {} }));
+
+	for (const role of DELEGATION_ROLES) {
+		const res = await harness.invoke("--personal --send Valid summary", {
+			classifyResult: makeValidResult(role, 0.9, 0.9, 0),
+		});
+		assert.equal(res.notifications[0].level, "info");
+		assert.match(res.notifications[0].text, new RegExp(`: ${role} \\(`));
+	}
+
+	for (const [topProb, usefulProb] of [[0.899, 0.99], [0.99, 0.899], [0.5, 0.5]] as const) {
+		const res = await harness.invoke("--personal --send Trivial question", {
+			classifyResult: makeValidResult("worker", topProb, usefulProb, 1),
+		});
+		assert.equal(res.notifications[0].level, "warning");
+		assert.match(res.notifications[0].text, /none \/ defer/);
+	}
+});
+
+test("provider errors, aborts, throws, and malformed results fail closed atomically without leaking details", async () => {
+	const harness = createFakePi(createApertureDecisionExtension({ env: {} }));
+
+	const errRes = await harness.invoke("--personal --send Locate tests", {
+		classifyResult: {
+			api: PINNED_API, provider: PINNED_PROVIDER, model: PINNED_MODEL_ID,
+			answers: {}, stopReason: "error", errorMessage: "SENSITIVE_UPSTREAM_BODY",
+		},
+	});
+	assert.equal(errRes.classifyCalls.length, 1);
+	assert.equal(errRes.notifications[0].level, "error");
+	assert.doesNotMatch(errRes.notifications[0].text, /SENSITIVE_UPSTREAM_BODY/);
+	assert.match(errRes.notifications[0].text, /fail closed; no retry or fallback/);
+
+	const abortRes = await harness.invoke("--personal --send Locate tests", {
+		classifyResult: {
+			api: PINNED_API, provider: PINNED_PROVIDER, model: PINNED_MODEL_ID,
+			answers: {}, stopReason: "aborted",
+		},
+	});
+	assert.equal(abortRes.notifications[0].level, "error");
+	assert.match(abortRes.notifications[0].text, /aborted/);
+
+	const throwRes = await harness.invoke("--personal --send Locate tests", {
+		classifyError: new Error("SECRET_ERROR_TEXT"),
+	});
+	assert.equal(throwRes.notifications[0].level, "error");
+	assert.doesNotMatch(throwRes.notifications[0].text, /SECRET_ERROR_TEXT/);
+
+	const mutations: Array<(v: Record<string, unknown>) => void> = [
+		(v) => { v.provider = "typesafe"; },
+		(v) => { v.model = "gpt-5"; },
+		(v) => { v.api = "typesafe-system-one"; },
+		(v) => { delete v.answers; },
+		(v) => { (v.answers as Record<string, unknown>).route = { type: "bool", probability: 0.9 }; },
+		(v) => { ((v.answers as Record<string, Record<string, unknown>>).route).choice = "shell"; },
+		(v) => { ((v.answers as Record<string, Record<string, unknown>>).route).confidence = 1.5; },
+		(v) => { ((v.answers as Record<string, Record<string, unknown>>).route).confidence = Number.NaN; },
+		(v) => { ((v.answers as Record<string, Record<string, unknown>>).delegation_useful).type = "choice"; },
+		(v) => { ((v.answers as Record<string, Record<string, unknown>>).delegation_useful).probability = -0.1; },
+		(v) => { delete ((v.answers as Record<string, Record<string, Record<string, unknown>>>).route.probabilities).scout; },
+		(v) => { ((v.answers as Record<string, Record<string, Record<string, unknown>>>).route.probabilities).extra = 0; },
+		(v) => { ((v.answers as Record<string, Record<string, Record<string, unknown>>>).route.probabilities).scout = 0.5; },
+		(v) => { ((v.answers as Record<string, Record<string, unknown>>).route).choice = "planner"; },
+	];
+
+	for (const mutate of mutations) {
+		const candidate = makeValidResult("scout", 0.94, 0.95) as unknown as Record<string, unknown>;
+		mutate(candidate);
+		const res = await harness.invoke("--personal --send Locate tests", { classifyResult: candidate });
+		assert.equal(res.classifyCalls.length, 1);
+		assert.equal(res.notifications[0].level, "error");
+		assert.match(res.notifications[0].text, /failed closed/);
+	}
+});
