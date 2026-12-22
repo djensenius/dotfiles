@@ -1250,6 +1250,7 @@ Fd is a simple, fast and user-friendly alternative to find.
 ### [Fish](https://fishshell.com) ([repo](https://github.com/fish-shell/fish-shell))
 Fish is a smart and user-friendly command line shell.
 - **Directory**: `fish/`
+- **Homebrew vs. mise shim PATH ordering**: After startup `mise hook-env` and each directory-change `__mise_cd_hook`, `fish/functions/__dotfiles_brew_before_mise_shims.fish` moves an existing `$HOMEBREW_PREFIX/bin` immediately ahead of mise's `shims` directory when shims precede it, without displacing active mise runtime/install paths or user/project paths. This keeps Homebrew-managed CLI tools (such as `starship`, `zoxide`, `fzf`, and `atuin`) off slow mise shims while leaving Linux/no-Homebrew hosts unchanged.
 
 ### [gh](https://cli.github.com) ([repo](https://github.com/cli/cli))
 Gh is GitHub’s official command line tool.
