@@ -45,79 +45,157 @@ brew upgrade anomalyco/tap/opencode-v2
 - On Linux, reuse your existing canonical `opencode` binary; do not overwrite or
   duplicate an existing installation.
 
-## 2. Isolated Personal Profile (All XDG Roots + `--standalone`)
+## 2. Isolated Personal Profile (All XDG Roots + Private `TMPDIR` + `--standalone`)
 
-Reuse the same canonical `opencode` executable with **all four XDG roots** set to
-an unused private personal directory (avoid naming any parent `.opencode`):
+Reuse the same canonical `opencode` executable with **all four XDG roots** and a
+**separate private `TMPDIR`** under an unused directory (avoid naming any parent
+`.opencode`). Replace `/absolute/path/to/dotfiles` with your real checkout path
+(or export `DOTFILES_DIR` first). Both blocks run inside a subshell so failures
+stop immediately without exiting your interactive shell.
+
+### One-time profile setup
 
 ```bash
-PERSONAL_ROOT="$HOME/.local/opencode-personal"
-test ! -e "$PERSONAL_ROOT" || { echo "Stop: inspect existing $PERSONAL_ROOT manually"; exit 1; }
-mkdir -p -m 700 "$PERSONAL_ROOT"/{config/opencode,data,state,cache}
-cp ai-tools/opencode/workstation.example.json \
-  "$PERSONAL_ROOT/config/opencode/opencode.json"
+(
+  set -eu
+  umask 077
+  DOTFILES_DIR="${DOTFILES_DIR:-/absolute/path/to/dotfiles}"
+  PERSONAL_ROOT="$HOME/.local/opencode-personal"
+  SRC="$DOTFILES_DIR/ai-tools/opencode/workstation.example.json"
+  DEST="$PERSONAL_ROOT/config/opencode/opencode.json"
 
-env -u OPENCODE_CONFIG -u OPENCODE_CONFIG_DIR -u OPENCODE_CONFIG_CONTENT \
-  XDG_CONFIG_HOME="$PERSONAL_ROOT/config" \
-  XDG_DATA_HOME="$PERSONAL_ROOT/data" \
-  XDG_STATE_HOME="$PERSONAL_ROOT/state" \
-  XDG_CACHE_HOME="$PERSONAL_ROOT/cache" \
-  opencode --standalone
+  case "$DOTFILES_DIR" in /*) ;; *) echo "Stop: set DOTFILES_DIR to an absolute checkout path" >&2; exit 1 ;; esac
+  [ -f "$SRC" ] && [ ! -L "$SRC" ] || { echo "Stop: missing starter example $SRC" >&2; exit 1; }
+  [ ! -e "$PERSONAL_ROOT" ] && [ ! -L "$PERSONAL_ROOT" ] || { echo "Stop: inspect existing $PERSONAL_ROOT manually" >&2; exit 1; }
+  mkdir -p "$PERSONAL_ROOT/config/opencode" "$PERSONAL_ROOT/data" "$PERSONAL_ROOT/state" "$PERSONAL_ROOT/cache" "$PERSONAL_ROOT/tmp"
+  install -m 600 "$SRC" "$DEST"
+  cmp -s "$SRC" "$DEST"
+)
 ```
 
-Important isolation and runtime boundaries:
+### Launch isolated session
 
-- **`OPENCODE_CONFIG_DIR` alone does not isolate auth or history**: it changes
-  only the config directory while credentials, session DB/history, state, and
-  cache remain in the default global XDG paths. Set all four `XDG_*_HOME`
-  variables together.
-- **`--standalone` still runs a local server**: when you launch it, OpenCode
-  spawns a private per-process local backend (`opencode serve --stdio --port 0`)
-  with a random per-process password and pipe lease instead of connecting to or
-  starting a persistent shared background service. Do not treat `--standalone` as
-  "no server", and never pass `--auto`, `--yolo`, or
-  `--dangerously-skip-permissions`.
-- **Legacy, project, system, and env overrides still apply**: OpenCode's upward
-  discovery can still read legacy `$HOME/.opencode`, `$HOME/opencode.json(c)`,
-  `$HOME/.claude`, `$HOME/.agents`, project `opencode.json(c)` / `.opencode/` /
-  `AGENTS.md`, system/MDM paths (`/Library/Application Support/opencode`,
-  `/Library/Managed Preferences/ai.opencode.managed.plist`, `/etc/opencode`),
-  and environment overrides (`OPENCODE_CONFIG`, `OPENCODE_CONFIG_DIR`,
-  `OPENCODE_CONFIG_CONTENT`, `OPENCODE_FLAGS`, `COPILOT_GITHUB_TOKEN`). If you
-  find unknown settings, **stop and inspect them manually** instead of copying
-  or deleting them.
-- **No OS, DLP, or ZDR isolation**: separate XDG roots separate OpenCode profile
+```bash
+(
+  set -eu
+  umask 077
+  DOTFILES_DIR="${DOTFILES_DIR:-/absolute/path/to/dotfiles}"
+  PERSONAL_ROOT="$HOME/.local/opencode-personal"
+  SRC="$DOTFILES_DIR/ai-tools/opencode/workstation.example.json"
+  CFG="$PERSONAL_ROOT/config/opencode/opencode.json"
+
+  case "$DOTFILES_DIR" in /*) ;; *) echo "Stop: set DOTFILES_DIR to an absolute checkout path" >&2; exit 1 ;; esac
+  [ -d "$PERSONAL_ROOT" ] && [ ! -L "$PERSONAL_ROOT" ] || { echo "Stop: inspect $PERSONAL_ROOT manually" >&2; exit 1; }
+  for dir in config/opencode data state cache tmp; do
+    [ -d "$PERSONAL_ROOT/$dir" ] && [ ! -L "$PERSONAL_ROOT/$dir" ] || { echo "Stop: missing profile dir $PERSONAL_ROOT/$dir" >&2; exit 1; }
+  done
+  [ -f "$SRC" ] && [ ! -L "$SRC" ] || { echo "Stop: missing starter example $SRC" >&2; exit 1; }
+  [ -f "$CFG" ] && [ ! -L "$CFG" ] && [ -s "$CFG" ] || { echo "Stop: missing or non-regular config $CFG" >&2; exit 1; }
+  cmp -s "$SRC" "$CFG" || { echo "Stop: $CFG differs from $SRC; review deliberate edits before launching" >&2; exit 1; }
+
+  env -u OPENCODE_CONFIG -u OPENCODE_CONFIG_DIR -u OPENCODE_CONFIG_CONTENT \
+    -u OPENCODE_FLAGS -u COPILOT_GITHUB_TOKEN \
+    XDG_CONFIG_HOME="$PERSONAL_ROOT/config" \
+    XDG_DATA_HOME="$PERSONAL_ROOT/data" \
+    XDG_STATE_HOME="$PERSONAL_ROOT/state" \
+    XDG_CACHE_HOME="$PERSONAL_ROOT/cache" \
+    TMPDIR="$PERSONAL_ROOT/tmp" \
+    opencode --standalone
+)
+```
+
+- **Strict starter check**: the launch block runs `cmp -s` against the starter
+  example so missing, empty, non-regular, or partial configs never launch
+  OpenCode. If you later make deliberate personal edits to `opencode.json`,
+  review them carefully and adapt or drop the `cmp -s` guard yourself.
+- **All four XDG roots + private `TMPDIR`**: `OPENCODE_CONFIG_DIR` alone changes
+  only the config directory while auth/history stay global, and setting only the
+  four `XDG_*_HOME` vars still shares `os.tmpdir()/opencode` with the default
+  profile. Setting `TMPDIR="$PERSONAL_ROOT/tmp"` separates temp files too.
+- **Explicit `env -u` suppression**: the launch recipe unsets `OPENCODE_CONFIG`,
+  `OPENCODE_CONFIG_DIR`, `OPENCODE_CONFIG_CONTENT`, `OPENCODE_FLAGS`, and
+  `COPILOT_GITHUB_TOKEN` in the child process so ambient flags or tokens do not
+  silently alter the session (without ever reading or printing token values).
+- **`--standalone` still runs a local server**: OpenCode spawns a private
+  per-process local backend (`opencode serve --stdio --port 0`) with a random
+  per-process password and pipe lease instead of a shared background service.
+  Never pass `--auto`, `--yolo`, or `--dangerously-skip-permissions`.
+- **Upward/system discovery still applies**: OpenCode can still read legacy
+  `$HOME/.opencode`, `$HOME/opencode.json(c)`, `$HOME/.claude`, `$HOME/.agents`,
+  project `opencode.json(c)` / `.opencode/` / `AGENTS.md`, and system/MDM paths
+  (`/Library/Application Support/opencode`,
+  `/Library/Managed Preferences/ai.opencode.managed.plist`, `/etc/opencode`).
+  Stop and inspect unknown settings manually; never blindly copy or delete them.
+- **No OS, DLP, or ZDR isolation**: separate XDG/`TMPDIR` roots isolate profile
   files only; they do not sandbox processes, network access, or data retention.
 
-## 3. Configuration Summary and Network Caveats
+## 3. Configuration Summary and Network Verification
 
 [`workstation.example.json`](./workstation.example.json) uses the native V2
 schema (`providers` / `package` / `settings` / `models`):
 
-- **Default personal Aperture provider (`aperture-anthropic`)**: uses
-  `@opencode/ai/providers/anthropic-compatible` at `http://ai/v1` with literal
-  `"apiKey": "not-required"` (public unauthenticated placeholder, not a secret).
-  Local key `claude-sonnet-5.6` maps to upstream `modelID`
+- **Unique personal Aperture provider (`aperture-personal-anthropic`)**: uses a
+  distinct provider ID (not `aperture-anthropic`) so corporate or project configs
+  defining `aperture-anthropic` cannot merge settings such as `baseURL` into this
+  personal provider. Uses `@opencode/ai/providers/anthropic-compatible` at
+  `http://ai/v1` with public placeholder `"apiKey": "not-required"` (not a
+  secret). Local key `claude-sonnet-5.6` maps to upstream `modelID`
   `anthropic/claude-sonnet-5.6`, `type: "chat"`, `capabilities` for `tools: true`
   and `reasoning.supported: true`, and `limit` of `1000000` context / `128000`
-  output only (no invented pricing or cache fields). Default `"model"` is
-  `"aperture-anthropic/claude-sonnet-5.6"`.
-- **Plain HTTP / bare `ai` hostname warning**: `http://ai/v1` uses plain HTTP on
-  an unqualified hostname that resolves differently by tailnet, DNS, or proxy.
-  Personal config and XDG paths do **not** select a network. Verify you are
-  reaching your intended personal gateway before use; this example adds no
-  authentication, TLS, retention, or ZDR guarantee. Never send work data.
-- **Policies (last-match-wins) and conservative defaults**:
-  - `provider.use` denies `*`, then allows exact `aperture-anthropic` and
-    `github-copilot` only (blocking built-in free/other catalog providers).
-  - `experimental.server.pair` denies `*` (blocks remote pairing/tunnels).
-  - `automations: false`, `share: "disabled"`, `warming: false`,
-    `update: "notify"`, and `permissions` sets `external_directory` `*` to `ask`
-    (V2 otherwise allows external directories by default). No auto-permissions.
-  - `tool.use` denies `classify:*` alongside configuring zero `type: "decision"`
-    models to avoid automatic native `classify` tool exposure while keeping
-    separate manual decision SDK helpers (#595) distinct. Policies are **not** a
-    guarantee against arbitrary tools, shell/API calls, or OS access.
+  output only (no invented pricing/cache fields). Default `"model"` is
+  `"aperture-personal-anthropic/claude-sonnet-5.6"`.
+- **Policies, permissions, and conservative defaults**:
+  - `policies` are last-match-wins **within one file**, but **across files the
+    earlier-loaded policy wins** (system/MDM -> Console -> user -> project), so a
+    system or MDM policy overrides this file. `provider.use` denies `*`, then
+    allows exact `aperture-personal-anthropic` and `github-copilot` only;
+    `experimental.server.pair` denies `*` (blocks remote pairing/tunnels).
+  - `automations: false`, `share: "disabled"`, `warming: false`, and
+    `update: "notify"` (`notify` still contacts the network to check for updates).
+  - `permissions` sets `external_directory` `*` to `ask` (V2 otherwise allows
+    external directories) and denies `classify` (`*` -> `deny`), with no
+    auto-permissions or privilege grants.
+  - **Source-backed `classify` guard**: in tagged v2.6.7 source (`tool.ts` /
+    `PermissionPolicy.isActionDenied`), a universal `permissions` deny for
+    `classify` hides the normal native `classify` tool (direct and Code Mode),
+    keeping separate manual decision SDK helpers (#595) distinct. GitHub Copilot
+    can advertise decision models after `/connect` login, so omitting
+    `type: "decision"` models in our JSON alone does not guarantee none exist.
+    Later project/agent/session `permissions` can override this rule; this
+    behavior is **source-backed from v2.6.7, not empirically qualified against a
+    live native runtime**, and it does **not** make arbitrary API, plugin, or
+    shell classifications impossible.
+
+### Read-only network checks (before sending any prompt)
+
+Personal config, `XDG_*_HOME`, and `--standalone` do **not** select a network.
+On a work machine, bare `ai` may resolve to a corporate gateway. Run these
+read-only checks locally (never publish tailnet inventory or proxy credentials):
+
+```bash
+# 1. Selected Tailscale account/tailnet locally (keep output private)
+tailscale switch --list 2>/dev/null || tailscale status
+
+# 2. Native DNS resolution for bare `ai` and search domains
+# macOS:
+dscacheutil -q host -a name ai
+scutil --dns | grep -E 'search domain|nameserver'
+# Linux:
+getent hosts ai
+resolvectl domain 2>/dev/null || grep -E '^(search|domain|nameserver)' /etc/resolv.conf
+
+# 3. Proxy variable presence only (does not print values or embedded credentials)
+env | awk -F= '/^(HTTP|HTTPS|NO|ALL)_PROXY=/ || /^(http|https|no|all)_proxy=/ { if (length($0) > length($1) + 1) print $1 " is set (review privately)" }'
+
+# 4. Prompt-free reachability probe (HTTP status + remote_ip only; body discarded)
+curl -sS -o /dev/null -w '%{http_code} %{remote_ip}\n' http://ai/v1/models
+```
+
+Verify the active tailnet and resolved IP against your **independently known
+personal gateway**. An `HTTP 200`, private IP, or model name is **not** proof of
+gateway identity, ownership, or data retention/ZDR, and when a proxy is active
+`curl`'s `remote_ip` can be the proxy's IP. Plain HTTP (`http://ai/v1`) adds no
+authentication, TLS, retention, or ZDR guarantee. Never send work data.
 
 ## 4. Manual GitHub Copilot Setup
 
@@ -131,8 +209,9 @@ it under `providers`.
 
 Do **not** copy Copilot CLI auth files, commit credentials/auth scripts, or guess
 Copilot model IDs in config. OpenCode does not silently fail over between
-Aperture and GitHub Copilot. (If set in your shell, `COPILOT_GITHUB_TOKEN` is
-OpenCode's Copilot env fallback; `GITHUB_TOKEN` is not used.)
+Aperture and GitHub Copilot. (`COPILOT_GITHUB_TOKEN`, not `GITHUB_TOKEN`, is
+OpenCode's Copilot env fallback; the launch recipe unsets it via `env -u` so
+authentication stays manual.)
 
 ## 5. V1 Compatibility, Manual `/goal`, and Native 2.x Features
 
@@ -148,16 +227,18 @@ OpenCode's Copilot env fallback; `GITHUB_TOKEN` is not used.)
   subagents, Git worktrees and `/undo`/`/redo` snapshots (stored in OpenCode's
   data dir), Code Mode `execute` / remote MCP connection pooling, and `/btw`.
 
-## 6. Static Verification
+## 6. Offline Verification
 
-Run the stdlib-only static test suite:
+Run the stdlib-only test suite:
 
 ```bash
 python3 ai-tools/opencode/workstation.test.py
 ```
 
-[`workstation.test.py`](./workstation.test.py) performs **static, source-backed
-checks** on the example JSON, relative links, and documented safety boundaries
-against pinned OpenCode v2.6.7 source. It is **not** full upstream JSON Schema
-validator execution, native `opencode` CLI runtime qualification, OAuth login,
-or live gateway testing.
+[`workstation.test.py`](./workstation.test.py) runs two offline suites: static
+checks comparing the example JSON and docs against **expected values transcribed
+manually from tagged OpenCode v2.6.7 source** (it does **not** load upstream
+source, run upstream JSON Schema validation, or evaluate the native OpenCode
+runtime), plus functional tests executing the extracted setup and launch shell
+recipes in temporary directories with a fake `opencode` stub (never invoking
+real `opencode`, `brew`, OAuth/login, or network diagnostics).
