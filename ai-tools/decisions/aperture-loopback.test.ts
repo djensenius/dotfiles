@@ -70,11 +70,17 @@ async function startRpcSession(opts: {
 	modelsJson?: Record<string, unknown>;
 	authJson?: Record<string, unknown>;
 	selectionMarkerRaw?: string;
+	cwdSubdir?: string;
+	sessionDirSubdir?: string;
 }) {
 	assert.ok(piPath, "pi executable must be installed to run native loopback verification");
 	const scratch = mkdtempSync(join(tmpdir(), "pi-aperture-loopback-"));
 	const agentDir = join(scratch, "agent");
 	mkdirSync(agentDir, { recursive: true, mode: 0o700 });
+	const sessionCwd = opts.cwdSubdir ? join(scratch, opts.cwdSubdir) : scratch;
+	if (opts.cwdSubdir) mkdirSync(sessionCwd, { recursive: true, mode: 0o700 });
+	const sessionDir = opts.sessionDirSubdir ? join(scratch, opts.sessionDirSubdir) : undefined;
+	if (sessionDir) mkdirSync(sessionDir, { recursive: true, mode: 0o700 });
 	if (opts.modelsJson) writeFileSync(join(agentDir, "models.json"), JSON.stringify(opts.modelsJson));
 	if (opts.authJson) writeFileSync(join(agentDir, "auth.json"), JSON.stringify(opts.authJson));
 	if (opts.selectionMarkerRaw !== undefined) {
@@ -121,7 +127,7 @@ async function startRpcSession(opts: {
 		piPath,
 		[
 			"--mode", "rpc",
-			"--no-session",
+			...(sessionDir ? ["--session-dir", sessionDir] : ["--no-session"]),
 			"--no-extensions",
 			"--no-skills",
 			"--no-prompt-templates",
@@ -133,7 +139,7 @@ async function startRpcSession(opts: {
 			"--no-approve",
 			"-e", targetExtensionPath,
 		],
-		{ cwd: scratch, env, stdio: ["pipe", "pipe", "pipe"] },
+		{ cwd: sessionCwd, env, stdio: ["pipe", "pipe", "pipe"] },
 	);
 
 	const records: RpcRecord[] = [];
@@ -538,6 +544,203 @@ test("Pi 1.10 native adapter honors explicit AbortController deadline against a 
 		assert.deepEqual(proxySpyHits, [], `unexpected HTTP(S)_PROXY spy traffic: ${proxySpyHits.join(", ")}`);
 	} finally {
 		for (const socket of openSockets) socket.destroy();
+		await new Promise<void>((r) => stubServer.close(() => r()));
+		await new Promise<void>((r) => proxySpyServer.close(() => r()));
+	}
+});
+
+test("Pi 1.10 native adapter enforces per-call redirect: error on 307 and 308 with zero redirect-target requests and zero retries", async () => {
+	const stubRequests: CapturedRequest[] = [];
+	const targetRequests: Array<{ method: string; url: string; headers: Record<string, string | string[] | undefined>; body: string }> = [];
+	const proxySpyHits: string[] = [];
+	let nextRedirectStatus = 307;
+
+	const redirectTargetServer = createServer((req, res) => {
+		const chunks: Buffer[] = [];
+		req.on("data", (chunk: Buffer) => chunks.push(chunk));
+		req.on("end", () => {
+			targetRequests.push({
+				method: req.method ?? "",
+				url: req.url ?? "",
+				headers: req.headers,
+				body: Buffer.concat(chunks).toString("utf8"),
+			});
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(JSON.stringify(decisionResponse("scout", 0.99, 0.99)));
+		});
+	});
+	await new Promise<void>((r) => redirectTargetServer.listen(0, "127.0.0.1", r));
+	const targetPort = (redirectTargetServer.address() as { port: number }).port;
+	const redirectLocation = `http://127.0.0.1:${targetPort}/v1/decisions`;
+
+	const stubServer = createServer((req, res) => {
+		const chunks: Buffer[] = [];
+		req.on("data", (chunk: Buffer) => chunks.push(chunk));
+		req.on("end", () => {
+			stubRequests.push({
+				method: req.method ?? "",
+				url: req.url ?? "",
+				headers: req.headers,
+				body: JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>,
+			});
+			res.writeHead(nextRedirectStatus, {
+				location: redirectLocation,
+				"content-type": "application/json",
+			});
+			res.end(JSON.stringify({ error: { message: "SYNTHETIC_REDIRECT_BODY_DO_NOT_ECHO" } }));
+		});
+	});
+	const proxySpyServer = createServer((req, res) => {
+		proxySpyHits.push(`${req.method} ${req.url}`);
+		res.writeHead(502).end("unexpected HTTP(S)_PROXY spy traffic");
+	});
+	proxySpyServer.on("connect", (req, socket) => {
+		proxySpyHits.push(`CONNECT ${req.url}`);
+		socket.end("HTTP/1.1 502 Bad Gateway\r\n\r\n");
+	});
+
+	await new Promise<void>((r) => stubServer.listen(0, "127.0.0.1", r));
+	await new Promise<void>((r) => proxySpyServer.listen(0, "127.0.0.1", r));
+
+	const stubPort = (stubServer.address() as { port: number }).port;
+	const spyPort = (proxySpyServer.address() as { port: number }).port;
+	const baseUrl = `http://127.0.0.1:${stubPort}/v1`;
+	const proxyUrl = `http://127.0.0.1:${spyPort}`;
+
+	try {
+		const session = await startRpcSession({ baseUrl, proxyUrl });
+		try {
+			for (const [index, status] of ([307, 308] as const).entries()) {
+				nextRedirectStatus = status;
+				const summary = `Redirect ${status} must fail closed without resending summary`;
+				const res = await session.request({
+					type: "prompt",
+					message: `/aperture-decision --personal --send ${summary}`,
+				});
+				assert.equal(res.response.success, true);
+				assert.equal(res.response.data?.disposition, "handled");
+				assert.equal(stubRequests.length, index + 1, `expected exactly one POST on HTTP ${status} with zero retries`);
+				assert.equal(stubRequests[index].method, "POST");
+				assert.equal(stubRequests[index].url, "/v1/decisions");
+				assert.equal(stubRequests[index].headers.authorization, "Bearer not-required");
+				assert.deepEqual(JSON.parse(stubRequests[index].body.input as string), { summary });
+				assert.equal(targetRequests.length, 0, `redirect target must receive zero requests on HTTP ${status}`);
+				assert.equal(res.notifications.length, 1);
+				assert.equal(res.notifications[0].notifyType, "error");
+				assert.equal(
+					res.notifications[0].message,
+					"Aperture decision request failed (fail closed; no retry or fallback).",
+				);
+				assert.doesNotMatch(res.notifications[0].message ?? "", /SYNTHETIC_REDIRECT_BODY_DO_NOT_ECHO/);
+				assert.doesNotMatch(res.notifications[0].message ?? "", new RegExp(String(targetPort)));
+			}
+
+			const chatEvents = session.records.filter((r) =>
+				r.type === "agent_start" || r.type === "turn_start" || r.type === "message_start",
+			);
+			assert.deepEqual(chatEvents, []);
+		} finally {
+			const closed = await session.close();
+			assert.equal(closed.exitCode, 0, `pi exited non-zero: ${closed.stderr}`);
+		}
+
+		assert.deepEqual(proxySpyHits, [], `unexpected HTTP(S)_PROXY spy traffic: ${proxySpyHits.join(", ")}`);
+	} finally {
+		await new Promise<void>((r) => stubServer.close(() => r()));
+		await new Promise<void>((r) => redirectTargetServer.close(() => r()));
+		await new Promise<void>((r) => proxySpyServer.close(() => r()));
+	}
+});
+
+test("Pi 1.10 native adapter refuses known work ctx.cwd when PI_CODING_AGENT_DIR and session storage are in non-work directories", async () => {
+	const requests: CapturedRequest[] = [];
+	const proxySpyHits: string[] = [];
+
+	const stubServer = createServer((req, res) => {
+		const chunks: Buffer[] = [];
+		req.on("data", (chunk: Buffer) => chunks.push(chunk));
+		req.on("end", () => {
+			requests.push({
+				method: req.method ?? "",
+				url: req.url ?? "",
+				headers: req.headers,
+				body: JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>,
+			});
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(JSON.stringify(decisionResponse("scout", 0.95, 0.95)));
+		});
+	});
+	const proxySpyServer = createServer((req, res) => {
+		proxySpyHits.push(`${req.method} ${req.url}`);
+		res.writeHead(502).end("unexpected HTTP(S)_PROXY spy traffic");
+	});
+	proxySpyServer.on("connect", (req, socket) => {
+		proxySpyHits.push(`CONNECT ${req.url}`);
+		socket.end("HTTP/1.1 502 Bad Gateway\r\n\r\n");
+	});
+
+	await new Promise<void>((r) => stubServer.listen(0, "127.0.0.1", r));
+	await new Promise<void>((r) => proxySpyServer.listen(0, "127.0.0.1", r));
+
+	const stubPort = (stubServer.address() as { port: number }).port;
+	const spyPort = (proxySpyServer.address() as { port: number }).port;
+	const baseUrl = `http://127.0.0.1:${stubPort}/v1`;
+	const proxyUrl = `http://127.0.0.1:${spyPort}`;
+
+	try {
+		const session = await startRpcSession({
+			baseUrl,
+			proxyUrl,
+			cwdSubdir: join("work", "repo"),
+			sessionDirSubdir: "separate-sessions",
+		});
+		try {
+			const refused = await session.request({
+				type: "prompt",
+				message: "/aperture-decision --personal --send Locate tests in work repo",
+			});
+			assert.equal(refused.response.success, true);
+			assert.equal(refused.response.data?.disposition, "handled");
+			assert.equal(requests.length, 0, "work ctx.cwd must refuse with zero classifier requests");
+			assert.equal(refused.notifications.length, 1);
+			assert.equal(refused.notifications[0].notifyType, "error");
+			assert.match(refused.notifications[0].message ?? "", /personal-only/);
+			assert.doesNotMatch(refused.notifications[0].message ?? "", /work\/repo/);
+
+			const chatEvents = session.records.filter((r) =>
+				r.type === "agent_start" || r.type === "turn_start" || r.type === "message_start",
+			);
+			assert.deepEqual(chatEvents, []);
+		} finally {
+			const closed = await session.close();
+			assert.equal(closed.exitCode, 0, `pi exited non-zero: ${closed.stderr}`);
+		}
+
+		// Control: non-work cwd substring ("worker-repo") with the same separate non-work session storage succeeds.
+		const controlSession = await startRpcSession({
+			baseUrl,
+			proxyUrl,
+			cwdSubdir: "worker-repo",
+			sessionDirSubdir: "separate-sessions",
+		});
+		try {
+			const allowed = await controlSession.request({
+				type: "prompt",
+				message: "/aperture-decision --personal --send Locate tests in worker-repo",
+			});
+			assert.equal(allowed.response.success, true);
+			assert.equal(allowed.response.data?.disposition, "handled");
+			assert.equal(requests.length, 1);
+			assert.equal(allowed.notifications.length, 1);
+			assert.equal(allowed.notifications[0].notifyType, "info");
+			assert.match(allowed.notifications[0].message ?? "", /openai\/gpt-6-luna\): scout/);
+		} finally {
+			const closed = await controlSession.close();
+			assert.equal(closed.exitCode, 0, `pi exited non-zero: ${closed.stderr}`);
+		}
+
+		assert.deepEqual(proxySpyHits, [], `unexpected HTTP(S)_PROXY spy traffic: ${proxySpyHits.join(", ")}`);
+	} finally {
 		await new Promise<void>((r) => stubServer.close(() => r()));
 		await new Promise<void>((r) => proxySpyServer.close(() => r()));
 	}

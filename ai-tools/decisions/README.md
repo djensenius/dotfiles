@@ -83,10 +83,11 @@ for full output schema and details):
     session transcripts, files, images, or stdin.
   - Pi extension looks up `classifier/openai/gpt-6-luna` (`api: "openai-decisions"`)
     and calls `ctx.modelRegistry.classify()` on a per-call clone with `baseUrl`
-    pinned to `http://ai/v1`, inherited headers stripped, and placeholder
-    `apiKey: "not-required"` (actual observed route pinning is proved by the
-    native Pi 1.10 loopback tests; `onPayload` is defence-in-depth and its
-    invocation inside Pi is not claimed as proved).
+    pinned to `http://ai/v1`, inherited headers stripped, placeholder
+    `apiKey: "not-required"`, and a per-call `fetch` wrapper enforcing
+    `redirect: "error"` (actual observed route pinning and `307`/`308` redirect
+    refusal are proved by the native Pi 1.10 loopback tests; `onPayload` is
+    defence-in-depth only and does not protect against HTTP redirects).
   - OpenCode SDK CLI uses `openai({ baseURL: "http://ai/v1", apiKey: false })`
     so no `Authorization` header is sent, and enforces `redirect: "error"`.
 - **Fixed text-only advisory questions**: both send only the short text summary
@@ -122,8 +123,9 @@ including:
 - non-personal profile environment variables (`PI_PROFILE`, `DOTFILES_PROFILE`,
   `AI_PROFILE`, and Pi's `PI_WORK_PROFILE` / SDK's `OPENCODE_PROFILE`,
   `WORK_CONTEXT`, `IS_WORK`, `CODESPACES`),
-- known work directories (`work`, `pi-work`, `.pi-work`; SDK also checks
-  `/workspaces` and work-named config paths), and
+- known work directories (`work`, `pi-work`, `.pi-work` across Pi's
+  `PI_CODING_AGENT_DIR`, session storage directory, and `ctx.cwd`; SDK also
+  checks `/workspaces` and work-named config paths), and
 - `$HOME/.pi/profiles/selection.json` when present with
   `selectedProfile: "work"` or with a malformed, symlinked, unreadable, or
   unknown marker schema (`schemaVersion !== 1` or `selectedProfile !== "personal"`).
@@ -150,20 +152,24 @@ register or alter providers, or intercept requests via lifecycle hooks. Prefer
 All 24 tests run completely offline against synthetic data and local loopback
 stubs only (zero live Aperture or external gateway requests).
 
-### 1. Pi Unit + Native Pi 1.10 RPC Loopback Tests (15 tests)
+### 1. Pi Unit + Native Pi 1.10 RPC Loopback Tests (19 tests)
 
-- Unit tests ([`aperture.test.ts`](./aperture.test.ts), 11 tests): fake Pi
-  harness covering registration surface, consent/work guards, non-echoing
-  errors, loopback-only deadline seam, `AbortController` + `ctx.signal`,
-  per-call cloning, header stripping, and atomic result validation.
+- Unit tests ([`aperture.test.ts`](./aperture.test.ts), 13 tests): fake Pi
+  harness covering registration surface, consent/work guards (including
+  `ctx.cwd` with separate non-work session storage), non-echoing errors,
+  loopback-only deadline seam, `AbortController` + `ctx.signal`, per-call
+  cloning, header stripping, per-call `redirect: "error"` fetch wrapper, and
+  atomic result validation.
 - Native Pi 1.10 loopback tests
-  ([`aperture-loopback.test.ts`](./aperture-loopback.test.ts), 4 tests): runs
+  ([`aperture-loopback.test.ts`](./aperture-loopback.test.ts), 6 tests): runs
   the `pi` binary in isolated RPC mode (`--offline`, `--no-mcp`, `--no-tools`,
-  `--no-extensions`, fresh `HOME`/`agent` directories, loopback stub + local
+  `--no-extensions`, fresh `HOME`/`agent` directories, loopback stubs + local
   `HTTP(S)_PROXY` spy) verifying exact `POST /v1/decisions` traffic, zero
-  startup/refusal traffic, zero LLM chat turns, zero retries, native deadline
-  abort, and zero proxy-spy hits (note: the proxy spy observes proxy-aware
-  HTTP(S) traffic only and is not an OS-level network or DLP proof).
+  startup/refusal traffic, zero LLM chat turns, zero retries, `307`/`308`
+  redirect refusal with zero requests to the redirect target, `ctx.cwd` work
+  refusal with separate non-work session storage, native deadline abort, and
+  zero proxy-spy hits (note: the proxy spy observes proxy-aware HTTP(S)
+  traffic only and is not an OS-level network or DLP proof).
 
 ```sh
 PI_OFFLINE=1 PI_TELEMETRY=0 node --test --test-reporter=spec \

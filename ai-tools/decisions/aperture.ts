@@ -102,6 +102,10 @@ function validateLoopbackTimeoutMs(rawTimeoutMs: number, hasLoopbackBaseUrl: boo
 	return rawTimeoutMs;
 }
 
+function noRedirectFetch(input: string | URL | Request, init?: RequestInit): Promise<Response> {
+	return globalThis.fetch(input, { ...init, redirect: "error" });
+}
+
 function createDeadlineSignal(parentSignal: AbortSignal | undefined, timeoutMs: number) {
 	const controller = new AbortController();
 	let timedOut = false;
@@ -181,7 +185,11 @@ function checkProfileSelectionMarker(homeDir: string | undefined): string | null
 	return null;
 }
 
-export function detectKnownWorkContext(env: Record<string, string | undefined>, sessionDir?: string): string | null {
+export function detectKnownWorkContext(
+	env: Record<string, string | undefined>,
+	sessionDir?: string,
+	cwd?: string,
+): string | null {
 	for (const key of ["PI_PROFILE", "DOTFILES_PROFILE", "AI_PROFILE"]) {
 		const raw = env[key]?.trim().toLowerCase();
 		if (raw && raw !== "personal") {
@@ -190,9 +198,9 @@ export function detectKnownWorkContext(env: Record<string, string | undefined>, 
 	}
 	const workFlag = env.PI_WORK_PROFILE?.trim().toLowerCase();
 	if (workFlag && workFlag !== "0" && workFlag !== "false") return `Refused: PI_WORK_PROFILE is enabled. /${COMMAND_NAME} is personal-only.`;
-	for (const dir of [env.PI_CODING_AGENT_DIR, sessionDir]) {
+	for (const dir of [env.PI_CODING_AGENT_DIR, sessionDir, cwd]) {
 		if (dir?.split(/[/\\]+/u).some((segment) => WORK_DIR_SEGMENTS.has(segment.toLowerCase()))) {
-			return `Refused: known work Pi directory detected. /${COMMAND_NAME} is personal-only.`;
+			return `Refused: known work directory detected. /${COMMAND_NAME} is personal-only.`;
 		}
 	}
 	return checkProfileSelectionMarker(env.HOME);
@@ -270,7 +278,7 @@ export function createApertureDecisionExtension(options: ApertureDecisionOptions
 				const parsed = parseDecisionArgs(args);
 				if (!parsed.ok) { notify(parsed.message, "error"); return; }
 
-				const workReason = detectKnownWorkContext(env, ctx.sessionManager?.getSessionDir?.());
+				const workReason = detectKnownWorkContext(env, ctx.sessionManager?.getSessionDir?.(), ctx.cwd);
 				if (workReason) { notify(workReason, "error"); return; }
 
 				const catalogModel = ctx.modelRegistry?.findOfType?.("classifier", PINNED_PROVIDER, PINNED_MODEL_ID);
@@ -297,6 +305,7 @@ export function createApertureDecisionExtension(options: ApertureDecisionOptions
 							apiKey: API_KEY_PLACEHOLDER,
 							maxRetries: 0,
 							signal: deadline.signal,
+							fetch: noRedirectFetch,
 							transformHeaders: () => ({}),
 							onPayload: (payload: unknown, model: { baseUrl?: string; api?: string; provider?: string; id?: string }) => {
 								if (model.baseUrl !== baseUrl || model.api !== PINNED_API || model.provider !== PINNED_PROVIDER || model.id !== PINNED_MODEL_ID) {

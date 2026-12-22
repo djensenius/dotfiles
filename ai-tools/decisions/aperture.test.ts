@@ -99,6 +99,7 @@ function createFakePi(extensionFactory = apertureDecisionDefault) {
 				classifyError?: Error;
 				classifyHandler?: (options: Record<string, unknown>) => Promise<unknown>;
 				sessionDir?: string;
+				cwd?: string;
 				signal?: AbortSignal;
 			} = {},
 		) {
@@ -110,7 +111,7 @@ function createFakePi(extensionFactory = apertureDecisionDefault) {
 			const ctx = {
 				hasUI: true,
 				signal: opts.signal,
-				cwd: "/synthetic/cwd/must-not-upload",
+				cwd: opts.cwd ?? "/synthetic/cwd/must-not-upload",
 				sessionManager: {
 					getSessionDir: () => opts.sessionDir ?? "/synthetic/home/.pi/agent/sessions",
 					getEntries: () => { throw new Error("must not read session transcript"); },
@@ -348,12 +349,14 @@ test("per-call clone pins http://ai/v1, placeholder apiKey, strips inherited hea
 	});
 	assert.equal("images" in call.context, false);
 
-	// Explicit non-secret placeholder, zero retries, explicit combined AbortSignal, header clearing, and defence-in-depth onPayload guard.
+	// Explicit non-secret placeholder, zero retries, explicit combined AbortSignal, per-call no-redirect fetch, header clearing, and defence-in-depth onPayload guard.
 	assert.equal(call.options.apiKey, API_KEY_PLACEHOLDER);
 	assert.equal(call.options.maxRetries, 0);
 	assert.equal("timeoutMs" in call.options, false);
 	assert.ok(call.options.signal instanceof AbortSignal);
 	assert.equal(call.options.signal.aborted, false);
+	assert.equal(typeof call.options.fetch, "function");
+	assert.notEqual(call.options.fetch, globalThis.fetch);
 	const transformHeaders = call.options.transformHeaders as (h: Record<string, string>) => Record<string, string>;
 	assert.deepEqual(transformHeaders({ "X-Direct-OpenAI": "leak" }), {});
 	const onPayload = call.options.onPayload as (p: unknown, m: Record<string, unknown>) => unknown;
@@ -534,4 +537,74 @@ test("explicit AbortController deadline and combined ctx.signal abort stalled ca
 		midFlightRes.notifications[0].text,
 		"Aperture decision aborted (fail closed; no retry or fallback).",
 	);
+});
+
+test("per-call fetch wrapper enforces redirect: error without mutating globalThis.fetch", async () => {
+	const originalFetch = globalThis.fetch;
+	const harness = createFakePi(createApertureDecisionExtension({ env: {} }));
+	const res = await harness.invoke("--personal --send Verify per-call redirect policy");
+
+	assert.equal(globalThis.fetch, originalFetch, "extension must never mutate globalThis.fetch");
+	assert.equal(res.classifyCalls.length, 1);
+	const requestFetch = res.classifyCalls[0].options.fetch as (
+		input: string | URL | Request,
+		init?: RequestInit,
+	) => Promise<Response>;
+	assert.equal(typeof requestFetch, "function");
+	assert.notEqual(requestFetch, originalFetch);
+
+	const url = new URL("http://ai/v1/decisions");
+	const forwarded: Array<{ input: string | URL | Request; init: RequestInit | undefined }> = [];
+	globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+		forwarded.push({ input, init });
+		return new Response("{}", { status: 200 });
+	}) as typeof globalThis.fetch;
+	try {
+		await requestFetch(url, { method: "POST", body: "{}" });
+		await requestFetch("http://ai/v1/decisions", { method: "POST", redirect: "follow" });
+		await requestFetch("http://ai/v1/decisions");
+	} finally {
+		globalThis.fetch = originalFetch;
+	}
+
+	assert.equal(forwarded.length, 3);
+	assert.equal(forwarded[0].input, url);
+	assert.equal(forwarded[0].init?.method, "POST");
+	assert.equal(forwarded[0].init?.body, "{}");
+	assert.equal(forwarded[0].init?.redirect, "error");
+	assert.equal(forwarded[1].init?.redirect, "error");
+	assert.equal(forwarded[2].init?.redirect, "error");
+});
+
+test("known work ctx.cwd fails closed even when PI_CODING_AGENT_DIR and sessionDir are non-work", async () => {
+	const harness = createFakePi(createApertureDecisionExtension({
+		env: { PI_CODING_AGENT_DIR: "/synthetic/home/.pi/agent" },
+	}));
+	const nonWorkSessionDir = "/synthetic/home/.pi/agent/sessions";
+
+	for (const workCwd of [
+		"/Users/synthetic/work/repo",
+		"/Users/synthetic/pi-work/repo",
+		"/Users/synthetic/.pi-work/repo",
+		"C:\\Users\\synthetic\\Work\\repo",
+	]) {
+		const res = await harness.invoke("--personal --send Locate tests", {
+			cwd: workCwd,
+			sessionDir: nonWorkSessionDir,
+		});
+		assert.equal(res.findCalls.length, 0, `expected zero model lookups for cwd ${workCwd}`);
+		assert.equal(res.classifyCalls.length, 0, `expected zero classify calls for cwd ${workCwd}`);
+		assert.equal(res.notifications.length, 1);
+		assert.equal(res.notifications[0].level, "error");
+		assert.match(res.notifications[0].text, /personal-only/);
+		assert.doesNotMatch(res.notifications[0].text, /synthetic|repo/i);
+	}
+
+	// Non-work cwd substring control succeeds when agent dir and session dir are non-work.
+	const okRes = await harness.invoke("--personal --send Locate tests", {
+		cwd: "/Users/synthetic/worker-repo",
+		sessionDir: nonWorkSessionDir,
+	});
+	assert.equal(okRes.classifyCalls.length, 1);
+	assert.equal(okRes.notifications[0].level, "info");
 });
