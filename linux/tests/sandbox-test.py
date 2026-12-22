@@ -137,7 +137,7 @@ class SandboxTest(unittest.TestCase):
         self.mock("pacman", 'echo "pacman:$* HOME=$HOME" >>"$LOG"')
         self.mock("mise", 'echo "mise:$*" >>"$LOG"; exit 1')
         self.mock("codex", 'echo "codex 1.0"')
-        self.mock("opencode", 'echo "1.19.6"')
+        self.mock("opencode", 'echo "opencode v2.6.7"')
         self.mock("pi", 'echo "1.7.0"')
         self.mock("claude", 'echo "2.1.335 (Claude Code)"')
         self.mock("kilo", 'echo "7.8.40"')
@@ -199,7 +199,7 @@ EOF""")
 
     def mock_opencode_download(self):
         fixture = self.case / "opencode.tar.gz"
-        script = b'#!/bin/sh\nprintf "1.19.6\\n"\n'
+        script = b'#!/bin/sh\nprintf "opencode v2.6.7\\n"\n'
         with tarfile.open(fixture, "w:gz") as archive:
             member = tarfile.TarInfo("opencode")
             member.size = len(script)
@@ -220,6 +220,31 @@ else:
         wrapper.chmod(0o755)
         self.mock("curl", f'echo download >>"$LOG"\ncp "{fixture}" "$3"')
         return script
+
+    def opencode_archive(self, *, name="opencode", version="opencode v2.6.7",
+                         script=None, symlink=False, directory=False, extra_member=None):
+        archive = self.case / "opencode-fixture.tar.gz"
+        payload = script if script is not None else f'#!/bin/sh\nprintf "%s\\n" "{version}"\n'.encode()
+        with tarfile.open(archive, "w:gz") as release:
+            member = tarfile.TarInfo(name)
+            if symlink:
+                member.type = tarfile.SYMTYPE
+                member.linkname = "/outside"
+                member.size = 0
+                release.addfile(member)
+            elif directory:
+                member.type = tarfile.DIRTYPE
+                member.size = 0
+                release.addfile(member)
+            else:
+                member.size = len(payload)
+                member.mode = 0o755
+                release.addfile(member, io.BytesIO(payload))
+            if extra_member is not None:
+                extra = tarfile.TarInfo(extra_member)
+                extra.size = 1
+                release.addfile(extra, io.BytesIO(b"x"))
+        return archive, payload
 
     def install(self, *args, success=True):
         result = subprocess.run([str(INSTALLER), *args, "--yes"], env=self.env,
@@ -5717,12 +5742,218 @@ moonshotai/kimi-k3 moonshotai/kimi-k3.1-pro
         self.assertFalse((root / "opencode.jsonc").exists())
         self.assertFalse((self.home / ".config/fish/conf.d/dotfiles-aperture.fish").exists())
 
+    def test_opencode_install_pinned_release_both_architectures(self):
+        module = self.claude_module()
+        self.assertEqual(module.OPENCODE_VERSION, "2.6.7")
+        self.assertEqual(module.OPENCODE_VERSION_OUTPUT, "opencode v2.6.7")
+        self.assertEqual(module.OPENCODE_ASSETS, {
+            "x86_64": (
+                "opencode-linux-x64-baseline.tar.gz",
+                "528ca8f31e1260ac12e3a1898227637fec5254fd0286f0b56dbe740b8ba87217",
+            ),
+            "aarch64": (
+                "opencode-linux-arm64.tar.gz",
+                "0dfa90d9c80b232d017b6d14432306e47ed491eb9e99efdf2a8c2b4e261ee184",
+            ),
+        })
+        install_script = (ROOT / "linux/install.sh").read_text(encoding="utf-8")
+        self.assertIn('OPENCODE_VERSION="2.6.7"', install_script)
+
+        # Plant user config/auth/shell sentinels and verify the isolated probe touches none of them.
+        user_config = self.home / ".config/opencode/opencode.json"
+        user_auth = self.home / ".local/share/opencode/auth.json"
+        user_config.parent.mkdir(parents=True)
+        user_auth.parent.mkdir(parents=True)
+        user_config.write_text('{"sentinel":true}\n')
+        user_auth.write_text('{"token":"never-read"}\n')
+        shell_rc = self.home / ".bashrc"
+        shell_rc.write_text("unchanged\n")
+        probe_record = self.case / "probe-env.txt"
+        probe_script = (
+            "#!/bin/sh\n"
+            "set -eu\n"
+            f'printf "HOME=%s\\nXDG_CONFIG_HOME=%s\\nXDG_DATA_HOME=%s\\nXDG_CACHE_HOME=%s\\n'
+            f'XDG_STATE_HOME=%s\\nNO_COLOR=%s\\nFORCE_COLOR=%s\\nOPENCODE_CONFIG=%s\\n'
+            f'PATH=%s\\nPWD=%s\\n" '
+            '"${HOME:-}" "${XDG_CONFIG_HOME:-}" "${XDG_DATA_HOME:-}" "${XDG_CACHE_HOME:-}" '
+            '"${XDG_STATE_HOME:-}" "${NO_COLOR:-}" "${FORCE_COLOR:-}" "${OPENCODE_CONFIG:-}" '
+            f'"${{PATH:-}}" "$(pwd)" >"{probe_record}"\n'
+            'printf "opencode v2.6.7\\n"\n'
+        ).encode()
+        archive, script = self.opencode_archive(script=probe_script)
+        target = self.home / ".local/bin/opencode"
+
+        for machine, asset in (
+            ("x86_64", "opencode-linux-x64-baseline.tar.gz"),
+            ("aarch64", "opencode-linux-arm64.tar.gz"),
+        ):
+            with self.subTest(machine=machine):
+                real_run = module.subprocess.run
+                downloads = []
+                def download(command, **kwargs):
+                    if command[0] == "curl":
+                        downloads.append(command[-1])
+                        shutil.copyfile(archive, command[command.index("--output") + 1])
+                        return subprocess.CompletedProcess(command, 0)
+                    return real_run(command, **kwargs)
+                dirty_env = {
+                    "FORCE_COLOR": "1",
+                    "OPENCODE_CONFIG": str(user_config),
+                    "OPENCODE_CONFIG_DIR": str(user_config.parent),
+                    "OPENCODE_CONFIG_CONTENT": '{"bad":true}',
+                    "XDG_CONFIG_HOME": str(self.home / ".config"),
+                    "XDG_DATA_HOME": str(self.home / ".local/share"),
+                }
+                with mock.patch.dict(os.environ, dirty_env), \
+                     mock.patch.object(module.os, "uname",
+                                       return_value=mock.Mock(sysname="Linux", machine=machine)), \
+                     mock.patch.dict(module.OPENCODE_ASSETS, {
+                         machine: (asset, hashlib.sha256(archive.read_bytes()).hexdigest())}), \
+                     mock.patch.object(module.subprocess, "run", side_effect=download):
+                    previous = os.umask(0o777)
+                    try:
+                        module.install_opencode(self.home)
+                        self.assertEqual(os.umask(0o777), 0o777)
+                    finally:
+                        os.umask(previous)
+                self.assertEqual(downloads, [
+                    f"https://github.com/anomalyco/opencode/releases/download/v2.6.7/{asset}",
+                ])
+                self.assertEqual(target.read_bytes(), script)
+                self.assertEqual(target.stat().st_mode & 0o777, 0o755)
+                self.assertEqual(list(target.parent.glob(".opencode-install-*")), [])
+                self.assertEqual(shell_rc.read_text(), "unchanged\n")
+                self.assertEqual(user_config.read_text(), '{"sentinel":true}\n')
+                self.assertEqual(user_auth.read_text(), '{"token":"never-read"}\n')
+                recorded = dict(line.split("=", 1) for line in probe_record.read_text().splitlines())
+                self.assertNotEqual(recorded["HOME"], str(self.home))
+                self.assertIn(".opencode-probe-", recorded["HOME"])
+                self.assertTrue(recorded["XDG_CONFIG_HOME"].startswith(recorded["HOME"] + "/"))
+                self.assertTrue(recorded["XDG_DATA_HOME"].startswith(recorded["HOME"] + "/"))
+                self.assertTrue(recorded["XDG_CACHE_HOME"].startswith(recorded["HOME"] + "/"))
+                self.assertTrue(recorded["XDG_STATE_HOME"].startswith(recorded["HOME"] + "/"))
+                self.assertEqual(recorded["PWD"], recorded["HOME"])
+                self.assertEqual(recorded["NO_COLOR"], "1")
+                self.assertEqual(recorded["FORCE_COLOR"], "")
+                self.assertEqual(recorded["OPENCODE_CONFIG"], "")
+                self.assertEqual(recorded["PATH"], os.defpath)
+                self.assertFalse((self.home / ".config/systemd").exists())
+                # Re-running install_opencode refuses to overwrite and preserves existing binary.
+                with mock.patch.object(module.os, "uname",
+                                       return_value=mock.Mock(sysname="Linux", machine=machine)):
+                    with self.assertRaisesRegex(ValueError, "Existing OpenCode executable.*preserving it.*manually"):
+                        module.install_opencode(self.home)
+                self.assertEqual(target.read_bytes(), script)
+                target.unlink()
+
+    def test_opencode_installer_and_probe_fail_closed(self):
+        module = self.claude_module()
+        target = self.home / ".local/bin/opencode"
+        cases = (
+            ("bad-hash", dict(name="opencode", version="opencode v2.6.7"), True, ValueError, "checksum mismatch"),
+            ("traversal", dict(name="../opencode", version="opencode v2.6.7"), False, ValueError, "archive contents"),
+            ("symlink-member", dict(name="opencode", symlink=True), False, ValueError, "archive contents"),
+            ("dir-member", dict(name="opencode", directory=True), False, ValueError, "archive contents"),
+            ("extra-member", dict(name="opencode", version="opencode v2.6.7", extra_member="extra"),
+             False, ValueError, "archive contents"),
+            ("legacy-1.19.6", dict(name="opencode", version="1.19.6"), False, ValueError, "unexpected version"),
+            ("prefixed-1.19.6", dict(name="opencode", version="opencode v1.19.6"), False, ValueError, "unexpected version"),
+            ("bare-2.6.7", dict(name="opencode", version="2.6.7"), False, ValueError, "unexpected version"),
+            ("wrong-v2", dict(name="opencode", version="opencode v2.6.6"), False, ValueError, "unexpected version"),
+            ("dev-suffix", dict(name="opencode", version="opencode v2.6.7-dev"), False, ValueError, "unexpected version"),
+            ("extra-line", dict(name="opencode", script=b'#!/bin/sh\nprintf "opencode v2.6.7\\nother\\n"\n'),
+             False, ValueError, "unexpected version"),
+            ("empty-output", dict(name="opencode", script=b'#!/bin/sh\nexit 0\n'),
+             False, ValueError, "unexpected version"),
+            ("exit-1", dict(name="opencode", script=b'#!/bin/sh\nexit 1\n'),
+             False, subprocess.CalledProcessError, ""),
+        )
+        for label, archive_kwargs, bad_hash, exc_type, message in cases:
+            with self.subTest(case=label):
+                archive, _ = self.opencode_archive(**archive_kwargs)
+                real_run = module.subprocess.run
+                def download(command, **kwargs):
+                    if command[0] == "curl":
+                        shutil.copyfile(archive, command[command.index("--output") + 1])
+                        return subprocess.CompletedProcess(command, 0)
+                    return real_run(command, **kwargs)
+                digest = "0" * 64 if bad_hash else hashlib.sha256(archive.read_bytes()).hexdigest()
+                with mock.patch.object(module.os, "uname",
+                                       return_value=mock.Mock(sysname="Linux", machine="x86_64")), \
+                     mock.patch.dict(module.OPENCODE_ASSETS, {"x86_64": ("fixture.tar.gz", digest)}), \
+                     mock.patch.object(module.subprocess, "run", side_effect=download):
+                    if message:
+                        with self.assertRaisesRegex(exc_type, message):
+                            module.install_opencode(self.home)
+                    else:
+                        with self.assertRaises(exc_type):
+                            module.install_opencode(self.home)
+                self.assertFalse(target.exists())
+                self.assertFalse((self.home / ".local/opencode").exists())
+                self.assertEqual(list(target.parent.glob(".opencode-install-*")), [])
+
+        # Download failure leaves no binary or staging directory.
+        with mock.patch.object(module.os, "uname",
+                               return_value=mock.Mock(sysname="Linux", machine="x86_64")), \
+             mock.patch.object(module.subprocess, "run",
+                               side_effect=subprocess.CalledProcessError(22, "curl")):
+            with self.assertRaises(subprocess.CalledProcessError):
+                module.install_opencode(self.home)
+        self.assertFalse(target.exists())
+        self.assertEqual(list(target.parent.glob(".opencode-install-*")), [])
+
+        # Symlink target and unsupported architectures/OSes are refused.
+        target.symlink_to(self.case / "absent")
+        with mock.patch.object(module.os, "uname",
+                               return_value=mock.Mock(sysname="Linux", machine="x86_64")):
+            with self.assertRaisesRegex(ValueError, "symlink"):
+                module.check_opencode_install(self.home)
+        target.unlink()
+        for sysname, machine in (("Linux", "riscv64"), ("Darwin", "arm64")):
+            with self.subTest(sysname=sysname, machine=machine):
+                with mock.patch.object(module.os, "uname",
+                                       return_value=mock.Mock(sysname=sysname, machine=machine)):
+                    with self.assertRaisesRegex(ValueError, "Linux x86_64 or aarch64"):
+                        module.check_opencode_install(self.home)
+
+        # probe_opencode rejects legacy/unknown binaries, preserves bytes, and gives manual migration guidance.
+        for bad_version in ("1.19.6", "opencode v1.19.6", "0.0.55", "2.0.0", "2.6.6",
+                            "2.6.7", "opencode 2.6.7", "opencode v2.6.7-dev", "", "opencode v2.6.7\nother"):
+            with self.subTest(probe_version=bad_version):
+                target.write_text("#!/bin/sh\nprintf '%s\\n' " + shlex.quote(bad_version) + "\n")
+                target.chmod(0o755)
+                before = target.read_bytes()
+                with self.assertRaisesRegex(
+                    ValueError,
+                    r"unusable or incompatible; expected 2\.6\.7\. Preserving it; back up or remove/migrate",
+                ):
+                    module.probe_opencode(target)
+                self.assertEqual(target.read_bytes(), before)
+        # Non-executable existing file is also rejected and preserved.
+        target.write_text("preserve\n")
+        target.chmod(0o600)
+        with self.assertRaisesRegex(ValueError, "OpenCode executable is unavailable"):
+            module.probe_opencode(target)
+        self.assertEqual(target.read_text(), "preserve\n")
+        # Exact v2.6.7 output succeeds even when caller sets FORCE_COLOR and OPENCODE_CONFIG*.
+        target.write_text(
+            "#!/bin/sh\n"
+            '[ "${NO_COLOR:-}" = "1" ] || exit 2\n'
+            '[ -z "${FORCE_COLOR:-}" ] || exit 3\n'
+            '[ -z "${OPENCODE_CONFIG:-}" ] || exit 4\n'
+            'printf "opencode v2.6.7\\n"\n'
+        )
+        target.chmod(0o755)
+        with mock.patch.dict(os.environ, {"FORCE_COLOR": "1", "OPENCODE_CONFIG": "/tmp/never"}):
+            self.assertEqual(module.probe_opencode(target), "opencode v2.6.7")
+        target.unlink()
+
     def test_opencode_install_offline_and_rerun(self):
         spec = importlib.util.spec_from_file_location("sandbox_config_opencode", CONFIG)
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         fixture = self.case / "release.tar.gz"
-        script = b'#!/bin/sh\nprintf "1.19.6\\n"\n'
+        script = b'#!/bin/sh\nprintf "opencode v2.6.7\\n"\n'
         with tarfile.open(fixture, "w:gz") as archive:
             member = tarfile.TarInfo("opencode")
             member.size = len(script)
@@ -5748,7 +5979,7 @@ moonshotai/kimi-k3 moonshotai/kimi-k3.1-pro
         finally:
             os.umask(previous)
         target = self.home / ".local/bin/opencode"
-        self.assertEqual(subprocess.check_output([target, "--version"], text=True).strip(), "1.19.6")
+        self.assertEqual(subprocess.check_output([target, "--version"], text=True).strip(), "opencode v2.6.7")
         self.assertEqual(shell_rc.read_text(), "unchanged\n")
         self.assertEqual(list(target.parent.glob(".opencode-install-*")), [])
         (self.bin / "opencode").unlink()
@@ -5928,7 +6159,8 @@ else:
         self.mock("copilot", "echo 1")
         self.mock("opencode", "exit 1")
         output = self.install("--ai-sandbox", success=False)
-        self.assertIn("unusable or incompatible; expected 1.19.6", output)
+        self.assertIn("unusable or incompatible; expected 2.6.7", output)
+        self.assertIn("back up or remove/migrate", output)
         self.assertFalse(self.log.exists())
         (self.bin / "opencode").unlink()
         local = self.home / ".local"
@@ -5940,7 +6172,9 @@ else:
         local_bin.mkdir(parents=True)
         target = local_bin / "opencode"
         target.write_text("preserve")
-        self.install("--ai-sandbox", success=False)
+        output = self.install("--ai-sandbox", success=False)
+        self.assertIn("unusable or incompatible; expected 2.6.7", output)
+        self.assertIn("back up or remove/migrate", output)
         self.assertEqual(target.read_text(), "preserve")
         self.assertFalse(self.log.exists())
 
@@ -5949,8 +6183,9 @@ else:
         local_bin.mkdir(parents=True)
         target = local_bin / "opencode"
         for location in ("local", "path"):
-            for version in ("0.0.55", "2.0.0", "1.19.5", "1.19.6-dev",
-                            "opencode 1.19.6", "", "1.19.6\nother"):
+            for version in ("1.19.6", "opencode v1.19.6", "0.0.55", "2.0.0", "2.6.6",
+                            "2.6.7", "opencode 2.6.7", "opencode v2.6.7-dev",
+                            "", "opencode v2.6.7\nother"):
                 with self.subTest(location=location, version=version):
                     self.mock("opencode", "printf '%s\\n' " + repr(version))
                     if location == "local":
@@ -5960,13 +6195,14 @@ else:
                     else:
                         before = (self.bin / "opencode").read_bytes()
                     output = self.install("--ai-sandbox", "--aperture", success=False)
-                    self.assertIn("unusable or incompatible; expected 1.19.6", output)
+                    self.assertIn("unusable or incompatible; expected 2.6.7", output)
+                    self.assertIn("back up or remove/migrate", output)
                     self.assertEqual((target if location == "local" else self.bin / "opencode").read_bytes(), before)
                     self.assertFalse(self.log.exists())
                     self.assertFalse((self.home / ".config").exists())
                     if target.exists():
                         target.unlink()
-            self.mock("opencode", "echo 1.19.6")
+            self.mock("opencode", 'echo "opencode v2.6.7"')
             if location == "local":
                 target.write_text((self.bin / "opencode").read_text())
                 target.chmod(0o755)
@@ -5977,10 +6213,11 @@ else:
                 target.unlink()
 
     def test_opencode_version_rechecked_after_packages(self):
-        self.mock("apt-get", 'printf "#!/bin/sh\\necho 2.0.0\\n" >"$HOME/../bin/opencode"; '
+        self.mock("apt-get", 'printf "#!/bin/sh\\necho 1.19.6\\n" >"$HOME/../bin/opencode"; '
                              'chmod +x "$HOME/../bin/opencode"')
         output = self.install("--ai-sandbox", "--aperture", success=False)
-        self.assertIn("unusable or incompatible; expected 1.19.6", output)
+        self.assertIn("unusable or incompatible; expected 2.6.7", output)
+        self.assertIn("back up or remove/migrate", output)
         self.assertFalse((self.home / ".config").exists())
         self.assertFalse((self.home / ".copilot").exists())
 
@@ -6017,8 +6254,10 @@ else:
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         fixture = self.case / "release.tar.gz"
-        for name, script in (("../opencode", b"bad"), ("opencode", b"#!/bin/sh\nexit 1\n")):
-            with self.subTest(name=name):
+        for name, script in (("../opencode", b"bad"),
+                             ("opencode", b"#!/bin/sh\nexit 1\n"),
+                             ("opencode", b'#!/bin/sh\nprintf "1.19.6\\n"\n')):
+            with self.subTest(name=name, script=script):
                 with tarfile.open(fixture, "w:gz") as archive:
                     member = tarfile.TarInfo(name)
                     member.size = len(script)
@@ -6030,8 +6269,10 @@ else:
                         return subprocess.CompletedProcess(command, 0)
                     return real_run(command, **kwargs)
                 real_run = module.subprocess.run
-                with mock.patch.dict(module.OPENCODE_ASSETS, {
-                        os.uname().machine: ("fixture.tar.gz", digest)}), \
+                with mock.patch.object(module.os, "uname",
+                                       return_value=mock.Mock(sysname="Linux", machine="x86_64")), \
+                     mock.patch.dict(module.OPENCODE_ASSETS, {
+                         "x86_64": ("fixture.tar.gz", digest)}), \
                      mock.patch.object(module.subprocess, "run", side_effect=download):
                     with self.assertRaises((ValueError, subprocess.CalledProcessError)):
                         module.install_opencode(self.home)

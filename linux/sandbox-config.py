@@ -47,12 +47,14 @@ CODEX_PROVIDER = {
 }
 CODEX_SERVER = {"url": "https://ai.corp.ts.net/v1/mcp"}
 CODEX_INCOMPATIBLE_MCP_FIELDS = ("command", "args", "env", "env_vars", "cwd", "bearer_token")
-OPENCODE_VERSION = "1.19.6"
+OPENCODE_VERSION = "2.6.7"
+OPENCODE_VERSION_OUTPUT = f"opencode v{OPENCODE_VERSION}"
+# Published v2.6.7 SHA256SUMS from anomalyco/opencode (tag e78283a2217c8c7501c5b45a4687ab1781f8e8c2).
 OPENCODE_ASSETS = {
     "x86_64": ("opencode-linux-x64-baseline.tar.gz",
-               "8443113b3f3dfebf8b0fa91c4377e5519a62b9231732d9344a5df001e4a852b3"),
+               "528ca8f31e1260ac12e3a1898227637fec5254fd0286f0b56dbe740b8ba87217"),
     "aarch64": ("opencode-linux-arm64.tar.gz",
-                "5b68c1f4c5e75b4134e664cc8f36d634d64208d4fcfe5bcf3b48bab699c2dbac"),
+                "0dfa90d9c80b232d017b6d14432306e47ed491eb9e99efdf2a8c2b4e261ee184"),
 }
 PI_VERSION = "1.7.0"
 PI_ASSETS = {
@@ -610,10 +612,43 @@ def check_opencode_install(home):
         if path.exists() and not path.is_dir():
             fail(f"Expected a directory: {path}")
     if target.exists():
-        fail(f"Existing OpenCode executable: {target}")
-    if os.uname().machine not in OPENCODE_ASSETS:
+        fail(f"Existing OpenCode executable at {target}; preserving it. "
+             f"Back up or remove/migrate it manually before installing {OPENCODE_VERSION}.")
+    if os.uname().sysname != "Linux" or os.uname().machine not in OPENCODE_ASSETS:
         fail("OpenCode requires Linux x86_64 or aarch64")
     return local_bin, target
+
+
+def probe_opencode(executable, *, staging=None):
+    executable = Path(executable).resolve(strict=True)
+    if not executable.is_file() or not os.access(executable, os.X_OK):
+        fail(f"OpenCode executable is unavailable: {executable}")
+    probe_parent = Path(staging or tempfile.gettempdir()).resolve()
+    if "\r" in str(probe_parent) or "\n" in str(probe_parent):
+        fail("OpenCode probe path contains CR/LF; choose a different temporary directory")
+    with private_creation_umask(), tempfile.TemporaryDirectory(
+            prefix=".opencode-probe-", dir=probe_parent) as directory:
+        root = Path(directory).resolve()
+        env = {
+            "HOME": str(root),
+            "XDG_CONFIG_HOME": str(root / "config"),
+            "XDG_DATA_HOME": str(root / "data"),
+            "XDG_CACHE_HOME": str(root / "cache"),
+            "XDG_STATE_HOME": str(root / "state"),
+            "TMPDIR": str(root),
+            "PATH": os.defpath if staging is not None else os.environ.get("PATH", os.defpath),
+            "NO_COLOR": "1",
+        }
+        result = subprocess.run([str(executable), "--version"], cwd=str(root), env=env,
+                                capture_output=True, text=True, check=True)
+    version = result.stdout.strip()
+    if version != OPENCODE_VERSION_OUTPUT:
+        if staging is not None:
+            fail("Installed OpenCode reports an unexpected version")
+        fail(f"Existing OpenCode at {executable} is unusable or incompatible; expected {OPENCODE_VERSION}. "
+             "Preserving it; back up or remove/migrate the existing OpenCode binary manually "
+             f"before installing {OPENCODE_VERSION}.")
+    return version
 
 
 def install_opencode(home):
@@ -639,10 +674,7 @@ def install_opencode(home):
             with release.extractfile(members[0]) as source, binary.open("xb") as destination:
                 shutil.copyfileobj(source, destination)
         binary.chmod(0o755)
-        result = subprocess.run([str(binary), "--version"], check=True, capture_output=True,
-                                text=True, env={"HOME": staging, "TMPDIR": staging, "PATH": os.defpath})
-        if result.stdout.strip() != OPENCODE_VERSION:
-            fail("Installed OpenCode reports an unexpected version")
+        probe_opencode(binary, staging=staging)
         check_opencode_install(home)
         os.link(binary, target)
     print(f"Installed OpenCode {OPENCODE_VERSION} to {target}")
@@ -3590,6 +3622,7 @@ def main():
     action.add_argument("--publish-codex-install", action="store_true")
     action.add_argument("--check-opencode-install", action="store_true")
     action.add_argument("--install-opencode", action="store_true")
+    action.add_argument("--probe-opencode", metavar="EXECUTABLE")
     action.add_argument("--check-pi-install", action="store_true")
     action.add_argument("--install-pi", action="store_true")
     action.add_argument("--probe-pi", metavar="EXECUTABLE")
@@ -3683,11 +3716,13 @@ def main():
         else:
             install_pi(home)
         return
-    if args.check_opencode_install or args.install_opencode:
+    if args.check_opencode_install or args.install_opencode or args.probe_opencode:
         if args.aperture:
-            parser.error("OpenCode installation actions cannot be combined with --aperture")
+            parser.error("OpenCode installation/probe actions cannot be combined with --aperture")
         if args.check_opencode_install:
             check_opencode_install(home)
+        elif args.probe_opencode:
+            print(probe_opencode(args.probe_opencode))
         else:
             install_opencode(home)
         return

@@ -30,7 +30,7 @@ MIGRATE_FISH=false
 APERTURE=false
 SANDBOX_PYTHON=""
 COPILOT_VERSION="v1.0.119"
-OPENCODE_VERSION="1.19.6"
+OPENCODE_VERSION="2.6.7"
 CODEX_INSTALLER_URL="https://github.com/openai/codex/releases/download/rust-v0.173.0/install.sh"
 CODEX_INSTALLER_SHA256="58a00f6540fe1abc76766e329ae799172836af75c1766e30e9dcc6c22f20ba99"
 # Debian-family hosts use the official static Fish release instead of apt Fish.
@@ -1038,7 +1038,7 @@ check_codex_preflight() {
 }
 
 check_opencode_preflight() {
-    local executable version
+    local executable version probe_dir resolved_executable
     if [ -e "$HOME/.local/bin/opencode" ] || [ -L "$HOME/.local/bin/opencode" ]; then
         executable="$HOME/.local/bin/opencode"
     elif have opencode; then
@@ -1064,10 +1064,37 @@ check_opencode_preflight() {
         fi
         return
     fi
-    if [ ! -x "$executable" ] || ! version="$("$executable" --version 2>/dev/null)" ||
-        [ "$version" != "$OPENCODE_VERSION" ]; then
-        die "Existing OpenCode at $executable is unusable or incompatible; expected $OPENCODE_VERSION. Preserving it; resolve the conflict before installing."
+    if [ ! -f "$executable" ] || [ ! -x "$executable" ]; then
+        die "Existing OpenCode at $executable is unusable or incompatible; expected $OPENCODE_VERSION. Preserving it; back up or remove/migrate the existing OpenCode binary manually before installing $OPENCODE_VERSION."
     fi
+    if [ -n "$SANDBOX_PYTHON" ]; then
+        if ! "$SANDBOX_PYTHON" "$LINUX_DIR/sandbox-config.py" --probe-opencode "$executable" >/dev/null 2>&1; then
+            die "Existing OpenCode at $executable is unusable or incompatible; expected $OPENCODE_VERSION. Preserving it; back up or remove/migrate the existing OpenCode binary manually before installing $OPENCODE_VERSION."
+        fi
+        return
+    fi
+    resolved_executable="$executable"
+    case "$resolved_executable" in
+        /*) ;;
+        *) resolved_executable="$(cd "$(dirname "$resolved_executable")" && pwd)/$(basename "$resolved_executable")" ;;
+    esac
+    probe_dir="$(umask 077 && mktemp -d)"
+    if ! version="$(
+        cd "$probe_dir" && env -i \
+            HOME="$probe_dir" \
+            XDG_CONFIG_HOME="$probe_dir/config" \
+            XDG_DATA_HOME="$probe_dir/data" \
+            XDG_CACHE_HOME="$probe_dir/cache" \
+            XDG_STATE_HOME="$probe_dir/state" \
+            TMPDIR="$probe_dir" \
+            PATH="$PATH" \
+            NO_COLOR=1 \
+            "$resolved_executable" --version 2>/dev/null
+    )" || [ "$version" != "opencode v$OPENCODE_VERSION" ]; then
+        rm -rf -- "$probe_dir"
+        die "Existing OpenCode at $executable is unusable or incompatible; expected $OPENCODE_VERSION. Preserving it; back up or remove/migrate the existing OpenCode binary manually before installing $OPENCODE_VERSION."
+    fi
+    rm -rf -- "$probe_dir"
 }
 
 check_pi_preflight() {
