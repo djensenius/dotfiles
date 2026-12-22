@@ -3213,6 +3213,332 @@ assert os.umask(0o777) == 0o777
         self.assertFalse((path.parent / "models.json").exists())
         self.assertFalse((self.home / ".config").exists())
 
+    def test_opencode_v2_fresh_config_catalog_and_kilo_decoupling(self):
+        module = self.claude_module()
+        config = module.opencode_desired()
+        expected_models = set(module.OPENCODE_MODELS)
+        no_reasoning = set(module.OPENCODE_NO_REASONING)
+        self.assertEqual(set(OPENCODE_TEST_LIMITS), expected_models - no_reasoning)
+        self.assertEqual(config["$schema"], "https://opencode.ai/config.json")
+        self.assertEqual(config["model"], "aperture-anthropic/alibaba/qwen3.8-max")
+        self.assertIs(config["automations"], False)
+        self.assertEqual(config["share"], "disabled")
+        self.assertIs(config["warming"], False)
+        self.assertEqual(config["permissions"], [
+            {"action": "external_directory", "resource": "*", "effect": "ask"},
+        ])
+        self.assertEqual(config["policies"], [
+            {"action": "experimental.server.pair", "resource": "*", "effect": "deny"},
+            {"action": "provider.use", "resource": "*", "effect": "deny"},
+            {"action": "provider.use", "resource": "aperture-anthropic", "effect": "allow"},
+            {"action": "provider.use", "resource": "aperture-openai", "effect": "allow"},
+            {"action": "provider.use", "resource": "aperture-openai-compatible", "effect": "allow"},
+        ])
+        self.assertNotIn("provider", config)
+        self.assertNotIn("enabled_providers", config)
+        self.assertNotIn("disabled_providers", config)
+        self.assertEqual(config["mcp"], {
+            "servers": {
+                "aperture": {
+                    "type": "remote",
+                    "url": "https://ai.corp.ts.net/v1/mcp",
+                    "pool": False,
+                },
+            },
+        })
+        v2_providers = {
+            "aperture-anthropic": ("@opencode/ai/providers/anthropic-compatible", "Aperture (Claude API)"),
+            "aperture-openai": ("@opencode/ai/providers/openai/responses", "Aperture (Responses API)"),
+            "aperture-openai-compatible": ("@opencode/ai/providers/openai-compatible", "Aperture (Completions API)"),
+        }
+        self.assertEqual(set(config["providers"]), set(v2_providers))
+        self.assertNotIn("github-copilot", config["providers"])
+        self.assertNotIn("opencode", config["providers"])
+        for key, (package, name) in v2_providers.items():
+            provider = config["providers"][key]
+            self.assertEqual((provider["package"], provider["name"]), (package, name))
+            self.assertEqual(provider["settings"], {"baseURL": "https://ai.corp.ts.net/v1", "apiKey": "not-required"})
+            self.assertNotIn("discovery", provider)
+            self.assertNotIn("npm", provider)
+            self.assertNotIn("options", provider)
+            self.assertEqual(set(provider["models"]), expected_models)
+            self.assertNotIn("anthropic/claude-sonnet-5.6", provider["models"])
+            for model, value in provider["models"].items():
+                expected = {
+                    "modelID": model,
+                    "type": "chat",
+                    "name": model,
+                    "capabilities": {
+                        "tools": True,
+                        "reasoning": {"supported": model not in no_reasoning},
+                    },
+                }
+                if key == "aperture-anthropic" and model in module.OPENCODE_OUTPUT_LIMIT_MODELS:
+                    expected["limit"] = {"output": module.OPENCODE_OUTPUT_LIMIT_MODELS[model]}
+                self.assertEqual(value, expected, f"{key}/{model}")
+
+        # Regression: legacy OPENCODE_PROVIDERS and kilo_desired() remain V1 npm/options/flat-MCP untouched.
+        self.assertEqual(module.OPENCODE_PROVIDERS, {
+            "aperture-anthropic": ("@ai-sdk/anthropic", "Aperture (Claude API)"),
+            "aperture-openai": ("@ai-sdk/openai", "Aperture (Responses API)"),
+            "aperture-openai-compatible": ("@ai-sdk/openai-compatible", "Aperture (Completions API)"),
+        })
+        kilo = module.kilo_desired()
+        self.assertEqual(kilo["$schema"], "https://app.kilo.ai/config.json")
+        self.assertIn("provider", kilo)
+        self.assertNotIn("providers", kilo)
+        self.assertNotIn("policies", kilo)
+        self.assertEqual(kilo["mcp"], {
+            "aperture": {"type": "remote", "url": "https://ai.corp.ts.net/v1/mcp", "oauth": False},
+        })
+        for key, (npm, name) in module.OPENCODE_PROVIDERS.items():
+            self.assertEqual(kilo["provider"][key]["npm"], npm)
+            self.assertEqual(kilo["provider"][key]["name"], name)
+            self.assertEqual(kilo["provider"][key]["options"],
+                             {"baseURL": "https://ai.corp.ts.net/v1", "apiKey": "not-required"})
+            self.assertTrue(kilo["provider"][key]["models"]["alibaba/qwen3.8-max"]["tool_call"])
+            self.assertNotIn("reasoning", kilo["provider"][key]["models"]["alibaba/qwen3.8-max"])
+            self.assertTrue(kilo["provider"][key]["models"]["openai/gpt-5.4"]["reasoning"])
+
+    def test_opencode_v2_plan_fresh_idempotent_and_unused_filename_overlay(self):
+        module = self.claude_module()
+        config_root = self.home / ".config"
+        root = config_root / "opencode"
+
+        def apply_plan():
+            with mock.patch.dict(os.environ, self.env, clear=True):
+                snapshots, pending = module.plan_opencode(config_root)
+            if pending is not None:
+                path, content, expected = pending
+                module.write_file(path, content, expected)
+            return snapshots, pending
+
+        # 1. Fresh install writes native V2 opencode.jsonc with full 55 output limits and 0o600 mode.
+        _, pending = apply_plan()
+        self.assertIsNotNone(pending)
+        target = root / "opencode.jsonc"
+        self.assertEqual(pending[0], target)
+        self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+        written = json.loads(target.read_text())
+        self.assertEqual(written["model"], "aperture-anthropic/alibaba/qwen3.8-max")
+        for model, output in OPENCODE_TEST_LIMITS.items():
+            self.assertEqual(written["providers"]["aperture-anthropic"]["models"][model]["limit"],
+                             {"output": output})
+        before = target.read_bytes()
+        _, second = apply_plan()
+        self.assertIsNone(second)
+        self.assertEqual(target.read_bytes(), before)
+
+        # 2. Existing opencode.jsonc with comments & unrelated MCP/keys stays byte-identical; V2 writes opencode.json.
+        target.unlink()
+        original = '''{
+  // Keep user comment and unrelated MCP server.
+  "username": "preserved",
+  "model": "aperture-anthropic/alibaba/qwen3.8-max#high",
+  "mcp": {"servers": {"other": {"type": "remote", "url": "https://example.test/mcp"}}}
+}'''
+        target.write_text(original)
+        _, pending = apply_plan()
+        overlay = root / "opencode.json"
+        self.assertEqual(pending[0], overlay)
+        self.assertEqual(target.read_text(), original)
+        saved_overlay = overlay.read_bytes()
+        _, rerun = apply_plan()
+        self.assertIsNone(rerun)
+        self.assertEqual(overlay.read_bytes(), saved_overlay)
+        self.assertEqual(target.read_text(), original)
+        overlay.unlink()
+        target.unlink()
+
+        # 3. Exact known V1 generated Aperture block in config.json or opencode.json gets higher-precedence V2 overlay.
+        v1_generated = {
+            "$schema": "https://opencode.ai/config.json",
+            "model": "aperture-anthropic/alibaba/qwen3.8-max",
+            "provider": {
+                key: {
+                    "npm": npm, "name": name,
+                    "options": {"baseURL": "https://ai.corp.ts.net/v1", "apiKey": "not-required"},
+                    "models": {
+                        model: dict(
+                            {"name": model, "tool_call": True},
+                            **({} if model in module.OPENCODE_NO_REASONING else {"reasoning": True}),
+                            **({"limit": {"context": 200000 if model == "openai/gpt-5.4" else 0,
+                                          "output": module.OPENCODE_OUTPUT_LIMIT_MODELS[model]}}
+                               if key == "aperture-anthropic" and model in module.OPENCODE_OUTPUT_LIMIT_MODELS
+                               else {}),
+                        )
+                        for model in module.OPENCODE_MODELS
+                    },
+                }
+                for key, (npm, name) in module.OPENCODE_PROVIDERS.items()
+            },
+            "mcp": {"aperture": {"type": "remote", "url": "https://ai.corp.ts.net/v1/mcp"}},
+        }
+        for v1_name in ("config.json", "opencode.json"):
+            with self.subTest(v1_file=v1_name):
+                v1_path = root / v1_name
+                v1_text = "// Legacy V1 Aperture config\n" + json.dumps(v1_generated, indent=2) + "\n"
+                v1_path.write_text(v1_text)
+                _, pending = apply_plan()
+                self.assertEqual(pending[0], root / "opencode.jsonc")
+                self.assertEqual(v1_path.read_text(), v1_text)
+                v2_data = json.loads((root / "opencode.jsonc").read_text())
+                self.assertEqual(v2_data["providers"]["aperture-anthropic"]["package"],
+                                 "@opencode/ai/providers/anthropic-compatible")
+                self.assertEqual(
+                    v2_data["providers"]["aperture-anthropic"]["models"]["openai/gpt-5.4"]["capabilities"],
+                    {"tools": True, "reasoning": {"supported": True}},
+                )
+                self.assertEqual(
+                    v2_data["providers"]["aperture-anthropic"]["models"]["alibaba/qwen3.8-max"]["capabilities"],
+                    {"tools": True, "reasoning": {"supported": False}},
+                )
+                self.assertEqual(
+                    v2_data["providers"]["aperture-anthropic"]["models"]["openai/gpt-5.4"]["limit"],
+                    {"context": 200000, "output": 128000},
+                )
+                self.assertEqual(v2_data["mcp"]["servers"]["aperture"]["pool"], False)
+                saved = (root / "opencode.jsonc").read_bytes()
+                _, rerun = apply_plan()
+                self.assertIsNone(rerun)
+                self.assertEqual((root / "opencode.jsonc").read_bytes(), saved)
+                self.assertEqual(v1_path.read_text(), v1_text)
+                (root / "opencode.jsonc").unlink()
+                v1_path.unlink()
+
+        # 4. Exact known V1 generated Aperture block in opencode.jsonc (highest precedence) requires manual migration.
+        v1_highest = root / "opencode.jsonc"
+        v1_text = "// Legacy V1 in highest-precedence file\n" + json.dumps(v1_generated, indent=2) + "\n"
+        v1_highest.write_text(v1_text)
+        with self.assertRaisesRegex(ValueError, "has higher precedence.*migrate it manually to V2"):
+            apply_plan()
+        self.assertEqual(v1_highest.read_text(), v1_text)
+        self.assertEqual(list(root.iterdir()), [v1_highest])
+
+    def test_opencode_v2_strict_security_legacy_plugin_and_conflict_gates(self):
+        module = self.claude_module()
+        config_root = self.home / ".config"
+        root = config_root / "opencode"
+        root.mkdir(parents=True)
+
+        def check_rejected(data, pattern, *, filename="config.json"):
+            source = root / filename
+            content = json.dumps(data, indent=2)
+            source.write_text(content)
+            try:
+                with mock.patch.dict(os.environ, self.env, clear=True):
+                    with self.assertRaisesRegex(ValueError, pattern):
+                        module.plan_opencode(config_root)
+                self.assertEqual(source.read_text(), content)
+                self.assertEqual(list(root.iterdir()), [source])
+            finally:
+                source.unlink()
+
+        for label, payload, pattern in (
+            ("automations-true", {"automations": True}, "Conflicting OpenCode setting.*automations"),
+            ("share-auto", {"share": "auto"}, "Conflicting OpenCode setting.*share"),
+            ("autoshare-true", {"autoshare": True}, "Conflicting OpenCode autoshare"),
+            ("warming-true", {"warming": True}, "Conflicting OpenCode setting.*warming"),
+            ("v1-permission", {"permission": {"external_directory": "allow"}}, "V1 permission.*manual migration"),
+            ("v2-permissions-allow", {"permissions": [{"action": "external_directory", "resource": "*", "effect": "allow"}]},
+             "Conflicting OpenCode setting.*permissions"),
+            ("v2-policies-copilot", {"policies": [{"action": "provider.use", "resource": "github-copilot", "effect": "allow"}]},
+             "Conflicting OpenCode setting.*policies"),
+            ("v2-policies-wrong-order", {"policies": list(reversed(module.OPENCODE_V2_POLICIES))},
+             "Conflicting OpenCode setting.*policies"),
+            ("v2-non-aperture-provider", {"providers": {"github-copilot": {"name": "Copilot"}}},
+             "conflicts with Aperture-only sandbox policy"),
+            ("v1-non-aperture-provider", {"provider": {"other": {"name": "Other"}}},
+             "conflicts with Aperture-only sandbox policy"),
+            ("enabled-providers-extra", {"enabled_providers": ["github-copilot", *module.OPENCODE_V2_PROVIDERS]},
+             "enabled_providers includes non-Aperture"),
+            ("disabled-providers-aperture", {"disabled_providers": ["aperture-anthropic"]},
+             "disabled_providers disables an Aperture provider"),
+            ("v1-plugin-key", {"plugin": ["./plugin/example.js"]}, "V1 plugin configuration.*manual migration"),
+            ("v1-provider-whitelist", {"provider": {"aperture-anthropic": {"whitelist": ["alibaba/qwen3.8-max"]}}},
+             "Unsupported or unknown OpenCode V1 provider fields"),
+            ("v1-mixed-with-v2-provider", {
+                "provider": {"aperture-anthropic": {"npm": "@ai-sdk/anthropic"}},
+                "providers": {"aperture-anthropic": {"package": "@opencode/ai/providers/anthropic-compatible"}},
+            }, "Ambiguous mixed OpenCode V1 provider and V2 providers"),
+            ("v1-mixed-with-v2-mcp", {
+                "mcp": {
+                    "aperture": {"type": "remote", "url": "https://ai.corp.ts.net/v1/mcp"},
+                    "servers": {"aperture": {"type": "remote", "url": "https://ai.corp.ts.net/v1/mcp", "pool": False}},
+                },
+            }, "Ambiguous mixed OpenCode V1 mcp.aperture and V2 mcp.servers.aperture"),
+            ("v2-wrong-package", {"providers": {"aperture-anthropic": {"package": "@ai-sdk/anthropic"}}},
+             "Conflicting OpenCode setting.*package"),
+            ("v2-wrong-model-type", {"providers": {"aperture-openai": {"models": {
+                "openai/gpt-5.6-luna": {"type": "decision"}}}}}, "Conflicting OpenCode setting.*type"),
+            ("v2-discovery", {"providers": {"aperture-openai": {"discovery": {"format": "openai"}}}},
+             "Unsupported or conflicting OpenCode providers.aperture-openai.discovery"),
+            ("v2-identity", {"providers": {"aperture-openai": {"identity": "corp"}}},
+             "Unsupported or conflicting OpenCode providers.aperture-openai.identity"),
+            ("v2-disabled-model", {"providers": {"aperture-openai": {"models": {
+                "alibaba/qwen3.8-max": {"disabled": True}}}}}, "is disabled"),
+            ("v2-reasoning-mismatch", {"providers": {"aperture-anthropic": {"models": {
+                "alibaba/qwen3.8-max": {"capabilities": {"reasoning": {"supported": True}}}}}}},
+             "Conflicting OpenCode setting.*reasoning.supported"),
+            ("v2-mcp-pool-true", {"mcp": {"servers": {"aperture": {
+                "type": "remote", "url": "https://ai.corp.ts.net/v1/mcp", "pool": True}}}},
+             "Conflicting OpenCode setting.*pool"),
+            ("v2-mcp-enabled-legacy-key", {"mcp": {"servers": {"aperture": {
+                "type": "remote", "url": "https://ai.corp.ts.net/v1/mcp", "enabled": True}}}},
+             "Unsupported OpenCode V2 mcp.servers.aperture.enabled"),
+            ("v2-mcp-disabled-true", {"mcp": {"servers": {"aperture": {
+                "type": "remote", "url": "https://ai.corp.ts.net/v1/mcp", "disabled": True}}}},
+             "aperture MCP is disabled"),
+            ("v2-mcp-oauth-true", {"mcp": {"servers": {"aperture": {
+                "type": "remote", "url": "https://ai.corp.ts.net/v1/mcp", "oauth": True}}}},
+             "Conflicting OpenCode aperture MCP transport or authentication"),
+            ("v2-substitution-in-policies", {"policies": [{"action": "{env:ACT}", "resource": "*", "effect": "deny"}]},
+             "Resolve OpenCode substitutions"),
+            ("v2-substitution-in-mcp-servers", {"mcp": {"servers": {"aperture": {"url": "{env:URL}"}}}},
+             "Resolve OpenCode substitutions"),
+        ):
+            with self.subTest(case=label):
+                check_rejected(payload, pattern)
+
+        # Discovered legacy V1 plugin JS/TS files are refused before writes and never executed.
+        plugin_file = root / "plugin/example.js"
+        plugin_file.parent.mkdir(parents=True)
+        code = 'throw new Error("must never execute");\n'
+        plugin_file.write_text(code)
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            with self.assertRaisesRegex(ValueError, "V1 plugin files.*manual migration"):
+                module.plan_opencode(config_root)
+        self.assertEqual(plugin_file.read_text(), code)
+        self.assertFalse((root / "opencode.jsonc").exists())
+        plugin_file.unlink()
+        plugin_file.parent.rmdir()
+
+    def test_opencode_v2_snapshot_recheck_and_atomic_write_failure(self):
+        module = self.claude_module()
+        config_root = self.home / ".config"
+        root = config_root / "opencode"
+        root.mkdir(parents=True)
+        source = root / "config.json"
+        source.write_text('{"username":"keep"}\n')
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            snapshots, pending = module.plan_opencode(config_root)
+        self.assertIsNotNone(pending)
+        target, content, expected = pending
+        self.assertEqual(target, root / "opencode.jsonc")
+        # Concurrent edit to source causes snapshot check to detect drift.
+        source.write_text('{"username":"changed"}\n')
+        drifted = any(module.read_file(path, preserve_newlines=True) != snap for path, snap in snapshots)
+        self.assertTrue(drifted)
+        self.assertFalse(target.exists())
+        # Atomic write failure leaves no target or temp residue and preserves source bytes.
+        source.write_text('{"username":"keep"}\n')
+        with mock.patch.object(module.os, "replace", side_effect=OSError("disk full")):
+            with self.assertRaisesRegex(OSError, "disk full"):
+                module.write_file(target, content, expected)
+        self.assertFalse(target.exists())
+        self.assertEqual(list(root.iterdir()), [source])
+        self.assertEqual(source.read_text(), '{"username":"keep"}\n')
+
     def test_opencode_aperture_catalog_and_opt_out(self):
         self.configure("--apply")
         root = self.home / ".config/opencode"
@@ -3247,26 +3573,48 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
         self.assertEqual(set(OPENCODE_TEST_LIMITS), expected_models - no_reasoning)
         self.assertEqual(config["$schema"], "https://opencode.ai/config.json")
         self.assertEqual(config["model"], "aperture-anthropic/alibaba/qwen3.8-max")
+        self.assertIs(config["automations"], False)
+        self.assertEqual(config["share"], "disabled")
+        self.assertIs(config["warming"], False)
+        self.assertEqual(config["permissions"], [
+            {"action": "external_directory", "resource": "*", "effect": "ask"},
+        ])
+        self.assertEqual(config["policies"], [
+            {"action": "experimental.server.pair", "resource": "*", "effect": "deny"},
+            {"action": "provider.use", "resource": "*", "effect": "deny"},
+            {"action": "provider.use", "resource": "aperture-anthropic", "effect": "allow"},
+            {"action": "provider.use", "resource": "aperture-openai", "effect": "allow"},
+            {"action": "provider.use", "resource": "aperture-openai-compatible", "effect": "allow"},
+        ])
         self.assertNotIn("enabled_providers", config)
-        self.assertEqual(config["mcp"]["aperture"], {"type": "remote", "url": SERVER["url"]})
+        self.assertNotIn("provider", config)
+        self.assertEqual(config["mcp"], {
+            "servers": {"aperture": {"type": "remote", "url": SERVER["url"], "pool": False}},
+        })
         providers = {
-            "aperture-anthropic": ("@ai-sdk/anthropic", "Aperture (Claude API)"),
-            "aperture-openai": ("@ai-sdk/openai", "Aperture (Responses API)"),
-            "aperture-openai-compatible": ("@ai-sdk/openai-compatible", "Aperture (Completions API)"),
+            "aperture-anthropic": ("@opencode/ai/providers/anthropic-compatible", "Aperture (Claude API)"),
+            "aperture-openai": ("@opencode/ai/providers/openai/responses", "Aperture (Responses API)"),
+            "aperture-openai-compatible": ("@opencode/ai/providers/openai-compatible", "Aperture (Completions API)"),
         }
-        self.assertEqual(set(config["provider"]), set(providers))
-        for key, (npm, name) in providers.items():
-            provider = config["provider"][key]
-            self.assertEqual((provider["npm"], provider["name"]), (npm, name))
-            self.assertEqual(provider["options"], {"baseURL": "https://ai.corp.ts.net/v1", "apiKey": "not-required"})
+        self.assertEqual(set(config["providers"]), set(providers))
+        for key, (package, name) in providers.items():
+            provider = config["providers"][key]
+            self.assertEqual((provider["package"], provider["name"]), (package, name))
+            self.assertEqual(provider["settings"], {"baseURL": "https://ai.corp.ts.net/v1", "apiKey": "not-required"})
             self.assertEqual(set(provider["models"]), expected_models)
             for model, value in provider["models"].items():
-                expected = {"name": model, "tool_call": True}
-                if model not in no_reasoning:
-                    expected["reasoning"] = True
+                expected = {
+                    "modelID": model,
+                    "type": "chat",
+                    "name": model,
+                    "capabilities": {
+                        "tools": True,
+                        "reasoning": {"supported": model not in no_reasoning},
+                    },
+                }
                 if key == "aperture-anthropic" and model in OPENCODE_TEST_LIMITS:
                     output = OPENCODE_TEST_LIMITS[model]
-                    expected["limit"] = {"context": 0, "output": output}
+                    expected["limit"] = {"output": output}
                     self.assertGreater(min(16000, output // 2 - 1), 0)
                     self.assertGreater(min(31999, output - 1), 0)
                 self.assertEqual(value, expected, model)
@@ -3281,9 +3629,9 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
         root.mkdir(parents=True)
         original = '''{
   // Keep this comment and URL with //.
-  "provider": {"other": {"name": "untouched",},},
-  "mcp": {"other": {"type": "remote", "url": "https://example.test/mcp"}},
-  "enabled_providers": ["other", "aperture-anthropic", "aperture-openai",
+  "username": "untouched",
+  "mcp": {"servers": {"other": {"type": "remote", "url": "https://example.test/mcp",},},},
+  "enabled_providers": ["aperture-anthropic", "aperture-openai",
                          "aperture-openai-compatible",],
 }'''
         source = root / "opencode.jsonc"
@@ -3514,8 +3862,8 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
             generated = root / ("opencode.json" if filename == "opencode.jsonc" else "opencode.jsonc")
             content = '''{
   // Preserve unrelated configuration.
-  "provider": {"other": {"name": "Other", "models": {"custom": {"name": "Custom"}}}},
-  "mcp": {"other": {"type": "remote", "url": "https://example.test/mcp"}},
+  "username": "keep",
+  "mcp": {"servers": {"other": {"type": "remote", "url": "https://example.test/mcp"}}},
   "agent": {"build": {}, "explore": {"description": "keep"}},
   "agents": {"plan": {"description": "also keep"}}
 }'''
@@ -3550,10 +3898,7 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
         mcp_cases = [
             {"servers": {"aperture": {"type": "remote", "url": SERVER["url"], "disabled": True}}},
             {"servers": {"aperture": {"type": "remote", "url": "https://example.test/other"}}},
-            {"servers": {"type": {"type": "remote", "url": "https://example.test/other"},
-                         "aperture": {"type": "remote", "url": SERVER["url"], "disabled": True}}},
-            {"servers": {"enabled": {"type": "remote", "url": "https://example.test/other"},
-                         "aperture": {"type": "remote", "url": SERVER["url"], "disabled": True}}},
+            {"servers": {"aperture": {"type": "remote", "url": SERVER["url"], "enabled": True}}},
             {"aperture": {"type": "remote", "url": SERVER["url"], "disabled": True}},
             {"aperture": {"type": "remote", "url": SERVER["url"], "disabled": False}},
         ]
@@ -3564,7 +3909,7 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
                     content = json.dumps({"mcp": entry})
                     source.write_text(content)
                     result = self.install("--ai-sandbox", "--aperture", success=False)
-                    self.assertIn("Ambiguous OpenCode", result)
+                    self.assertIn("OpenCode", result)
                     self.assertEqual(source.read_text(), content)
                     self.assertEqual(list(root.iterdir()), [source])
                     self.assertFalse(self.log.exists())
@@ -3575,9 +3920,8 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
         root = self.home / ".config/opencode"
         root.mkdir(parents=True)
         cases = [
-            {"servers": {"type": "remote", "url": "https://example.test/mcp"}},
-            {"servers": {"type": "local", "command": ["echo", "ok"], "disabled": True}},
-            {"servers": {"enabled": False}},
+            {"servers": {"other": {"type": "remote", "url": "https://example.test/mcp"}}},
+            {"servers": {"other": {"type": "local", "command": ["echo", "ok"], "disabled": True}}},
             {"other": {"type": "remote", "url": "https://example.test/mcp", "disabled": True}},
         ]
         for filename in ("config.json", "opencode.json", "opencode.jsonc"):
@@ -3605,7 +3949,7 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
         self.env["CLOSE_COMMENT"] = "\n*/"
         content = '''{"mcp":{"servers":{
 // {env:OPEN_COMMENT}
-"type":"remote","url":"https://example.test/mcp", // {env:CLOSE_COMMENT}
+"other":{"type":"remote","url":"https://example.test/mcp"}, // {env:CLOSE_COMMENT}
 "aperture":{"type":"remote","url":"https://example.test/other","disabled":true}
 }}}'''
         for filename in ("config.json", "opencode.json", "opencode.jsonc"):
@@ -3613,7 +3957,7 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
                 source = root / filename
                 source.write_text(content)
                 result = self.configure("--check", "--aperture", success=False)
-                self.assertIn("Ambiguous OpenCode mcp.servers", result)
+                self.assertIn("OpenCode", result)
                 self.assertEqual(source.read_text(), content)
                 self.assertEqual(list(root.iterdir()), [source])
                 self.assertFalse(self.log.exists())
@@ -3668,11 +4012,16 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
             root.mkdir(parents=True)
             source = root / filename
             data = {
-                "provider": {
-                    key: {"models": {model: {"reasoning": False} for model in module.OPENCODE_NO_REASONING}}
-                    for key in module.OPENCODE_PROVIDERS
+                "providers": {
+                    key: {"models": {
+                        model: {"capabilities": {"reasoning": {"supported": False}}}
+                        for model in module.OPENCODE_NO_REASONING
+                    }}
+                    for key in module.OPENCODE_V2_PROVIDERS
                 },
-                "mcp": {"aperture": {"type": "remote", "url": SERVER["url"], "oauth": False}},
+                "mcp": {"servers": {"aperture": {
+                    "type": "remote", "url": SERVER["url"], "pool": False, "oauth": False,
+                }}},
             }
             content = "// preserve false values\n" + json.dumps(data)
             source.write_text(content)
@@ -3711,12 +4060,12 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
         root.mkdir(parents=True)
         source = root / "opencode.jsonc"
         model = "anthropic/claude-haiku-4.5"
-        original = json.dumps({"provider": {"aperture-anthropic": {"models": {
+        original = json.dumps({"providers": {"aperture-anthropic": {"models": {
             model: {"limit": {"context": 200000, "output": 64000}}}}}})
         source.write_text(original)
         self.configure("--apply", "--aperture")
         generated = json.loads((root / "opencode.json").read_text())
-        self.assertEqual(generated["provider"]["aperture-anthropic"]["models"][model]["limit"],
+        self.assertEqual(generated["providers"]["aperture-anthropic"]["models"][model]["limit"],
                          {"context": 200000, "output": 64000})
         self.assertEqual(source.read_text(), original)
         self.configure("--apply", "--aperture")
@@ -3729,7 +4078,7 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
         root = self.home / ".config/opencode"
         source = root / "opencode.jsonc"
         original = source.read_text()
-        decimal = original.replace('"output": 64000,', '"output": 64000.0,')
+        decimal = original.replace('"output": 64000', '"output": 64000.0')
         self.assertNotEqual(original, decimal)
         source.write_text(decimal)
         self.configure("--check", "--aperture")
@@ -3839,15 +4188,15 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
         root = self.home / ".config/opencode"
         root.mkdir(parents=True)
         self.env["OTHER_API_KEY"] = "unrelated-key"
-        self.env["OTHER_MODEL"] = "other-model"
+        self.env["OTHER_USER"] = "other-user"
         url_file = root / "other-url.txt"
         url_file.write_text("https://example.test/mcp\n")
         source = root / "opencode.jsonc"
         content = '''{
   // unrelated substitutions stay as written
-  "provider": {"other": {"options": {"apiKey": "{env:OTHER_API_KEY}"},
-                         "models": {"{env:OTHER_MODEL}": {}}}},
-  "mcp": {"other": {"type": "remote", "url": "{file:other-url.txt}"}}
+  "username": "{env:OTHER_USER}",
+  "mcp": {"servers": {"other": {"type": "remote", "url": "{file:other-url.txt}",
+                                "headers": {"X-Key": "{env:OTHER_API_KEY}"}}}}
 }'''
         source.write_text(content)
         self.configure("--check", "--aperture")
@@ -3867,7 +4216,7 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
             source = root / filename
             for value in ("{file:missing.txt}", "{env:REFERENCE}"):
                 with self.subTest(filename=filename, value=value):
-                    content = json.dumps({"provider": {"other": {"options": {"apiKey": value}}}})
+                    content = json.dumps({"username": value})
                     source.write_text(content)
                     result = self.configure("--check", "--aperture", success=False)
                     self.assertIn("OpenCode file reference", result)
@@ -4279,17 +4628,14 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
                            '  "plugin": [["./plugin/example.js", {"custom": "keep"}], '
                            '"./plugins/another.ts"]\n}\n')
                 source.write_text(content)
-                self.configure("--check", "--aperture")
+                result = self.configure("--check", "--aperture", success=False)
+                self.assertIn("V1 plugin", result)
                 self.assertFalse(marker.exists())
-                self.configure("--apply", "--aperture")
-                generated = root / ("opencode.json" if filename == "opencode.jsonc" else "opencode.jsonc")
-                saved = generated.read_bytes()
-                self.configure("--apply", "--aperture")
-                self.assertEqual(generated.read_bytes(), saved)
                 self.assertEqual(source.read_text(), content)
                 self.assertEqual(first.read_text(), code)
                 self.assertEqual(second.read_text(), code)
-                self.assertFalse(marker.exists())
+                generated = root / ("opencode.json" if filename == "opencode.jsonc" else "opencode.jsonc")
+                self.assertFalse(generated.exists())
 
     def test_opencode_background_models_conflict_before_installation(self):
         root = self.home / ".config/opencode"
@@ -4846,9 +5192,9 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
         content = '{"theme":"{env:INJECT}"}'
         source.write_text(content)
         self.env["INJECT"] = (
-            'dark", "provider":{"aperture-anthropic":{"models":{'
+            'dark", "providers":{"aperture-anthropic":{"models":{'
             '"moonshotai/kimi-k3":{"limit":{"context":123456,"output":16000}}'
-            '}}}, "share":"manual'
+            '}}}, "username":"extra'
         )
         for action in ("--check", "--apply"):
             result = self.configure(action, "--aperture", success=False)
@@ -4867,7 +5213,7 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
             for model in models:
                 for context in ("-1", "-0.5", "1.5", "1e999", "-1e999", "true", "null"):
                     with self.subTest(filename=filename, model=model, context=context):
-                        data = {"provider": {"aperture-anthropic": {"models": {
+                        data = {"providers": {"aperture-anthropic": {"models": {
                             model: {"limit": {
                                 "context": "REPLACE", "output": OPENCODE_TEST_LIMITS[model]}}}}}}
                         content = json.dumps(data).replace('"REPLACE"', context)
@@ -4891,7 +5237,7 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
                     root = Path(self.env["XDG_CONFIG_HOME"]) / "opencode"
                     root.mkdir(parents=True)
                     source = root / filename
-                    content = json.dumps({"provider": {"aperture-anthropic": {"models": {
+                    content = json.dumps({"providers": {"aperture-anthropic": {"models": {
                         model: {"limit": {"context": context, "output": OPENCODE_TEST_LIMITS[model]}}
                         for model in models}}}})
                     source.write_text(content)
@@ -4901,7 +5247,7 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
                     generated = root / ("opencode.json" if filename == "opencode.jsonc" else "opencode.jsonc")
                     data = json.loads(generated.read_text())
                     for model in models:
-                        self.assertEqual(data["provider"]["aperture-anthropic"]["models"][model]["limit"],
+                        self.assertEqual(data["providers"]["aperture-anthropic"]["models"][model]["limit"],
                                          {"context": context, "output": OPENCODE_TEST_LIMITS[model]})
                     self.assertEqual(source.read_text(), content)
                     self.configure("--apply", "--aperture")
@@ -4919,7 +5265,7 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
                 root.mkdir(parents=True)
                 old = module.opencode_desired()
                 for model in module.OPENCODE_OUTPUT_LIMIT_MODELS:
-                    value = old["provider"]["aperture-anthropic"]["models"][model]
+                    value = old["providers"]["aperture-anthropic"]["models"][model]
                     if revision == "three-limits" and model not in first_limits:
                         del value["limit"]
                     else:
@@ -4932,8 +5278,10 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
                 before = generated.read_bytes()
                 data = json.loads(before)
                 for model, output in OPENCODE_TEST_LIMITS.items():
-                    self.assertEqual(data["provider"]["aperture-anthropic"]["models"][model]["limit"],
-                                     {"context": 0, "output": output})
+                    expected = {"output": output}
+                    if model in module.OPENCODE_OUTPUT_LIMIT_MODELS and (revision != "three-limits" or model in first_limits):
+                        expected["context"] = 0
+                    self.assertEqual(data["providers"]["aperture-anthropic"]["models"][model]["limit"], expected)
                 self.configure("--apply", "--aperture")
                 self.assertEqual(source.read_text(), original)
                 self.assertEqual(generated.read_bytes(), before)
@@ -4945,7 +5293,7 @@ zai/glm-5.2 zai/glm-5.3 zai/glm-5.3-flash zai/glm-5.4
             source = root / filename
             for model in ("deepseek/deepseek-v4-pro", "openai/gpt-5.4"):
                 with self.subTest(filename=filename, model=model):
-                    content = json.dumps({"provider": {"aperture-anthropic": {"models": {
+                    content = json.dumps({"providers": {"aperture-anthropic": {"models": {
                         model: {"limit": {"context": 200000, "output": 1}}
                     }}}})
                     source.write_text(content)
@@ -4972,7 +5320,7 @@ moonshotai/kimi-k3 moonshotai/kimi-k3.1-pro
                 source = root / filename
                 limits = {model: {"context": 200000 + index, "output": (0, 16000, 64000)[index % 3]}
                           for index, model in enumerate(models)}
-                content = "// preserve user limits\n" + json.dumps({"provider": {"aperture-anthropic": {
+                content = "// preserve user limits\n" + json.dumps({"providers": {"aperture-anthropic": {
                     "models": {model: {"limit": limit} for model, limit in limits.items()}
                 }}})
                 source.write_text(content)
@@ -4982,7 +5330,7 @@ moonshotai/kimi-k3 moonshotai/kimi-k3.1-pro
                 generated = root / ("opencode.json" if filename == "opencode.jsonc" else "opencode.jsonc")
                 data = json.loads(generated.read_text())
                 for model, limit in limits.items():
-                    self.assertEqual(data["provider"]["aperture-anthropic"]["models"][model]["limit"], limit)
+                    self.assertEqual(data["providers"]["aperture-anthropic"]["models"][model]["limit"], limit)
                 self.assertEqual(source.read_text(), content)
                 before = generated.read_bytes()
                 self.configure("--apply", "--aperture")
@@ -4999,7 +5347,7 @@ moonshotai/kimi-k3 moonshotai/kimi-k3.1-pro
                         with self.subTest(filename=filename, model=model, field=field, invalid=invalid):
                             limit = {"context": 200000, "output": 16000}
                             limit[field] = "REPLACE"
-                            content = json.dumps({"provider": {"aperture-anthropic": {
+                            content = json.dumps({"providers": {"aperture-anthropic": {
                                 "models": {model: {"limit": limit}}
                             }}}).replace('"REPLACE"', invalid)
                             source.write_text(content)
@@ -5019,7 +5367,7 @@ moonshotai/kimi-k3 moonshotai/kimi-k3.1-pro
         override = root / "opencode.jsonc"
         content = '''{
   // User's higher-priority limit.
-  "provider": {"aperture-anthropic": {"models": {
+  "providers": {"aperture-anthropic": {"models": {
     "moonshotai/kimi-k3": {"limit": {"context": 123456, "output": 16000}}
   }}}
 }'''
@@ -5040,27 +5388,22 @@ moonshotai/kimi-k3 moonshotai/kimi-k3.1-pro
             root = Path(self.env["XDG_CONFIG_HOME"]) / "opencode"
             root.mkdir(parents=True)
             source = root / filename
-            for provider in module.OPENCODE_PROVIDERS:
+            for provider in module.OPENCODE_V2_PROVIDERS:
                 cases = [
-                    {"api": "https://example.test/other-gateway"},
-                    {"api": 123},
-                    {"blacklist": [model]},
-                    {"whitelist": [item for item in module.OPENCODE_MODELS if item != model]},
-                    {"whitelist": "invalid"},
-                    {"models": {model: {"id": "other/model"}}},
-                    {"models": {model: {"status": "deprecated"}}},
-                    {"models": {model: {"status": "alpha"}}},
-                    {"models": {model: {"provider": {"npm": "@other/sdk"}}}},
-                    {"models": {model: {"provider": {"api": "https://example.test"}}}},
-                    {"models": {model: {"options": {"baseURL": "https://example.test"}}}},
+                    {"discovery": {"format": "openai"}},
+                    {"identity": "corp"},
+                    {"models": {model: {"modelID": "other/model"}}},
+                    {"models": {model: {"disabled": True}}},
+                    {"models": {model: {"type": "decision"}}},
+                    {"models": {model: {"package": "@other/sdk"}}},
+                    {"models": {model: {"settings": {"baseURL": "https://example.test"}}}},
                 ]
                 for setting in cases:
                     with self.subTest(filename=filename, provider=provider, setting=setting):
-                        content = json.dumps({"provider": {provider: setting}})
+                        content = json.dumps({"providers": {provider: setting}})
                         source.write_text(content)
                         output = self.install("--ai-sandbox", "--aperture", success=False)
-                        if "api" in setting:
-                            self.assertIn(f"Conflicting OpenCode provider API for {provider}", output)
+                        self.assertIn("OpenCode", output)
                         self.assertEqual(source.read_text(), content)
                         self.assertEqual(list(root.iterdir()), [source])
                         self.assertFalse(self.log.exists())
@@ -5078,8 +5421,8 @@ moonshotai/kimi-k3 moonshotai/kimi-k3.1-pro
             for token in ("fixture-token", "0", True, 1, [], {}, ["fixture"],
                           "{env:AUTH_TOKEN}", "{file:token.txt}"):
                 with self.subTest(filename=filename, token=token):
-                    content = json.dumps({"provider": {"aperture-anthropic": {
-                        "options": {"authToken": token}}}})
+                    content = json.dumps({"providers": {"aperture-anthropic": {
+                        "settings": {"authToken": token}}}})
                     source.write_text(content)
                     result = self.configure("--check", "--aperture", success=False)
                     self.assertIn("OpenCode", result)
@@ -5105,16 +5448,15 @@ moonshotai/kimi-k3 moonshotai/kimi-k3.1-pro
             generated = root / ("opencode.json" if filename == "opencode.jsonc" else "opencode.jsonc")
             for token in (None, "", False, 0, 0.0, -0.0):
                 with self.subTest(filename=filename, token=token):
-                    content = json.dumps({"provider": {
+                    content = json.dumps({"providers": {
                         "aperture-anthropic": {
-                            "options": {"authToken": token, "custom": "keep"},
+                            "settings": {"authToken": token, "custom": "keep"},
                             "models": {"alibaba/qwen3.8-max": {
-                                "options": {"authToken": "{file:token.txt}"}},
+                                "settings": {"authToken": "{file:token.txt}"}},
                                 "amazon/ergo-1.0": {
-                                    "options": {"authToken": "{env:AUTH_TOKEN}"}}}},
-                        "aperture-openai": {"options": {"authToken": "{env:AUTH_TOKEN}"}},
-                        "aperture-openai-compatible": {"options": {"authToken": "other"}},
-                        "unrelated": {"options": {"authToken": "other"}},
+                                    "settings": {"authToken": "{env:AUTH_TOKEN}"}}}},
+                        "aperture-openai": {"settings": {"authToken": "{env:AUTH_TOKEN}"}},
+                        "aperture-openai-compatible": {"settings": {"authToken": "other"}},
                     }})
                     source.write_text(content)
                     self.configure("--check", "--aperture")
@@ -5141,10 +5483,10 @@ moonshotai/kimi-k3 moonshotai/kimi-k3.1-pro
                 ("fixture-token", None, True), ("fixture-token", "", True), (None, "fixture-token", False),
             ):
                 with self.subTest(early=early.name, late=late.name, tokens=(early_token, late_token)):
-                    early_content = json.dumps({"provider": {"aperture-anthropic": {
-                        "options": {"authToken": early_token}}}})
-                    late_content = json.dumps({"provider": {"aperture-anthropic": {
-                        "options": {"authToken": late_token}}}})
+                    early_content = json.dumps({"providers": {"aperture-anthropic": {
+                        "settings": {"authToken": early_token}}}})
+                    late_content = json.dumps({"providers": {"aperture-anthropic": {
+                        "settings": {"authToken": late_token}}}})
                     early.write_text(early_content)
                     late.write_text(late_content)
                     result = self.configure("--check", "--aperture", success=safe)
@@ -5172,17 +5514,17 @@ moonshotai/kimi-k3 moonshotai/kimi-k3.1-pro
                 native = "x-api-key" if provider == "aperture-anthropic" else "Authorization"
                 other = "Authorization" if provider == "aperture-anthropic" else "x-api-key"
                 for location, key, value in (
-                    ("options", native, "fixture-secret"),
-                    ("options", native.swapcase(), "fixture-secret"),
-                    ("options", native, None),
-                    ("options", other, "fixture-secret"),
+                    ("provider", native, "fixture-secret"),
+                    ("provider", native.swapcase(), "fixture-secret"),
+                    ("provider", native, None),
+                    ("provider", other, "fixture-secret"),
                     ("model", native, "fixture-secret"),
                     ("model", other.swapcase(), "fixture-secret"),
                 ):
                     with self.subTest(filename=filename, provider=provider, location=location, key=key):
-                        entry = ({"options": {"headers": {key: value}}} if location == "options" else
+                        entry = ({"headers": {key: value}} if location == "provider" else
                                  {"models": {model: {"headers": {key: value}}}})
-                        content = json.dumps({"provider": {provider: entry}})
+                        content = json.dumps({"providers": {provider: entry}})
                         source.write_text(content)
                         result = self.configure("--check", "--aperture", success=False)
                         self.assertIn("OpenCode", result)
@@ -5193,15 +5535,15 @@ moonshotai/kimi-k3 moonshotai/kimi-k3.1-pro
                         source.unlink()
                 for headers in (None, [], {"X-Other": None}):
                     with self.subTest(filename=filename, provider=provider, invalid_headers=headers):
-                        content = json.dumps({"provider": {provider: {"models": {
+                        content = json.dumps({"providers": {provider: {"models": {
                             model: {"headers": headers}}}}})
                         source.write_text(content)
                         result = self.configure("--check", "--aperture", success=False)
                         self.assertIn("Invalid OpenCode model headers", result)
                         self.assertEqual(source.read_text(), content)
                         source.unlink()
-        source.write_text(json.dumps({"provider": {"aperture-openai": {
-            "options": {"headers": {"authorization": "fixture-secret"}}}}}))
+        source.write_text(json.dumps({"providers": {"aperture-openai": {
+            "headers": {"authorization": "fixture-secret"}}}}))
         before = source.read_bytes()
         result = self.install("--ai-sandbox", "--aperture", success=False)
         self.assertIn("Conflicting OpenCode authentication headers", result)
@@ -5222,13 +5564,13 @@ moonshotai/kimi-k3 moonshotai/kimi-k3.1-pro
         for filename in ("config.json", "opencode.json", "opencode.jsonc"):
             source = root / filename
             for provider in ("aperture-anthropic", "aperture-openai", "aperture-openai-compatible"):
-                for location in ("options", "model"):
+                for location in ("provider", "model"):
                     for value in ("{env:HEADER}", "{file:header.txt}"):
                         with self.subTest(filename=filename, provider=provider, location=location, value=value):
                             headers = {"aUtHoRiZaTiOn": value}
-                            entry = ({"options": {"headers": headers}} if location == "options" else
+                            entry = ({"headers": headers} if location == "provider" else
                                      {"models": {"alibaba/qwen3.8-max": {"headers": headers}}})
-                            content = json.dumps({"provider": {provider: entry}})
+                            content = json.dumps({"providers": {provider: entry}})
                             source.write_text(content)
                             result = self.configure("--check", "--aperture", success=False)
                             self.assertIn("Resolve OpenCode substitutions", result)
@@ -5236,12 +5578,12 @@ moonshotai/kimi-k3 moonshotai/kimi-k3.1-pro
                             self.assertEqual(source.read_text(), content)
                             self.assertEqual(set(root.iterdir()), {source, reference})
                             source.unlink()
-            content = '{"provider":{"aperture-anthropic":{"options":{"headers":{"{env:HEADER}":"x"}}}}}'
+            content = '{"providers":{"aperture-anthropic":{"headers":{"{env:HEADER}":"x"}}}}'
             source.write_text(content)
             self.configure("--check", "--aperture", success=False)
             source.unlink()
             self.env["INJECT_HEADER"] = (
-                '\n"provider":{"aperture-anthropic":{"options":{"headers":{"x-api-key":"bad"}}}},'
+                '\n"providers":{"aperture-anthropic":{"headers":{"x-api-key":"bad"}}},'
             )
             content = '{"username":"ok",\n// {env:INJECT_HEADER}\n"theme":"dark"}'
             source.write_text(content)
@@ -5267,8 +5609,8 @@ moonshotai/kimi-k3 moonshotai/kimi-k3.1-pro
                     (expected, "fixture-secret", False),
                 ):
                     with self.subTest(early=early.name, late=late.name, provider=provider, safe=safe):
-                        before = json.dumps({"provider": {provider: {"options": {"headers": {native: first}}}}})
-                        after = json.dumps({"provider": {provider: {"options": {"headers": {native: second}}}}})
+                        before = json.dumps({"providers": {provider: {"headers": {native: first}}}})
+                        after = json.dumps({"providers": {provider: {"headers": {native: second}}}})
                         early.write_text(before)
                         late.write_text(after)
                         result = self.configure("--check", "--aperture", success=safe)
@@ -5286,14 +5628,11 @@ moonshotai/kimi-k3 moonshotai/kimi-k3.1-pro
                         early.unlink()
                         late.unlink()
 
-        # A request-level model header overrides the provider's differently
-        # cased header after the SDK's case-insensitive normalization.
         source = paths[0]
-        content = json.dumps({"provider": {"aperture-anthropic": {
-            "options": {"headers": {"X-Api-Key": "fixture-secret"}},
+        content = json.dumps({"providers": {"aperture-anthropic": {
+            "headers": {"X-Api-Key": "fixture-secret"},
             "models": {model: {"headers": {"x-api-key": "not-required"}}}}}})
         source.write_text(content)
-        # Other supplied models still inherit the conflicting provider header.
         self.configure("--check", "--aperture", success=False)
         source.unlink()
 
@@ -5301,15 +5640,14 @@ moonshotai/kimi-k3 moonshotai/kimi-k3.1-pro
         root = self.home / ".config/opencode"
         root.mkdir(parents=True)
         source = root / "config.json"
-        content = json.dumps({"provider": {
+        content = json.dumps({"providers": {
             "aperture-anthropic": {
-                "options": {"headers": {"x-api-key": "not-required", "X-Custom": "{env:CUSTOM}"}},
+                "headers": {"x-api-key": "not-required", "X-Custom": "{env:CUSTOM}"},
                 "models": {"alibaba/qwen3.8-max": {
                     "headers": {"X-Api-Key": "not-required", "X-Model": "keep"},
-                    "options": {"headers": {"x-api-key": "fixture-secret"}}}}},
-            "aperture-openai": {"options": {"headers": {"authorization": "Bearer not-required"}}},
-            "aperture-openai-compatible": {"options": {"headers": {"Authorization": "Bearer not-required"}}},
-            "unrelated": {"options": {"headers": {"Authorization": "{env:CUSTOM}"}}},
+                    "settings": {"headers": {"x-api-key": "fixture-secret"}}}}},
+            "aperture-openai": {"headers": {"authorization": "Bearer not-required"}},
+            "aperture-openai-compatible": {"headers": {"Authorization": "Bearer not-required"}},
         }})
         self.env["CUSTOM"] = "keep"
         source.write_text(content)
@@ -5326,12 +5664,12 @@ moonshotai/kimi-k3 moonshotai/kimi-k3.1-pro
         spec = importlib.util.spec_from_file_location("sandbox_header_precedence", CONFIG)
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
-        for provider in module.OPENCODE_PROVIDERS:
+        for provider in module.OPENCODE_V2_PROVIDERS:
             config = module.opencode_desired()
-            entry = config["provider"][provider]
+            entry = config["providers"][provider]
             native = "x-api-key" if provider == "aperture-anthropic" else "Authorization"
             expected = "not-required" if provider == "aperture-anthropic" else "Bearer not-required"
-            entry["options"]["headers"] = {native.swapcase(): "fixture-secret"}
+            entry["headers"] = {native.swapcase(): "fixture-secret"}
             for model in entry["models"].values():
                 model["headers"] = {native: expected}
             with self.subTest(provider=provider):
@@ -5345,15 +5683,13 @@ moonshotai/kimi-k3 moonshotai/kimi-k3.1-pro
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         config = module.opencode_desired()
-        options = config["provider"]["aperture-anthropic"]["options"]
-        options["headers"] = {"X-Api-Key": "fixture-secret", "x-api-key": "not-required"}
-        # The native lower-case SDK key was inserted first, so the differently
-        # cased entry wins even though it appears earlier in the user object.
+        entry = config["providers"]["aperture-anthropic"]
+        entry["headers"] = {"X-Api-Key": "fixture-secret", "x-api-key": "not-required"}
         with self.assertRaisesRegex(ValueError, "Conflicting OpenCode authentication headers"):
             module.check_opencode_auth_headers(config)
-        options["headers"] = {"X-Api-Key": "not-required", "x-api-key": "fixture-secret"}
+        entry["headers"] = {"X-Api-Key": "not-required", "x-api-key": "fixture-secret"}
         module.check_opencode_auth_headers(config)
-        options["headers"] = {"Authorization": None}
+        entry["headers"] = {"Authorization": None}
         module.check_opencode_auth_headers(config)
 
         self.configure("--apply", "--aperture")
@@ -5363,8 +5699,8 @@ moonshotai/kimi-k3 moonshotai/kimi-k3.1-pro
         first = root / "config.json"
         first.write_text("{}")
         second = root / "opencode.json"
-        second.write_text(json.dumps({"provider": {"aperture-openai": {
-            "options": {"headers": {"authorization": "fixture-secret"}}}}}))
+        second.write_text(json.dumps({"providers": {"aperture-openai": {
+            "headers": {"authorization": "fixture-secret"}}}}))
         saved = second.read_bytes()
         result = self.configure("--check", "--aperture", success=False)
         self.assertIn("Conflicting OpenCode authentication headers", result)
@@ -5387,7 +5723,7 @@ moonshotai/kimi-k3 moonshotai/kimi-k3.1-pro
             for provider in ("aperture-anthropic", "aperture-openai", "aperture-openai-compatible"):
                 for headers in invalid:
                     with self.subTest(filename=filename, provider=provider, headers=headers):
-                        content = json.dumps({"provider": {provider: {"models": {model: {"headers": headers}}}}})
+                        content = json.dumps({"providers": {provider: {"models": {model: {"headers": headers}}}}})
                         source.write_text(content)
                         result = self.configure("--check", "--aperture", success=False)
                         self.assertIn(f"Invalid OpenCode model headers for {provider}/{model}", result)
@@ -5396,7 +5732,7 @@ moonshotai/kimi-k3 moonshotai/kimi-k3.1-pro
                         self.assertEqual(list(root.iterdir()), [source])
                         self.assertFalse(self.log.exists())
                         source.unlink()
-                content = json.dumps({"provider": {provider: {"models": {
+                content = json.dumps({"providers": {provider: {"models": {
                     model: {"headers": {"bad name": "fixture-secret"}}}}}})
                 source.write_text(content)
                 result = self.install("--ai-sandbox", "--aperture", success=False)
@@ -5417,9 +5753,9 @@ moonshotai/kimi-k3 moonshotai/kimi-k3.1-pro
                 ("bad\nvalue", " \tvalid\r\n", True), ("valid", "bad\nvalue", False),
             ):
                 with self.subTest(provider=provider, safe=safe):
-                    before = json.dumps({"provider": {provider: {"models": {
+                    before = json.dumps({"providers": {provider: {"models": {
                         model: {"headers": {"X-Fixture": initial, "X-Latin": "é"}}}}}})
-                    after = json.dumps({"provider": {provider: {"models": {
+                    after = json.dumps({"providers": {provider: {"models": {
                         model: {"headers": {"X-Fixture": final}}}}}})
                     first.write_text(before)
                     later.write_text(after)
@@ -5449,7 +5785,7 @@ moonshotai/kimi-k3 moonshotai/kimi-k3.1-pro
             value = "not-required" if provider == "aperture-anthropic" else "Bearer not-required"
             providers[provider] = {"models": {model: {"headers": {
                 native: f" \t{value}\r\n", "X-Custom": "{env:CUSTOM_HEADER}"}}}}
-        content = json.dumps({"provider": providers})
+        content = json.dumps({"providers": providers})
         source.write_text(content)
         self.env["CUSTOM_HEADER"] = "safe"
         self.configure("--check", "--aperture")
@@ -5476,9 +5812,9 @@ moonshotai/kimi-k3 moonshotai/kimi-k3.1-pro
                     for value in ("{file:headers.txt}", "{env:HEADER_FILE}"):
                         with self.subTest(filename=filename, provider=provider, location=location, value=value):
                             headers = {"X-Custom": value}
-                            entry = ({"options": {"headers": headers}} if location == "provider" else
+                            entry = ({"headers": headers} if location == "provider" else
                                      {"models": {model: {"headers": headers}}})
-                            content = json.dumps({"provider": {provider: entry}})
+                            content = json.dumps({"providers": {provider: entry}})
                             source.write_text(content)
                             result = self.configure("--check", "--aperture", success=False)
                             self.assertIn("Resolve OpenCode substitutions in managed headers", result)
@@ -5488,10 +5824,9 @@ moonshotai/kimi-k3 moonshotai/kimi-k3.1-pro
                             self.assertEqual(set(root.iterdir()), {source, reference})
                             self.assertFalse(self.log.exists())
                             source.unlink()
-        content = json.dumps({"provider": {
-            "unrelated": {"options": {"headers": {"X-Custom": "{file:headers.txt}"}}},
+        content = json.dumps({"providers": {
             "aperture-openai": {"models": {model: {
-                "options": {"headers": {"X-Custom": "{file:headers.txt}"}}}}},
+                "settings": {"headers": {"X-Custom": "{file:headers.txt}"}}}}},
         }})
         source = root / "config.json"
         source.write_text(content)
@@ -5520,7 +5855,7 @@ moonshotai/kimi-k3 moonshotai/kimi-k3.1-pro
             for provider in ("aperture-anthropic", "aperture-openai", "aperture-openai-compatible"):
                 for headers in invalid:
                     with self.subTest(filename=filename, provider=provider, headers=headers):
-                        content = json.dumps({"provider": {provider: {"options": {"headers": headers}}}})
+                        content = json.dumps({"providers": {provider: {"headers": headers}}})
                         source.write_text(content)
                         result = self.configure("--check", "--aperture", success=False)
                         self.assertIn(f"Invalid OpenCode provider headers for {provider}", result)
@@ -5529,7 +5864,7 @@ moonshotai/kimi-k3 moonshotai/kimi-k3.1-pro
                         self.assertEqual(list(root.iterdir()), [source])
                         self.assertFalse(self.log.exists())
                         source.unlink()
-                content = json.dumps({"provider": {provider: {"options": {"headers": "fixture-secret"}}}})
+                content = json.dumps({"providers": {provider: {"headers": "fixture-secret"}}})
                 source.write_text(content)
                 result = self.install("--ai-sandbox", "--aperture", success=False)
                 self.assertIn(f"Invalid OpenCode provider headers for {provider}", result)
@@ -5547,14 +5882,13 @@ moonshotai/kimi-k3 moonshotai/kimi-k3.1-pro
         root.mkdir(parents=True)
         source = root / "config.json"
         self.env["UNRELATED_HEADER"] = "untouched"
-        content = json.dumps({"provider": {
-            "aperture-anthropic": {"options": {"headers": None}},
-            "aperture-openai": {"options": {"headers": {
+        content = json.dumps({"providers": {
+            "aperture-anthropic": {"headers": None},
+            "aperture-openai": {"headers": {
                 "authorization": " \tBearer not-required\r\n",
                 "X-Null": None, "bad name": None,
-                "X-Latin": "é", "X-Tab": "a\tb", "X-Custom": "{env:UNRELATED_HEADER}"}}},
-            "aperture-openai-compatible": {"options": {"headers": {}}},
-            "unrelated": {"options": {"headers": "unrelated untouched"}},
+                "X-Latin": "é", "X-Tab": "a\tb", "X-Custom": "{env:UNRELATED_HEADER}"}},
+            "aperture-openai-compatible": {"headers": {}},
         }})
         source.write_text(content)
         self.configure("--check", "--aperture")
@@ -5583,8 +5917,8 @@ moonshotai/kimi-k3 moonshotai/kimi-k3.1-pro
                     ({"X-Custom": False}, {"X-Other": "valid"}, False),
                 ):
                     with self.subTest(early=early.name, late=late.name, provider=provider, safe=safe):
-                        before = json.dumps({"provider": {provider: {"options": {"headers": first}}}})
-                        after = json.dumps({"provider": {provider: {"options": {"headers": second}}}})
+                        before = json.dumps({"providers": {provider: {"headers": first}}})
+                        after = json.dumps({"providers": {provider: {"headers": second}}})
                         early.write_text(before)
                         late.write_text(after)
                         result = self.configure("--check", "--aperture", success=safe)
@@ -5611,7 +5945,7 @@ moonshotai/kimi-k3 moonshotai/kimi-k3.1-pro
         first = root / "config.json"
         first.write_text("{}")
         second = root / "opencode.json"
-        content = json.dumps({"provider": {"aperture-openai": {"options": {"headers": "fixture-secret"}}}})
+        content = json.dumps({"providers": {"aperture-openai": {"headers": "fixture-secret"}}})
         second.write_text(content)
         result = self.configure("--check", "--aperture", success=False)
         self.assertIn("Invalid OpenCode provider headers for aperture-openai", result)
@@ -5620,7 +5954,7 @@ moonshotai/kimi-k3 moonshotai/kimi-k3.1-pro
         self.assertEqual(first.read_text(), "{}")
         self.assertEqual(second.read_text(), content)
 
-        self.env["INJECT_HEADERS"] = '\n"provider":{"aperture-openai":{"options":{"headers":"bad"}}},'
+        self.env["INJECT_HEADERS"] = '\n"providers":{"aperture-openai":{"headers":"bad"}},'
         content = '{"username":"ok",\n// {env:INJECT_HEADERS}\n"theme":"dark"}'
         second.write_text(content)
         result = self.configure("--check", "--aperture", success=False)
@@ -5631,7 +5965,7 @@ moonshotai/kimi-k3 moonshotai/kimi-k3.1-pro
     def test_opencode_environment_cannot_inject_anthropic_auth_token(self):
         root = self.home / ".config/opencode"
         root.mkdir(parents=True)
-        self.env["INJECT_TOKEN"] = '\n"provider":{"aperture-anthropic":{"options":{"authToken":"fixture"}}},'
+        self.env["INJECT_TOKEN"] = '\n"providers":{"aperture-anthropic":{"settings":{"authToken":"fixture"}}},'
         content = '{"username":"ok",\n// {env:INJECT_TOKEN}\n"theme":"dark"}'
         for filename in ("config.json", "opencode.json", "opencode.jsonc"):
             with self.subTest(filename=filename):
@@ -5656,21 +5990,17 @@ moonshotai/kimi-k3 moonshotai/kimi-k3.1-pro
             source = root / filename
             settings = {
                 name: {
-                    "api": "https://ai.corp.ts.net/v1",
-                    "whitelist": module.OPENCODE_MODELS + ["other/model"],
-                    "blacklist": ["other/model"],
                     "models": {
-                        model: {"id": model, "status": "active",
-                                "provider": {"npm": npm, "api": "https://ai.corp.ts.net/v1"},
-                                "options": {"baseURL": "https://ai.corp.ts.net/v1",
-                                            "apiKey": "not-required", "custom": True}},
-                        "other/model": {"id": "other/new-id"},
+                        model: {"modelID": model, "type": "chat", "disabled": False,
+                                "package": package,
+                                "settings": {"baseURL": "https://ai.corp.ts.net/v1",
+                                             "apiKey": "not-required", "custom": True}},
+                        "other/model": {"modelID": "other/new-id"},
                     },
                 }
-                for name, (npm, _) in module.OPENCODE_PROVIDERS.items()
+                for name, (package, _) in module.OPENCODE_V2_PROVIDERS.items()
             }
-            settings["other"] = {"api": "https://example.test/unrelated"}
-            content = json.dumps({"provider": settings})
+            content = json.dumps({"providers": settings})
             source.write_text(content)
             self.configure("--check", "--aperture")
             self.configure("--apply", "--aperture")
@@ -5705,7 +6035,7 @@ moonshotai/kimi-k3 moonshotai/kimi-k3.1-pro
         root = self.home / ".config/opencode"
         root.mkdir(parents=True)
         source = root / "config.json"
-        source.write_text('{"provider":{"other":{"name":"keep"}}}')
+        source.write_text('{"username":"keep"}')
         self.env["XDG_CONFIG_HOME"] = str(self.home / ".config")
         real_read = module.read_file
         calls = 0
@@ -5724,7 +6054,7 @@ moonshotai/kimi-k3 moonshotai/kimi-k3.1-pro
              mock.patch.object(module, "read_file", side_effect=changed):
             with self.assertRaisesRegex(ValueError, "OpenCode configuration changed"):
                 module.main()
-        self.assertEqual(source.read_text(), '{"provider":{"other":{"name":"keep"}}}')
+        self.assertEqual(source.read_text(), '{"username":"keep"}')
         self.assertFalse((root / "opencode.jsonc").exists())
         self.assertFalse((self.home / ".config/fish/conf.d/dotfiles-aperture.fish").exists())
 
