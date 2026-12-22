@@ -4,6 +4,7 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { createServer } from "node:http";
+import type { Socket } from "node:net";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -62,6 +63,7 @@ function decisionResponse(
 
 async function startRpcSession(opts: {
 	baseUrl?: string;
+	timeoutMs?: number;
 	directExtension?: boolean;
 	proxyUrl: string;
 	extraEnv?: Record<string, string>;
@@ -85,9 +87,12 @@ async function startRpcSession(opts: {
 	if (!opts.directExtension) {
 		assert.ok(opts.baseUrl, "baseUrl required when not loading production extension directly");
 		targetExtensionPath = join(scratch, "aperture-loopback-wrapper.ts");
+		const factoryOpts = opts.timeoutMs === undefined
+			? { baseUrl: opts.baseUrl }
+			: { baseUrl: opts.baseUrl, timeoutMs: opts.timeoutMs };
 		writeFileSync(
 			targetExtensionPath,
-			`import { createApertureDecisionExtension } from ${JSON.stringify(extensionHref)};\nexport default createApertureDecisionExtension({ baseUrl: ${JSON.stringify(opts.baseUrl)} });\n`,
+			`import { createApertureDecisionExtension } from ${JSON.stringify(extensionHref)};\nexport default createApertureDecisionExtension(${JSON.stringify(factoryOpts)});\n`,
 		);
 	}
 
@@ -181,7 +186,7 @@ async function startRpcSession(opts: {
 
 test("Pi 1.10 native openai-decisions adapter sends exact loopback /v1/decisions request with no startup traffic, LLM chat, or error retry", async () => {
 	const requests: CapturedRequest[] = [];
-	const externalSpyHits: string[] = [];
+	const proxySpyHits: string[] = [];
 	let nextStatus = 200;
 	let nextBody: unknown = decisionResponse("scout", 0.95, 0.94);
 
@@ -200,20 +205,20 @@ test("Pi 1.10 native openai-decisions adapter sends exact loopback /v1/decisions
 			res.end(JSON.stringify(nextBody));
 		});
 	});
-	const externalSpyServer = createServer((req, res) => {
-		externalSpyHits.push(`${req.method} ${req.url}`);
-		res.writeHead(502).end("unexpected external traffic");
+	const proxySpyServer = createServer((req, res) => {
+		proxySpyHits.push(`${req.method} ${req.url}`);
+		res.writeHead(502).end("unexpected HTTP(S)_PROXY spy traffic");
 	});
-	externalSpyServer.on("connect", (req, socket) => {
-		externalSpyHits.push(`CONNECT ${req.url}`);
+	proxySpyServer.on("connect", (req, socket) => {
+		proxySpyHits.push(`CONNECT ${req.url}`);
 		socket.end("HTTP/1.1 502 Bad Gateway\r\n\r\n");
 	});
 
 	await new Promise<void>((r) => stubServer.listen(0, "127.0.0.1", r));
-	await new Promise<void>((r) => externalSpyServer.listen(0, "127.0.0.1", r));
+	await new Promise<void>((r) => proxySpyServer.listen(0, "127.0.0.1", r));
 
 	const stubPort = (stubServer.address() as { port: number }).port;
-	const spyPort = (externalSpyServer.address() as { port: number }).port;
+	const spyPort = (proxySpyServer.address() as { port: number }).port;
 	const baseUrl = `http://127.0.0.1:${stubPort}/v1`;
 	const proxyUrl = `http://127.0.0.1:${spyPort}`;
 
@@ -302,16 +307,16 @@ test("Pi 1.10 native openai-decisions adapter sends exact loopback /v1/decisions
 			assert.equal(closed.exitCode, 0, `pi exited non-zero: ${closed.stderr}`);
 		}
 
-		assert.deepEqual(externalSpyHits, [], `unexpected external traffic: ${externalSpyHits.join(", ")}`);
+		assert.deepEqual(proxySpyHits, [], `unexpected HTTP(S)_PROXY spy traffic: ${proxySpyHits.join(", ")}`);
 	} finally {
 		await new Promise<void>((r) => stubServer.close(() => r()));
-		await new Promise<void>((r) => externalSpyServer.close(() => r()));
+		await new Promise<void>((r) => proxySpyServer.close(() => r()));
 	}
 });
 
 test("Pi 1.10 native adapter ignores ambient OPENAI_API_KEY, auth.json, and models.json openai overrides, and rejects work env or selection.json", async () => {
 	const requests: CapturedRequest[] = [];
-	const externalSpyHits: string[] = [];
+	const proxySpyHits: string[] = [];
 
 	const stubServer = createServer((req, res) => {
 		const chunks: Buffer[] = [];
@@ -327,16 +332,16 @@ test("Pi 1.10 native adapter ignores ambient OPENAI_API_KEY, auth.json, and mode
 			res.end(JSON.stringify(decisionResponse("reviewer", 0.96, 0.95)));
 		});
 	});
-	const externalSpyServer = createServer((req, res) => {
-		externalSpyHits.push(`${req.method} ${req.url}`);
-		res.writeHead(502).end("unexpected external traffic");
+	const proxySpyServer = createServer((req, res) => {
+		proxySpyHits.push(`${req.method} ${req.url}`);
+		res.writeHead(502).end("unexpected HTTP(S)_PROXY spy traffic");
 	});
 
 	await new Promise<void>((r) => stubServer.listen(0, "127.0.0.1", r));
-	await new Promise<void>((r) => externalSpyServer.listen(0, "127.0.0.1", r));
+	await new Promise<void>((r) => proxySpyServer.listen(0, "127.0.0.1", r));
 
 	const stubPort = (stubServer.address() as { port: number }).port;
-	const spyPort = (externalSpyServer.address() as { port: number }).port;
+	const spyPort = (proxySpyServer.address() as { port: number }).port;
 	const baseUrl = `http://127.0.0.1:${stubPort}/v1`;
 	const proxyUrl = `http://127.0.0.1:${spyPort}`;
 
@@ -398,25 +403,25 @@ test("Pi 1.10 native adapter ignores ambient OPENAI_API_KEY, auth.json, and mode
 			}
 		}
 
-		assert.deepEqual(externalSpyHits, [], `unexpected external traffic: ${externalSpyHits.join(", ")}`);
+		assert.deepEqual(proxySpyHits, [], `unexpected HTTP(S)_PROXY spy traffic: ${proxySpyHits.join(", ")}`);
 	} finally {
 		await new Promise<void>((r) => stubServer.close(() => r()));
-		await new Promise<void>((r) => externalSpyServer.close(() => r()));
+		await new Promise<void>((r) => proxySpyServer.close(() => r()));
 	}
 });
 
 test("production aperture.ts loads directly in Pi 1.10 with zero startup traffic and refuses calls without explicit consent", async () => {
-	const externalSpyHits: string[] = [];
-	const externalSpyServer = createServer((req, res) => {
-		externalSpyHits.push(`${req.method} ${req.url}`);
-		res.writeHead(502).end("unexpected external traffic");
+	const proxySpyHits: string[] = [];
+	const proxySpyServer = createServer((req, res) => {
+		proxySpyHits.push(`${req.method} ${req.url}`);
+		res.writeHead(502).end("unexpected HTTP(S)_PROXY spy traffic");
 	});
-	externalSpyServer.on("connect", (req, socket) => {
-		externalSpyHits.push(`CONNECT ${req.url}`);
+	proxySpyServer.on("connect", (req, socket) => {
+		proxySpyHits.push(`CONNECT ${req.url}`);
 		socket.end("HTTP/1.1 502 Bad Gateway\r\n\r\n");
 	});
-	await new Promise<void>((r) => externalSpyServer.listen(0, "127.0.0.1", r));
-	const spyPort = (externalSpyServer.address() as { port: number }).port;
+	await new Promise<void>((r) => proxySpyServer.listen(0, "127.0.0.1", r));
+	const spyPort = (proxySpyServer.address() as { port: number }).port;
 	const proxyUrl = `http://127.0.0.1:${spyPort}`;
 
 	try {
@@ -438,8 +443,102 @@ test("production aperture.ts loads directly in Pi 1.10 with zero startup traffic
 			const closed = await session.close();
 			assert.equal(closed.exitCode, 0, `pi exited non-zero: ${closed.stderr}`);
 		}
-		assert.deepEqual(externalSpyHits, [], `unexpected external traffic: ${externalSpyHits.join(", ")}`);
+		assert.deepEqual(proxySpyHits, [], `unexpected HTTP(S)_PROXY spy traffic: ${proxySpyHits.join(", ")}`);
 	} finally {
-		await new Promise<void>((r) => externalSpyServer.close(() => r()));
+		await new Promise<void>((r) => proxySpyServer.close(() => r()));
+	}
+});
+
+test("Pi 1.10 native adapter honors explicit AbortController deadline against a stalled loopback stub with zero retries and fixed sanitized error", async () => {
+	const requests: CapturedRequest[] = [];
+	const proxySpyHits: string[] = [];
+	const openSockets = new Set<Socket>();
+	let resolveStubAborted!: () => void;
+	const stubAborted = new Promise<void>((resolveAbort) => { resolveStubAborted = resolveAbort; });
+
+	const stubServer = createServer((req, res) => {
+		const chunks: Buffer[] = [];
+		res.on("close", () => {
+			if (!res.writableEnded) resolveStubAborted();
+		});
+		req.on("data", (chunk: Buffer) => chunks.push(chunk));
+		req.on("end", () => {
+			requests.push({
+				method: req.method ?? "",
+				url: req.url ?? "",
+				headers: req.headers,
+				body: JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>,
+			});
+			// Intentionally never respond so only the explicit AbortController deadline can end the request.
+		});
+	});
+	stubServer.on("connection", (socket: Socket) => {
+		openSockets.add(socket);
+		socket.on("close", () => openSockets.delete(socket));
+	});
+	const proxySpyServer = createServer((req, res) => {
+		proxySpyHits.push(`${req.method} ${req.url}`);
+		res.writeHead(502).end("unexpected HTTP(S)_PROXY spy traffic");
+	});
+	proxySpyServer.on("connect", (req, socket) => {
+		proxySpyHits.push(`CONNECT ${req.url}`);
+		socket.end("HTTP/1.1 502 Bad Gateway\r\n\r\n");
+	});
+
+	await new Promise<void>((r) => stubServer.listen(0, "127.0.0.1", r));
+	await new Promise<void>((r) => proxySpyServer.listen(0, "127.0.0.1", r));
+
+	const stubPort = (stubServer.address() as { port: number }).port;
+	const spyPort = (proxySpyServer.address() as { port: number }).port;
+	const baseUrl = `http://127.0.0.1:${stubPort}/v1`;
+	const proxyUrl = `http://127.0.0.1:${spyPort}`;
+
+	try {
+		const session = await startRpcSession({ baseUrl, timeoutMs: 150, proxyUrl });
+		try {
+			const res = await session.request({
+				type: "prompt",
+				message: "/aperture-decision --personal --send Stalled stub deadline verification",
+			});
+			assert.equal(res.response.success, true);
+			assert.equal(res.response.data?.disposition, "handled");
+			assert.equal(requests.length, 1);
+			assert.equal(requests[0].method, "POST");
+			assert.equal(requests[0].url, "/v1/decisions");
+			assert.equal(requests[0].headers.authorization, "Bearer not-required");
+			assert.equal(res.notifications.length, 1);
+			assert.equal(res.notifications[0].notifyType, "error");
+			assert.equal(
+				res.notifications[0].message,
+				"Aperture decision timed out and aborted (fail closed; no retry or fallback).",
+			);
+
+			// Confirm the native HTTP client actually closed/aborted the stalled loopback connection.
+			let abortCheckTimer: ReturnType<typeof setTimeout> | undefined;
+			try {
+				await Promise.race([
+					stubAborted,
+					new Promise<never>((_, reject) => {
+						abortCheckTimer = setTimeout(() => reject(new Error("stalled loopback stub did not observe client abort")), 2000);
+					}),
+				]);
+			} finally {
+				if (abortCheckTimer !== undefined) clearTimeout(abortCheckTimer);
+			}
+
+			const chatEvents = session.records.filter((r) =>
+				r.type === "agent_start" || r.type === "turn_start" || r.type === "message_start",
+			);
+			assert.deepEqual(chatEvents, []);
+		} finally {
+			const closed = await session.close();
+			assert.equal(closed.exitCode, 0, `pi exited non-zero: ${closed.stderr}`);
+		}
+
+		assert.deepEqual(proxySpyHits, [], `unexpected HTTP(S)_PROXY spy traffic: ${proxySpyHits.join(", ")}`);
+	} finally {
+		for (const socket of openSockets) socket.destroy();
+		await new Promise<void>((r) => stubServer.close(() => r()));
+		await new Promise<void>((r) => proxySpyServer.close(() => r()));
 	}
 });

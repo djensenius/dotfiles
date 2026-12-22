@@ -10,6 +10,7 @@ import apertureDecisionDefault, {
 	COMMAND_NAME,
 	createApertureDecisionExtension,
 	DEFAULT_BASE_URL,
+	DEFAULT_TIMEOUT_MS,
 	DELEGATION_QUESTIONS,
 	DELEGATION_ROLES,
 	MAX_SUMMARY_BYTES,
@@ -96,6 +97,7 @@ function createFakePi(extensionFactory = apertureDecisionDefault) {
 				catalogModel?: unknown;
 				classifyResult?: unknown;
 				classifyError?: Error;
+				classifyHandler?: (options: Record<string, unknown>) => Promise<unknown>;
 				sessionDir?: string;
 				signal?: AbortSignal;
 			} = {},
@@ -126,6 +128,7 @@ function createFakePi(extensionFactory = apertureDecisionDefault) {
 					},
 					async classify(model: Record<string, unknown>, context: Record<string, unknown>, options: Record<string, unknown>) {
 						classifyCalls.push({ model, context, options });
+						if (opts.classifyHandler) return await opts.classifyHandler(options);
 						if (opts.classifyError) throw opts.classifyError;
 						return "classifyResult" in opts ? opts.classifyResult : makeValidResult();
 					},
@@ -184,8 +187,9 @@ test("consent flags, --work, unknown/duplicate flags, and bounded summaries fail
 		["--personal --work --send locate tests", /rejects --work/],
 		["--work=1 --personal --send locate tests", /rejects --work/],
 		["--profile=work --personal --send locate tests", /rejects --work/],
-		["--personal --send --unknown locate tests", /unknown flag "--unknown"/],
-		["--personal --send -x locate tests", /unknown flag "-x"/],
+		["--personal --send --unknown locate tests", /Refused: unknown flag\./],
+		["--personal --send -x locate tests", /Refused: unknown flag\./],
+		["--personal --send --token=sk-synthetic-secret-value locate tests", /Refused: unknown flag\./],
 		["--personal --personal --send locate tests", /duplicate --personal/],
 		["--personal --send --send locate tests", /duplicate --send/],
 		["--personal --send", /non-empty text summary/],
@@ -201,6 +205,7 @@ test("consent flags, --work, unknown/duplicate flags, and bounded summaries fail
 		assert.equal(res.notifications.length, 1);
 		assert.equal(res.notifications[0].level, "error");
 		assert.match(res.notifications[0].text, pattern);
+		assert.doesNotMatch(res.notifications[0].text, /--unknown|-x|--token|sk-synthetic-secret-value/);
 	}
 	assert.deepEqual(harness.forbiddenCalls, []);
 });
@@ -343,10 +348,12 @@ test("per-call clone pins http://ai/v1, placeholder apiKey, strips inherited hea
 	});
 	assert.equal("images" in call.context, false);
 
-	// Explicit non-secret placeholder, zero retries, header clearing, and endpoint pre-flight guard.
+	// Explicit non-secret placeholder, zero retries, explicit combined AbortSignal, header clearing, and defence-in-depth onPayload guard.
 	assert.equal(call.options.apiKey, API_KEY_PLACEHOLDER);
 	assert.equal(call.options.maxRetries, 0);
-	assert.equal(call.options.signal, controller.signal);
+	assert.equal("timeoutMs" in call.options, false);
+	assert.ok(call.options.signal instanceof AbortSignal);
+	assert.equal(call.options.signal.aborted, false);
 	const transformHeaders = call.options.transformHeaders as (h: Record<string, string>) => Record<string, string>;
 	assert.deepEqual(transformHeaders({ "X-Direct-OpenAI": "leak" }), {});
 	const onPayload = call.options.onPayload as (p: unknown, m: Record<string, unknown>) => unknown;
@@ -437,4 +444,94 @@ test("provider errors, aborts, throws, and malformed results fail closed atomica
 		assert.equal(res.notifications[0].level, "error");
 		assert.match(res.notifications[0].text, /failed closed/);
 	}
+});
+
+test("factory timeoutMs seam lowers deadline only for loopback and cannot raise production 10s deadline", () => {
+	const loopback = "http://127.0.0.1:4321/v1";
+	for (const valid of [1, 50, 250, DEFAULT_TIMEOUT_MS]) {
+		assert.doesNotThrow(() => createApertureDecisionExtension({ baseUrl: loopback, timeoutMs: valid }));
+	}
+	// Production (no loopback baseUrl) rejects any timeoutMs override.
+	for (const prodOverride of [50, DEFAULT_TIMEOUT_MS, DEFAULT_TIMEOUT_MS + 1]) {
+		assert.throws(() => createApertureDecisionExtension({ timeoutMs: prodOverride }), /loopback baseUrl/i);
+	}
+	// Loopback still cannot raise above DEFAULT_TIMEOUT_MS or pass non-positive/non-integer values.
+	for (const invalid of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, DEFAULT_TIMEOUT_MS + 1, 60_000]) {
+		assert.throws(() => createApertureDecisionExtension({ baseUrl: loopback, timeoutMs: invalid }), /positive integer/i);
+	}
+});
+
+test("explicit AbortController deadline and combined ctx.signal abort stalled calls with fixed sanitized errors", async () => {
+	const harness = createFakePi(createApertureDecisionExtension({
+		baseUrl: "http://127.0.0.1:4321/v1",
+		timeoutMs: 30,
+		env: {},
+	}));
+
+	// 1. Deadline fires while classify is stalled and throws on abort.
+	const timeoutThrowRes = await harness.invoke("--personal --send Stalled throw test", {
+		classifyHandler: (options) => new Promise((_, reject) => {
+			const sig = options.signal as AbortSignal;
+			sig.addEventListener("abort", () => reject(new Error("SECRET_ABORT_DETAIL")), { once: true });
+		}),
+	});
+	assert.equal(timeoutThrowRes.classifyCalls.length, 1);
+	assert.equal(timeoutThrowRes.notifications[0].level, "error");
+	assert.equal(
+		timeoutThrowRes.notifications[0].text,
+		"Aperture decision timed out and aborted (fail closed; no retry or fallback).",
+	);
+	assert.doesNotMatch(timeoutThrowRes.notifications[0].text, /SECRET_ABORT_DETAIL/);
+
+	// 2. Deadline fires while classify resolves with stopReason: "aborted".
+	const timeoutResolveRes = await harness.invoke("--personal --send Stalled resolve test", {
+		classifyHandler: (options) => new Promise((resolve) => {
+			const sig = options.signal as AbortSignal;
+			sig.addEventListener("abort", () => resolve({
+				api: PINNED_API, provider: PINNED_PROVIDER, model: PINNED_MODEL_ID,
+				answers: {}, stopReason: "aborted",
+			}), { once: true });
+		}),
+	});
+	assert.equal(timeoutResolveRes.classifyCalls.length, 1);
+	assert.equal(timeoutResolveRes.notifications[0].level, "error");
+	assert.equal(
+		timeoutResolveRes.notifications[0].text,
+		"Aperture decision timed out and aborted (fail closed; no retry or fallback).",
+	);
+
+	// 3. Pre-aborted ctx.signal fails closed before calling classify.
+	const preAborted = new AbortController();
+	preAborted.abort();
+	const preAbortRes = await harness.invoke("--personal --send Pre-aborted test", {
+		signal: preAborted.signal,
+	});
+	assert.equal(preAbortRes.classifyCalls.length, 0);
+	assert.equal(preAbortRes.notifications[0].level, "error");
+	assert.equal(
+		preAbortRes.notifications[0].text,
+		"Aperture decision aborted (fail closed; no retry or fallback).",
+	);
+
+	// 4. Mid-flight ctx.signal abort propagates to combined signal and reports aborted (not timeout).
+	const longHarness = createFakePi(createApertureDecisionExtension({
+		baseUrl: "http://127.0.0.1:4321/v1",
+		timeoutMs: 5_000,
+		env: {},
+	}));
+	const parentController = new AbortController();
+	const midFlightRes = await longHarness.invoke("--personal --send Mid-flight cancel test", {
+		signal: parentController.signal,
+		classifyHandler: (options) => new Promise((_, reject) => {
+			const sig = options.signal as AbortSignal;
+			sig.addEventListener("abort", () => reject(new Error("parent-cancelled")), { once: true });
+			queueMicrotask(() => parentController.abort());
+		}),
+	});
+	assert.equal(midFlightRes.classifyCalls.length, 1);
+	assert.equal(midFlightRes.notifications[0].level, "error");
+	assert.equal(
+		midFlightRes.notifications[0].text,
+		"Aperture decision aborted (fail closed; no retry or fallback).",
+	);
 });

@@ -3,7 +3,9 @@
 // Aperture (`http://ai/v1/decisions`). Advisory only: probabilities are not
 // accuracy guarantees, no agents or CI/PR actions run, and no ZDR is claimed.
 // Explicit `--personal` and work-context checks are best-effort opt-in guards
-// until #589 defines an authoritative profile marker, not a security boundary.
+// (not an OS/sandbox/DLP security boundary). Ambient extensions in the same Pi
+// process can inspect summaries or alter providers/hooks; prefer
+// `pi --no-extensions -e ...`. Verify tailnet/DNS resolution for plain HTTP `ai`.
 
 import { lstatSync, readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -22,6 +24,9 @@ const PROBABILITY_SUM_TOLERANCE = 1e-4;
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]"]);
 const WORK_DIR_SEGMENTS = new Set(["work", "pi-work", ".pi-work"]);
 const MAX_SELECTION_BYTES = 64 * 1024;
+const ABORTED_ERROR_MESSAGE = "Aperture decision aborted (fail closed; no retry or fallback).";
+const TIMEOUT_ERROR_MESSAGE = "Aperture decision timed out and aborted (fail closed; no retry or fallback).";
+const REQUEST_FAILED_MESSAGE = "Aperture decision request failed (fail closed; no retry or fallback).";
 
 export const DELEGATION_ROLES = ["scout", "planner", "worker", "reviewer"] as const;
 export type DelegationRole = (typeof DELEGATION_ROLES)[number];
@@ -52,7 +57,7 @@ export const DELEGATION_QUESTIONS = Object.freeze({
 export interface ApertureDecisionOptions {
 	baseUrl?: string; // Test-only seam: loopback http://<host>:<port>/v1 URL.
 	env?: Record<string, string | undefined>; // Test-only seam: environment map for work-context hints.
-	timeoutMs?: number; // Test-only seam: request timeout in milliseconds.
+	timeoutMs?: number; // Test-only seam (loopback baseUrl only): lower request deadline in ms (<= DEFAULT_TIMEOUT_MS).
 }
 
 export type ParseResult =
@@ -89,6 +94,30 @@ function validateLoopbackBaseUrl(rawUrl: string): string {
 	return `${parsed.origin}/v1`;
 }
 
+function validateLoopbackTimeoutMs(rawTimeoutMs: number, hasLoopbackBaseUrl: boolean): number {
+	if (!hasLoopbackBaseUrl) throw new Error("Test timeoutMs is only allowed when using a loopback baseUrl");
+	if (!Number.isInteger(rawTimeoutMs) || rawTimeoutMs <= 0 || rawTimeoutMs > DEFAULT_TIMEOUT_MS) {
+		throw new Error(`Test timeoutMs must be a positive integer <= ${DEFAULT_TIMEOUT_MS}`);
+	}
+	return rawTimeoutMs;
+}
+
+function createDeadlineSignal(parentSignal: AbortSignal | undefined, timeoutMs: number) {
+	const controller = new AbortController();
+	let timedOut = false;
+	const onParentAbort = () => controller.abort(parentSignal?.reason);
+	if (parentSignal?.aborted) controller.abort(parentSignal.reason);
+	else parentSignal?.addEventListener("abort", onParentAbort, { once: true });
+	const timer = controller.signal.aborted
+		? undefined
+		: setTimeout(() => { if (!controller.signal.aborted) { timedOut = true; controller.abort(); } }, timeoutMs);
+	return {
+		signal: controller.signal,
+		didTimeout: () => timedOut,
+		cleanup: () => { if (timer !== undefined) clearTimeout(timer); parentSignal?.removeEventListener("abort", onParentAbort); },
+	};
+}
+
 export function parseDecisionArgs(rawArgs: string): ParseResult {
 	let rest = typeof rawArgs === "string" ? rawArgs.trim() : "";
 	let personal = false;
@@ -110,7 +139,7 @@ export function parseDecisionArgs(rawArgs: string): ParseResult {
 			if (send) return { ok: false, reason: "invalid_args", message: "Refused: duplicate --send flag." };
 			send = true;
 		} else {
-			return { ok: false, reason: "unknown_flag", message: `Refused: unknown flag "${token}". ${usage}` };
+			return { ok: false, reason: "unknown_flag", message: `Refused: unknown flag. ${usage}` };
 		}
 	}
 
@@ -171,8 +200,8 @@ export function detectKnownWorkContext(env: Record<string, string | undefined>, 
 
 export function validateDecisionResult(result: unknown, endpoint: string): DecisionOutcome {
 	if (!isRecord(result)) return fail("invalid_result", "Aperture decision failed closed: malformed classifier result (no fallback).");
-	if (result.stopReason === "aborted") return fail("aborted", "Aperture decision aborted (fail closed; no retry or fallback).");
-	if (result.stopReason !== "stop") return fail("request_failed", "Aperture decision request failed (fail closed; no retry or fallback).");
+	if (result.stopReason === "aborted") return fail("aborted", ABORTED_ERROR_MESSAGE);
+	if (result.stopReason !== "stop") return fail("request_failed", REQUEST_FAILED_MESSAGE);
 	if (
 		result.provider !== PINNED_PROVIDER || result.model !== PINNED_MODEL_ID ||
 		(result.api !== undefined && result.api !== PINNED_API)
@@ -227,10 +256,11 @@ export function formatDecisionNotice(outcome: DecisionOutcome): { text: string; 
 }
 
 export function createApertureDecisionExtension(options: ApertureDecisionOptions = {}): (pi: ExtensionAPI) => void {
-	const baseUrl = options.baseUrl === undefined ? DEFAULT_BASE_URL : validateLoopbackBaseUrl(options.baseUrl);
+	const hasLoopbackBaseUrl = options.baseUrl !== undefined;
+	const baseUrl = hasLoopbackBaseUrl ? validateLoopbackBaseUrl(options.baseUrl!) : DEFAULT_BASE_URL;
 	const endpoint = `${baseUrl}/decisions`;
 	const env = options.env ?? process.env;
-	const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+	const timeoutMs = options.timeoutMs === undefined ? DEFAULT_TIMEOUT_MS : validateLoopbackTimeoutMs(options.timeoutMs, hasLoopbackBaseUrl);
 
 	return function apertureDecisionExtension(pi: ExtensionAPI) {
 		pi.registerCommand(COMMAND_NAME, {
@@ -253,8 +283,11 @@ export function createApertureDecisionExtension(options: ApertureDecisionOptions
 					return;
 				}
 
+				if (ctx.signal?.aborted) { notify(ABORTED_ERROR_MESSAGE, "error"); return; }
+
 				const { headers: _droppedHeaders, ...modelWithoutHeaders } = catalogModel as Record<string, unknown>;
 				const requestModel = { ...modelWithoutHeaders, baseUrl };
+				const deadline = createDeadlineSignal(ctx.signal, timeoutMs);
 				let rawResult: unknown;
 				try {
 					rawResult = await ctx.modelRegistry.classify(
@@ -263,8 +296,7 @@ export function createApertureDecisionExtension(options: ApertureDecisionOptions
 						{
 							apiKey: API_KEY_PLACEHOLDER,
 							maxRetries: 0,
-							timeoutMs,
-							signal: ctx.signal,
+							signal: deadline.signal,
 							transformHeaders: () => ({}),
 							onPayload: (payload: unknown, model: { baseUrl?: string; api?: string; provider?: string; id?: string }) => {
 								if (model.baseUrl !== baseUrl || model.api !== PINNED_API || model.provider !== PINNED_PROVIDER || model.id !== PINNED_MODEL_ID) {
@@ -275,10 +307,11 @@ export function createApertureDecisionExtension(options: ApertureDecisionOptions
 						} as Record<string, unknown>,
 					);
 				} catch {
-					notify("Aperture decision request failed (fail closed; no retry or fallback).", "error");
+					notify(deadline.didTimeout() ? TIMEOUT_ERROR_MESSAGE : deadline.signal.aborted ? ABORTED_ERROR_MESSAGE : REQUEST_FAILED_MESSAGE, "error");
 					return;
-				}
-
+				} finally { deadline.cleanup(); }
+				if (deadline.didTimeout()) { notify(TIMEOUT_ERROR_MESSAGE, "error"); return; }
+				if (deadline.signal.aborted) { notify(ABORTED_ERROR_MESSAGE, "error"); return; }
 				const notice = formatDecisionNotice(validateDecisionResult(rawResult, endpoint));
 				notify(notice.text, notice.level);
 			},
