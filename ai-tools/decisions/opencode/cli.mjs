@@ -144,8 +144,20 @@ export function parseCliArgs(argv) {
   return { ok: true, personal, send, summary };
 }
 
+function hasExpectedOpenAIModel(response) {
+  return isRecord(response) &&
+    Object.hasOwn(response, "native") &&
+    isRecord(response.native) &&
+    Object.hasOwn(response.native, "openai") &&
+    isRecord(response.native.openai) &&
+    Object.hasOwn(response.native.openai, "model") &&
+    response.native.openai.model === POLICY.model;
+}
+
 export function validateDecisionResponse(response) {
-  if (!isRecord(response) || !Array.isArray(response.answers) || response.answers.length !== 2) return fail("invalid_response");
+  if (!hasExpectedOpenAIModel(response) || !Array.isArray(response.answers) || response.answers.length !== 2) {
+    return fail("invalid_response");
+  }
   const route = response.answers.find((item) => isRecord(item) && item.name === "route");
   const useful = response.answers.find((item) => isRecord(item) && item.name === "delegation_useful");
   if (!route || !useful) return fail("invalid_response");
