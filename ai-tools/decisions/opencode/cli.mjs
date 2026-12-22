@@ -185,12 +185,17 @@ export function createDecisionModel(baseURL = POLICY.baseURL) {
   return openai({ baseURL: resolved, apiKey: false }).decision(POLICY.model);
 }
 
+function resolveDefaultCwd() {
+  try { return process.cwd(); } catch { return null; }
+}
+
 export async function adviseDelegation({
   personal = false, send = false, summary,
-  env = process.env, cwd = process.cwd(),
+  env = process.env, cwd,
   baseURL, fetch: fetchImpl, signal, deadlineMs = POLICY.deadlineMs,
 } = {}) {
-  if (detectWorkSignals({ env, cwd })) return fail("work_context_refused");
+  const effectiveCwd = cwd === undefined ? resolveDefaultCwd() : cwd;
+  if (effectiveCwd === null || detectWorkSignals({ env, cwd: effectiveCwd })) return fail("work_context_refused");
   if (personal !== true || send !== true) return fail("missing_consent");
   if (!isValidSummary(summary)) return fail("invalid_input");
   const resolvedBaseURL = resolveBaseURL(baseURL);

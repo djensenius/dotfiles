@@ -5,7 +5,7 @@
   "type": "module",
   "description": "Manual opt-in advisory delegation helper using @opencode/ai OpenAI Decisions API.",
   "engines": {
-    "node": ">=20"
+    "node": ">=22.19.0"
   },
   "bin": {
     "opencode-decisions": "./cli.mjs"

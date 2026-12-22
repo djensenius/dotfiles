@@ -96,6 +96,13 @@ test("exact @opencode/ai 2.6.6 pin and static policy constants", () => {
   const sdkPkg = JSON.parse(readFileSync(new URL("../node_modules/@opencode/ai/package.json", import.meta.url), "utf8"));
   assert.equal(pkg.dependencies["@opencode/ai"], "2.6.6");
   assert.equal(sdkPkg.version, "2.6.6");
+  assert.equal(pkg.engines.node, ">=22.19.0");
+  const [major, minor, patch] = process.versions.node.split(".").map(Number);
+  assert.equal(
+    major > 22 || (major === 22 && (minor > 19 || (minor === 19 && patch >= 0))),
+    true,
+    `expected Node >= 22.19.0, got ${process.versions.node}`,
+  );
   assert.equal(POLICY.baseURL, "http://ai/v1");
   assert.equal(POLICY.route, "POST http://ai/v1/decisions");
   assert.equal(POLICY.model, "gpt-6-luna");
@@ -333,6 +340,7 @@ test("REAL native @opencode/ai SDK offline injected-fetch: exact POST /v1/decisi
       assert.equal(captured.method, "POST");
       assert.equal(captured.redirect, "error");
       assert.equal(captured.auth, undefined);
+      assert.deepEqual(Object.keys(captured.body).sort(), ["input", "model", "questions"]);
       assert.equal(captured.body.model, "gpt-6-luna");
       assert.deepEqual(captured.body.input, [{ role: "user", content: [{ type: "input_text", text: SUMMARY }] }]);
       assert.equal(captured.body.questions.length, 2);
@@ -397,6 +405,7 @@ test("REAL native @opencode/ai SDK over 127.0.0.1 ephemeral stub (real fetch): s
       assert.equal(received[0].method, "POST");
       assert.equal(received[0].url, "/v1/decisions");
       assert.equal(received[0].authorization, undefined);
+      assert.deepEqual(Object.keys(received[0].body).sort(), ["input", "model", "questions"]);
       assert.equal(received[0].body.model, "gpt-6-luna");
       assert.deepEqual(received[0].body.input, [{ role: "user", content: [{ type: "input_text", text: SUMMARY }] }]);
       assert.equal(received[0].body.questions.length, 2);
@@ -622,6 +631,63 @@ test("CLI subprocess fails closed cleanly on missing consent/work/invalid args a
     assert.equal(imported.stdout, "");
     assert.equal(imported.stderr, "");
   } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("REAL native @opencode/ai SDK request root body has exact keys model, input, questions", async () => {
+  const home = makeTempHome();
+  try {
+    let capturedBody;
+    const res = await adviseDelegation({
+      personal: true,
+      send: true,
+      summary: SUMMARY,
+      env: { HOME: home },
+      cwd: CLEAN_CWD,
+      fetch: async (input, init) => {
+        const rawBody = init?.body ?? (input instanceof Request ? await input.text() : undefined);
+        capturedBody = JSON.parse(typeof rawBody === "string" ? rawBody : Buffer.from(rawBody).toString("utf8"));
+        return new Response(JSON.stringify(makeWireResponse({ role: "worker" })), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      },
+    });
+    assert.equal(res.ok, true);
+    assert.deepEqual(Object.keys(capturedBody).sort(), ["input", "model", "questions"]);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("CLI subprocess fails closed with sanitized JSON when process.cwd() is deleted", () => {
+  const cliPath = new URL("../cli.mjs", import.meta.url);
+  const home = makeTempHome();
+  const ephemeralCwd = makeTempHome();
+  try {
+    const res = spawnSync("/bin/sh", [
+      "-c",
+      'cd "$1" && rmdir "$1" && exec "$2" "$3" --personal --send --summary "$4"',
+      "--",
+      ephemeralCwd,
+      process.execPath,
+      cliPath.pathname,
+      SUMMARY,
+    ], {
+      encoding: "utf8",
+      env: { PATH: process.env.PATH, HOME: home, OPENAI_API_KEY: "sk-synthetic-secret" },
+      timeout: 3000,
+    });
+    assert.equal(res.status, 1);
+    assert.equal(res.stderr, "");
+    const output = JSON.parse(res.stdout);
+    assert.equal(output.ok, false);
+    assert.equal(output.reason, "work_context_refused");
+    assert.equal(res.stdout.includes(SUMMARY), false);
+    assert.equal(res.stdout.includes("sk-synthetic-secret"), false);
+  } finally {
+    rmSync(ephemeralCwd, { recursive: true, force: true });
     rmSync(home, { recursive: true, force: true });
   }
 });

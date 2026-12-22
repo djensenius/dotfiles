@@ -11,15 +11,17 @@ Standalone, manual-only CLI helper using the published `@opencode/ai` SDK pinned
 
 ## Safety and Transport Contract
 
-- Fixed production route: `POST http://ai/v1/decisions` with model `gpt-6-luna` (no CLI or environment override).
+- **Plain HTTP to bare hostname `http://ai`:** Fixed production route is `POST http://ai/v1/decisions` with model `gpt-6-luna` (no CLI or environment override). Because this uses plain unencrypted HTTP to the bare hostname `ai`, the currently active network/tailnet, DNS search domains, and proxy settings determine which gateway receives the request. Every tailnet exposes its own `http://ai/v1`; if you are connected to a work tailnet, a `--personal --send` request will be sent to that work gateway.
+- **No tailnet selection or network auto-detection:** `--personal` does **not** select a tailnet, detect a work network, or perform any tailnet/network auto-detection (none is added by this helper). Before running with `--send`, the operator must verify that `ai` resolves to the intended personal endpoint/gateway and review DNS and proxy settings; never use this helper on an untrusted network.
+- **No TLS, authentication, ZDR, or retention guarantees:** This configuration itself does **not** add TLS encryption, authentication, zero-data-retention (ZDR), or data-retention guarantees. Transport protection exists only when traffic actually traverses the intended personal Tailscale tailnet.
 - `apiKey: false` suppresses ambient `OPENAI_API_KEY` and sends no `Authorization` header.
 - Never reads credential stores, OpenCode host config, MCP config, chat history, session files, or stdin.
-- Single bounded request: 10-second deadline (`10_000` ms), `redirect: "error"`, zero automatic retries, fail-closed on malformed responses or HTTP/provider errors, and zero fallback to direct cloud OpenAI, Jev, chat completions, or other models.
+- **Single time-bounded request (no response-body byte cap):** Enforces a 10-second deadline (`10_000` ms), `redirect: "error"`, zero automatic retries, fail-closed validation on malformed responses or HTTP/provider errors, and zero fallback to direct cloud OpenAI, Jev, chat completions, or other models. The SDK buffers the response body with **no response-body size cap** other than the 10-second deadline bound (assuming a trusted personal gateway); this helper does **not** claim responses are byte-bounded.
 - Output never echoes the raw summary or raw provider error diagnostics.
 
 ## Usage
 
-Requires Node.js >= 20 and local dependencies installed inside this directory only:
+Requires Node.js >= 22.19.0 (aligned with the repository AI stack baseline) and local dependencies installed inside this directory only:
 
 ```sh
 cd ai-tools/decisions/opencode
