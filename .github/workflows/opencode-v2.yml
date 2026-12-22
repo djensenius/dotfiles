@@ -34,15 +34,28 @@ jobs:
           test "$(uname -m)" = "x86_64"
           test "$(id -u)" != "0"
           sudo apt-get update -qq
+          if ! command -v add-apt-repository >/dev/null 2>&1; then
+            sudo apt-get install -y --no-install-recommends \
+              software-properties-common
+          fi
+          sudo add-apt-repository -y ppa:fish-shell/release-4
+          sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
             python3-tomlkit ruby ruby-psych fish
           # Linux sandbox tests restrict PATH to /usr/bin:/bin and invoke
           # /usr/bin/python3 directly; verify system Python imports tomlkit.
-          test "$(command -v python3)" = "/usr/bin/python3"
-          /usr/bin/python3 -c 'import tomlkit; print(tomlkit.__file__)'
+          /usr/bin/python3 --version
+          /usr/bin/python3 -c \
+            'import sys, tomlkit; print(sys.executable, tomlkit.__file__)'
           ruby -rpsych -rjson -e 'puts RbConfig.ruby'
           node --version
-          fish --version
+          fish_version="$(fish --version)"
+          echo "$fish_version"
+          version_re='^fish, version 4\.'
+          if [[ ! "$fish_version" =~ $version_re ]]; then
+            echo "Expected Fish major version 4, got: $fish_version" >&2
+            exit 1
+          fi
           bash --version | head -n 1
       # Note: Offline model/schema/config fixtures below validate expected
       # structures and preflight guards only; they are not full upstream
@@ -50,7 +63,7 @@ jobs:
       - name: Run full Linux sandbox suite
         run: |
           set -euo pipefail
-          python3 -B linux/tests/sandbox-test.py -v
+          /usr/bin/python3 -B linux/tests/sandbox-test.py -v
       - name: Run full Linux installer fixture suite
         run: |
           set -euo pipefail
@@ -58,15 +71,15 @@ jobs:
       - name: Run full Linux workstation plugins suite
         run: |
           set -euo pipefail
-          python3 -B linux/tests/workstation-plugins-test.py -v
+          /usr/bin/python3 -B linux/tests/workstation-plugins-test.py -v
       - name: Run full Linux local setup suite
         run: |
           set -euo pipefail
-          python3 -B linux/tests/setup-local-test.py -v
+          /usr/bin/python3 -B linux/tests/setup-local-test.py -v
       - name: Run OpenCode personal workstation guide suite
         run: |
           set -euo pipefail
-          python3 -B ai-tools/opencode/workstation.test.py -v
+          /usr/bin/python3 -B ai-tools/opencode/workstation.test.py -v
       - name: Isolated native Linux OpenCode v2.6.7 install and version smoke
         # Uses production linux/sandbox-config.py --install-opencode (downloads
         # official SHA-256-pinned v2.6.7 x64 baseline archive, SHA-256

@@ -671,10 +671,11 @@ installation; a dry run warns that those checks could not be performed.
 
 OpenCode V2 core loads only global `opencode.json` then `opencode.jsonc`,
 merging later ordinary settings over earlier ones. `config.json` is read only
-by the CLI updater for `update`/`autoupdate` preferences (and `$schema`) — it
-is not a third core config fallback and is never written or counted as a core
-config target by setup. Any non-updater settings in `config.json` are refused
-for manual migration to `opencode.json` or `opencode.jsonc`. Setup preserves
+by the CLI updater for `update`/`autoupdate` preferences (setup also tolerates
+`$schema` there) — it is not a third core config fallback and is never written
+or counted as a core config target by setup. Any other settings in
+`config.json` are refused for manual migration to `opencode.json` or
+`opencode.jsonc`. Setup preserves
 existing JSON/JSONC files and comments by writing native V2 configuration to
 the unused file of `opencode.json` and `opencode.jsonc`; if both exist and the
 validated native effective state does not already contain the required Aperture
@@ -710,9 +711,10 @@ so an earlier layer cannot hide a conflicting provider restriction or extra
 provider. Existing non-Aperture providers or conflicting policies are preserved
 untouched and refused for manual migration rather than overridden.
 
-Native V2 SDKs reject **any** presence of `authToken` alongside `apiKey`,
-including `null`, `false`, `0`, `""`, or `{env:...}`/`{file:...}`
-substitutions; setup refuses any `authToken` key across all three managed
+The native V2 Anthropic-compatible SDK rejects **any** presence of `authToken`
+alongside `apiKey` (including `null`, `false`, `0`, `""`, or
+`{env:...}`/`{file:...}` substitutions), while native OpenAI packages ignore
+it; setup conservatively refuses any `authToken` key across all three managed
 Aperture providers at provider level, model level (including user-added
 models), and V1 `options.authToken` without rewriting user data. Because V2
 model `variants` and request body overlays (`body`, `settings.body`,
