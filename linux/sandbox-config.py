@@ -3768,11 +3768,11 @@ def plan_opencode(config):
     if (not preserves_opencode_values(effective, expanded_effective, desired)
             or not preserves_opencode_values(expanded_effective, effective, desired)):
         fail("OpenCode environment substitution changes managed settings; resolve it before using --aperture")
+    check_opencode_auth_headers(effective)
+    check_opencode_auth_headers(expanded_effective)
     if contains_opencode_values(effective, desired) and highest_v1_managed < highest_v2_managed:
         if not contains_opencode_values(expanded_effective, desired):
             fail("OpenCode environment substitution changes managed settings; resolve it before using --aperture")
-        check_opencode_auth_headers(effective)
-        check_opencode_auth_headers(expanded_effective)
         return snapshots, None
     for index in reversed(range(len(paths))):
         path = paths[index]

@@ -4229,6 +4229,125 @@ assert os.umask(0o777) == 0o777
         self.assertEqual(source.read_text(), '{"username":"keep"}\n')
         self.assertEqual(updater.read_text(), '{"update":"disable"}\n')
 
+    def test_opencode_v2_occupied_files_effective_header_validation_before_capacity(self):
+        module = self.claude_module()
+        config_root = self.home / ".config"
+        root = config_root / "opencode"
+        root.mkdir(parents=True)
+        early, late = root / "opencode.json", root / "opencode.jsonc"
+        model = "alibaba/qwen3.8-max"
+
+        def run_occupied(early_text, late_text, *, env_extra=None, pattern=None):
+            early.write_text(early_text)
+            late.write_text(late_text)
+            env = {**self.env, **(env_extra or {})}
+            try:
+                with mock.patch.dict(os.environ, env, clear=True):
+                    if pattern is not None:
+                        with self.assertRaisesRegex(ValueError, pattern) as caught:
+                            module.plan_opencode(config_root)
+                        self.assertNotIn("fixture-secret", str(caught.exception))
+                    else:
+                        _, pending = module.plan_opencode(config_root)
+                        self.assertIsNone(pending)
+                self.assertEqual(early.read_text(), early_text)
+                self.assertEqual(late.read_text(), late_text)
+                self.assertFalse((root / "config.json").exists())
+                self.assertEqual(set(root.iterdir()), {early, late})
+            finally:
+                for path in (early, late):
+                    if path.exists():
+                        path.unlink()
+
+        for provider in ("aperture-anthropic", "aperture-openai", "aperture-openai-compatible"):
+            native = "x-api-key" if provider == "aperture-anthropic" else "Authorization"
+            expected = "not-required" if provider == "aperture-anthropic" else "Bearer not-required"
+
+            # 1. Conflicting effective auth headers on incomplete occupied files beat generic two-file capacity error.
+            with self.subTest(provider=provider, category="raw-auth-conflict"):
+                run_occupied(
+                    json.dumps({"providers": {provider: {"headers": {native: expected}}}}),
+                    json.dumps({"providers": {provider: {"headers": {native: "fixture-secret"}}}}),
+                    pattern=f"Conflicting OpenCode authentication headers for {provider}/",
+                )
+
+            # 2. Invalid effective model HTTP headers on incomplete occupied files beat capacity error.
+            with self.subTest(provider=provider, category="raw-model-http"):
+                run_occupied(
+                    json.dumps({"providers": {provider: {"models": {
+                        model: {"headers": {"X-Fixture": "valid", "X-Latin": "é"}}}}}}),
+                    json.dumps({"providers": {provider: {"models": {
+                        model: {"headers": {"X-Fixture": "fixture-secret\nvalue"}}}}}}),
+                    pattern=f"Invalid OpenCode model headers for {provider}/{model}",
+                )
+
+            # 3. Invalid effective provider headers on incomplete occupied files beat capacity error.
+            for shape, first, second in (
+                ("non-dict", None, "fixture-secret"),
+                ("override-non-string", {"X-Custom": "valid"}, {"X-Custom": False}),
+                ("inherited-non-string", {"X-Custom": False}, {"X-Other": "valid"}),
+            ):
+                with self.subTest(provider=provider, category=f"raw-provider-{shape}"):
+                    run_occupied(
+                        json.dumps({"providers": {provider: {"headers": first}}}),
+                        json.dumps({"providers": {provider: {"headers": second}}}),
+                        pattern=f"Invalid OpenCode provider headers for {provider}",
+                    )
+
+            # 4. Expanded effective headers via {env:...} on incomplete occupied files beat capacity error.
+            with self.subTest(provider=provider, category="expanded-provider-http"):
+                run_occupied(
+                    json.dumps({"providers": {provider: {"headers": {"X-Custom": "{env:BAD_HEADER}"}}}}),
+                    json.dumps({"username": "second"}),
+                    env_extra={"BAD_HEADER": "fixture-secret\\ninvalid"},
+                    pattern=f"Invalid OpenCode provider headers for {provider}",
+                )
+            with self.subTest(provider=provider, category="expanded-model-http"):
+                run_occupied(
+                    json.dumps({"providers": {provider: {"models": {
+                        model: {"headers": {"X-Custom": "{env:BAD_HEADER}"}}}}}}),
+                    json.dumps({"username": "second"}),
+                    env_extra={"BAD_HEADER": "fixture-secret\\ninvalid"},
+                    pattern=f"Invalid OpenCode model headers for {provider}/{model}",
+                )
+            with self.subTest(provider=provider, category="expanded-auth-conflict"):
+                run_occupied(
+                    '{"username":"ok",\n// {env:INJECT_AUTH}\n"theme":"dark"}',
+                    json.dumps({"providers": {provider: {"headers": {"X-Ok": "valid"}}}}),
+                    env_extra={
+                        "INJECT_AUTH": f'\n"providers":{{"{provider}":{{"headers":{{"{native}":"fixture-secret"}}}}}},',
+                    },
+                    pattern=f"Conflicting OpenCode authentication headers for {provider}/",
+                )
+
+            # 5. Control: safe effective headers on incomplete occupied files still hit two-file capacity refusal.
+            with self.subTest(provider=provider, category="control-safe-partial-no-slot"):
+                run_occupied(
+                    json.dumps({"providers": {provider: {
+                        "headers": {native: "fixture-secret"},
+                        "models": {model: {"headers": {"X-Fixture": "bad\nvalue", "X-Latin": "é"}}},
+                    }}}),
+                    json.dumps({"providers": {provider: {
+                        "headers": {native: expected},
+                        "models": {model: {"headers": {"X-Fixture": " \tvalid\r\n"}}},
+                    }}}),
+                    pattern=r"Both OpenCode V2 global config files \(opencode\.json and opencode\.jsonc\) exist",
+                )
+
+            # 6. Control: complete effective config with safe overriding headers remains an idempotent no-op.
+            with self.subTest(provider=provider, category="control-complete-safe-noop"):
+                full = self.opencode_full_desired()
+                full["providers"][provider]["headers"] = {native: expected}
+                full["providers"][provider]["models"][model]["headers"] = {"X-Fixture": " \tvalid\r\n"}
+                run_occupied(
+                    json.dumps({"providers": {provider: {
+                        "headers": {native: "fixture-secret"},
+                        "models": {model: {"headers": {"X-Fixture": "bad\nvalue", "X-Latin": "é"}}},
+                    }}}),
+                    json.dumps(full),
+                    pattern=None,
+                )
+
     def test_opencode_aperture_catalog_and_opt_out(self):
         self.configure("--apply")
         root = self.home / ".config/opencode"
