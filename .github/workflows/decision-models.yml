@@ -72,8 +72,8 @@ jobs:
             --test-reporter=tap --test-reporter-destination="$tap_log" \
             ai-tools/decisions/aperture.test.ts \
             ai-tools/decisions/aperture-loopback.test.ts
-          grep -qx '# tests 15' "$tap_log"
-          grep -qx '# pass 15' "$tap_log"
+          grep -qx '# tests 19' "$tap_log"
+          grep -qx '# pass 19' "$tap_log"
           grep -qx '# fail 0' "$tap_log"
           grep -qx '# cancelled 0' "$tap_log"
           grep -qx '# skipped 0' "$tap_log"
@@ -97,8 +97,8 @@ jobs:
             --test-reporter=spec --test-reporter-destination=stdout \
             --test-reporter=tap --test-reporter-destination="$tap_log" \
             ./tests/opencode-decisions.test.mjs
-          grep -qx '# tests 9' "$tap_log"
-          grep -qx '# pass 9' "$tap_log"
+          grep -qx '# tests 11' "$tap_log"
+          grep -qx '# pass 11' "$tap_log"
           grep -qx '# fail 0' "$tap_log"
           grep -qx '# cancelled 0' "$tap_log"
           grep -qx '# skipped 0' "$tap_log"

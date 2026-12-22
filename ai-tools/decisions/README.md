@@ -86,10 +86,14 @@ for full output schema and details):
     pinned to `http://ai/v1`, inherited headers stripped, placeholder
     `apiKey: "not-required"`, and a per-call `fetch` wrapper enforcing
     `redirect: "error"` (actual observed route pinning and `307`/`308` redirect
-    refusal are proved by the native Pi 1.10 loopback tests; `onPayload` is
-    defence-in-depth only and does not protect against HTTP redirects).
+    refusal with zero requests to the redirect target are proved by the native
+    Pi 1.10 loopback tests; `onPayload` is defence-in-depth only and does not
+    protect against HTTP redirects).
   - OpenCode SDK CLI uses `openai({ baseURL: "http://ai/v1", apiKey: false })`
-    so no `Authorization` header is sent, and enforces `redirect: "error"`.
+    so no `Authorization` header is sent, enforces `redirect: "error"`, and
+    verifies exact native SDK upstream model identity
+    (`response.native.openai.model === "gpt-6-luna"`, failing closed on any
+    mismatch, suffix/alias variant, or missing/invalid native OpenAI metadata).
 - **Fixed text-only advisory questions**: both send only the short text summary
   with two fixed advisory questions: a `route` choice over `scout`, `planner`,
   `worker`, `reviewer`, and a companion `delegation_useful` boolean/predicate.
@@ -98,10 +102,10 @@ for full output schema and details):
     retries, and atomic response validation.
   - Any missing consent flag, `--work` flag, unknown/duplicate flag,
     empty/oversized summary, work-context signal, provider/HTTP error,
-    timeout/abort, or malformed response fails closed with sanitized messages
-    (never echoing raw unknown flags, summaries, or upstream error bodies) and
-    **never falls back** to direct cloud OpenAI, Jev, chat completions, or
-    another model.
+    timeout/abort, mismatched/missing upstream model identity, or malformed
+    response fails closed with sanitized messages (never echoing raw unknown
+    flags, summaries, or upstream error bodies) and **never falls back** to
+    direct cloud OpenAI, Jev, chat completions, or another model.
   - Note: the `@opencode/ai` SDK buffers HTTP response bodies with no byte cap
     other than the 10-second deadline (see [`opencode/README.md`](./opencode/README.md)).
 - **Advisory only**: output explicitly identifies Aperture as the route (and
@@ -149,7 +153,7 @@ register or alter providers, or intercept requests via lifecycle hooks. Prefer
 
 ## Combined Offline Testing and CI
 
-All 24 tests run completely offline against synthetic data and local loopback
+All 30 tests run completely offline against synthetic data and local loopback
 stubs only (zero live Aperture or external gateway requests).
 
 ### 1. Pi Unit + Native Pi 1.10 RPC Loopback Tests (19 tests)
@@ -177,14 +181,17 @@ PI_OFFLINE=1 PI_TELEMETRY=0 node --test --test-reporter=spec \
   ai-tools/decisions/aperture-loopback.test.ts
 ```
 
-### 2. OpenCode SDK Offline Tests (9 tests)
+### 2. OpenCode SDK Offline Tests (11 tests)
 
 - Real `@opencode/ai@2.6.6` SDK tests
   ([`opencode/tests/opencode-decisions.test.mjs`](./opencode/tests/opencode-decisions.test.mjs),
-  9 tests): injected `fetch` and ephemeral `127.0.0.1` loopback stub covering
+  11 tests): injected `fetch` and ephemeral `127.0.0.1` loopback stub covering
   exact pin, consent/work guards, `POST /v1/decisions` request shape, absent
   `Authorization` header, zero retries, redirect/timeout fail-closed handling,
-  atomic validation, and side-effect-free CLI/module behavior.
+  exact native SDK `response.native.openai.model === "gpt-6-luna"` validation
+  (failing closed on mismatched, suffixed/aliased, or missing/invalid native
+  OpenAI model metadata with sanitized output), atomic validation, and
+  side-effect-free CLI/module behavior.
 
 ```sh
 cd ai-tools/decisions/opencode
@@ -200,5 +207,5 @@ runs on `pull_request` for `ai-tools/decisions/**` and its own workflow file
 SHA-256-verifies the official Pi `1.10.0` `linux-x64` release archive into
 `RUNNER_TEMP`, prepends the verified archive's `pi/` directory to `PATH` and
 asserts `which pi` resolves to it, runs isolated `npm ci --ignore-scripts` in
-`ai-tools/decisions/opencode`, and executes all 15 Pi tests and all 9 OpenCode
-SDK tests with zero skips.
+`ai-tools/decisions/opencode`, and executes all 19 Pi tests and all 11 OpenCode
+SDK tests (30 combined) with zero skips.
