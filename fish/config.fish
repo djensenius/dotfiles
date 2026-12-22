@@ -35,9 +35,11 @@ if command -q mise
     # Avoid mise's default prompt hook; update once on startup and again only after cd.
     mise activate fish --no-hook-env | source
     mise hook-env -s fish | source
+    functions -q __dotfiles_brew_before_mise_shims; and __dotfiles_brew_before_mise_shims
 
     function __mise_cd_hook --on-variable PWD --description 'Update mise environment when changing directories'
         mise hook-env -s fish | source
+        functions -q __dotfiles_brew_before_mise_shims; and __dotfiles_brew_before_mise_shims
     end
 end
 
@@ -59,19 +61,39 @@ end
 
 if status is-interactive
     # Prompt and tools that hook into the interactive shell
-    command -q starship; and starship init fish | source
+    if set -l starship_bin (command -s starship)
+        "$starship_bin" init fish | source
+    end
     command -q zoxide; and zoxide init fish | source
-    command -q fzf; and fzf --fish | source
-
-    # Atuin (login once on Codespaces; then init every interactive shell)
-    if command -q atuin
-        if test -d /workspaces; and test -x ~/.cargo/bin/atuin
-            # Check if already logged in by looking for Username in status
-            if not ~/.cargo/bin/atuin status | grep -q "Username:"
-                ~/.cargo/bin/atuin login -u $ATUIN_USERNAME -p $ATUIN_PASSWORD -k $ATUIN_KEY
+    if command -q fzf
+        if set -l fzf_init (fzf --fish 2>/dev/null); and test (count $fzf_init) -gt 0
+            if test "$__dotfiles_atuin_bind_ctrl_r" = 1
+                string join \n -- $fzf_init | FZF_CTRL_R_COMMAND="" source
+            else
+                string join \n -- $fzf_init | source
             end
+        else if functions -q fzf_key_bindings
+            fzf_key_bindings
         end
-        atuin init fish | source
+    end
+
+    # Atuin (login once on Codespaces; then init once per interactive shell)
+    if command -q atuin
+        if not set -q __dotfiles_atuin_initialized
+            if test -d /workspaces; and test -x ~/.cargo/bin/atuin
+                # Check if already logged in by looking for Username in status
+                if not ~/.cargo/bin/atuin status | grep -q "Username:"
+                    ~/.cargo/bin/atuin login -u $ATUIN_USERNAME -p $ATUIN_PASSWORD -k $ATUIN_KEY
+                end
+            end
+            if set -l atuin_init (atuin init fish); and test (count $atuin_init) -gt 0
+                and string join \n -- $atuin_init | source
+                set -g __dotfiles_atuin_initialized 1
+                __dotfiles_atuin_key_bindings record
+            end
+        else
+            __dotfiles_atuin_key_bindings apply
+        end
     end
 
     # Optional extra plugin

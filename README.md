@@ -1192,6 +1192,9 @@ This dotfiles collection includes configurations for:
 ### [atuin](https://atuin.sh) ([repo](https://github.com/ellie/atuin))
 Atuin is a powerful and customizable shell history manager.
 - **Directory**: `atuin/`
+- **Fish key bindings & init**: Requires Fish 4.x. Interactive Fish shells load `fzf` first and run `atuin init fish` once per session in `fish/config.fish`, avoiding duplicate history/index hooks on reload. `fish/functions/fish_user_key_bindings.fish` keeps Atuin's authoritative Fish 4 `Ctrl-R`/`Up` bindings alongside `fzf`'s `Ctrl-T`/`Alt-C` file and directory shortcuts across keymap switches and reloads, while honoring `ATUIN_NOBIND` and Atuin's `bind_ctrl_r` / `bind_up_arrow` settings (retaining `fzf` history when Atuin opts out or is absent). Atuin's binding choices are captured at shell startup, so changing `ATUIN_NOBIND` or Atuin's `bind_ctrl_r` / `bind_up_arrow` options requires a new Fish shell because reloading `fish/config.fish` reapplies the recorded bindings without re-reading Atuin's config.
+- **Stale PATH check**: After updating Atuin or switching install sources (Homebrew on macOS vs. mise on Linux), restart into a fresh interactive shell and check `command -v atuin` and `atuin --version` before changing PATH policy.
+- **AI / Threads vs. quick command fixes**: Atuin 18.29's AI/Threads feature (`atuin threads resume`, MCP/interrupt tooling) is not a replacement for quick command-error fixes; command correction remains separately wired as the optional `pay-respects` integration when installed. Older Atuin releases (for example v18.16's `crates/atuin-ai/src/commands/init.rs`) bound `?` at an empty Fish prompt to `atuin ai inline --hook`, whereas Atuin 18.29 (`crates/atuin/src/command/client/init.rs`) no longer binds `?` even when `[ai]` is enabled.
 
 ### [bat](https://github.com/sharkdp/bat)
 Bat is a cat clone with syntax highlighting and Git integration.
@@ -1254,6 +1257,7 @@ Fd is a simple, fast and user-friendly alternative to find.
 ### [Fish](https://fishshell.com) ([repo](https://github.com/fish-shell/fish-shell))
 Fish is a smart and user-friendly command line shell.
 - **Directory**: `fish/`
+- **Homebrew vs. mise shim PATH ordering**: After startup `mise hook-env` and each directory-change `__mise_cd_hook`, `fish/functions/__dotfiles_brew_before_mise_shims.fish` moves an existing `$HOMEBREW_PREFIX/bin` immediately ahead of mise's `shims` directory when shims precede it, without displacing active mise runtime/install paths or user/project paths. This keeps Homebrew-managed CLI tools (such as `starship`, `zoxide`, `fzf`, and `atuin`) off slow mise shims while leaving Linux/no-Homebrew hosts unchanged.
 
 ### [gh](https://cli.github.com) ([repo](https://github.com/cli/cli))
 Gh is GitHub’s official command line tool.
