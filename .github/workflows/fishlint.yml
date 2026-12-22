@@ -50,5 +50,7 @@ jobs:
               exit 1
             fi
           done
+      - name: 'Test Fish Homebrew vs mise Shims PATH Ordering'
+        run: python3 -B fish/tests/brew-before-mise-shims-test.py
       - name: 'Test Fish Atuin and fzf Key Bindings'
         run: python3 -B fish/tests/atuin-fzf-keybindings-test.py

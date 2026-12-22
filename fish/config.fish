@@ -35,9 +35,11 @@ if command -q mise
     # Avoid mise's default prompt hook; update once on startup and again only after cd.
     mise activate fish --no-hook-env | source
     mise hook-env -s fish | source
+    functions -q __dotfiles_brew_before_mise_shims; and __dotfiles_brew_before_mise_shims
 
     function __mise_cd_hook --on-variable PWD --description 'Update mise environment when changing directories'
         mise hook-env -s fish | source
+        functions -q __dotfiles_brew_before_mise_shims; and __dotfiles_brew_before_mise_shims
     end
 end
 
@@ -59,7 +61,9 @@ end
 
 if status is-interactive
     # Prompt and tools that hook into the interactive shell
-    command -q starship; and starship init fish | source
+    if set -l starship_bin (command -s starship)
+        "$starship_bin" init fish | source
+    end
     command -q zoxide; and zoxide init fish | source
     if command -q fzf
         if set -l fzf_init (fzf --fish 2>/dev/null); and test (count $fzf_init) -gt 0
