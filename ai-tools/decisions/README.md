@@ -1,14 +1,36 @@
-# Pi Aperture Decision Extension (Opt-In, Personal-Only)
+# Opt-In Aperture Decision Integrations (Personal-Only, Advisory)
 
-`ai-tools/decisions/aperture.ts` is an opt-in, manually loaded Pi extension that
-provides a single human-invoked slash command for advisory delegation triage
-using Pi's native OpenAI Decisions classifier adapter (`openai/gpt-6-luna`,
-`api: "openai-decisions"`) routed to Aperture (`http://ai/v1/decisions`).
+`ai-tools/decisions/` contains two opt-in, manually invoked advisory delegation
+helpers targeting Aperture (`POST http://ai/v1/decisions`, model `gpt-6-luna`).
+They live under `ai-tools/decisions/` rather than `ai-tools/extensions/` or
+`ai-tools/bin/` so the repository installer does **not** auto-link, auto-enable,
+or install an engine for them.
 
-It lives under `ai-tools/decisions/` rather than `ai-tools/extensions/` so the
-repository installer does not auto-link or auto-enable it.
+## Components
 
-## Usage
+1. **Pi Aperture Decision Extension** ([`aperture.ts`](./aperture.ts)): manually
+   loaded Pi slash command (`/aperture-decision`) using Pi's native OpenAI
+   Decisions classifier adapter (`openai/gpt-6-luna`, `api: "openai-decisions"`).
+2. **OpenCode SDK Manual Decision CLI** ([`opencode/README.md`](./opencode/README.md),
+   [`opencode/cli.mjs`](./opencode/cli.mjs)): standalone manual CLI using the
+   published `@opencode/ai` SDK pinned to `2.6.6`
+   (`openai({ baseURL: "http://ai/v1", apiKey: false }).decision("gpt-6-luna")`).
+   - **SDK helper only — not an OpenCode host plugin:** this package does not
+     install an OpenCode engine, register an OpenCode provider or model, add a
+     host plugin or tool, or claim OpenCode host-plugin compatibility.
+     Registering a decision model in the OpenCode host can enable its built-in
+     model-callable `classify` tool, which this standalone CLI intentionally
+     avoids.
+
+## Combined Usage
+
+Before sending anything with either helper, verify that plain HTTP
+`http://ai/v1` resolves to your intended personal tailnet Aperture host (see the
+boundary and transport caveats below). Both helpers require **both**
+`--personal` and `--send` on every invocation and accept only a short,
+non-sensitive text summary (at most 4096 UTF-8 bytes).
+
+### 1. Pi Extension (`/aperture-decision`)
 
 Load the extension explicitly with `--no-extensions` (recommended default) so
 no ambient extensions run in the same Pi process:
@@ -17,11 +39,7 @@ no ambient extensions run in the same Pi process:
 pi --no-extensions -e ai-tools/decisions/aperture.ts
 ```
 
-Before sending anything, verify that plain HTTP `http://ai/v1` resolves to your
-intended tailnet Aperture host (see the boundary caveats below).
-
-Run the manual slash command with **both** explicit consent flags and a short,
-non-sensitive text summary (at most 4096 UTF-8 bytes):
+Run the manual slash command:
 
 ```text
 /aperture-decision --personal --send Locate existing tests for feature X before planning
@@ -33,46 +51,79 @@ Use `--` before summaries that begin with a hyphen:
 /aperture-decision --personal --send -- Investigate -v flag parsing in CLI tests
 ```
 
-## What It Does (and Does Not Do)
+### 2. OpenCode SDK CLI (`ai-tools/decisions/opencode/cli.mjs`)
 
-- **Manual slash command only**: registers only `/aperture-decision`. It does
-  not register model-callable tools, providers, virtual models, or lifecycle
-  hooks, and it does not enable `codemode`.
-- **Pinned native adapter**: looks up `classifier/openai/gpt-6-luna` with
-  `api: "openai-decisions"` and calls `ctx.modelRegistry.classify()` on a
-  per-call clone whose `baseUrl` is pinned to `http://ai/v1` (resulting in
-  `POST http://ai/v1/decisions`). Inherited model and provider headers are
-  dropped, `apiKey: "not-required"` is passed explicitly so ambient
-  `OPENAI_API_KEY` or `auth.json` credentials are not used, `maxRetries` is
-  `0`, and an explicit 10-second `AbortController` deadline combined with
-  `ctx.signal` aborts stalled requests. Actual observed route pinning is proved
-  by the real Pi 1.10 loopback stub tests (the `onPayload` callback is
-  defence-in-depth and its invocation inside Pi is not claimed as proved).
-- **Fixed text-only payload**: sends only `{ summary }` with two fixed advisory
-  questions: a `choice` over `scout`, `planner`, `worker`, `reviewer`, and a
-  companion `bool` (`delegation_useful`). It never reads or uploads session
-  transcripts, files, history, images, or environment state.
-- **Fail closed, no fallback**: rejects missing consent flags, `--work`,
-  unknown or duplicate flags, empty/oversized summaries, missing or mismatched
-  catalog models, provider errors, timeouts/aborts, and invalid response
-  contracts with fixed sanitized error messages (never echoing raw unknown
-  flags or upstream error bodies) and without retrying or falling back to a
-  second model or direct OpenAI.
-- **Advisory only**: output explicitly names the Aperture route alongside Pi's
-  `openai/gpt-6-luna` adapter identity. Probabilities are advisory scores, **not
-  calibrated accuracy guarantees**. The command never launches agents or
-  changes CI, permissions, review, or merge gates/actions.
-- **No ZDR claim**: this extension makes **no Zero Data Retention (ZDR)** claim.
+Install local dependencies inside `ai-tools/decisions/opencode/` only (requires
+Node.js `>= 22.19.0`, aligned with the repository AI stack baseline):
+
+```sh
+cd ai-tools/decisions/opencode
+CACHE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/opencode-decisions-npm-cache.XXXXXX")"
+npm ci --ignore-scripts --cache "$CACHE_DIR"
+rm -rf "$CACHE_DIR"
+```
+
+Run the standalone CLI explicitly (see [`opencode/README.md`](./opencode/README.md)
+for full output schema and details):
+
+```sh
+./cli.mjs --personal --send --summary "Locate existing tests for feature X before planning"
+```
+
+## Shared Safety Contract and Behavior
+
+- **Manual invocation only**:
+  - Pi extension registers only `/aperture-decision` — no model-callable tools,
+    providers, virtual models, lifecycle hooks, or `codemode`.
+  - OpenCode SDK helper is a standalone CLI only — not an OpenCode host plugin,
+    provider, model registration, or model-callable tool.
+- **Pinned route and credential suppression**:
+  - Both pin `POST http://ai/v1/decisions` with model `gpt-6-luna` and never
+    use ambient `OPENAI_API_KEY`, `auth.json`, credential stores, chat history,
+    session transcripts, files, images, or stdin.
+  - Pi extension looks up `classifier/openai/gpt-6-luna` (`api: "openai-decisions"`)
+    and calls `ctx.modelRegistry.classify()` on a per-call clone with `baseUrl`
+    pinned to `http://ai/v1`, inherited headers stripped, and placeholder
+    `apiKey: "not-required"` (actual observed route pinning is proved by the
+    native Pi 1.10 loopback tests; `onPayload` is defence-in-depth and its
+    invocation inside Pi is not claimed as proved).
+  - OpenCode SDK CLI uses `openai({ baseURL: "http://ai/v1", apiKey: false })`
+    so no `Authorization` header is sent, and enforces `redirect: "error"`.
+- **Fixed text-only advisory questions**: both send only the short text summary
+  with two fixed advisory questions: a `route` choice over `scout`, `planner`,
+  `worker`, `reviewer`, and a companion `delegation_useful` boolean/predicate.
+- **Fail closed, zero retries, no automatic fallback**:
+  - Both enforce a single 10-second `AbortController` deadline, zero automatic
+    retries, and atomic response validation.
+  - Any missing consent flag, `--work` flag, unknown/duplicate flag,
+    empty/oversized summary, work-context signal, provider/HTTP error,
+    timeout/abort, or malformed response fails closed with sanitized messages
+    (never echoing raw unknown flags, summaries, or upstream error bodies) and
+    **never falls back** to direct cloud OpenAI, Jev, chat completions, or
+    another model.
+  - Note: the `@opencode/ai` SDK buffers HTTP response bodies with no byte cap
+    other than the 10-second deadline (see [`opencode/README.md`](./opencode/README.md)).
+- **Advisory only**: output explicitly identifies Aperture as the route (and
+  for Pi, also discloses Pi's `openai/gpt-6-luna` adapter identity).
+  Probabilities are advisory scores, **not calibrated accuracy guarantees**.
+  Neither helper launches agents, mutates sessions, or changes CI, permissions,
+  review, or merge gates/actions.
+- **No ZDR claim**: neither integration makes a **Zero Data Retention (ZDR)**
+  claim, nor adds TLS, authentication, or retention guarantees beyond the
+  operator's verified personal Tailscale tailnet.
 
 ## Personal-Only Opt-In Boundary (No Work Support; Not a Security Boundary)
 
 Work profiles are **not supported**. Each invocation requires explicit
-`--personal` and `--send` flags, and positively rejects:
+`--personal` and `--send` flags, and positively rejects known work signals,
+including:
 
-- `--work` (and `--work=...` / `--profile=work`) command flags,
+- `--work` (and `--work=...`; Pi also rejects `--profile=work`),
 - non-personal profile environment variables (`PI_PROFILE`, `DOTFILES_PROFILE`,
-  `AI_PROFILE`, `PI_WORK_PROFILE`),
-- known work Pi directory segments (`work`, `pi-work`, `.pi-work`), and
+  `AI_PROFILE`, and Pi's `PI_WORK_PROFILE` / SDK's `OPENCODE_PROFILE`,
+  `WORK_CONTEXT`, `IS_WORK`, `CODESPACES`),
+- known work directories (`work`, `pi-work`, `.pi-work`; SDK also checks
+  `/workspaces` and work-named config paths), and
 - `$HOME/.pi/profiles/selection.json` when present with
   `selectedProfile: "work"` or with a malformed, symlinked, unreadable, or
   unknown marker schema (`schemaVersion !== 1` or `selectedProfile !== "personal"`).
@@ -81,41 +132,66 @@ Explicit `--personal` represents user intent only. Because profiles (#589) are
 not finalized/merged here, these checks are a **best-effort personal-only
 opt-in guard**, **not** an authority, OS, sandbox, or DLP security boundary.
 
-**Ambient trusted extensions are not a security boundary**: loading this
-extension alongside other extensions (without `--no-extensions`) runs them in
-the same Pi process, where another extension can inspect the summary, register
-or alter providers, or intercept requests via lifecycle hooks. Per-call
-`baseUrl` pinning, header stripping, and the `onPayload` check defend against
-accidental rerouting, not a hostile or compromised extension in the same
-process. Prefer `pi --no-extensions -e ai-tools/decisions/aperture.ts`.
-
 **Plain HTTP short hostname (`http://ai/v1`)**: Aperture is addressed by the
-short hostname `ai` over plain HTTP. Off the intended tailnet or under a
-different DNS search domain, `ai` could resolve to another host and transmit
-the summary in cleartext. Verify your tailnet and DNS resolution before using
-`--send`.
+short hostname `ai` over plain unencrypted HTTP. `--personal` does **not**
+select a tailnet or detect a work network. On a work tailnet, off your intended
+personal tailnet, or under a different DNS search domain or proxy, `ai` could
+resolve to a work gateway or another host and transmit the summary in
+cleartext. Verify tailnet, DNS, and proxy settings before using `--send`.
 
-## Tests
+**Pi ambient trusted extensions are not a security boundary**: loading
+`aperture.ts` alongside other extensions (without `--no-extensions`) runs them
+in the same Pi process, where another extension can inspect the summary,
+register or alter providers, or intercept requests via lifecycle hooks. Prefer
+`pi --no-extensions -e ai-tools/decisions/aperture.ts`.
 
-Unit tests (fake Pi harness; verifies registration surface, consent/work
-guards, non-echoing unknown-flag errors, loopback-only deadline test seam,
-explicit `AbortController` + `ctx.signal` combination, per-call cloning, header
-stripping, and atomic result validation):
+## Combined Offline Testing and CI
+
+All 24 tests run completely offline against synthetic data and local loopback
+stubs only (zero live Aperture or external gateway requests).
+
+### 1. Pi Unit + Native Pi 1.10 RPC Loopback Tests (15 tests)
+
+- Unit tests ([`aperture.test.ts`](./aperture.test.ts), 11 tests): fake Pi
+  harness covering registration surface, consent/work guards, non-echoing
+  errors, loopback-only deadline seam, `AbortController` + `ctx.signal`,
+  per-call cloning, header stripping, and atomic result validation.
+- Native Pi 1.10 loopback tests
+  ([`aperture-loopback.test.ts`](./aperture-loopback.test.ts), 4 tests): runs
+  the `pi` binary in isolated RPC mode (`--offline`, `--no-mcp`, `--no-tools`,
+  `--no-extensions`, fresh `HOME`/`agent` directories, loopback stub + local
+  `HTTP(S)_PROXY` spy) verifying exact `POST /v1/decisions` traffic, zero
+  startup/refusal traffic, zero LLM chat turns, zero retries, native deadline
+  abort, and zero proxy-spy hits (note: the proxy spy observes proxy-aware
+  HTTP(S) traffic only and is not an OS-level network or DLP proof).
 
 ```sh
-node --test ai-tools/decisions/aperture.test.ts
+PI_OFFLINE=1 PI_TELEMETRY=0 node --test --test-reporter=spec \
+  ai-tools/decisions/aperture.test.ts \
+  ai-tools/decisions/aperture-loopback.test.ts
 ```
 
-Native Pi 1.10 loopback integration tests (runs the installed `pi` binary in
-isolated RPC mode with fresh `HOME`/`agent` directories, `--offline`,
-`--no-mcp`, `--no-tools`, `--no-extensions`, no ambient keys, and a loopback
-stub + local `HTTP(S)_PROXY` spy to verify exact `POST /v1/decisions` traffic
-on the loopback stub, zero requests to the stub on startup or refused calls,
-zero LLM chat turns, zero error retries, native `AbortController` deadline
-abort against a stalled loopback stub, and zero hits on the local proxy spy—the
-proxy spy only observes proxy-aware HTTP(S) traffic and is not an OS-level
-network or DLP proof):
+### 2. OpenCode SDK Offline Tests (9 tests)
+
+- Real `@opencode/ai@2.6.6` SDK tests
+  ([`opencode/tests/opencode-decisions.test.mjs`](./opencode/tests/opencode-decisions.test.mjs),
+  9 tests): injected `fetch` and ephemeral `127.0.0.1` loopback stub covering
+  exact pin, consent/work guards, `POST /v1/decisions` request shape, absent
+  `Authorization` header, zero retries, redirect/timeout fail-closed handling,
+  atomic validation, and side-effect-free CLI/module behavior.
 
 ```sh
-node --test ai-tools/decisions/aperture-loopback.test.ts
+cd ai-tools/decisions/opencode
+node --check ./cli.mjs
+node --test --test-reporter=spec ./tests/opencode-decisions.test.mjs
 ```
+
+### 3. CI Workflow
+
+[`.github/workflows/decision-models.yml`](../../.github/workflows/decision-models.yml)
+runs on `pull_request` for `ai-tools/decisions/**` and its own workflow file
+(plus `workflow_dispatch`) on `ubuntu-latest` with Node 24, downloads and
+SHA-256-verifies the official Pi `1.10.0` `linux-x64` release archive into
+`RUNNER_TEMP`, isolates `PATH` to the verified archive's `pi/` directory, runs
+isolated `npm ci --ignore-scripts` in `ai-tools/decisions/opencode`, and
+executes all 15 Pi tests and all 9 OpenCode SDK tests with zero skips.
