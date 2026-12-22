@@ -1,0 +1,181 @@
+---
+name: OpenCode V2 Linux Qualification
+on:  # yamllint disable-line rule:truthy
+  pull_request:
+    paths:
+      - linux/**
+      - ai-tools/opencode/**
+      - .github/workflows/opencode-v2.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  opencode-v2-linux:
+    name: OpenCode V2 Linux tests and isolated 2.6.7 smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+        with:
+          persist-credentials: false
+      - name: Set up Node 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Install system Linux test prerequisites
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "x86_64"
+          test "$(id -u)" != "0"
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            python3-tomlkit ruby ruby-psych fish
+          # Linux sandbox tests restrict PATH to /usr/bin:/bin and invoke
+          # /usr/bin/python3 directly; verify system Python imports tomlkit.
+          test "$(command -v python3)" = "/usr/bin/python3"
+          /usr/bin/python3 -c 'import tomlkit; print(tomlkit.__file__)'
+          ruby -rpsych -rjson -e 'puts RbConfig.ruby'
+          node --version
+          fish --version
+          bash --version | head -n 1
+      # Note: Offline model/schema/config fixtures below validate expected
+      # structures and preflight guards only; they are not full upstream
+      # OpenCode runtime or live-gateway validation.
+      - name: Run full Linux sandbox suite
+        run: |
+          set -euo pipefail
+          python3 -B linux/tests/sandbox-test.py -v
+      - name: Run full Linux installer fixture suite
+        run: |
+          set -euo pipefail
+          bash linux/tests/install-linux-test.sh
+      - name: Run full Linux workstation plugins suite
+        run: |
+          set -euo pipefail
+          python3 -B linux/tests/workstation-plugins-test.py -v
+      - name: Run full Linux local setup suite
+        run: |
+          set -euo pipefail
+          python3 -B linux/tests/setup-local-test.py -v
+      - name: Run OpenCode personal workstation guide suite
+        run: |
+          set -euo pipefail
+          python3 -B ai-tools/opencode/workstation.test.py -v
+      - name: Isolated native Linux OpenCode v2.6.7 install and version smoke
+        # Uses production linux/sandbox-config.py --install-opencode (downloads
+        # official SHA-256-pinned v2.6.7 x64 baseline archive, SHA-256
+        # 528ca8f31e1260ac12e3a1898227637fec5254fd0286f0b56dbe740b8ba87217,
+        # verifies its single opencode member, probes it, and hardlinks it)
+        # followed by --probe-opencode. Never runs UI, serve, models, or OAuth.
+        # Version-only smoke is not full upstream runtime or gateway validation.
+        run: |
+          set -euo pipefail
+          umask 077
+          repo_root="$(pwd -P)"
+          orig_home="${HOME:?}"
+          runner_temp_real="$(cd "${RUNNER_TEMP:?}" && pwd -P)"
+
+          host_paths=(
+            "$orig_home/.local/bin/opencode"
+            "$orig_home/.config/opencode"
+            "$orig_home/.local/share/opencode"
+            "$orig_home/.local/state/opencode"
+            "$orig_home/.cache/opencode"
+            "$orig_home/.opencode"
+          )
+          for p in "${host_paths[@]}"; do
+            if [[ -e "$p" || -L "$p" ]]; then
+              echo "Unexpected pre-existing runner path: $p" >&2
+              exit 1
+            fi
+          done
+          if pgrep -x opencode >/dev/null 2>&1; then
+            echo "Unexpected pre-existing opencode process" >&2
+            exit 1
+          fi
+
+          smoke_root="$(mktemp -d "$runner_temp_real/opencode-v2-smoke.XXXXXX")"
+          cleanup() {
+            rm -rf -- "$smoke_root"
+          }
+          trap cleanup EXIT
+
+          smoke_home="$smoke_root/home"
+          xdg_cfg="$smoke_root/xdg-config"
+          xdg_data="$smoke_root/xdg-data"
+          xdg_cache="$smoke_root/xdg-cache"
+          xdg_state="$smoke_root/xdg-state"
+          smoke_tmp="$smoke_root/tmp"
+          smoke_cwd="$smoke_root/cwd"
+          mkdir -m 700 \
+            "$smoke_home" "$xdg_cfg" "$xdg_data" "$xdg_cache" \
+            "$xdg_state" "$smoke_tmp" "$smoke_cwd"
+
+          helper="$repo_root/linux/sandbox-config.py"
+          bin="$smoke_home/.local/bin/opencode"
+          cd "$smoke_cwd"
+
+          install_out="$(
+            env -i \
+              PATH=/usr/bin:/bin \
+              HOME="$smoke_home" \
+              XDG_CONFIG_HOME="$xdg_cfg" \
+              XDG_DATA_HOME="$xdg_data" \
+              XDG_CACHE_HOME="$xdg_cache" \
+              XDG_STATE_HOME="$xdg_state" \
+              TMPDIR="$smoke_tmp" \
+              NO_COLOR=1 \
+              /usr/bin/python3 -B "$helper" --install-opencode
+          )"
+          printf '%s\n' "$install_out"
+          [[ "$install_out" == "Installed OpenCode 2.6.7 to $bin" ]]
+          [[ -f "$bin" && ! -L "$bin" && -x "$bin" ]]
+
+          probe_out="$(
+            env -i \
+              PATH=/usr/bin:/bin \
+              HOME="$smoke_home" \
+              XDG_CONFIG_HOME="$xdg_cfg" \
+              XDG_DATA_HOME="$xdg_data" \
+              XDG_CACHE_HOME="$xdg_cache" \
+              XDG_STATE_HOME="$xdg_state" \
+              TMPDIR="$smoke_tmp" \
+              NO_COLOR=1 \
+              /usr/bin/python3 -B "$helper" --probe-opencode "$bin"
+          )"
+          printf 'Probe output: %s\n' "$probe_out"
+          [[ "$probe_out" == "opencode v2.6.7" ]]
+
+          expected_tree="$(printf '%s\n%s\n%s\n' \
+            "$smoke_home/.local" \
+            "$smoke_home/.local/bin" \
+            "$bin")"
+          actual_tree="$(find "$smoke_home" -mindepth 1 | LC_ALL=C sort)"
+          [[ "$actual_tree" == "$expected_tree" ]]
+
+          side_effects="$(find \
+            "$xdg_cfg" "$xdg_data" "$xdg_cache" "$xdg_state" \
+            "$smoke_tmp" "$smoke_cwd" -mindepth 1)"
+          if [[ -n "$side_effects" ]]; then
+            echo "Unexpected OpenCode state created:" >&2
+            printf '%s\n' "$side_effects" >&2
+            exit 1
+          fi
+
+          for p in "${host_paths[@]}"; do
+            if [[ -e "$p" || -L "$p" ]]; then
+              echo "Smoke created unexpected runner path: $p" >&2
+              exit 1
+            fi
+          done
+          if pgrep -x opencode >/dev/null 2>&1; then
+            echo "Smoke left an unexpected opencode process running" >&2
+            exit 1
+          fi
+          echo "Isolated Linux OpenCode v2.6.7 install/version smoke passed."
