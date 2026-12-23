@@ -1,0 +1,36 @@
+---
+name: Personal OpenCode Config
+on:  # yamllint disable-line rule:truthy
+  pull_request:
+    paths:
+      - opencode/**
+      - ai-tools/opencode/workstation.example.json
+      - README.md
+      - .github/workflows/opencode-config.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  opencode-config-tests:
+    name: Personal OpenCode config and linker tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+        with:
+          persist-credentials: false
+      - name: Syntax and ShellCheck for opencode/install.sh
+        run: |
+          set -euo pipefail
+          bash -n opencode/install.sh
+          shellcheck opencode/install.sh
+      - name: Run personal OpenCode config and linker tests
+        run: |
+          set -euo pipefail
+          /usr/bin/python3 -B opencode/install.test.py -v
