@@ -60,12 +60,16 @@ stop immediately without exiting your interactive shell.
   set -eu
   umask 077
   DOTFILES_DIR="${DOTFILES_DIR:-/absolute/path/to/dotfiles}"
-  PERSONAL_ROOT="$HOME/.local/opencode-personal"
+  LOCAL_DIR="$HOME/.local"
+  PERSONAL_ROOT="$LOCAL_DIR/opencode-personal"
   SRC="$DOTFILES_DIR/ai-tools/opencode/workstation.example.json"
   DEST="$PERSONAL_ROOT/config/opencode/opencode.json"
 
   case "$DOTFILES_DIR" in /*) ;; *) echo "Stop: set DOTFILES_DIR to an absolute checkout path" >&2; exit 1 ;; esac
   [ -f "$SRC" ] && [ ! -L "$SRC" ] || { echo "Stop: missing starter example $SRC" >&2; exit 1; }
+  if [ -L "$LOCAL_DIR" ] || { [ -e "$LOCAL_DIR" ] && [ ! -d "$LOCAL_DIR" ]; }; then
+    echo "Stop: inspect $LOCAL_DIR manually" >&2; exit 1
+  fi
   [ ! -e "$PERSONAL_ROOT" ] && [ ! -L "$PERSONAL_ROOT" ] || { echo "Stop: inspect existing $PERSONAL_ROOT manually" >&2; exit 1; }
   mkdir -p "$PERSONAL_ROOT/config/opencode" "$PERSONAL_ROOT/data" "$PERSONAL_ROOT/state" "$PERSONAL_ROOT/cache" "$PERSONAL_ROOT/tmp"
   install -m 600 "$SRC" "$DEST"
@@ -80,13 +84,15 @@ stop immediately without exiting your interactive shell.
   set -eu
   umask 077
   DOTFILES_DIR="${DOTFILES_DIR:-/absolute/path/to/dotfiles}"
-  PERSONAL_ROOT="$HOME/.local/opencode-personal"
+  LOCAL_DIR="$HOME/.local"
+  PERSONAL_ROOT="$LOCAL_DIR/opencode-personal"
   SRC="$DOTFILES_DIR/ai-tools/opencode/workstation.example.json"
   CFG="$PERSONAL_ROOT/config/opencode/opencode.json"
 
   case "$DOTFILES_DIR" in /*) ;; *) echo "Stop: set DOTFILES_DIR to an absolute checkout path" >&2; exit 1 ;; esac
+  [ -d "$LOCAL_DIR" ] && [ ! -L "$LOCAL_DIR" ] || { echo "Stop: inspect $LOCAL_DIR manually" >&2; exit 1; }
   [ -d "$PERSONAL_ROOT" ] && [ ! -L "$PERSONAL_ROOT" ] || { echo "Stop: inspect $PERSONAL_ROOT manually" >&2; exit 1; }
-  for dir in config/opencode data state cache tmp; do
+  for dir in config config/opencode data state cache tmp; do
     [ -d "$PERSONAL_ROOT/$dir" ] && [ ! -L "$PERSONAL_ROOT/$dir" ] || { echo "Stop: missing profile dir $PERSONAL_ROOT/$dir" >&2; exit 1; }
   done
   [ -f "$SRC" ] && [ ! -L "$SRC" ] || { echo "Stop: missing starter example $SRC" >&2; exit 1; }
@@ -108,6 +114,12 @@ stop immediately without exiting your interactive shell.
   example so missing, empty, non-regular, or partial configs never launch
   OpenCode. If you later make deliberate personal edits to `opencode.json`,
   review them carefully and adapt or drop the `cmp -s` guard yourself.
+- **Profile-path symlink guards**: setup refuses a symlinked or non-directory
+  `$HOME/.local` and any existing or symlinked `$PERSONAL_ROOT` before creating
+  files; launch verifies `$HOME/.local`, `$PERSONAL_ROOT`, `config`,
+  `config/opencode`, `data`, `state`, `cache`, `tmp`, and `opencode.json` are
+  real non-symlink entries before starting OpenCode (without walking OS symlink
+  ancestors above `$HOME`).
 - **All four XDG roots + private `TMPDIR`**: `OPENCODE_CONFIG_DIR` alone changes
   only the config directory while auth/history stay global, and setting only the
   four `XDG_*_HOME` vars still shares `os.tmpdir()/opencode` with the default

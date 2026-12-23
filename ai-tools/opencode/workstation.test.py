@@ -210,6 +210,9 @@ class WorkstationExampleStaticTests(unittest.TestCase):
             "-u OPENCODE_FLAGS -u COPILOT_GITHUB_TOKEN",
             "cmp -s",
             "deliberate personal edits",
+            "Profile-path symlink guards",
+            "$HOME/.local",
+            "without walking OS symlink ancestors above `$HOME`",
             "--standalone",
             "per-process local backend",
             "$HOME/.opencode",
@@ -539,6 +542,137 @@ class WorkstationRecipeFunctionalTests(unittest.TestCase):
 
                 wrapped = f"{self.launch_block}\necho CALLER_SHELL_ALIVE"
                 shell_check = self._run_block(wrapped, paths, extra_env=extra_env)
+                self.assertEqual(shell_check.returncode, 0)
+                self.assertIn("CALLER_SHELL_ALIVE", shell_check.stdout)
+                self.assertEqual(self._read_calls(paths["call_log"]), [])
+
+    def test_setup_refuses_symlinked_or_non_dir_local_parent_and_allows_home_os_ancestor_symlink(self) -> None:
+        starter_bytes = EXAMPLE_PATH.read_bytes()
+        for case in ("dangling_local_symlink", "populated_local_symlink", "regular_file_local"):
+            with self.subTest(case=case):
+                tmp, paths = self._make_sandbox()
+                self.addCleanup(tmp.cleanup)
+                local_dir = paths["home"] / ".local"
+                target: Path | None = None
+                sentinel: Path | None = None
+
+                if case == "dangling_local_symlink":
+                    target = paths["base"] / "missing-local-target"
+                    local_dir.symlink_to(target)
+                elif case == "populated_local_symlink":
+                    target = paths["base"] / "external-local"
+                    target.mkdir()
+                    sentinel = target / "keep.txt"
+                    sentinel.write_text("keep-local", encoding="utf-8")
+                    local_dir.symlink_to(target)
+                elif case == "regular_file_local":
+                    local_dir.write_text("not-a-dir", encoding="utf-8")
+
+                res = self._run_block(self.setup_block, paths)
+                self.assertNotEqual(res.returncode, 0, f"Expected setup refusal for {case}")
+                self.assertEqual(self._read_calls(paths["call_log"]), [])
+                self.assertEqual(paths["starter"].read_bytes(), starter_bytes)
+
+                if case == "dangling_local_symlink":
+                    assert target is not None
+                    self.assertTrue(local_dir.is_symlink())
+                    self.assertFalse(target.exists())
+                elif case == "populated_local_symlink":
+                    assert target is not None and sentinel is not None
+                    self.assertTrue(local_dir.is_symlink())
+                    self.assertEqual(sentinel.read_text(encoding="utf-8"), "keep-local")
+                    self.assertFalse((target / "opencode-personal").exists())
+                elif case == "regular_file_local":
+                    self.assertTrue(local_dir.is_file() and not local_dir.is_symlink())
+                    self.assertEqual(local_dir.read_text(encoding="utf-8"), "not-a-dir")
+
+                wrapped = f"{self.setup_block}\necho CALLER_SHELL_ALIVE"
+                shell_check = self._run_block(wrapped, paths)
+                self.assertEqual(shell_check.returncode, 0)
+                self.assertIn("CALLER_SHELL_ALIVE", shell_check.stdout)
+                self.assertEqual(self._read_calls(paths["call_log"]), [])
+
+        # Positive private control: real $HOME/.local and an OS symlink ancestor above $HOME succeed.
+        tmp, paths = self._make_sandbox()
+        self.addCleanup(tmp.cleanup)
+        real_parent = paths["base"] / "private-parent"
+        real_home = real_parent / "home"
+        real_local = real_home / ".local"
+        real_local.mkdir(parents=True, mode=0o700)
+        unrelated = real_local / "unrelated.txt"
+        unrelated.write_text("untouched", encoding="utf-8")
+        os_ancestor = paths["base"] / "os-ancestor-alias"
+        os_ancestor.symlink_to(real_parent)
+        aliased_home = os_ancestor / "home"
+
+        setup_res = self._run_block(self.setup_block, paths, extra_env={"HOME": str(aliased_home)})
+        self.assertEqual(setup_res.returncode, 0, msg=setup_res.stderr)
+        self.assertEqual(self._read_calls(paths["call_log"]), [])
+        self.assertEqual(unrelated.read_text(encoding="utf-8"), "untouched")
+        self.assertEqual(paths["starter"].read_bytes(), starter_bytes)
+
+        launch_res = self._run_block(self.launch_block, paths, extra_env={"HOME": str(aliased_home)})
+        self.assertEqual(launch_res.returncode, 0, msg=launch_res.stderr)
+        calls = self._read_calls(paths["call_log"])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["argv"], ["--standalone"])
+        aliased_root = aliased_home / ".local" / "opencode-personal"
+        self.assertEqual(
+            calls[0]["env"],
+            {
+                "XDG_CONFIG_HOME": str(aliased_root / "config"),
+                "XDG_DATA_HOME": str(aliased_root / "data"),
+                "XDG_STATE_HOME": str(aliased_root / "state"),
+                "XDG_CACHE_HOME": str(aliased_root / "cache"),
+                "TMPDIR": str(aliased_root / "tmp"),
+            },
+        )
+
+    def test_launch_refuses_symlinked_local_and_config_parent_with_valid_starter(self) -> None:
+        starter_bytes = EXAMPLE_PATH.read_bytes()
+        for case in (
+            "dangling_local_symlink",
+            "populated_local_symlink",
+            "dangling_config_symlink",
+            "populated_config_symlink",
+        ):
+            with self.subTest(case=case):
+                tmp, paths = self._make_sandbox()
+                self.addCleanup(tmp.cleanup)
+                setup_res = self._run_block(self.setup_block, paths)
+                self.assertEqual(setup_res.returncode, 0, msg=setup_res.stderr)
+
+                local_dir = paths["home"] / ".local"
+                config_dir = paths["personal_root"] / "config"
+                preserved_cfg: Path | None = None
+
+                if case == "dangling_local_symlink":
+                    shutil.rmtree(local_dir)
+                    local_dir.symlink_to(paths["base"] / "missing-local")
+                elif case == "populated_local_symlink":
+                    external_local = paths["base"] / "external-local"
+                    shutil.move(str(local_dir), str(external_local))
+                    local_dir.symlink_to(external_local)
+                    preserved_cfg = external_local / "opencode-personal" / "config" / "opencode" / "opencode.json"
+                elif case == "dangling_config_symlink":
+                    shutil.rmtree(config_dir)
+                    config_dir.symlink_to(paths["base"] / "missing-config")
+                elif case == "populated_config_symlink":
+                    shared_config = paths["base"] / "shared-config"
+                    shutil.move(str(config_dir), str(shared_config))
+                    config_dir.symlink_to(shared_config)
+                    preserved_cfg = shared_config / "opencode" / "opencode.json"
+
+                res = self._run_block(self.launch_block, paths)
+                self.assertNotEqual(res.returncode, 0, f"Expected launch refusal for {case}")
+                self.assertEqual(self._read_calls(paths["call_log"]), [])
+                self.assertEqual(paths["starter"].read_bytes(), starter_bytes)
+                if preserved_cfg is not None:
+                    self.assertTrue(preserved_cfg.is_file() and not preserved_cfg.is_symlink())
+                    self.assertEqual(preserved_cfg.read_bytes(), starter_bytes)
+
+                wrapped = f"{self.launch_block}\necho CALLER_SHELL_ALIVE"
+                shell_check = self._run_block(wrapped, paths)
                 self.assertEqual(shell_check.returncode, 0)
                 self.assertIn("CALLER_SHELL_ALIVE", shell_check.stdout)
                 self.assertEqual(self._read_calls(paths["call_log"]), [])
