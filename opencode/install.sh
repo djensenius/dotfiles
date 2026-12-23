@@ -126,6 +126,7 @@ def run(src_dir_raw: str, script_name: str, args: list[str]) -> int:
         elif dlst and stat.S_ISREG(dlst.st_mode):
             if same_id(dlst, src_st): fail("REFUSED: destination and source are the same file")
             dest_bytes, dest_st = read_regular(dest, "destination config")
+            if dest_st.st_uid != os.geteuid(): fail(f"CONFLICT: destination config not owned by current user: {dest}")
             dest_sha = hashlib.sha256(dest_bytes).hexdigest()
             state = "known_regular" if (dest_sha == src_sha or dest_sha in KNOWN_SHAS) else fail(f"CONFLICT: unrecognized regular file at {dest} (sha256={dest_sha})")
         elif dlst: fail(f"REFUSED: {dest} is not a regular file or symlink")
@@ -152,7 +153,7 @@ def run(src_dir_raw: str, script_name: str, args: list[str]) -> int:
         try:
             if stat.S_ISREG(os.lstat(backup).st_mode):
                 cap_bytes, cap_st = read_regular(backup, "captured destination")
-                valid = same_id(cap_st, dest_st) and cap_st.st_mtime_ns == dest_st.st_mtime_ns and cap_bytes == dest_bytes
+                valid = same_id(cap_st, dest_st) and cap_st.st_uid == os.geteuid() and cap_st.st_mtime_ns == dest_st.st_mtime_ns and cap_bytes == dest_bytes
         except BaseException: valid = False
         if not valid:
             if restore_captured(backup, dest): fail(f"CONFLICT: {dest} changed during apply; restored captured original")

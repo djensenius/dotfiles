@@ -1011,6 +1011,48 @@ class OpenCodeInstallerTests(unittest.TestCase):
         self.assertEqual(err_dst.read_bytes(), orig_bytes)
         self.assertEqual([p.name for p in err_dir.iterdir()], ["opencode.json"])
 
+    def test_foreign_owned_recognized_dest_refused_before_capture(self) -> None:
+        ns = load_installer_module()
+        h_for = self.tmp / "home-foreign-dest"
+        for_dir = h_for / ".config" / "opencode"
+        for_dir.mkdir(parents=True, mode=0o700)
+        os.chmod(h_for, 0o700)
+        os.chmod(h_for / ".config", 0o700)
+        os.chmod(for_dir, 0o700)
+        for_dst = for_dir / "opencode.json"
+        orig_bytes = CONFIG_PATH.read_bytes()
+        for_dst.write_bytes(orig_bytes)
+
+        orig_read_regular = ns["read_regular"]
+        real_bytes, real_st = orig_read_regular(for_dst, "destination config")
+        foreign_st = os.stat_result(
+            (
+                real_st.st_mode,
+                real_st.st_ino,
+                real_st.st_dev,
+                real_st.st_nlink,
+                os.geteuid() + 1,
+                real_st.st_gid,
+                real_st.st_size,
+                real_st.st_atime,
+                real_st.st_mtime,
+                real_st.st_ctime,
+            )
+        )
+        ns["read_regular"] = lambda p, lbl: (real_bytes, foreign_st) if p == for_dst else orig_read_regular(p, lbl)
+        try:
+            for flag in ("--check", "--apply"):
+                with self.subTest(flag=flag):
+                    with mock.patch.dict(os.environ, {"HOME": str(h_for)}):
+                        with self.assertRaises(ns["GuardError"]) as ctx:
+                            ns["run"](str(self.src_dir), "install.sh", [flag])
+                    self.assertIn("not owned by current user", str(ctx.exception))
+                    self.assertTrue(for_dst.is_file() and not for_dst.is_symlink())
+                    self.assertEqual(for_dst.read_bytes(), orig_bytes)
+                    self.assertEqual([p.name for p in for_dir.iterdir()], ["opencode.json"])
+        finally:
+            ns["read_regular"] = orig_read_regular
+
 
 if __name__ == "__main__":
     unittest.main()
