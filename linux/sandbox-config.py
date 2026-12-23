@@ -3047,11 +3047,29 @@ def check_opencode_file_references(text, path):
             fail(f"Missing, unreadable or non-regular OpenCode file reference in {path}")
 
 
-def merge_opencode_layers(left, right):
+def is_opencode_header_path(path):
+    return (
+        (len(path) == 3 and path[0] == "providers" and path[1] in OPENCODE_V2_PROVIDERS and path[2] == "headers")
+        or (len(path) == 5 and path[0] == "providers" and path[1] in OPENCODE_V2_PROVIDERS
+            and path[2] == "models" and path[4] == "headers")
+    )
+
+
+def merge_opencode_headers(left, right):
+    merged = {}
+    for mapping in (left, right):
+        for key, value in mapping.items():
+            merged[key.lower()] = (key, value)
+    return dict(merged.values())
+
+
+def merge_opencode_layers(left, right, path=()):
+    if is_opencode_header_path(path):
+        return merge_opencode_headers(left, right)
     result = dict(left)
     for key, value in right.items():
         if isinstance(value, dict) and isinstance(result.get(key), dict):
-            result[key] = merge_opencode_layers(result[key], value)
+            result[key] = merge_opencode_layers(result[key], value, (*path, key))
         else:
             result[key] = value
     return result
@@ -3325,6 +3343,16 @@ def check_opencode_layer(data, desired, path):
     return data, has_v1_managed
 
 
+def opencode_wildcard_match(value, pattern):
+    normalized = value.replace("\\", "/")
+    escaped = re.sub(r"[.+^${}()|\[\]\\]", r"\\\g<0>", pattern.replace("\\", "/"))
+    escaped = escaped.replace("*", ".*").replace("?", ".")
+    if escaped.endswith(" .*"):
+        escaped = escaped[:-3] + "( .*)?"
+    escaped = re.sub(r"(?:\.\*){2,}", ".*", escaped)
+    return re.fullmatch(escaped, normalized, flags=re.DOTALL) is not None
+
+
 def check_opencode_provider_selection(effective, path=None):
     suffix = f" in {path}" if path is not None else ""
     for field in ("enabled_providers", "disabled_providers"):
@@ -3338,7 +3366,9 @@ def check_opencode_provider_selection(effective, path=None):
         if enabled - set(OPENCODE_V2_PROVIDERS):
             fail(f"OpenCode enabled_providers includes non-Aperture providers{suffix} that conflict with "
                  "Aperture-only sandbox policies; preserving existing config for manual migration")
-    if set(OPENCODE_V2_PROVIDERS).intersection(effective.get("disabled_providers", [])):
+    if any(opencode_wildcard_match(provider, pattern)
+           for pattern in effective.get("disabled_providers", [])
+           for provider in OPENCODE_V2_PROVIDERS):
         fail(f"OpenCode disabled_providers disables an Aperture provider{suffix}")
 
 
@@ -3406,12 +3436,12 @@ def check_opencode_auth_headers(effective):
             if not isinstance(model_headers, dict) or any(
                     not valid_opencode_header(key, value) for key, value in model_headers.items()):
                 fail(f"Invalid OpenCode model headers for {provider}/{model}")
-            sdk_headers = {native: expected}
-            sdk_headers.update(headers)
-            sdk_headers.update(model_headers)
-            request_headers = normalize(sdk_headers)
-            request_headers.update(model_headers)
-            request_headers = normalize(request_headers)
+            request_headers = normalize(
+                merge_opencode_headers(
+                    merge_opencode_headers({native: expected}, headers),
+                    model_headers,
+                )
+            )
             native_key = native.lower()
             other_key = "authorization" if native_key == "x-api-key" else "x-api-key"
             if request_headers.get(native_key) != expected or other_key in request_headers:
@@ -3480,6 +3510,12 @@ def check_opencode_v2_agent(value, name):
             invalid("request.body")
 
 
+def opencode_js_key_order(names):
+    indexes = {name for name in names
+               if re.fullmatch(r"0|[1-9][0-9]{0,9}", name) and int(name) < 4294967295}
+    return [*sorted(indexes, key=int), *(name for name in names if name not in indexes)]
+
+
 def opencode_agents(layers):
     agents = {}
     modes = {}
@@ -3509,7 +3545,9 @@ def opencode_agents(layers):
             if selection is not None:
                 item["model"] = selection
             layer[name] = item
+        layer = {name: layer[name] for name in opencode_js_key_order(layer)}
         agents = merge_opencode_layers(agents, layer)
+        mode = {name: mode[name] for name in opencode_js_key_order(mode)}
         modes = merge_opencode_layers(modes, mode)
     for name, value in modes.items():
         if not isinstance(value, dict):
@@ -3519,18 +3557,15 @@ def opencode_agents(layers):
 
 
 def opencode_default_agent(agents, effective):
+    # Match V2 AgentPlugin + PlanPlugin registration order before ConfigAgentPlugin entries.
     defaults = {
-        "build": ("primary", False), "plan": ("primary", False),
+        "build": ("primary", False),
         "general": ("subagent", False), "explore": ("subagent", False),
         "compaction": ("primary", True), "title": ("primary", True), "summary": ("primary", True),
+        "plan": ("primary", False),
     }
-    # JavaScript enumerates canonical array-index keys before other agent names.
-    names = dict.fromkeys((*defaults, *agents))
-    indexes = {name for name in names
-               if re.fullmatch(r"0|[1-9][0-9]{0,9}", name) and int(name) < 4294967295}
-    ordered_names = [*sorted(indexes, key=int), *(name for name in names if name not in indexes)]
     candidates = {}
-    for name in ordered_names:
+    for name in dict.fromkeys((*defaults, *agents)):
         value = agents.get(name, {})
         if not isinstance(value, dict):
             fail("Invalid OpenCode agent configuration")
@@ -3544,13 +3579,19 @@ def opencode_default_agent(agents, effective):
             fail("Invalid OpenCode default agent mode")
         if not value.get("disable", False):
             candidates[name] = (mode, hidden, value.get("model"), value.get("name"))
+
+    def is_selectable(name):
+        return name in candidates and candidates[name][0] != "subagent" and not candidates[name][1]
+
     selected = effective.get("default_agent")
     if selected is not None and not isinstance(selected, str):
         fail("Invalid OpenCode default_agent")
     if not selected:
-        selected = next((name for name, (mode, hidden, _, _) in candidates.items()
-                         if mode != "subagent" and not hidden), None)
-    if selected not in candidates or candidates[selected][0] == "subagent" or candidates[selected][1]:
+        if is_selectable("build"):
+            selected = "build"
+        else:
+            selected = next((name for name in candidates if is_selectable(name)), None)
+    if not is_selectable(selected):
         fail("Cannot verify OpenCode default agent; resolve its global configuration before using --aperture")
     agent_name = candidates[selected][3]
     if agent_name is not None and agent_name != selected:

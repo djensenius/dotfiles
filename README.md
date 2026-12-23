@@ -708,8 +708,11 @@ user `opencode.json` → `opencode.jsonc` → project). Setup validates `policie
 deprecated `experimental.policies`, `enabled_providers`, and
 `disabled_providers` in **each loaded file** (both raw and environment-expanded)
 so an earlier layer cannot hide a conflicting provider restriction or extra
-provider. Existing non-Aperture providers or conflicting policies are preserved
-untouched and refused for manual migration rather than overridden.
+provider; `disabled_providers` is checked using V2 wildcard matching (refusing
+patterns such as `*` or `aperture-*` that disable any managed Aperture provider
+while preserving unrelated patterns). Existing non-Aperture providers or
+conflicting policies are preserved untouched and refused for manual migration
+rather than overridden.
 
 The native V2 Anthropic-compatible SDK rejects **any** presence of `authToken`
 alongside `apiKey` (including `null`, `false`, `0`, `""`, or
@@ -737,8 +740,9 @@ in every raw and expanded layer at both provider and model levels (including
 user-added models); `true`, timing objects, `null`, other values, or
 substitutions are refused before writes. For all three Aperture protocols,
 provider and model `Authorization` and `x-api-key` headers must not change the
-supplied no-auth placeholder or add the other authentication scheme. Header
-names are case-insensitive; unrelated headers are preserved. Native V2 enforces
+supplied no-auth placeholder or add the other authentication scheme. Provider
+and model headers merge case-insensitively across layers (later layer and model
+headers win, matching V2's `mergeHeaders`); unrelated headers are preserved. Native V2 enforces
 string-only `headers` objects per config file (`Schema.Record(Schema.String,
 Schema.String)`), so `headers: null`, null values, or other non-string values
 cause V2 to drop that provider during normalization; setup rejects those shapes
@@ -771,8 +775,10 @@ global config directories. Resolve their precedence before setup; the files
 are never modified. A legacy `agent` or `mode` default agent's `name` must
 match its configuration key: renaming it can break OpenCode's prompt lookup.
 OpenCode drops `name` from V2 `agents` entries. Non-default agent names are
-preserved. Without an explicit default, OpenCode considers visible,
-primary-capable numeric-index agents before `build`. Explicit null
+preserved. Without an explicit `default_agent`, OpenCode V2 selects an
+available (enabled, visible, primary-capable) `build` agent before falling back
+to other selectable primary agents (`plan`, then configured agents in document
+load order, with numeric-index keys before other keys within each file). Explicit null
 `default_agent` and legacy `agent` or `mode` model values are invalid, even in
 an earlier global config layer, and are rejected. OpenCode ignores a V2
 `agents` entry with an invalid model selection; setup follows that behavior
