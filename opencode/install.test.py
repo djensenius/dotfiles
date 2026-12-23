@@ -1053,6 +1053,72 @@ class OpenCodeInstallerTests(unittest.TestCase):
         finally:
             ns["read_regular"] = orig_read_regular
 
+    def test_hardlinked_recognized_dest_refused_before_and_after_capture(self) -> None:
+        orig_bytes = CONFIG_PATH.read_bytes()
+
+        # Case A: Pre-existing hardlink to an unrelated file (nlink=2) refused before capture/chmod
+        h_hl = self.tmp / "home-hardlink-other"
+        hl_dir = h_hl / ".config" / "opencode"
+        hl_dir.mkdir(parents=True, mode=0o700)
+        os.chmod(h_hl, 0o700)
+        os.chmod(h_hl / ".config", 0o700)
+        os.chmod(hl_dir, 0o700)
+        hl_dst = hl_dir / "opencode.json"
+        hl_dst.write_bytes(orig_bytes)
+        os.chmod(hl_dst, 0o644)
+        alias = self.tmp / "unrelated-alias.json"
+        os.link(hl_dst, alias)
+
+        for flag in ("--check", "--apply"):
+            r = run_installer(self.installer, [flag], home=str(h_hl))
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("multiple hard links", r.stderr)
+            self.assertTrue(hl_dst.is_file() and not hl_dst.is_symlink())
+            self.assertEqual(hl_dst.read_bytes(), orig_bytes)
+            self.assertEqual(stat.S_IMODE(hl_dst.lstat().st_mode), 0o644)
+            self.assertEqual(hl_dst.lstat().st_nlink, 2)
+            self.assertEqual(alias.read_bytes(), orig_bytes)
+            self.assertEqual(stat.S_IMODE(alias.lstat().st_mode), 0o644)
+            self.assertEqual(alias.lstat().st_nlink, 2)
+            self.assertEqual([p.name for p in hl_dir.iterdir()], ["opencode.json"])
+
+        # Case B: Hardlink created after capture before chmod refused & restored without changing mode
+        ns = load_installer_module()
+        h_race = self.tmp / "home-hardlink-race"
+        race_dir = h_race / ".config" / "opencode"
+        race_dir.mkdir(parents=True, mode=0o700)
+        os.chmod(h_race, 0o700)
+        os.chmod(h_race / ".config", 0o700)
+        os.chmod(race_dir, 0o700)
+        race_dst = race_dir / "opencode.json"
+        race_dst.write_bytes(orig_bytes)
+        os.chmod(race_dst, 0o644)
+        race_alias = self.tmp / "race-alias.json"
+
+        orig_capture = ns["capture_dest"]
+
+        def capture_then_add_hardlink(ddir, dst):
+            bak = orig_capture(ddir, dst)
+            os.link(bak, race_alias)
+            return bak
+
+        ns["capture_dest"] = capture_then_add_hardlink
+        try:
+            with mock.patch.dict(os.environ, {"HOME": str(h_race)}):
+                with self.assertRaises(ns["GuardError"]) as ctx:
+                    ns["run"](str(self.src_dir), "install.sh", ["--apply"])
+            self.assertIn("changed during apply", str(ctx.exception))
+        finally:
+            ns["capture_dest"] = orig_capture
+
+        self.assertTrue(race_dst.is_file() and not race_dst.is_symlink())
+        self.assertEqual(race_dst.read_bytes(), orig_bytes)
+        self.assertEqual(stat.S_IMODE(race_dst.lstat().st_mode), 0o644)
+        self.assertEqual(race_dst.lstat().st_nlink, 2)
+        self.assertEqual(stat.S_IMODE(race_alias.lstat().st_mode), 0o644)
+        self.assertEqual(race_alias.lstat().st_nlink, 2)
+        self.assertEqual([p.name for p in race_dir.iterdir()], ["opencode.json"])
+
 
 if __name__ == "__main__":
     unittest.main()
