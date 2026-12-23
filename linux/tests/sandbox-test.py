@@ -5716,6 +5716,81 @@ assert os.umask(0o777) == 0o777
                 ),
             )
 
+    def test_opencode_v2_limit_safe_integer_bounds_raw_expanded_and_noop(self):
+        module = self.claude_module()
+        config_root = self.home / ".config"
+        root = config_root / "opencode"
+        root.mkdir(parents=True)
+        early, late = root / "opencode.json", root / "opencode.jsonc"
+        qwen, extra, max_safe = "alibaba/qwen3.8-max", "custom/chat", 9007199254740991
+        baseline = self.opencode_full_desired()
+
+        def with_limit(provider, model, limit_value):
+            data = self.opencode_full_desired()
+            models = data["providers"][provider]["models"]
+            models[model] = {"type": "chat", "limit": limit_value} if model == extra else {**models[model], "limit": limit_value}
+            return data
+
+        def assert_rejected(text, pattern, *, filename="opencode.json", env=None):
+            source, raw_bytes = root / filename, text.encode("utf-8")
+            source.write_bytes(raw_bytes)
+            try:
+                with mock.patch.dict(os.environ, self.env if env is None else env, clear=True):
+                    with self.assertRaisesRegex(ValueError, pattern):
+                        module.plan_opencode(config_root)
+                self.assertEqual(source.read_bytes(), raw_bytes)
+                self.assertEqual(set(root.iterdir()), {source})
+            finally:
+                for path in (early, late):
+                    path.unlink(missing_ok=True)
+
+        def assert_accepted(payload, *, noop):
+            target, raw_bytes = (late if noop else early), json.dumps(payload, indent=2).encode("utf-8")
+            target.write_bytes(raw_bytes)
+            try:
+                with mock.patch.dict(os.environ, self.env, clear=True):
+                    _, pending = module.plan_opencode(config_root)
+                    if noop:
+                        self.assertIsNone(pending)
+                    else:
+                        self.assertIsNotNone(pending)
+                        self.assertEqual((pending[0], json.loads(pending[1])), (late, baseline))
+                        module.write_file(*pending)
+                        saved = late.read_bytes()
+                        self.assertIsNone(module.plan_opencode(config_root)[1])
+                        self.assertEqual(late.read_bytes(), saved)
+                self.assertEqual(target.read_bytes(), raw_bytes)
+            finally:
+                for path in (early, late):
+                    path.unlink(missing_ok=True)
+
+        hide_env = {**self.env, "HIDE_START": "\n/*", "HIDE_END": "\n*/"}
+        for provider in module.OPENCODE_V2_PROVIDERS:
+            for model in (qwen, extra):
+                escaped = rf"Invalid OpenCode model limit for {re.escape(provider)}/{re.escape(model)}"
+                prefix = '{"providers":{"' + provider + '":{"models":{"' + model + '":{'
+                for field in ("context", "input", "output"):
+                    for value in (max_safe, float(max_safe)):
+                        for noop in (False, True):
+                            with self.subTest(provider=provider, model=model, field=field, value=value, noop=noop):
+                                limit = {field: value}
+                                payload = with_limit(provider, model, limit) if noop else {
+                                    "providers": {provider: {"models": {model: {"limit": limit}}}},
+                                }
+                                assert_accepted(payload, noop=noop)
+                    for bad in ("9007199254740992", "9007199254740992.0", "1e20"):
+                        with self.subTest(provider=provider, model=model, field=field, bad=bad, scope="first-write"):
+                            raw = json.dumps({"providers": {provider: {"models": {model: {"limit": {field: "R"}}}}}}).replace('"R"', bad)
+                            assert_rejected(raw, escaped)
+                        with self.subTest(provider=provider, model=model, field=field, bad=bad, scope="complete-noop"):
+                            raw = json.dumps(with_limit(provider, model, {field: "R"})).replace('"R"', bad)
+                            assert_rejected(raw, escaped, filename="opencode.jsonc")
+                    for bad in ("9007199254740992", "9007199254740992.0"):
+                        with self.subTest(provider=provider, model=model, field=field, bad=bad, scope="raw-before-expansion"):
+                            assert_rejected(f'{prefix}\n// {{env:HIDE_START}}\n"limit":{{"{field}":{bad}}},\n// {{env:HIDE_END}}\n"type":"chat"}}}}}}}}}}', escaped, env=hide_env)
+                        with self.subTest(provider=provider, model=model, field=field, bad=bad, scope="expanded"):
+                            assert_rejected(f'{prefix}\n// {{env:INJECT}}\n"type":"chat"}}}}}}}}}}', escaped, env={**self.env, "INJECT": f'\n"limit":{{"{field}":{bad}}},'})
+
     def test_opencode_v2_model_field_type_and_capability_gates(self):
         module = self.claude_module()
         config_root = self.home / ".config"

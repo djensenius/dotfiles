@@ -3076,9 +3076,8 @@ def merge_opencode_layers(left, right, path=()):
 
 
 def valid_opencode_limit_int(value):
-    return (type(value) in (int, float) and value >= 0
-            and (type(value) is not float or (math.isfinite(value) and value.is_integer()))
-            and (type(value) is not int or value <= sys.float_info.max))
+    return (type(value) in (int, float) and 0 <= value <= 9007199254740991
+            and (type(value) is not float or (math.isfinite(value) and value.is_integer())))
 
 
 def check_opencode_limit(limit, provider, model, path):
@@ -3119,8 +3118,7 @@ def check_opencode_capabilities(capabilities, provider, model, path):
         if "budget" in reasoning:
             budget = reasoning["budget"]
             if (not isinstance(budget, dict) or set(budget) - {"min", "max"}
-                    or any(not valid_opencode_limit_int(item) or item > 9007199254740991
-                           for item in budget.values())):
+                    or any(not valid_opencode_limit_int(item) for item in budget.values())):
                 invalid()
 
 
