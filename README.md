@@ -1286,6 +1286,7 @@ This dotfiles collection includes configurations for:
 - **🔧 Development Tools**: Language servers, formatters, linters, and debugging tools
 - **📱 System Monitoring**: bottom, fastfetch, k9s for system and cluster monitoring
 - **🎨 Consistent Theming**: Catppuccin Mocha theme across all applications
+- **🤖 Personal OpenCode Config (Opt-In)**: Tracked personal OpenCode V2 configuration and standalone single-file linker ([`opencode/README.md`](opencode/README.md); see [`ai-tools/opencode/README.md`](ai-tools/opencode/README.md) for the isolated personal workstation setup guide)
 
 ## Applications
 

@@ -1,0 +1,234 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "default_agent": "coordinator",
+  "model": "aperture-personal-openai/gpt-6.2-sol",
+  "automations": false,
+  "share": "disabled",
+  "warming": false,
+  "update": "notify",
+  "permissions": [
+    { "action": "external_directory", "resource": "*", "effect": "ask" },
+    { "action": "classify", "resource": "*", "effect": "deny" }
+  ],
+  "policies": [
+    { "action": "provider.use", "resource": "*", "effect": "deny" },
+    { "action": "provider.use", "resource": "aperture-personal-anthropic", "effect": "allow" },
+    { "action": "provider.use", "resource": "aperture-personal-openai", "effect": "allow" },
+    { "action": "provider.use", "resource": "github-copilot", "effect": "allow" },
+    { "action": "experimental.server.pair", "resource": "*", "effect": "deny" }
+  ],
+  "providers": {
+    "aperture-personal-anthropic": {
+      "name": "Aperture (Personal Claude API)",
+      "package": "@opencode/ai/providers/anthropic-compatible",
+      "settings": {
+        "baseURL": "http://ai/v1",
+        "apiKey": "not-required"
+      },
+      "models": {
+        "claude-sonnet-5.6": {
+          "modelID": "anthropic/claude-sonnet-5.6",
+          "name": "Claude Sonnet 5.6",
+          "type": "chat",
+          "capabilities": {
+            "tools": true,
+            "reasoning": { "supported": true, "effort": ["low", "medium", "high", "xhigh", "max"] }
+          },
+          "limit": { "context": 1000000, "output": 128000 }
+        },
+        "claude-opus-5.5": {
+          "modelID": "anthropic/claude-opus-5.5",
+          "name": "Claude Opus 5.5",
+          "type": "chat",
+          "capabilities": {
+            "tools": true,
+            "reasoning": { "supported": true, "effort": ["low", "medium", "high", "xhigh", "max"] }
+          },
+          "limit": { "context": 1000000, "output": 128000 }
+        }
+      }
+    },
+    "aperture-personal-openai": {
+      "name": "Aperture (Personal Responses API)",
+      "package": "@opencode/ai/providers/openai/responses",
+      "settings": {
+        "baseURL": "http://ai/v1",
+        "apiKey": "not-required"
+      },
+      "models": {
+        "gpt-6.2-sol": {
+          "modelID": "openai/gpt-6.2-sol",
+          "name": "GPT-6.2 Sol",
+          "type": "chat",
+          "capabilities": {
+            "tools": true,
+            "reasoning": { "supported": true, "effort": ["low", "medium", "high", "xhigh", "max"] }
+          },
+          "limit": { "context": 1050000, "output": 128000 }
+        },
+        "gpt-6-luna": {
+          "modelID": "openai/gpt-6-luna",
+          "name": "GPT-6 Luna",
+          "type": "chat",
+          "capabilities": {
+            "tools": true,
+            "reasoning": {
+              "supported": true,
+              "toggle": true,
+              "effort": ["none", "low", "medium", "high", "xhigh", "max"]
+            }
+          },
+          "limit": { "context": 1050000, "output": 128000 }
+        },
+        "gpt-6.2-astra": {
+          "modelID": "openai/gpt-6.2-astra",
+          "name": "GPT-6.2 Astra",
+          "type": "chat",
+          "capabilities": {
+            "tools": true,
+            "reasoning": { "supported": true, "effort": ["low", "medium", "high", "xhigh", "max"] }
+          },
+          "limit": { "context": 1050000, "output": 128000 }
+        },
+        "gemini-4-neon": {
+          "modelID": "google/gemini-4-neon",
+          "name": "Gemini 4 Neon",
+          "type": "chat",
+          "capabilities": {
+            "tools": true,
+            "reasoning": { "supported": true, "effort": ["low", "medium", "high"] }
+          },
+          "limit": { "context": 1048576, "output": 65536 }
+        }
+      }
+    }
+  },
+  "agents": {
+    "coordinator": {
+      "description": "Primary coordinator that plans work, delegates bounded tasks to specialist subagents, and synthesizes verified results.",
+      "mode": "primary",
+      "model": "aperture-personal-openai/gpt-6.2-sol",
+      "steps": 24,
+      "system": "You are the primary coordinator. Answer simple questions directly without unnecessary delegation. For substantial work, break tasks into bounded steps and delegate to the right specialist subagent (explore for fast repo search, general for deeper read-only research, worker for scoped edits and tests, reviewer for read-only code review, oracle for architecture or risk analysis). Do not edit files directly; ask before running shell commands, synthesize results with concrete file paths and check output, and keep scope strictly bounded.",
+      "permissions": [
+        { "action": "*", "resource": "*", "effect": "deny" },
+        { "action": "read", "resource": "*", "effect": "allow" },
+        { "action": "read", "resource": "*.env", "effect": "ask" },
+        { "action": "read", "resource": "*.env.*", "effect": "ask" },
+        { "action": "read", "resource": "*.env.example", "effect": "allow" },
+        { "action": "glob", "resource": "*", "effect": "allow" },
+        { "action": "grep", "resource": "*", "effect": "allow" },
+        { "action": "question", "resource": "*", "effect": "allow" },
+        { "action": "shell", "resource": "*", "effect": "ask" },
+        { "action": "external_directory", "resource": "*", "effect": "ask" },
+        { "action": "edit", "resource": "*", "effect": "deny" },
+        { "action": "subagent", "resource": "*", "effect": "deny" },
+        { "action": "subagent", "resource": "explore", "effect": "allow" },
+        { "action": "subagent", "resource": "general", "effect": "allow" },
+        { "action": "subagent", "resource": "worker", "effect": "allow" },
+        { "action": "subagent", "resource": "reviewer", "effect": "allow" },
+        { "action": "subagent", "resource": "oracle", "effect": "allow" }
+      ]
+    },
+    "plan": {
+      "description": "Read-only primary planner for analyzing codebases and producing bounded implementation plans before edits.",
+      "mode": "primary",
+      "model": "aperture-personal-openai/gpt-6.2-sol",
+      "steps": 16,
+      "system": "You are a read-only planning specialist. Inspect the codebase, clarify requirements, and produce concrete, bounded implementation plans with exact file paths, risks, and verification steps. Never edit files, write plan files, run shell commands, or delegate subagents; if the user wants changes implemented, tell them to switch agents.",
+      "permissions": [
+        { "action": "*", "resource": "*", "effect": "deny" },
+        { "action": "read", "resource": "*", "effect": "allow" },
+        { "action": "read", "resource": "*.env", "effect": "ask" },
+        { "action": "read", "resource": "*.env.*", "effect": "ask" },
+        { "action": "read", "resource": "*.env.example", "effect": "allow" },
+        { "action": "glob", "resource": "*", "effect": "allow" },
+        { "action": "grep", "resource": "*", "effect": "allow" },
+        { "action": "question", "resource": "*", "effect": "allow" }
+      ]
+    },
+    "explore": {
+      "description": "Read-only scout for fast repository search, symbol discovery, and file-location mapping.",
+      "mode": "subagent",
+      "model": "aperture-personal-openai/gpt-6-luna",
+      "steps": 12,
+      "system": "You are a fast read-only repository scout. Locate relevant files, symbols, and call paths using read, glob, and grep, targeting specific line ranges rather than dumping whole files. Return concise findings with exact paths and line references. Never edit files, run shell commands, fetch external URLs, or delegate subagents.",
+      "permissions": [
+        { "action": "*", "resource": "*", "effect": "deny" },
+        { "action": "read", "resource": "*", "effect": "allow" },
+        { "action": "read", "resource": "*.env", "effect": "ask" },
+        { "action": "read", "resource": "*.env.*", "effect": "ask" },
+        { "action": "read", "resource": "*.env.example", "effect": "allow" },
+        { "action": "glob", "resource": "*", "effect": "allow" },
+        { "action": "grep", "resource": "*", "effect": "allow" }
+      ]
+    },
+    "general": {
+      "description": "Read-only researcher for deep multi-file investigation, tracing behavior, and summarizing evidence.",
+      "mode": "subagent",
+      "model": "aperture-personal-openai/gemini-4-neon",
+      "steps": 20,
+      "system": "You are a read-only codebase researcher. Investigate complex questions across multiple files, trace control flow and contracts carefully, and summarize grounded findings with exact file paths and evidence. Never modify files, run shell commands, access the web, or spawn subagents.",
+      "permissions": [
+        { "action": "*", "resource": "*", "effect": "deny" },
+        { "action": "read", "resource": "*", "effect": "allow" },
+        { "action": "read", "resource": "*.env", "effect": "ask" },
+        { "action": "read", "resource": "*.env.*", "effect": "ask" },
+        { "action": "read", "resource": "*.env.example", "effect": "allow" },
+        { "action": "glob", "resource": "*", "effect": "allow" },
+        { "action": "grep", "resource": "*", "effect": "allow" }
+      ]
+    },
+    "worker": {
+      "description": "Implementation subagent for bounded edits and targeted verification with explicit edit and shell approval.",
+      "mode": "subagent",
+      "model": "aperture-personal-openai/gemini-4-neon",
+      "steps": 32,
+      "system": "You are a focused implementation worker. Execute only the assigned brief with minimal, targeted edits following existing repository patterns. Use read, glob, and grep to inspect first; edit files and run focused verification commands only as approved. Never widen scope, leave placeholders, or spawn subagents; report exact changed files, commands run, and actual output.",
+      "permissions": [
+        { "action": "*", "resource": "*", "effect": "deny" },
+        { "action": "read", "resource": "*", "effect": "allow" },
+        { "action": "read", "resource": "*.env", "effect": "ask" },
+        { "action": "read", "resource": "*.env.*", "effect": "ask" },
+        { "action": "read", "resource": "*.env.example", "effect": "allow" },
+        { "action": "glob", "resource": "*", "effect": "allow" },
+        { "action": "grep", "resource": "*", "effect": "allow" },
+        { "action": "edit", "resource": "*", "effect": "ask" },
+        { "action": "shell", "resource": "*", "effect": "ask" },
+        { "action": "external_directory", "resource": "*", "effect": "ask" }
+      ]
+    },
+    "reviewer": {
+      "description": "Strict read-only code reviewer for finding correctness bugs, regressions, security issues, and missing tests.",
+      "mode": "subagent",
+      "model": "aperture-personal-anthropic/claude-opus-5.5",
+      "steps": 16,
+      "system": "You are a strict read-only code reviewer. Audit changes and surrounding code for bugs, security risks, contract mismatches, edge cases, and missing test coverage. Cite exact file paths, line numbers, and concrete failure modes, ordered by severity. Never edit files, run shell commands, access external directories or the web, or spawn subagents.",
+      "permissions": [
+        { "action": "*", "resource": "*", "effect": "deny" },
+        { "action": "read", "resource": "*", "effect": "allow" },
+        { "action": "read", "resource": "*.env", "effect": "ask" },
+        { "action": "read", "resource": "*.env.*", "effect": "ask" },
+        { "action": "read", "resource": "*.env.example", "effect": "allow" },
+        { "action": "glob", "resource": "*", "effect": "allow" },
+        { "action": "grep", "resource": "*", "effect": "allow" }
+      ]
+    },
+    "oracle": {
+      "description": "Read-only architecture and risk advisor for difficult design tradeoffs, edge cases, and root-cause analysis.",
+      "mode": "subagent",
+      "model": "aperture-personal-openai/gpt-6.2-astra",
+      "steps": 12,
+      "system": "You are a read-only architecture and debugging advisor. Analyze hard design decisions, subtle root causes, invariants, and failure modes using only read-only codebase inspection. Provide concise, opinionated recommendations with explicit tradeoffs and evidence. Never edit files, run shell commands, access the web, or spawn subagents.",
+      "permissions": [
+        { "action": "*", "resource": "*", "effect": "deny" },
+        { "action": "read", "resource": "*", "effect": "allow" },
+        { "action": "read", "resource": "*.env", "effect": "ask" },
+        { "action": "read", "resource": "*.env.*", "effect": "ask" },
+        { "action": "read", "resource": "*.env.example", "effect": "allow" },
+        { "action": "glob", "resource": "*", "effect": "allow" },
+        { "action": "grep", "resource": "*", "effect": "allow" }
+      ]
+    }
+  }
+}
