@@ -1,0 +1,105 @@
+---
+name: Test Decision Models
+on:  # yamllint disable-line rule:truthy
+  pull_request:
+    paths:
+      - 'ai-tools/decisions/**'
+      - '.github/workflows/decision-models.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  decision-models:
+    name: Test Pi and OpenCode SDK Decisions
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Set up Node 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Download and verify Pi 1.10.0 (CI engine)
+        env:
+          PI_VERSION: '1.10.0'
+          PI_ASSET: 'pi-linux-x64.tar.gz'
+          PI_OFFLINE: '1'
+          PI_TELEMETRY: '0'
+          PI_SHA256: >-
+            9d3ab63c88f9974b74526b206592f50b2ef6e5858a5016d174a0234b28a6bd82
+          PI_RELEASE_URL: >-
+            https://github.com/earendil-works/pi/releases/download
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/pi-${PI_VERSION}"
+          check_home="$RUNNER_TEMP/pi-version-home"
+          archive="$dir/${PI_ASSET}"
+          url="${PI_RELEASE_URL}/v${PI_VERSION}/${PI_ASSET}"
+          mkdir -p "$dir" "$check_home"
+          curl --fail --location --silent --show-error \
+            "$url" --output "$archive"
+          printf '%s  %s\n' "$PI_SHA256" "$archive" |
+            sha256sum --check --strict
+          tar -xzf "$archive" -C "$dir"
+          rm -f "$archive"
+          pi_bin="$dir/pi/pi"
+          test -x "$pi_bin"
+          version="$(HOME="$check_home" "$pi_bin" --version)"
+          test "$version" = "$PI_VERSION"
+      - name: Run Pi unit and native RPC loopback tests
+        env:
+          PI_OFFLINE: '1'
+          PI_TELEMETRY: '0'
+          # Keep test scratch paths free of a "work" segment.
+          TMPDIR: /tmp
+        run: |
+          set -euo pipefail
+          pi_dir="$RUNNER_TEMP/pi-1.10.0/pi"
+          check_home="$RUNNER_TEMP/pi-version-home"
+          tap_log="$RUNNER_TEMP/pi-decisions.tap"
+          export PATH="$pi_dir:$PATH"
+          resolved_pi="$(which pi)"
+          test "$resolved_pi" = "$pi_dir/pi"
+          version="$(HOME="$check_home" pi --version)"
+          test "$version" = "1.10.0"
+          node --test \
+            --test-reporter=spec --test-reporter-destination=stdout \
+            --test-reporter=tap --test-reporter-destination="$tap_log" \
+            ai-tools/decisions/aperture.test.ts \
+            ai-tools/decisions/aperture-loopback.test.ts
+          grep -qx '# tests 29' "$tap_log"
+          grep -qx '# pass 29' "$tap_log"
+          grep -qx '# fail 0' "$tap_log"
+          grep -qx '# cancelled 0' "$tap_log"
+          grep -qx '# skipped 0' "$tap_log"
+          grep -qx '# todo 0' "$tap_log"
+      - name: Install isolated OpenCode SDK dependencies
+        working-directory: ai-tools/decisions/opencode
+        run: |
+          set -euo pipefail
+          npm ci --ignore-scripts \
+            --cache "$RUNNER_TEMP/opencode-decisions-npm-cache"
+      - name: Run OpenCode SDK decision tests
+        working-directory: ai-tools/decisions/opencode
+        env:
+          # Keep test scratch paths free of a "work" segment.
+          TMPDIR: /tmp
+        run: |
+          set -euo pipefail
+          tap_log="$RUNNER_TEMP/opencode-decisions.tap"
+          node --check ./cli.mjs
+          node --test \
+            --test-reporter=spec --test-reporter-destination=stdout \
+            --test-reporter=tap --test-reporter-destination="$tap_log" \
+            ./tests/opencode-decisions.test.mjs
+          grep -qx '# tests 13' "$tap_log"
+          grep -qx '# pass 13' "$tap_log"
+          grep -qx '# fail 0' "$tap_log"
+          grep -qx '# cancelled 0' "$tap_log"
+          grep -qx '# skipped 0' "$tap_log"
+          grep -qx '# todo 0' "$tap_log"
