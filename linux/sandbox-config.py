@@ -2945,6 +2945,14 @@ def check_opencode_substitutions(data, path):
                 if key.lower() in ("authorization", "x-api-key"):
                     reject(value)
 
+    def cache_settings(settings):
+        if isinstance(settings, dict) and "cache" in settings:
+            cache = settings["cache"]
+            if isinstance(cache, dict):
+                fields(cache, ("warming",))
+            else:
+                reject(cache)
+
     fields(data, (
         "$schema", "model", "small_model", "default_agent",
         "automations", "share", "autoshare", "warming",
@@ -2967,6 +2975,7 @@ def check_opencode_substitutions(data, path):
             if not isinstance(config, dict):
                 continue
             fields(config.get("settings"), ("baseURL", "apiKey", "authToken", "body", "extraBody"))
+            cache_settings(config.get("settings"))
             auth_headers(config.get("headers"))
             models = config.get("models", {})
             fields(models, ())
@@ -2978,6 +2987,7 @@ def check_opencode_substitutions(data, path):
                 if isinstance(value, dict):
                     auth_headers(value.get("headers"))
                     fields(value.get("settings"), ("baseURL", "apiKey", "authToken", "body", "extraBody"))
+                    cache_settings(value.get("settings"))
     providers = data.get("provider", {})
     fields(providers, ())
     if isinstance(providers, dict):
@@ -3160,6 +3170,17 @@ def check_opencode_body_overlay(container, key, label, path):
         fail(f"Unsupported OpenCode {label}.{key} override in {path}; preserving existing config for manual migration")
 
 
+def check_opencode_cache_warming(settings, label, path):
+    if "cache" not in settings:
+        return
+    cache = settings["cache"]
+    if not isinstance(cache, dict):
+        fail(f"Invalid OpenCode {label}.cache in {path}; preserving existing config for manual migration")
+    if "warming" in cache and cache["warming"] is not False:
+        fail(f"Conflicting or unsupported OpenCode {label}.cache.warming in {path}; "
+             "only false or omitted is allowed — preserving existing config for manual migration")
+
+
 def check_opencode_model_overrides(data, path):
     providers = data.get("providers", {})
     if not isinstance(providers, dict):
@@ -3177,6 +3198,11 @@ def check_opencode_model_overrides(data, path):
             if forbidden in config:
                 fail(f"Unsupported or conflicting OpenCode providers.{provider}.{forbidden} in {path}; "
                      "preserving existing config for manual migration")
+        if "headers" in config and (
+                not isinstance(config["headers"], dict)
+                or any(not isinstance(item, str) for item in config["headers"].values())):
+            fail(f"Invalid OpenCode provider headers for {provider} in {path}; "
+                 "native V2 requires an object with string values — preserving existing config for manual migration")
         check_opencode_body_overlay(config, "body", f"providers.{provider}", path)
         settings = config.get("settings", {})
         if not isinstance(settings, dict):
@@ -3186,6 +3212,7 @@ def check_opencode_model_overrides(data, path):
                  "native V2 cannot combine authToken with apiKey — remove it before using --aperture")
         check_opencode_body_overlay(settings, "body", f"providers.{provider}.settings", path)
         check_opencode_body_overlay(settings, "extraBody", f"providers.{provider}.settings", path)
+        check_opencode_cache_warming(settings, f"providers.{provider}.settings", path)
         models = config.get("models", {})
         if not isinstance(models, dict):
             fail(f"Invalid OpenCode providers.{provider}.models in {path}")
@@ -3224,6 +3251,7 @@ def check_opencode_model_overrides(data, path):
                      "native V2 cannot combine authToken with apiKey — remove it before using --aperture")
             check_opencode_body_overlay(model_settings, "body", f"providers.{provider}.models.{model}.settings", path)
             check_opencode_body_overlay(model_settings, "extraBody", f"providers.{provider}.models.{model}.settings", path)
+            check_opencode_cache_warming(model_settings, f"providers.{provider}.models.{model}.settings", path)
             for key, expected in (("baseURL", "https://ai.corp.ts.net/v1"), ("apiKey", "not-required")):
                 if key in model_settings and model_settings[key] != expected:
                     fail(f"Conflicting OpenCode model setting {key} for {provider}/{model} in {path}")
@@ -3355,25 +3383,17 @@ def check_opencode_auth_headers(effective):
     for provider in OPENCODE_V2_PROVIDERS:
         config = effective.get("providers", {}).get(provider, {})
         headers = config.get("headers", {})
-        if headers is None:
-            headers = {}
-        elif not isinstance(headers, dict):
-            fail(f"Invalid OpenCode provider headers for {provider}; expected an object or null")
+        if not isinstance(headers, dict):
+            fail(f"Invalid OpenCode provider headers for {provider}; expected an object with string values")
         for key, value in headers.items():
-            if value is None:
-                continue
             if not valid_opencode_header(key, value):
                 fail(f"Invalid OpenCode provider headers for {provider}; "
-                     "expected valid HTTP names and string or null values")
+                     "expected valid HTTP names and string values")
         native = "x-api-key" if provider == "aperture-anthropic" else "Authorization"
         expected = "not-required" if provider == "aperture-anthropic" else "Bearer not-required"
 
         def normalize(values):
-            result = {}
-            for key, value in values.items():
-                if value is not None:
-                    result[key.lower()] = value.strip(" \t\r\n")
-            return result
+            return {key.lower(): value.strip(" \t\r\n") for key, value in values.items()}
 
         models = config.get("models", {})
         if not isinstance(models, dict):

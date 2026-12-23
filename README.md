@@ -727,15 +727,24 @@ declarations, any `#variant` or structured `{variant}` model selections (global
 `variants: []` are accepted as inert). Under all three managed Aperture
 provider IDs, setup enforces the same transport, package, `type: "chat"`,
 `baseURL`, `apiKey`, `authToken`, authentication-header, `variants`,
-`body`/`extraBody`, and substitution guards on **every model**, not only the 68
-catalog models; minimal user-added chat models with no unsafe overrides may
-remain untouched, while unsafe overrides are refused before writes. For all
-three Aperture protocols, provider and model `Authorization` and `x-api-key`
-headers must not change the supplied no-auth placeholder or add the other
-authentication scheme. Header names are case-insensitive; unrelated headers are
-preserved. Effective provider headers must be an object or null. Non-null
-entries require valid HTTP names and string values; null entries are ignored by
-OpenCode. Other types are rejected rather than coerced into unexpected headers.
+`body`/`extraBody`, `settings.cache.warming`, and substitution guards on
+**every model**, not only the 68 catalog models; minimal user-added chat models
+with no unsafe overrides may remain untouched, while unsafe overrides are
+refused before writes. Because provider or model `settings.cache.warming`
+overrides top-level `warming: false` in V2, `settings.cache` must be an object
+when present and `settings.cache.warming` may only be omitted or exact `false`
+in every raw and expanded layer at both provider and model levels (including
+user-added models); `true`, timing objects, `null`, other values, or
+substitutions are refused before writes. For all three Aperture protocols,
+provider and model `Authorization` and `x-api-key` headers must not change the
+supplied no-auth placeholder or add the other authentication scheme. Header
+names are case-insensitive; unrelated headers are preserved. Native V2 enforces
+string-only `headers` objects per config file (`Schema.Record(Schema.String,
+Schema.String)`), so `headers: null`, null values, or other non-string values
+cause V2 to drop that provider during normalization; setup rejects those shapes
+in every raw and expanded layer before merging (preserving existing files
+untouched for manual migration) and validates effective HTTP header names and
+string values across merged layers.
 
 Resolve `{env:...}` and `{file:...}` substitutions in managed settings,
 provider/model/MCP keys, provider and policy filters, global agent model
