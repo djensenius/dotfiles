@@ -720,21 +720,23 @@ alongside `apiKey` (including `null`, `false`, `0`, `""`, or
 it; setup conservatively refuses any `authToken` key across all three managed
 Aperture providers at provider level, model level (including user-added
 models), and V1 `options.authToken` without rewriting user data. Because V2
-model `variants` and request body overlays (`body`, `settings.body`,
-`settings.extraBody`) can override endpoints, authentication, headers, or wire
-model/fallback parameters, setup refuses nonempty or invalid `variants`
-declarations, any `#variant` or structured `{variant}` model selections (global
-`model`, `small_model`, default/background/other Aperture agents, or legacy
-`agent.variant`/`mode`), and nonempty or non-object `body`, `settings.body`, or
-`settings.extraBody` overrides at provider or model levels (empty `{}` and
-`variants: []` are accepted as inert). Under all three managed Aperture
-provider IDs, setup enforces the same transport, package, `type: "chat"`,
-`baseURL`, `apiKey`, `authToken`, authentication-header, `variants`,
-`body`/`extraBody`, `settings.cache.warming`, and substitution guards on
-**every model**, not only the 68 catalog models; minimal user-added chat models
-with no unsafe overrides may remain untouched, while unsafe overrides are
-refused before writes. Because provider or model `settings.cache.warming`
-overrides top-level `warming: false` in V2, `settings.cache` must be an object
+model `variants`, request body overlays (`body`, `settings.body`,
+`settings.extraBody`), and `settings.headers` (which V2 `AISDKNative.rewrite`
+promotes into request headers for built-in native provider packages) can
+override endpoints, authentication, headers, or wire model/fallback parameters,
+setup refuses nonempty or invalid `variants` declarations, any `#variant` or
+structured `{variant}` model selections (global `model`, `small_model`,
+default/background/other Aperture agents, or legacy `agent.variant`/`mode`),
+nonempty or non-object `body`, `settings.body`, `settings.extraBody`, or
+`settings.headers` overrides (and any substitutions in `settings.headers`) at
+provider or model levels (empty `{}` and `variants: []` are accepted as inert).
+Under all three managed Aperture provider IDs, setup enforces the same
+transport, package, `type: "chat"`, `baseURL`, `apiKey`, `authToken`,
+authentication-header, `variants`, `body`/`extraBody`, `settings.headers`,
+`settings.cache.warming`, and substitution guards on **every model**, not only
+the 68 catalog models; minimal user-added chat models with no unsafe overrides
+may remain untouched, while unsafe overrides are refused before writes. Because
+provider or model `settings.cache.warming` overrides top-level `warming: false` in V2, `settings.cache` must be an object
 when present and `settings.cache.warming` may only be omitted or exact `false`
 in every raw and expanded layer at both provider and model levels (including
 user-added models); `true`, timing objects, `null`, other values, or

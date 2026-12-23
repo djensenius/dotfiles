@@ -2974,7 +2974,7 @@ def check_opencode_substitutions(data, path):
             fields(config, ("package", "name", "canonical", "identity", "discovery", "env", "body"))
             if not isinstance(config, dict):
                 continue
-            fields(config.get("settings"), ("baseURL", "apiKey", "authToken", "body", "extraBody"))
+            fields(config.get("settings"), ("baseURL", "apiKey", "authToken", "body", "extraBody", "headers"))
             cache_settings(config.get("settings"))
             auth_headers(config.get("headers"))
             models = config.get("models", {})
@@ -2986,7 +2986,7 @@ def check_opencode_substitutions(data, path):
                                "capabilities", "limit", "variants", "body"))
                 if isinstance(value, dict):
                     auth_headers(value.get("headers"))
-                    fields(value.get("settings"), ("baseURL", "apiKey", "authToken", "body", "extraBody"))
+                    fields(value.get("settings"), ("baseURL", "apiKey", "authToken", "body", "extraBody", "headers"))
                     cache_settings(value.get("settings"))
     providers = data.get("provider", {})
     fields(providers, ())
@@ -3188,6 +3188,17 @@ def check_opencode_body_overlay(container, key, label, path):
         fail(f"Unsupported OpenCode {label}.{key} override in {path}; preserving existing config for manual migration")
 
 
+def check_opencode_settings_headers(settings, label, path):
+    if "headers" not in settings:
+        return
+    value = settings["headers"]
+    if not isinstance(value, dict):
+        fail(f"Invalid OpenCode {label}.headers in {path}; preserving existing config for manual migration")
+    if value:
+        fail(f"Unsupported OpenCode {label}.headers override in {path}; "
+             "V2 promotes settings.headers into request headers — preserving existing config for manual migration")
+
+
 def check_opencode_cache_warming(settings, label, path):
     if "cache" not in settings:
         return
@@ -3230,6 +3241,7 @@ def check_opencode_model_overrides(data, path):
                  "native V2 cannot combine authToken with apiKey — remove it before using --aperture")
         check_opencode_body_overlay(settings, "body", f"providers.{provider}.settings", path)
         check_opencode_body_overlay(settings, "extraBody", f"providers.{provider}.settings", path)
+        check_opencode_settings_headers(settings, f"providers.{provider}.settings", path)
         check_opencode_cache_warming(settings, f"providers.{provider}.settings", path)
         models = config.get("models", {})
         if not isinstance(models, dict):
@@ -3269,6 +3281,7 @@ def check_opencode_model_overrides(data, path):
                      "native V2 cannot combine authToken with apiKey — remove it before using --aperture")
             check_opencode_body_overlay(model_settings, "body", f"providers.{provider}.models.{model}.settings", path)
             check_opencode_body_overlay(model_settings, "extraBody", f"providers.{provider}.models.{model}.settings", path)
+            check_opencode_settings_headers(model_settings, f"providers.{provider}.models.{model}.settings", path)
             check_opencode_cache_warming(model_settings, f"providers.{provider}.models.{model}.settings", path)
             for key, expected in (("baseURL", "https://ai.corp.ts.net/v1"), ("apiKey", "not-required")):
                 if key in model_settings and model_settings[key] != expected:
@@ -3321,7 +3334,7 @@ def check_opencode_layer(data, desired, path):
     if not isinstance(aliases, dict):
         fail(f"Invalid OpenCode agents configuration in {path}")
     for name, value in aliases.items():
-        if name not in data.get("agent", {}) and not isinstance(value, dict):
+        if not isinstance(value, dict):
             fail(f"Invalid OpenCode agents.{name} configuration in {path}")
     check_opencode_model_overrides(data, path)
     mcp_config = data.get("mcp", {})
@@ -3518,27 +3531,29 @@ def opencode_js_key_order(names):
 
 def opencode_agents(layers):
     agents = {}
-    modes = {}
     for data in layers:
         legacy = data.get("agent", {})
         aliases = data.get("agents", {})
         mode = data.get("mode", {})
         if not all(isinstance(item, dict) for item in (legacy, aliases, mode)):
             fail("Invalid OpenCode agent configuration")
+        # Match V2 ConfigNormalize within each document: agent -> mode (primary) -> native agents.
         layer = dict(legacy)
+        for name, value in mode.items():
+            if not isinstance(value, dict):
+                fail("Invalid OpenCode mode configuration")
+            layer[name] = {**value, "mode": "primary"}
         for name, value in aliases.items():
-            if name in layer:
-                continue
             if not isinstance(value, dict):
                 fail("Invalid OpenCode agent configuration")
             selection = None
             if "model" in value:
                 selection = opencode_v2_selection(value["model"])
-                # V2 compatibility drops the entire entry on an invalid selection.
+                # V2 ConfigNormalize drops the entire entry on an invalid selection.
                 if selection is None:
                     continue
             check_opencode_v2_agent(value, name)
-            # V2 lowerAgent omits "name"; a legacy name from another layer remains.
+            # V2 ConfigAgent.Info omits "name"; a legacy name from an earlier document remains.
             item = {key: value[key] for key in ("model", "hidden", "mode") if key in value}
             if "disabled" in value:
                 item["disable"] = value["disabled"]
@@ -3547,12 +3562,6 @@ def opencode_agents(layers):
             layer[name] = item
         layer = {name: layer[name] for name in opencode_js_key_order(layer)}
         agents = merge_opencode_layers(agents, layer)
-        mode = {name: mode[name] for name in opencode_js_key_order(mode)}
-        modes = merge_opencode_layers(modes, mode)
-    for name, value in modes.items():
-        if not isinstance(value, dict):
-            fail("Invalid OpenCode mode configuration")
-        agents = merge_opencode_layers(agents, {name: {**value, "mode": "primary"}})
     return agents
 
 
