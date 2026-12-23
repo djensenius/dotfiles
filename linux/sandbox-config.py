@@ -3082,9 +3082,9 @@ def valid_opencode_limit_int(value):
 
 
 def check_opencode_limit(limit, provider, model, path):
-    if not isinstance(limit, dict) or not limit or set(limit) - {"context", "input", "output"}:
+    if not isinstance(limit, dict) or set(limit) - {"context", "input", "output"}:
         fail(f"Invalid OpenCode model limit for {provider}/{model} in {path}")
-    for key, value in limit.items():
+    for value in limit.values():
         if not valid_opencode_limit_int(value):
             fail(f"Invalid OpenCode model limit for {provider}/{model} in {path}")
 
@@ -3249,13 +3249,13 @@ def check_opencode_model_overrides(data, path):
         for model, value in models.items():
             if not isinstance(value, dict):
                 fail(f"Invalid OpenCode model configuration for {provider}/{model} in {path}")
+            if "modelID" in value and not isinstance(value["modelID"], str):
+                fail(f"Invalid OpenCode modelID for {provider}/{model} in {path}")
             if "headers" in value and (
                     not isinstance(value["headers"], dict)
                     or any(not isinstance(item, str) for item in value["headers"].values())):
                 fail(f"Invalid OpenCode model headers for {provider}/{model} in {path}")
-            if (provider == "aperture-anthropic"
-                    and model in (OPENCODE_OUTPUT_LIMIT_MODELS.keys() | OPENCODE_ADAPTIVE_OUTPUT_LIMIT_MODELS.keys())
-                    and "limit" in value):
+            if "limit" in value:
                 check_opencode_limit(value["limit"], provider, model, path)
             if model in required and "disabled" in value and value["disabled"] is not False:
                 fail(f"OpenCode model {provider}/{model} is disabled in {path}")
@@ -3531,6 +3531,7 @@ def opencode_js_key_order(names):
 
 def opencode_agents(layers):
     agents = {}
+    disabled = set()
     for data in layers:
         legacy = data.get("agent", {})
         aliases = data.get("agents", {})
@@ -3561,6 +3562,13 @@ def opencode_agents(layers):
                 item["model"] = selection
             layer[name] = item
         layer = {name: layer[name] for name in opencode_js_key_order(layer)}
+        for name in layer:
+            if name in disabled:
+                fail(f"Conflicting OpenCode agent {name!r}: disabled in an earlier config file and "
+                     "redefined in a later file; migrate manually before using --aperture")
+        for name, value in layer.items():
+            if isinstance(value, dict) and value.get("disable") is True:
+                disabled.add(name)
         agents = merge_opencode_layers(agents, layer)
     return agents
 
