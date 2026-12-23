@@ -4,6 +4,7 @@ on:  # yamllint disable-line rule:truthy
   pull_request:
     paths:
       - opencode/**
+      - ai-tools/opencode/workstation.example.json
       - README.md
       - .github/workflows/opencode-config.yml
   workflow_dispatch:

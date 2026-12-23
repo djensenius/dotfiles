@@ -225,7 +225,9 @@ class PersonalOpenCodeConfigTests(unittest.TestCase):
             resolved = (OPENCODE_DIR / target.split("#", 1)[0]).resolve()
             self.assertTrue(resolved.exists(), f"Broken relative link in opencode/README.md: {target}")
         for phrase in (
-            "dirty this Git checkout",
+            "dirty this Git checkout or replace the symlink",
+            "atomic temp-file rename",
+            "Project auto-discovery under `opencode/`",
             "stay outside Git",
             "not work, ZDR, or OS/DLP isolation",
             "not automatic in `./install-mac`",
@@ -651,6 +653,81 @@ class OpenCodeInstallerTests(unittest.TestCase):
         self.assertEqual(len(baks2), 1)
         self.assertEqual(baks2[0].read_bytes(), orig_bytes)
         self.assertFalse(any(p.name.startswith(".opencode.json.tmp.") for p in fail_dir.iterdir()))
+
+    def test_mutable_or_foreign_source_config_refused(self) -> None:
+        for mode in (0o664, 0o666):
+            with self.subTest(source_mode=oct(mode)):
+                os.chmod(self.source, mode)
+                for flag in ("--check", "--apply"):
+                    r = run_installer(self.installer, [flag], home=str(self.home))
+                    self.assertNotEqual(r.returncode, 0)
+                    self.assertIn("REFUSED:", r.stderr)
+                    self.assertFalse((self.home / ".config").exists())
+
+        # Positive control after restoring safe 0644 permissions
+        os.chmod(self.source, 0o644)
+        ok = run_installer(self.installer, ["--check"], home=str(self.home))
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertIn("WOULD_LINK:", ok.stdout)
+
+        # Foreign-owned source config (st_uid != geteuid) refused
+        ns = load_installer_module()
+        orig_read_regular = ns["read_regular"]
+        real_bytes, real_st = orig_read_regular(self.source, "source config")
+        fake_st = os.stat_result(
+            (
+                real_st.st_mode,
+                real_st.st_ino,
+                real_st.st_dev,
+                real_st.st_nlink,
+                os.geteuid() + 1,
+                real_st.st_gid,
+                real_st.st_size,
+                real_st.st_atime,
+                real_st.st_mtime,
+                real_st.st_ctime,
+            )
+        )
+        ns["read_regular"] = lambda p, lbl: (real_bytes, fake_st) if p == self.source else orig_read_regular(p, lbl)
+        try:
+            with mock.patch.dict(os.environ, {"HOME": str(self.home)}):
+                with self.assertRaises(ns["GuardError"]) as ctx:
+                    ns["run"](str(self.src_dir), "install.sh", ["--apply"])
+            self.assertIn("unsafe source config", str(ctx.exception))
+            self.assertFalse((self.home / ".config").exists())
+        finally:
+            ns["read_regular"] = orig_read_regular
+
+    def test_temp_symlink_collision_preserves_foreign_temp_and_original_dest(self) -> None:
+        ns = load_installer_module()
+        h_col = self.tmp / "home-tmp-collision"
+        col_dir = h_col / ".config" / "opencode"
+        col_dir.mkdir(parents=True, mode=0o700)
+        os.chmod(h_col, 0o700)
+        os.chmod(h_col / ".config", 0o700)
+        os.chmod(col_dir, 0o700)
+        col_dst = col_dir / "opencode.json"
+        orig_bytes = CONFIG_PATH.read_bytes()
+        col_dst.write_bytes(orig_bytes)
+
+        foreign_tmp = col_dir / f".opencode.json.tmp.{os.getpid()}.deadbeef"
+        sentinel = b"foreign-temp-do-not-delete\n"
+        foreign_tmp.write_bytes(sentinel)
+        os.chmod(foreign_tmp, 0o600)
+
+        with mock.patch.dict(os.environ, {"HOME": str(h_col)}):
+            with mock.patch.object(ns["secrets"], "token_hex", side_effect=["aaaa1111", "deadbeef"]):
+                with self.assertRaises(FileExistsError):
+                    ns["run"](str(self.src_dir), "install.sh", ["--apply"])
+
+        self.assertTrue(foreign_tmp.is_file() and not foreign_tmp.is_symlink())
+        self.assertEqual(foreign_tmp.read_bytes(), sentinel)
+        self.assertTrue(col_dst.is_file() and not col_dst.is_symlink())
+        self.assertEqual(col_dst.read_bytes(), orig_bytes)
+        baks = [p for p in col_dir.iterdir() if p.name.startswith("opencode.json.bak.")]
+        self.assertEqual(len(baks), 1)
+        self.assertEqual(baks[0].read_bytes(), orig_bytes)
+        self.assertEqual(stat.S_IMODE(baks[0].lstat().st_mode), 0o600)
 
 
 if __name__ == "__main__":

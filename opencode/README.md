@@ -28,11 +28,18 @@ read-only network verification, and manual GitHub Copilot `/connect` setup, see
 
 ## Warnings and Boundaries
 
-- **OpenCode writes can dirty this Git checkout**: linking
-  `~/.config/opencode/opencode.json` directly to `opencode/opencode.json` means
-  any write by OpenCode (or any edit made through `~/.config/opencode/opencode.json`)
-  modifies the tracked file in your repository. Check `git status` and
-  `git diff` before committing or pulling.
+- **OpenCode writes may dirty this Git checkout or replace the symlink**:
+  linking `~/.config/opencode/opencode.json` directly to `opencode/opencode.json`
+  means a write through the symlink may modify the tracked file in your
+  repository, or—if OpenCode saves via atomic temp-file rename—replace the
+  symlink with a regular file (causing a later `--apply` to stop with
+  `CONFLICT`). Check `git status`, `git diff`, and `./opencode/install.sh --check`
+  after changes.
+- **Project auto-discovery under `opencode/`**: unlike
+  [`../ai-tools/opencode/workstation.example.json`](../ai-tools/opencode/workstation.example.json),
+  this file is named `opencode.json`, so launching OpenCode directly inside
+  `<dotfiles>/opencode/` will auto-discover `opencode/opencode.json` as project
+  configuration.
 - **Auth, sessions, data, state, and cache stay outside Git**: `install.sh`
   links **only** the single file `opencode.json`, never the whole
   `~/.config/opencode` directory. Authentication, sessions, history, data,

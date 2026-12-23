@@ -89,8 +89,8 @@ def write_backup(dest_dir: Path, data: bytes, orig_st: os.stat_result) -> Path:
 
 def replace_with_symlink(dest_dir: Path, dest: Path, source: Path) -> None:
     tmp = dest_dir / f".opencode.json.tmp.{os.getpid()}.{secrets.token_hex(4)}"
-    try:
-        os.symlink(str(source), tmp); os.replace(tmp, dest)
+    os.symlink(str(source), tmp)
+    try: os.replace(tmp, dest)
     except BaseException:
         try: os.unlink(tmp)
         except FileNotFoundError: pass
@@ -106,6 +106,7 @@ def run(src_dir_raw: str, script_name: str, args: list[str]) -> int:
         fail(f"REFUSED: unsafe source path: {src_dir_raw}")
     src_dir_st, source = check_dir(src_dir, "source directory"), src_dir / "opencode.json"
     src_bytes, src_st = read_regular(source, "source config")
+    if src_st.st_uid != os.geteuid() or (src_st.st_mode & 0o022): fail(f"REFUSED: unsafe source config: {source}")
     src_sha = hashlib.sha256(src_bytes).hexdigest()
     validate_config(src_bytes)
 
