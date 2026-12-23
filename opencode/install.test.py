@@ -597,6 +597,7 @@ class OpenCodeInstallerTests(unittest.TestCase):
         self.assertEqual([p.name for p in ro_dir.iterdir()], ["opencode.json"])
 
         # 2. Concurrent edit between backup and recheck preserves modified dest & backup, no temp junk
+        # 2. Concurrent edit during temp-symlink creation preserves the edit via capture & restore
         ns = load_installer_module()
         h_race = self.tmp / "home-race"
         race_dir = h_race / ".config" / "opencode"
@@ -608,32 +609,25 @@ class OpenCodeInstallerTests(unittest.TestCase):
         orig_bytes = CONFIG_PATH.read_bytes()
         race_dst.write_bytes(orig_bytes)
 
-        orig_write_backup = ns["write_backup"]
+        orig_symlink = os.symlink
         modified = b'{"$schema":"https://opencode.ai/config.json","edited":true}\n'
 
-        def mutating_backup(ddir, data, ost):
-            bak = orig_write_backup(ddir, data, ost)
+        def symlink_with_concurrent_edit(src, dst, *args, **kwargs):
+            orig_symlink(src, dst, *args, **kwargs)
             race_dst.write_bytes(modified)
-            return bak
 
-        ns["write_backup"] = mutating_backup
-        try:
-            with mock.patch.dict(os.environ, {"HOME": str(h_race)}):
+        with mock.patch.dict(os.environ, {"HOME": str(h_race)}):
+            with mock.patch.object(os, "symlink", side_effect=symlink_with_concurrent_edit):
                 with self.assertRaises(ns["GuardError"]) as ctx:
                     ns["run"](str(self.src_dir), "install.sh", ["--apply"])
-            self.assertIn("changed during apply", str(ctx.exception))
-        finally:
-            ns["write_backup"] = orig_write_backup
+        self.assertIn("changed during apply", str(ctx.exception))
 
         self.assertFalse(race_dst.is_symlink())
         self.assertEqual(race_dst.read_bytes(), modified)
-        baks = [p for p in race_dir.iterdir() if p.name.startswith("opencode.json.bak.")]
-        self.assertEqual(len(baks), 1)
-        self.assertEqual(baks[0].read_bytes(), orig_bytes)
-        self.assertFalse(any(p.name.startswith(".opencode.json.tmp.") for p in race_dir.iterdir()))
+        self.assertEqual([p.name for p in race_dir.iterdir()], ["opencode.json"])
 
-        # 3. Simulated os.replace failure preserves original & backup and cleans temp symlink
-        h_fail = self.tmp / "home-replace-fail"
+        # 3. Simulated os.link publish failure restores original and cleans temp symlink
+        h_fail = self.tmp / "home-link-fail"
         fail_dir = h_fail / ".config" / "opencode"
         fail_dir.mkdir(parents=True, mode=0o700)
         os.chmod(h_fail, 0o700)
@@ -641,18 +635,25 @@ class OpenCodeInstallerTests(unittest.TestCase):
         os.chmod(fail_dir, 0o700)
         fail_dst = fail_dir / "opencode.json"
         fail_dst.write_bytes(orig_bytes)
+        os.chmod(fail_dst, 0o644)
+
+        orig_link = os.link
+
+        def failing_publish(src, dst, *args, **kwargs):
+            if Path(src).name.startswith(".opencode.json.tmp."):
+                raise OSError("simulated publish failure")
+            return orig_link(src, dst, *args, **kwargs)
 
         with mock.patch.dict(os.environ, {"HOME": str(h_fail)}):
-            with mock.patch.object(os, "replace", side_effect=OSError("simulated replace failure")):
-                with self.assertRaises(OSError):
-                    ns["run"](str(self.src_dir), "install.sh", ["--apply"])
+            with mock.patch.object(os, "link", side_effect=failing_publish) as mocked_link:
+                with mock.patch.object(os, "supports_follow_symlinks", {mocked_link}):
+                    with self.assertRaises(OSError):
+                        ns["run"](str(self.src_dir), "install.sh", ["--apply"])
 
         self.assertFalse(fail_dst.is_symlink())
         self.assertEqual(fail_dst.read_bytes(), orig_bytes)
-        baks2 = [p for p in fail_dir.iterdir() if p.name.startswith("opencode.json.bak.")]
-        self.assertEqual(len(baks2), 1)
-        self.assertEqual(baks2[0].read_bytes(), orig_bytes)
-        self.assertFalse(any(p.name.startswith(".opencode.json.tmp.") for p in fail_dir.iterdir()))
+        self.assertEqual(stat.S_IMODE(fail_dst.lstat().st_mode), 0o644)
+        self.assertEqual([p.name for p in fail_dir.iterdir()], ["opencode.json"])
 
     def test_mutable_or_foreign_source_config_refused(self) -> None:
         for mode in (0o664, 0o666):
@@ -716,7 +717,7 @@ class OpenCodeInstallerTests(unittest.TestCase):
         os.chmod(foreign_tmp, 0o600)
 
         with mock.patch.dict(os.environ, {"HOME": str(h_col)}):
-            with mock.patch.object(ns["secrets"], "token_hex", side_effect=["aaaa1111", "deadbeef"]):
+            with mock.patch.object(ns["secrets"], "token_hex", side_effect=["deadbeef"]):
                 with self.assertRaises(FileExistsError):
                     ns["run"](str(self.src_dir), "install.sh", ["--apply"])
 
@@ -724,10 +725,241 @@ class OpenCodeInstallerTests(unittest.TestCase):
         self.assertEqual(foreign_tmp.read_bytes(), sentinel)
         self.assertTrue(col_dst.is_file() and not col_dst.is_symlink())
         self.assertEqual(col_dst.read_bytes(), orig_bytes)
-        baks = [p for p in col_dir.iterdir() if p.name.startswith("opencode.json.bak.")]
+        self.assertFalse(any(p.name.startswith("opencode.json.bak.") for p in col_dir.iterdir()))
+
+    def test_edit_during_temp_symlink_creation_preserves_edit_without_loss(self) -> None:
+        ns = load_installer_module()
+        orig_bytes = CONFIG_PATH.read_bytes()
+
+        # Case A: atomic temp-file rename edit during os.symlink creation
+        h_ren = self.tmp / "home-edit-rename"
+        ren_dir = h_ren / ".config" / "opencode"
+        ren_dir.mkdir(parents=True, mode=0o700)
+        os.chmod(h_ren, 0o700)
+        os.chmod(h_ren / ".config", 0o700)
+        os.chmod(ren_dir, 0o700)
+        ren_dst = ren_dir / "opencode.json"
+        ren_dst.write_bytes(orig_bytes)
+        os.chmod(ren_dst, 0o640)
+        edited = b'{"$schema":"https://opencode.ai/config.json","concurrent_rename":true}\n'
+
+        orig_symlink = os.symlink
+
+        def symlink_then_atomic_edit(src, dst, *args, **kwargs):
+            orig_symlink(src, dst, *args, **kwargs)
+            staging = ren_dir / "editor.tmp"
+            staging.write_bytes(edited)
+            os.chmod(staging, 0o640)
+            os.replace(staging, ren_dst)
+
+        with mock.patch.dict(os.environ, {"HOME": str(h_ren)}):
+            with mock.patch.object(os, "symlink", side_effect=symlink_then_atomic_edit):
+                with self.assertRaises(ns["GuardError"]) as ctx:
+                    ns["run"](str(self.src_dir), "install.sh", ["--apply"])
+        self.assertIn("changed during apply", str(ctx.exception))
+        self.assertTrue(ren_dst.is_file() and not ren_dst.is_symlink())
+        self.assertEqual(ren_dst.read_bytes(), edited)
+        self.assertEqual(stat.S_IMODE(ren_dst.lstat().st_mode), 0o640)
+        self.assertEqual([p.name for p in ren_dir.iterdir()], ["opencode.json"])
+
+        # Case B: edited file captured AND a third file appears at dest before restore -> preserve BOTH
+        h_both = self.tmp / "home-edit-both"
+        both_dir = h_both / ".config" / "opencode"
+        both_dir.mkdir(parents=True, mode=0o700)
+        os.chmod(h_both, 0o700)
+        os.chmod(h_both / ".config", 0o700)
+        os.chmod(both_dir, 0o700)
+        both_dst = both_dir / "opencode.json"
+        both_dst.write_bytes(orig_bytes)
+        edit1 = b'{"$schema":"https://opencode.ai/config.json","edit":1}\n'
+        edit2 = b'{"$schema":"https://opencode.ai/config.json","edit":2}\n'
+
+        orig_capture = ns["capture_dest"]
+
+        def capture_after_edit_then_new_dest(ddir, dst):
+            both_dst.write_bytes(edit1)
+            bak = orig_capture(ddir, dst)
+            both_dst.write_bytes(edit2)
+            return bak
+
+        ns["capture_dest"] = capture_after_edit_then_new_dest
+        try:
+            with mock.patch.dict(os.environ, {"HOME": str(h_both)}):
+                with self.assertRaises(ns["GuardError"]) as ctx:
+                    ns["run"](str(self.src_dir), "install.sh", ["--apply"])
+            self.assertIn("preserved new destination and captured file", str(ctx.exception))
+        finally:
+            ns["capture_dest"] = orig_capture
+
+        self.assertTrue(both_dst.is_file() and not both_dst.is_symlink())
+        self.assertEqual(both_dst.read_bytes(), edit2)
+        baks = [p for p in both_dir.iterdir() if p.name.startswith("opencode.json.bak.")]
+        self.assertEqual(len(baks), 1)
+        self.assertEqual(baks[0].read_bytes(), edit1)
+        self.assertFalse(any(p.name.startswith(".opencode.json.tmp.") for p in both_dir.iterdir()))
+
+    def test_new_dest_created_after_capture_before_publish_not_clobbered(self) -> None:
+        ns = load_installer_module()
+        h_new = self.tmp / "home-new-after-capture"
+        new_dir = h_new / ".config" / "opencode"
+        new_dir.mkdir(parents=True, mode=0o700)
+        os.chmod(h_new, 0o700)
+        os.chmod(h_new / ".config", 0o700)
+        os.chmod(new_dir, 0o700)
+        new_dst = new_dir / "opencode.json"
+        orig_bytes = CONFIG_PATH.read_bytes()
+        new_dst.write_bytes(orig_bytes)
+        fixed_ns = 1_700_000_456_000_000_000
+        os.utime(new_dst, ns=(fixed_ns, fixed_ns))
+        brand_new = b'{"$schema":"https://opencode.ai/config.json","brand_new":true}\n'
+
+        orig_capture = ns["capture_dest"]
+
+        def capture_then_spawn_new_dest(ddir, dst):
+            bak = orig_capture(ddir, dst)
+            new_dst.write_bytes(brand_new)
+            return bak
+
+        ns["capture_dest"] = capture_then_spawn_new_dest
+        try:
+            with mock.patch.dict(os.environ, {"HOME": str(h_new)}):
+                with self.assertRaises(ns["GuardError"]) as ctx:
+                    ns["run"](str(self.src_dir), "install.sh", ["--apply"])
+            self.assertIn("preserved new destination and backup", str(ctx.exception))
+        finally:
+            ns["capture_dest"] = orig_capture
+
+        self.assertTrue(new_dst.is_file() and not new_dst.is_symlink())
+        self.assertEqual(new_dst.read_bytes(), brand_new)
+        baks = [p for p in new_dir.iterdir() if p.name.startswith("opencode.json.bak.")]
         self.assertEqual(len(baks), 1)
         self.assertEqual(baks[0].read_bytes(), orig_bytes)
         self.assertEqual(stat.S_IMODE(baks[0].lstat().st_mode), 0o600)
+        self.assertEqual(baks[0].lstat().st_mtime_ns, fixed_ns)
+        self.assertFalse(any(p.name.startswith(".opencode.json.tmp.") for p in new_dir.iterdir()))
+
+    def test_fresh_dest_publish_collision_and_unsupported_link_guard(self) -> None:
+        ns = load_installer_module()
+        h_fresh = self.tmp / "home-fresh-collision"
+        h_fresh.mkdir(mode=0o700)
+        fresh_dst = h_fresh / ".config" / "opencode" / "opencode.json"
+        concurrent = b'{"$schema":"https://opencode.ai/config.json","created_concurrently":true}\n'
+
+        orig_symlink = os.symlink
+
+        def symlink_then_create_dest(src, dst, *args, **kwargs):
+            orig_symlink(src, dst, *args, **kwargs)
+            fresh_dst.write_bytes(concurrent)
+
+        with mock.patch.dict(os.environ, {"HOME": str(h_fresh)}):
+            with mock.patch.object(os, "symlink", side_effect=symlink_then_create_dest):
+                with self.assertRaises(ns["GuardError"]) as ctx:
+                    ns["run"](str(self.src_dir), "install.sh", ["--apply"])
+        self.assertIn("was created during apply", str(ctx.exception))
+        self.assertTrue(fresh_dst.is_file() and not fresh_dst.is_symlink())
+        self.assertEqual(fresh_dst.read_bytes(), concurrent)
+        self.assertFalse(any(p.name.startswith(".opencode.json.tmp.") for p in fresh_dst.parent.iterdir()))
+
+        # Unsupported os.link(follow_symlinks=False) fails closed before any write
+        h_unsup = self.tmp / "home-unsup"
+        h_unsup.mkdir(mode=0o700)
+        with mock.patch.dict(os.environ, {"HOME": str(h_unsup)}):
+            with mock.patch.object(os, "supports_follow_symlinks", set()):
+                with self.assertRaises(ns["GuardError"]) as ctx:
+                    ns["run"](str(self.src_dir), "install.sh", ["--apply"])
+        self.assertIn("follow_symlinks=False", str(ctx.exception))
+        self.assertFalse((h_unsup / ".config").exists())
+
+    def test_unsafe_ancestors_refused_and_trusted_root_sticky_temp_allowed(self) -> None:
+        # 1. Group/world-writable and sticky user-owned checkout root refused
+        repo_root = self.src_dir.parent
+        for mode in (0o775, 0o777, 0o1777):
+            with self.subTest(checkout_root_mode=oct(mode)):
+                os.chmod(repo_root, mode)
+                try:
+                    for flag in ("--check", "--apply"):
+                        r = run_installer(self.installer, [flag], home=str(self.home))
+                        self.assertNotEqual(r.returncode, 0)
+                        self.assertIn("unsafe ancestor in source path", r.stderr)
+                        self.assertFalse((self.home / ".config").exists())
+                finally:
+                    os.chmod(repo_root, 0o755)
+        ok_src = run_installer(self.installer, ["--check"], home=str(self.home))
+        self.assertEqual(ok_src.returncode, 0, ok_src.stderr)
+
+        # 2. Group/world-writable and sticky user-owned HOME ancestor refused
+        home_parent = self.tmp / "home-parent"
+        nested_home = home_parent / "user"
+        nested_home.mkdir(parents=True, mode=0o700)
+        os.chmod(home_parent, 0o700)
+        os.chmod(nested_home, 0o700)
+        for mode in (0o775, 0o777, 0o1777):
+            with self.subTest(home_ancestor_mode=oct(mode)):
+                os.chmod(home_parent, mode)
+                try:
+                    for flag in ("--check", "--apply"):
+                        r = run_installer(self.installer, [flag], home=str(nested_home))
+                        self.assertNotEqual(r.returncode, 0)
+                        self.assertIn("unsafe ancestor in HOME path", r.stderr)
+                        self.assertFalse((nested_home / ".config").exists())
+                finally:
+                    os.chmod(home_parent, 0o700)
+        ok_home = run_installer(self.installer, ["--check"], home=str(nested_home))
+        self.assertEqual(ok_home.returncode, 0, ok_home.stderr)
+
+        # 3. Production is_safe_ancestor_stat & run() checks for root, sticky temp, and foreign UID
+        ns = load_installer_module()
+        euid = os.geteuid()
+
+        def mk_dir_stat(uid: int, mode: int) -> os.stat_result:
+            return os.stat_result((stat.S_IFDIR | mode, 1, 1, 2, uid, 0, 0, 0, 0, 0))
+
+        self.assertTrue(ns["is_safe_ancestor_stat"](mk_dir_stat(0, 0o755), euid))
+        self.assertTrue(ns["is_safe_ancestor_stat"](mk_dir_stat(0, 0o1777), euid))
+        self.assertFalse(ns["is_safe_ancestor_stat"](mk_dir_stat(0, 0o775), euid))
+        self.assertFalse(ns["is_safe_ancestor_stat"](mk_dir_stat(0, 0o777), euid))
+        self.assertTrue(ns["is_safe_ancestor_stat"](mk_dir_stat(euid, 0o755), euid))
+        self.assertTrue(ns["is_safe_ancestor_stat"](mk_dir_stat(euid, 0o750), euid))
+        self.assertFalse(ns["is_safe_ancestor_stat"](mk_dir_stat(euid, 0o775), euid))
+        self.assertFalse(ns["is_safe_ancestor_stat"](mk_dir_stat(euid, 0o1777), euid))
+        self.assertFalse(ns["is_safe_ancestor_stat"](mk_dir_stat(euid + 1, 0o755), euid))
+        self.assertFalse(ns["is_safe_ancestor_stat"](mk_dir_stat(euid + 1, 0o1777), euid))
+
+        # Foreign-owned checkout root refused through production run()
+        orig_lstat = os.lstat
+
+        def lstat_foreign_repo_root(path, *args, **kwargs):
+            st = orig_lstat(path, *args, **kwargs)
+            if Path(path) == repo_root:
+                return os.stat_result(
+                    (st.st_mode, st.st_ino, st.st_dev, st.st_nlink, euid + 1, st.st_gid, st.st_size, st.st_atime, st.st_mtime, st.st_ctime)
+                )
+            return st
+
+        with mock.patch.dict(os.environ, {"HOME": str(self.home)}):
+            with mock.patch.object(os, "lstat", side_effect=lstat_foreign_repo_root):
+                with self.assertRaises(ns["GuardError"]) as ctx:
+                    ns["run"](str(self.src_dir), "install.sh", ["--apply"])
+        self.assertIn("unsafe ancestor in source path", str(ctx.exception))
+        self.assertFalse((self.home / ".config").exists())
+
+        # 4. Real filesystem positive control under root-owned sticky system temp (/tmp or /private/tmp)
+        sys_tmp = Path("/tmp").resolve()
+        sys_tmp_st = os.lstat(sys_tmp)
+        self.assertEqual(sys_tmp_st.st_uid, 0)
+        self.assertTrue(bool(sys_tmp_st.st_mode & stat.S_ISVTX))
+        sticky_root = Path(tempfile.mkdtemp(prefix="opencode-sticky-ok-", dir=str(sys_tmp)))
+        try:
+            os.chmod(sticky_root, 0o700)
+            sticky_home = sticky_root / "home"
+            sticky_home.mkdir(mode=0o700)
+            r_chk = run_installer(self.installer, ["--check"], home=str(sticky_home))
+            self.assertEqual(r_chk.returncode, 0, r_chk.stderr)
+            r_app = run_installer(self.installer, ["--apply"], home=str(sticky_home))
+            self.assertEqual(r_app.returncode, 0, r_app.stderr)
+            self.assertTrue((sticky_home / ".config" / "opencode" / "opencode.json").is_symlink())
+        finally:
+            shutil.rmtree(sticky_root, ignore_errors=True)
 
 
 if __name__ == "__main__":

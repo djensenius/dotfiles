@@ -75,13 +75,17 @@ Link `~/.config/opencode/opencode.json` to this checkout's `opencode/opencode.js
   `LINKED` without writing or creating extra backups.
 - **Known-file backup only**: if `~/.config/opencode/opencode.json` is a regular
   file whose bytes match either `opencode/opencode.json` or the reviewed starter
-  example (`ai-tools/opencode/workstation.example.json`), `--apply` writes a
-  unique timestamped `0600` backup (`opencode.json.bak.<timestamp>.<hex>`) in
-  `~/.config/opencode/` preserving exact bytes and timestamps, rechecks the
-  original snapshot, and atomically swaps in the symlink.
+  example (`ai-tools/opencode/workstation.example.json`), `--apply` atomically
+  captures the actual destination file into a unique timestamped `0600` rollback
+  slot (`opencode.json.bak.<timestamp>.<hex>`) in `~/.config/opencode/`,
+  validates the captured file's identity and bytes, and publishes the symlink
+  without clobbering any newly created destination (restoring the captured file
+  when the destination is absent, or preserving both on concurrent creation).
 - **Fail-closed on conflicts**: unrecognized regular files, symlinks to other
-  targets, symlinked parent directories, group/world-writable parents, unsafe
-  `HOME` paths, non-regular destinations (directories, FIFOs), or malformed/
+  targets, symlinked/unsafe source or `HOME` ancestors (requiring user-owned
+  non-writable directories or trusted root-owned non-writable/sticky system
+  directories), group/world-writable parents or source config, unsafe `HOME`
+  paths, non-regular destinations (directories, FIFOs), or malformed/
   credential-bearing source configs are refused with no overwrite.
 - **Rollback**: to restore a prior regular file backup, remove the symlink and
   move your chosen backup back into place:
