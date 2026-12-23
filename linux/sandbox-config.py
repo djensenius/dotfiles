@@ -3089,6 +3089,41 @@ def check_opencode_limit(limit, provider, model, path):
             fail(f"Invalid OpenCode model limit for {provider}/{model} in {path}")
 
 
+def check_opencode_capabilities(capabilities, provider, model, path):
+    def invalid():
+        fail(f"Invalid OpenCode model capabilities for {provider}/{model} in {path}")
+
+    def string_list(value):
+        return isinstance(value, list) and all(isinstance(item, str) for item in value)
+
+    if (not isinstance(capabilities, dict)
+            or set(capabilities) - {"tools", "freeform", "input", "output", "temperature", "reasoning"}):
+        invalid()
+    if any(field in capabilities and type(capabilities[field]) is not bool for field in ("tools", "temperature")):
+        invalid()
+    if "freeform" in capabilities and (
+            not string_list(capabilities["freeform"])
+            or any(item not in ("text", "regex", "lark") for item in capabilities["freeform"])):
+        invalid()
+    if any(field in capabilities and not string_list(capabilities[field]) for field in ("input", "output")):
+        invalid()
+    if "reasoning" in capabilities:
+        reasoning = capabilities["reasoning"]
+        if not isinstance(reasoning, dict) or type(reasoning.get("supported")) is not bool:
+            invalid()
+        allowed = {"supported", "toggle", "effort", "budget"} if reasoning["supported"] else {"supported"}
+        if (set(reasoning) - allowed
+                or ("toggle" in reasoning and type(reasoning["toggle"]) is not bool)
+                or ("effort" in reasoning and not string_list(reasoning["effort"]))):
+            invalid()
+        if "budget" in reasoning:
+            budget = reasoning["budget"]
+            if (not isinstance(budget, dict) or set(budget) - {"min", "max"}
+                    or any(not valid_opencode_limit_int(item) or item > 9007199254740991
+                           for item in budget.values())):
+                invalid()
+
+
 def check_opencode_v1_managed(data, path):
     if "plugin" in data:
         fail(f"Existing OpenCode V1 plugin configuration in {path} requires manual migration "
@@ -3251,14 +3286,21 @@ def check_opencode_model_overrides(data, path):
                 fail(f"Invalid OpenCode model configuration for {provider}/{model} in {path}")
             if "modelID" in value and not isinstance(value["modelID"], str):
                 fail(f"Invalid OpenCode modelID for {provider}/{model} in {path}")
+            if "name" in value and not isinstance(value["name"], str):
+                fail(f"Invalid OpenCode model name for {provider}/{model} in {path}")
+            if "capabilities" in value:
+                check_opencode_capabilities(value["capabilities"], provider, model, path)
             if "headers" in value and (
                     not isinstance(value["headers"], dict)
                     or any(not isinstance(item, str) for item in value["headers"].values())):
                 fail(f"Invalid OpenCode model headers for {provider}/{model} in {path}")
             if "limit" in value:
                 check_opencode_limit(value["limit"], provider, model, path)
-            if model in required and "disabled" in value and value["disabled"] is not False:
-                fail(f"OpenCode model {provider}/{model} is disabled in {path}")
+            if "disabled" in value:
+                if type(value["disabled"]) is not bool:
+                    fail(f"Invalid OpenCode model disabled setting for {provider}/{model} in {path}")
+                if model in required and value["disabled"] is not False:
+                    fail(f"OpenCode model {provider}/{model} is disabled in {path}")
             if "type" in value and value["type"] != "chat":
                 fail(f"Unsupported OpenCode model type for {provider}/{model} in {path}; "
                      "only chat models are supported — preserving existing config for manual migration")

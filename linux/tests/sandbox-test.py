@@ -5716,6 +5716,387 @@ assert os.umask(0o777) == 0o777
                 ),
             )
 
+    def test_opencode_v2_model_field_type_and_capability_gates(self):
+        module = self.claude_module()
+        config_root = self.home / ".config"
+        root = config_root / "opencode"
+        root.mkdir(parents=True)
+        val_file = root / "val.txt"
+        val_file.write_text("high\n")
+        early, late = root / "opencode.json", root / "opencode.jsonc"
+        qwen = "alibaba/qwen3.8-max"
+        opus = "anthropic/claude-opus-4.6"
+        extra = "custom/chat"
+        base_env = {**self.env, "FLAG": "false", "NAME": "Custom Chat", "CAPS": "{}"}
+        baseline = self.opencode_full_desired()
+
+        def with_model_patch(provider, model, patch):
+            data = self.opencode_full_desired()
+            if model == extra:
+                data["providers"][provider]["models"][model] = {"type": "chat", **patch}
+            else:
+                data["providers"][provider]["models"][model].update(patch)
+            return data
+
+        def assert_rejected(text, pattern, *, filename="opencode.json", late_text=None, env=None):
+            source = root / filename
+            source.write_text(text)
+            source_bytes = source.read_bytes()
+            late_bytes = None
+            if late_text is not None:
+                late.write_text(late_text)
+                late_bytes = late.read_bytes()
+            try:
+                with mock.patch.dict(os.environ, base_env if env is None else env, clear=True):
+                    with self.assertRaisesRegex(ValueError, pattern):
+                        module.plan_opencode(config_root)
+                self.assertEqual(source.read_bytes(), source_bytes)
+                expected_files = {val_file, source} if late_text is None else {val_file, source, late}
+                self.assertEqual(set(root.iterdir()), expected_files)
+                if late_bytes is not None:
+                    self.assertEqual(late.read_bytes(), late_bytes)
+            finally:
+                for path in (early, late):
+                    if path.exists():
+                        path.unlink()
+
+        def assert_accepted(payload, *, noop=False):
+            target_file = late if noop else early
+            text = json.dumps(payload, indent=2)
+            target_file.write_text(text)
+            source_bytes = target_file.read_bytes()
+            try:
+                with mock.patch.dict(os.environ, base_env, clear=True):
+                    _, pending = module.plan_opencode(config_root)
+                    if noop:
+                        self.assertIsNone(pending)
+                    else:
+                        self.assertIsNotNone(pending)
+                        self.assertEqual(pending[0], late)
+                        generated = json.loads(pending[1])
+                        self.assertEqual(generated, baseline)
+                        for provider in module.OPENCODE_V2_PROVIDERS:
+                            self.assertNotIn(extra, generated["providers"][provider]["models"])
+                            self.assertEqual(len(generated["providers"][provider]["models"]), 68)
+                        module.write_file(*pending)
+                        saved = late.read_bytes()
+                        _, rerun = module.plan_opencode(config_root)
+                        self.assertIsNone(rerun)
+                        self.assertEqual(late.read_bytes(), saved)
+                self.assertEqual(target_file.read_bytes(), source_bytes)
+            finally:
+                for path in (early, late):
+                    if path.exists():
+                        path.unlink()
+
+        bad_capabilities = (
+            ("null", None),
+            ("list", []),
+            ("string", "yes"),
+            ("int", 17),
+            ("bool-true", True),
+            ("bool-false", False),
+            ("unknown-key", {"unknown": True}),
+            ("v1-tool-call-key", {"tool_call": True}),
+            ("mixed-unknown-key", {"tools": True, "extra": 1}),
+            ("tools-string", {"tools": "true"}),
+            ("tools-int", {"tools": 1}),
+            ("tools-null", {"tools": None}),
+            ("temperature-string", {"temperature": "true"}),
+            ("temperature-int", {"temperature": 0}),
+            ("temperature-null", {"temperature": None}),
+            ("freeform-string", {"freeform": "text"}),
+            ("freeform-null", {"freeform": None}),
+            ("freeform-dict", {"freeform": {}}),
+            ("freeform-int-item", {"freeform": [17]}),
+            ("freeform-unsupported-value", {"freeform": ["invalid"]}),
+            ("freeform-mixed-null", {"freeform": ["text", None]}),
+            ("input-string", {"input": "text"}),
+            ("input-null", {"input": None}),
+            ("input-dict", {"input": {}}),
+            ("input-int-item", {"input": [17]}),
+            ("input-bool-item", {"input": [True]}),
+            ("input-mixed-null", {"input": ["text", None]}),
+            ("output-string", {"output": "text"}),
+            ("output-null", {"output": None}),
+            ("output-dict", {"output": {}}),
+            ("output-int-item", {"output": [17]}),
+            ("output-bool-item", {"output": [False]}),
+            ("output-mixed-null", {"output": ["text", None]}),
+            ("reasoning-null", {"reasoning": None}),
+            ("reasoning-bool-true", {"reasoning": True}),
+            ("reasoning-bool-false", {"reasoning": False}),
+            ("reasoning-list", {"reasoning": []}),
+            ("reasoning-string", {"reasoning": "high"}),
+            ("reasoning-missing-supported", {"reasoning": {}}),
+            ("reasoning-supported-string", {"reasoning": {"supported": "true"}}),
+            ("reasoning-supported-int", {"reasoning": {"supported": 1}}),
+            ("reasoning-supported-null", {"reasoning": {"supported": None}}),
+            ("reasoning-false-with-toggle", {"reasoning": {"supported": False, "toggle": True}}),
+            ("reasoning-false-with-effort", {"reasoning": {"supported": False, "effort": ["high"]}}),
+            ("reasoning-false-with-budget", {"reasoning": {"supported": False, "budget": {"max": 1024}}}),
+            ("reasoning-false-unknown-key", {"reasoning": {"supported": False, "extra": 1}}),
+            ("reasoning-true-unknown-key", {"reasoning": {"supported": True, "extra": 1}}),
+            ("reasoning-toggle-string", {"reasoning": {"supported": True, "toggle": "yes"}}),
+            ("reasoning-toggle-int", {"reasoning": {"supported": True, "toggle": 1}}),
+            ("reasoning-toggle-null", {"reasoning": {"supported": True, "toggle": None}}),
+            ("reasoning-effort-string", {"reasoning": {"supported": True, "effort": "high"}}),
+            ("reasoning-effort-null", {"reasoning": {"supported": True, "effort": None}}),
+            ("reasoning-effort-int-item", {"reasoning": {"supported": True, "effort": [1]}}),
+            ("reasoning-effort-mixed-null", {"reasoning": {"supported": True, "effort": ["high", None]}}),
+            ("reasoning-budget-null", {"reasoning": {"supported": True, "budget": None}}),
+            ("reasoning-budget-int", {"reasoning": {"supported": True, "budget": 1024}}),
+            ("reasoning-budget-list", {"reasoning": {"supported": True, "budget": []}}),
+            ("reasoning-budget-unknown-key", {"reasoning": {"supported": True, "budget": {"extra": 1}}}),
+            ("reasoning-budget-min-string", {"reasoning": {"supported": True, "budget": {"min": "1024"}}}),
+            ("reasoning-budget-max-bool", {"reasoning": {"supported": True, "budget": {"max": True}}}),
+            ("reasoning-budget-min-negative", {"reasoning": {"supported": True, "budget": {"min": -1}}}),
+            ("reasoning-budget-max-fraction", {"reasoning": {"supported": True, "budget": {"max": 1.5}}}),
+            ("reasoning-budget-min-null", {"reasoning": {"supported": True, "budget": {"min": None}}}),
+            ("reasoning-budget-max-unsafe-int", {"reasoning": {"supported": True, "budget": {"max": 9007199254740992}}}),
+        )
+
+        for provider in module.OPENCODE_V2_PROVIDERS:
+            esc_provider = re.escape(provider)
+            esc_extra = re.escape(extra)
+            esc_qwen = re.escape(qwen)
+            esc_opus = re.escape(opus)
+            pat_disabled = rf"Invalid OpenCode model disabled setting for {esc_provider}/{esc_extra}"
+            pat_name = rf"Invalid OpenCode model name for {esc_provider}/{esc_extra}"
+            pat_caps = rf"Invalid OpenCode model capabilities for {esc_provider}/{esc_extra}"
+
+            # Extra model: disabled must be boolean in both partial and complete no-op configs.
+            for bad_disabled in ("yes", "false", 0, 1, None, [], {}):
+                with self.subTest(provider=provider, scope="partial", bad_disabled=bad_disabled):
+                    assert_rejected(
+                        json.dumps({"providers": {provider: {"models": {extra: {"disabled": bad_disabled}}}}}),
+                        pat_disabled,
+                    )
+                with self.subTest(provider=provider, scope="complete-noop", bad_disabled=bad_disabled):
+                    assert_rejected(
+                        json.dumps(with_model_patch(provider, extra, {"disabled": bad_disabled})),
+                        pat_disabled,
+                        filename="opencode.jsonc",
+                    )
+
+            # Extra model: name must be string in both partial and complete no-op configs.
+            for bad_name in (17, 0, 1.5, None, True, False, [], {}):
+                with self.subTest(provider=provider, scope="partial", bad_name=bad_name):
+                    assert_rejected(
+                        json.dumps({"providers": {provider: {"models": {extra: {"name": bad_name}}}}}),
+                        pat_name,
+                    )
+                with self.subTest(provider=provider, scope="complete-noop", bad_name=bad_name):
+                    assert_rejected(
+                        json.dumps(with_model_patch(provider, extra, {"name": bad_name})),
+                        pat_name,
+                        filename="opencode.jsonc",
+                    )
+
+            # Extra model: capabilities must be a valid non-null Config.Model.Capabilities object.
+            for label, bad_cap in bad_capabilities:
+                with self.subTest(provider=provider, scope="partial", bad_cap=label):
+                    assert_rejected(
+                        json.dumps({"providers": {provider: {"models": {extra: {"capabilities": bad_cap}}}}}),
+                        pat_caps,
+                    )
+                with self.subTest(provider=provider, scope="complete-noop", bad_cap=label):
+                    assert_rejected(
+                        json.dumps(with_model_patch(provider, extra, {"capabilities": bad_cap})),
+                        pat_caps,
+                        filename="opencode.jsonc",
+                    )
+
+            with self.subTest(provider=provider, scope="complete-noop", bad_cap="reasoning-budget-infinite"):
+                complete = json.dumps(with_model_patch(provider, extra, {"capabilities": "REPLACE"})).replace(
+                    '"REPLACE"', '{"reasoning": {"supported": true, "budget": {"max": 1e999}}}',
+                )
+                assert_rejected(complete, pat_caps, filename="opencode.jsonc")
+
+            # Pre-merge masking: earlier bad extra-model field cannot be hidden by later complete safe layer.
+            for label, early_patch, late_patch, pattern in (
+                ("disabled-yes", {"disabled": "yes"}, {"disabled": False}, pat_disabled),
+                ("name-17", {"name": 17}, {"name": "Custom Chat"}, pat_name),
+                ("capabilities-null", {"capabilities": None}, {"capabilities": {"tools": True}}, pat_caps),
+                ("capabilities-bad-reasoning",
+                 {"capabilities": {"reasoning": {"supported": False, "toggle": True}}},
+                 {"capabilities": {"reasoning": {"supported": False}}},
+                 pat_caps),
+            ):
+                with self.subTest(provider=provider, scope="pre-merge-masking", case=label):
+                    assert_rejected(
+                        json.dumps({"providers": {provider: {"models": {extra: early_patch}}}}),
+                        pattern,
+                        late_text=json.dumps(with_model_patch(provider, extra, late_patch)),
+                    )
+
+            # Raw vs env-expanded layer checks on both partial and complete no-op configs.
+            for label, injected, pattern in (
+                ("inject-disabled-yes", '\n"disabled": "yes",', pat_disabled),
+                ("inject-name-17", '\n"name": 17,', pat_name),
+                ("inject-capabilities-null", '\n"capabilities": null,', pat_caps),
+                ("inject-capabilities-bad-budget",
+                 '\n"capabilities": {"reasoning": {"supported": true, "budget": {"max": "bad"}}},',
+                 pat_caps),
+            ):
+                with self.subTest(provider=provider, scope="expanded-partial", case=label):
+                    raw = (
+                        '{"providers":{"' + provider + '":{"models":{"' + extra + '":{'
+                        '\n// {env:INJECT}\n"type":"chat"}}}}}'
+                    )
+                    assert_rejected(raw, pattern, env={**base_env, "INJECT": injected})
+                with self.subTest(provider=provider, scope="expanded-complete-noop", case=label):
+                    complete = json.dumps(with_model_patch(provider, extra, {"modelID": extra}), indent=2)
+                    marker = f'"{extra}": {{\n'
+                    self.assertIn(marker, complete)
+                    raw_complete = complete.replace(marker, marker + '          // {env:INJECT}\n', 1)
+                    assert_rejected(raw_complete, pattern, filename="opencode.jsonc", env={**base_env, "INJECT": injected})
+
+            # Env comments cannot hide raw bad fields in the raw layer.
+            hide_env = {**base_env, "HIDE_START": "\n/*", "HIDE_END": "\n*/"}
+            for label, bad_line, pattern in (
+                ("raw-hidden-disabled", '"disabled": "yes",', pat_disabled),
+                ("raw-hidden-name", '"name": 17,', pat_name),
+                ("raw-hidden-capabilities", '"capabilities": null,', pat_caps),
+            ):
+                with self.subTest(provider=provider, scope="raw-before-expansion", case=label):
+                    raw = (
+                        '{"providers":{"' + provider + '":{"models":{"' + extra + '":{'
+                        '\n// {env:HIDE_START}\n' + bad_line + '\n// {env:HIDE_END}\n"type":"chat"}}}}}'
+                    )
+                    assert_rejected(raw, pattern, env=hide_env)
+
+            # Substitutions inside disabled, name, or nested capabilities remain refused.
+            for label, patch in (
+                ("sub-disabled", {"disabled": "{env:FLAG}"}),
+                ("sub-name", {"name": "{env:NAME}"}),
+                ("sub-capabilities", {"capabilities": "{env:CAPS}"}),
+                ("sub-capabilities-effort-file", {"capabilities": {"reasoning": {"supported": True, "effort": ["{file:val.txt}"]}}}),
+            ):
+                with self.subTest(provider=provider, scope="substitution", case=label):
+                    assert_rejected(
+                        json.dumps({"providers": {provider: {"models": {extra: patch}}}}),
+                        r"Resolve OpenCode substitutions in managed settings",
+                    )
+
+            # Catalog models: disabled remains false-only (non-bool fails invalid, True fails disabled),
+            # and bad nested/unknown capabilities or missing reasoning.supported fail in all layers.
+            with self.subTest(provider=provider, scope="catalog-disabled-true-noop"):
+                assert_rejected(
+                    json.dumps(with_model_patch(provider, qwen, {"disabled": True})),
+                    rf"OpenCode model {esc_provider}/{esc_qwen} is disabled",
+                    filename="opencode.jsonc",
+                )
+            for bad_disabled in ("yes", 0, None):
+                with self.subTest(provider=provider, scope="catalog-disabled-invalid-noop", bad_disabled=bad_disabled):
+                    assert_rejected(
+                        json.dumps(with_model_patch(provider, qwen, {"disabled": bad_disabled})),
+                        rf"Invalid OpenCode model disabled setting for {esc_provider}/{esc_qwen}",
+                        filename="opencode.jsonc",
+                    )
+            for label, bad_cat_caps in (
+                ("missing-supported", {"tools": True, "reasoning": {}}),
+                ("false-with-toggle", {"tools": True, "reasoning": {"supported": False, "toggle": True}}),
+                ("bad-input", {"tools": True, "reasoning": {"supported": False}, "input": "text"}),
+                ("unknown-key", {"tools": True, "reasoning": {"supported": False}, "unknown": True}),
+            ):
+                with self.subTest(provider=provider, scope="catalog-bad-caps-noop", case=label):
+                    assert_rejected(
+                        json.dumps(with_model_patch(provider, qwen, {"capabilities": bad_cat_caps})),
+                        rf"Invalid OpenCode model capabilities for {esc_provider}/{esc_qwen}",
+                        filename="opencode.jsonc",
+                    )
+                with self.subTest(provider=provider, scope="catalog-bad-caps-pre-merge", case=label):
+                    assert_rejected(
+                        json.dumps({"providers": {provider: {"models": {qwen: {"capabilities": bad_cat_caps}}}}}),
+                        rf"Invalid OpenCode model capabilities for {esc_provider}/{esc_qwen}",
+                        late_text=json.dumps(baseline),
+                    )
+            with self.subTest(provider=provider, scope="catalog-name-17-noop"):
+                assert_rejected(
+                    json.dumps(with_model_patch(provider, qwen, {"name": 17})),
+                    rf"Conflicting OpenCode setting .*providers\.{esc_provider}\.models\.{esc_qwen}\.name",
+                    filename="opencode.jsonc",
+                )
+            with self.subTest(provider=provider, scope="catalog-capabilities-null-noop"):
+                assert_rejected(
+                    json.dumps(with_model_patch(provider, qwen, {"capabilities": None})),
+                    rf"Conflicting OpenCode setting .*providers\.{esc_provider}\.models\.{esc_qwen}\.capabilities",
+                    filename="opencode.jsonc",
+                )
+            for label, injected, pattern in (
+                ("catalog-expand-disabled", '\n"disabled": "yes",',
+                 rf"Invalid OpenCode model disabled setting for {esc_provider}/{esc_opus}"),
+                ("catalog-expand-caps", '\n"capabilities": {"tools": true, "reasoning": {}},',
+                 rf"Invalid OpenCode model capabilities for {esc_provider}/{esc_opus}"),
+            ):
+                with self.subTest(provider=provider, scope="catalog-expanded", case=label):
+                    raw = (
+                        '{"providers":{"' + provider + '":{"models":{"' + opus + '":{'
+                        '\n// {env:INJECT}\n"type":"chat"}}}}}'
+                    )
+                    assert_rejected(raw, pattern, env={**base_env, "INJECT": injected})
+
+            # Positive controls: valid extra models (omitted caps, disabled True/False, string name,
+            # minimal and full native v2.6.7 documented capabilities) and valid catalog capabilities pass
+            # in both partial install (leaving generated 68-model catalog unchanged) and complete no-op.
+            valid_extra_entries = (
+                ("omitted-caps", {"modelID": extra, "type": "chat"}),
+                ("disabled-true-with-name", {"modelID": extra, "type": "chat", "name": "Disabled Extra", "disabled": True}),
+                ("disabled-false-empty-name", {"name": "", "disabled": False}),
+                ("empty-caps", {"capabilities": {}}),
+                ("minimal-caps", {"name": "Minimal Extra", "capabilities": {"tools": True, "reasoning": {"supported": False}}}),
+                ("full-native-caps", {
+                    "modelID": extra,
+                    "type": "chat",
+                    "name": "Full Native Extra",
+                    "disabled": True,
+                    "capabilities": {
+                        "tools": True,
+                        "temperature": False,
+                        "freeform": ["text", "regex", "lark"],
+                        "input": ["text", "image", "pdf"],
+                        "output": ["text"],
+                        "reasoning": {
+                            "supported": True,
+                            "toggle": True,
+                            "effort": ["low", "medium", "high"],
+                            "budget": {"min": 1024, "max": 32000},
+                        },
+                    },
+                }),
+                ("budget-empty-and-float", {
+                    "capabilities": {"reasoning": {"supported": True, "budget": {}}},
+                }),
+                ("budget-whole-float", {
+                    "capabilities": {"reasoning": {"supported": True, "budget": {"max": 32000.0}}},
+                }),
+            )
+            for label, entry in valid_extra_entries:
+                for noop in (False, True):
+                    with self.subTest(provider=provider, positive=label, noop=noop):
+                        payload = with_model_patch(provider, extra, entry) if noop else {
+                            "providers": {provider: {"models": {extra: entry}}},
+                        }
+                        assert_accepted(payload, noop=noop)
+
+            # Catalog positive control: explicit disabled: false and valid extra capability fields pass.
+            catalog_positive = {
+                "disabled": False,
+                "capabilities": {
+                    "tools": True,
+                    "input": ["text", "image"],
+                    "output": ["text"],
+                    "reasoning": {"supported": True},
+                },
+            }
+            for noop in (False, True):
+                with self.subTest(provider=provider, positive="catalog-disabled-false-and-modalities", noop=noop):
+                    payload = with_model_patch(provider, opus, catalog_positive) if noop else {
+                        "providers": {provider: {"models": {opus: catalog_positive}}},
+                    }
+                    assert_accepted(payload, noop=noop)
+
     def test_opencode_aperture_catalog_and_opt_out(self):
         self.configure("--apply")
         root = self.home / ".config/opencode"
