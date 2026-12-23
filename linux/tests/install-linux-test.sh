@@ -6,7 +6,7 @@ REPO_ROOT="$(cd "$DIR/../.." && pwd)"
 INSTALLER="$REPO_ROOT/linux/install.sh"
 unset HERDR_APP_HOME XDG_CONFIG_HOME
 
-tmp="$(mktemp -d "${TMPDIR:-/tmp}/install-linux.XXXXXX")"
+tmp="$(cd "$(mktemp -d "${TMPDIR:-/tmp}/install-linux.XXXXXX")" && pwd -P)"
 cleanup() {
     rm -rf -- "$tmp"
 }
@@ -682,6 +682,281 @@ run_flag_validation() {
     [ ! -s "$log" ] || fail 'flag validation ran commands'
 }
 
+write_opencode_sandbox_mocks() {
+    local bin="$1" home="$2" case_dir
+    case_dir="$(dirname "$bin")"
+    cat >"$bin/copilot" <<'MOCK'
+#!/bin/sh
+echo "1.0.119"
+MOCK
+    cat >"$bin/codex" <<'MOCK'
+#!/bin/sh
+echo "codex 1.0"
+MOCK
+    cat >"$bin/pi" <<'MOCK'
+#!/bin/sh
+echo "1.7.0"
+MOCK
+    cat >"$bin/package.json" <<'JSON'
+{"name":"@earendil-works/pi-coding-agent","version":"1.7.0","bin":{"pi":"pi"}}
+JSON
+    mkdir -p "$home/.local/bin"
+    cat >"$home/.local/bin/claude" <<'MOCK'
+#!/bin/sh
+echo "2.1.335 (Claude Code)"
+MOCK
+    cat >"$bin/kilo" <<'MOCK'
+#!/bin/sh
+echo "7.8.40"
+MOCK
+    mkdir -p "$case_dir/existing-hermes/.hermes/bin"
+    local py
+    py="$(command -v python3)"
+    cat >"$case_dir/existing-hermes/.hermes/bin/hermes" <<MOCK
+#!/bin/sh
+exec "$py" -I -c "import os, re, sys, contextlib, hashlib, io, pathlib, shutil, subprocess
+os.environ.pop('PYTHONHOME', None)
+os.environ.pop('PYTHONPATH', None)
+sys.path.insert(0, '$case_dir/existing-hermes')
+print('Hermes Agent v0.23.6')" "\$@"
+MOCK
+    cat >"$bin/hermes" <<MOCK
+#!/bin/sh
+exec "$case_dir/existing-hermes/.hermes/bin/hermes" "\$@"
+MOCK
+    chmod 755 "$bin/copilot" "$bin/codex" "$bin/pi" "$home/.local/bin/claude" \
+        "$bin/kilo" "$case_dir/existing-hermes/.hermes/bin/hermes" "$bin/hermes"
+}
+
+run_opencode_preflight_and_preservation() {
+    local case_dir="$tmp/opencode-preflight" bin="$tmp/opencode-preflight/bin"
+    local log="$tmp/opencode-preflight/commands.log" output="$tmp/opencode-preflight/output.txt"
+    local os_release="$tmp/opencode-preflight/os-release" home="$tmp/opencode-preflight/home"
+    local status
+    mkdir -p "$case_dir" "$home"
+    : >"$log"
+    write_common_mocks "$bin" "$log"
+    write_opencode_sandbox_mocks "$bin" "$home"
+    write_os_release "$os_release" 'ID=ubuntu
+ID_LIKE=debian
+PRETTY_NAME="Ubuntu Test"'
+
+    # 1. Existing legacy 1.19.6 and unknown binaries in ~/.local/bin and PATH are rejected and preserved.
+    local bad_ver location target
+    for location in local path; do
+        for bad_ver in "1.19.6" "opencode v1.19.6" "2.0.0" "2.6.7" "opencode 2.6.7" "opencode v2.6.7-dev"; do
+            rm -f "$home/.local/bin/opencode" "$bin/opencode"
+            if [ "$location" = local ]; then
+                target="$home/.local/bin/opencode"
+            else
+                target="$bin/opencode"
+            fi
+            printf '#!/bin/sh\nprintf "%%s\\n" %s\n' "'$bad_ver'" >"$target"
+            chmod 755 "$target"
+            cp "$target" "$case_dir/expected-opencode"
+            : >"$log"
+            set +e
+            INSTALL_LINUX_OS_RELEASE="$os_release" \
+            HOME="$home" \
+            PATH="$bin:/usr/bin:/bin:/usr/sbin:/sbin" \
+                "$INSTALLER" --ai-sandbox --yes >"$output" 2>&1
+            status=$?
+            set -e
+            [ "$status" -ne 0 ] || fail "incompatible OpenCode ($location: $bad_ver) unexpectedly succeeded"
+            assert_contains "Existing OpenCode at $target is unusable or incompatible; expected 2.6.7. Preserving it; back up or remove/migrate the existing OpenCode binary manually before installing 2.6.7." "$output"
+            cmp -s "$target" "$case_dir/expected-opencode" || fail "existing OpenCode ($location: $bad_ver) was modified"
+            [ ! -s "$log" ] || fail "incompatible OpenCode ($location: $bad_ver) ran package/download commands"
+        done
+    done
+
+    # 2. Non-executable and broken symlink targets in ~/.local/bin/opencode are rejected and preserved.
+    rm -f "$home/.local/bin/opencode" "$bin/opencode"
+    printf 'preserve-nonexec\n' >"$home/.local/bin/opencode"
+    chmod 600 "$home/.local/bin/opencode"
+    : >"$log"
+    set +e
+    INSTALL_LINUX_OS_RELEASE="$os_release" HOME="$home" PATH="$bin:/usr/bin:/bin:/usr/sbin:/sbin" \
+        "$INSTALLER" --ai-sandbox --yes >"$output" 2>&1
+    status=$?
+    set -e
+    [ "$status" -ne 0 ] || fail 'non-executable ~/.local/bin/opencode unexpectedly succeeded'
+    assert_contains 'expected 2.6.7. Preserving it; back up or remove/migrate' "$output"
+    [ "$(cat "$home/.local/bin/opencode")" = 'preserve-nonexec' ] || fail 'non-executable opencode was modified'
+    [ ! -s "$log" ] || fail 'non-executable opencode ran commands'
+
+    rm -f "$home/.local/bin/opencode"
+    ln -s "$case_dir/missing-target" "$home/.local/bin/opencode"
+    set +e
+    INSTALL_LINUX_OS_RELEASE="$os_release" HOME="$home" PATH="$bin:/usr/bin:/bin:/usr/sbin:/sbin" \
+        "$INSTALLER" --ai-sandbox --yes >"$output" 2>&1
+    status=$?
+    set -e
+    [ "$status" -ne 0 ] || fail 'broken opencode symlink unexpectedly succeeded'
+    assert_contains 'expected 2.6.7. Preserving it; back up or remove/migrate' "$output"
+    [ -L "$home/.local/bin/opencode" ] || fail 'broken opencode symlink was removed'
+    [ ! -s "$log" ] || fail 'broken opencode symlink ran commands'
+
+    # 3. Exact pinned opencode v2.6.7 passes isolated --probe-opencode (no user config/auth read, no FORCE_COLOR leak).
+    rm -f "$home/.local/bin/opencode" "$bin/opencode"
+    mkdir -p "$home/.config/opencode" "$home/.local/share/opencode"
+    printf '{"sentinel":true}\n' >"$home/.config/opencode/opencode.json"
+    printf '{"token":"keep"}\n' >"$home/.local/share/opencode/auth.json"
+    printf 'unchanged\n' >"$home/.bashrc"
+    cat >"$home/.local/bin/opencode" <<MOCK
+#!/bin/sh
+set -eu
+[ "\$HOME" != "$home" ] || exit 11
+[ "\${XDG_CONFIG_HOME:-}" != "$home/.config" ] || exit 12
+[ "\${XDG_DATA_HOME:-}" != "$home/.local/share" ] || exit 13
+[ "\${NO_COLOR:-}" = "1" ] || exit 14
+[ -z "\${FORCE_COLOR:-}" ] || exit 15
+[ -z "\${OPENCODE_CONFIG:-}" ] || exit 16
+printf 'opencode v2.6.7\n'
+MOCK
+    chmod 755 "$home/.local/bin/opencode"
+    cp "$home/.local/bin/opencode" "$case_dir/expected-opencode"
+    : >"$log"
+    local probe_out
+    probe_out="$(
+        FORCE_COLOR=1 \
+        OPENCODE_CONFIG="$home/.config/opencode/opencode.json" \
+        HOME="$home" \
+            python3 "$REPO_ROOT/linux/sandbox-config.py" --probe-opencode "$home/.local/bin/opencode"
+    )"
+    [ "$probe_out" = "opencode v2.6.7" ] || fail "unexpected --probe-opencode output: $probe_out"
+    cmp -s "$home/.local/bin/opencode" "$case_dir/expected-opencode" || fail 'pinned 2.6.7 opencode was modified'
+    [ "$(cat "$home/.bashrc")" = 'unchanged' ] || fail '.bashrc was modified'
+    [ "$(cat "$home/.config/opencode/opencode.json")" = '{"sentinel":true}' ] || fail 'user opencode.json was modified'
+    [ "$(cat "$home/.local/share/opencode/auth.json")" = '{"token":"keep"}' ] || fail 'user auth.json was modified'
+    if [ -d /proc ]; then
+        FORCE_COLOR=1 \
+        OPENCODE_CONFIG="$home/.config/opencode/opencode.json" \
+        INSTALL_LINUX_OS_RELEASE="$os_release" \
+        HOME="$home" \
+        PATH="$bin:/usr/bin:/bin:/usr/sbin:/sbin" \
+            "$INSTALLER" --ai-sandbox --skip-packages --dry-run --yes >"$output" 2>&1
+        assert_contains 'Using existing OpenCode CLI in ~/.local/bin' "$output"
+        [ ! -s "$log" ] || fail 'reusing existing 2.6.7 opencode ran commands'
+    fi
+}
+
+run_opencode_dry_run_and_pure_shell_preflight() {
+    local case_dir="$tmp/opencode-shell" bin="$tmp/opencode-shell/bin"
+    local log="$tmp/opencode-shell/commands.log" output="$tmp/opencode-shell/output.txt"
+    local os_release="$tmp/opencode-shell/os-release" home="$tmp/opencode-shell/home"
+    local status
+    mkdir -p "$case_dir" "$home"
+    : >"$log"
+    write_common_mocks "$bin" "$log"
+    write_os_release "$os_release" 'ID=ubuntu
+ID_LIKE=debian
+PRETTY_NAME="Ubuntu Test"'
+    # Construct a minimal PATH without python3 to exercise the pure-shell preflight path.
+    local bare_bin="$case_dir/bare-bin"
+    mkdir -p "$bare_bin"
+    local cmd resolved
+    for cmd in awk bash sh env cat chmod cp cut date dirname basename grep head id ln ls mkdir mktemp mv printf readlink rm rmdir sed sort stat tail touch tr uname wc; do
+        if [ -x "$bin/$cmd" ]; then
+            ln -s "$bin/$cmd" "$bare_bin/$cmd"
+        elif resolved="$(command -v "$cmd" 2>/dev/null)"; then
+            ln -s "$resolved" "$bare_bin/$cmd"
+        fi
+    done
+    ln -s "$bin/sudo" "$bare_bin/sudo"
+    ln -s "$bin/apt-get" "$bare_bin/apt-get"
+    ln -s "$bin/curl" "$bare_bin/curl"
+    printf '#!/bin/sh\necho "1.0.119"\n' >"$bare_bin/copilot"
+    printf '#!/bin/sh\necho "codex 1.0"\n' >"$bare_bin/codex"
+    printf '#!/bin/sh\necho "1.7.0"\n' >"$bare_bin/pi"
+    printf '#!/bin/sh\necho "2.1.335 (Claude Code)"\n' >"$bare_bin/claude"
+    printf '#!/bin/sh\necho "7.8.40"\n' >"$bare_bin/kilo"
+    printf '#!/bin/sh\necho "Hermes Agent v0.23.6"\n' >"$bare_bin/hermes"
+    chmod 755 "$bare_bin/copilot" "$bare_bin/codex" "$bare_bin/pi" \
+        "$bare_bin/claude" "$bare_bin/kilo" "$bare_bin/hermes"
+
+    # Dry-run without OpenCode succeeds for x86_64 and aarch64 without creating files or downloading.
+    local arch
+    for arch in x86_64 aarch64; do
+        printf '%s\n' "$arch" >"$case_dir/machine"
+        : >"$log"
+        INSTALL_LINUX_OS_RELEASE="$os_release" HOME="$home" PATH="$bare_bin" \
+            "$INSTALLER" --ai-sandbox --dry-run --yes >"$output" 2>&1
+        assert_contains '[dry-run] Download and verify the pinned OpenCode release' "$output"
+        [ -z "$(ls -A "$home")" ] || fail "dry-run ($arch) created files in HOME"
+        [ ! -s "$log" ] || fail "dry-run ($arch) ran external commands"
+    done
+
+    # Unsupported architecture stops before package or download operations.
+    printf 'riscv64\n' >"$case_dir/machine"
+    set +e
+    INSTALL_LINUX_OS_RELEASE="$os_release" HOME="$home" PATH="$bin:/usr/bin:/bin:/usr/sbin:/sbin" \
+        "$INSTALLER" --ai-sandbox --skip-packages --dry-run --yes >"$output" 2>&1
+    status=$?
+    set -e
+    [ "$status" -ne 0 ] || fail 'unsupported arch unexpectedly succeeded for OpenCode'
+    assert_contains 'OpenCode requires Linux x86_64 or aarch64' "$output"
+    [ ! -s "$log" ] || fail 'unsupported arch ran commands'
+
+    # Pure-shell preflight also rejects and preserves legacy 1.19.6 and accepts isolated opencode v2.6.7.
+    printf 'x86_64\n' >"$case_dir/machine"
+    mkdir -p "$home/.local/bin"
+    printf '#!/bin/sh\nprintf "1.19.6\\n"\n' >"$home/.local/bin/opencode"
+    chmod 755 "$home/.local/bin/opencode"
+    cp "$home/.local/bin/opencode" "$case_dir/expected-opencode"
+    set +e
+    INSTALL_LINUX_OS_RELEASE="$os_release" HOME="$home" PATH="$bare_bin" \
+        "$INSTALLER" --ai-sandbox --dry-run --yes >"$output" 2>&1
+    status=$?
+    set -e
+    [ "$status" -ne 0 ] || fail 'pure-shell preflight accepted 1.19.6'
+    assert_contains 'expected 2.6.7. Preserving it; back up or remove/migrate' "$output"
+    cmp -s "$home/.local/bin/opencode" "$case_dir/expected-opencode" || fail 'pure-shell preflight modified 1.19.6'
+
+    cat >"$home/.local/bin/opencode" <<MOCK
+#!/bin/sh
+set -eu
+[ "\$HOME" != "$home" ] || exit 21
+[ "\${NO_COLOR:-}" = "1" ] || exit 22
+[ -z "\${FORCE_COLOR:-}" ] || exit 23
+printf 'opencode v2.6.7\n'
+MOCK
+    chmod 755 "$home/.local/bin/opencode"
+    FORCE_COLOR=1 INSTALL_LINUX_OS_RELEASE="$os_release" HOME="$home" PATH="$bare_bin" \
+        "$INSTALLER" --ai-sandbox --dry-run --yes >"$output" 2>&1
+    assert_contains 'Using existing OpenCode CLI in ~/.local/bin' "$output"
+
+    # Preflight recheck after package operations catches an incompatible binary introduced during apt-get.
+    rm -f "$home/.local/bin/opencode"
+    printf '#!/bin/sh\nprintf "opencode v2.6.7\\n"\n' >"$bare_bin/opencode"
+    chmod 755 "$bare_bin/opencode"
+    printf '#!/bin/sh\necho "fish, version 4.9.3"\n' >"$case_dir/usr-local-bin/fish"
+    chmod 755 "$case_dir/usr-local-bin/fish"
+    local real_py
+    real_py="$(command -v python3)"
+    rm -f "$bare_bin/apt-get"
+    cat >"$bare_bin/apt-get" <<MOCK
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'apt-get:%s\n' "\$*" >>"$log"
+ln -sf "$real_py" "$bare_bin/python3"
+printf '#!/bin/sh\nprintf "1.19.6\\n"\n' >"$bare_bin/opencode"
+chmod 755 "$bare_bin/opencode"
+MOCK
+    chmod 755 "$bare_bin/apt-get"
+    : >"$log"
+    set +e
+    INSTALL_LINUX_OS_RELEASE="$os_release" \
+    INSTALL_LINUX_FISH_PATH="$case_dir/usr-local-bin/fish" \
+    HOME="$home" PATH="$bare_bin" \
+        "$INSTALLER" --ai-sandbox --yes >"$output" 2>&1
+    status=$?
+    set -e
+    [ "$status" -ne 0 ] || fail 'post-package incompatible OpenCode unexpectedly succeeded'
+    assert_contains 'apt-get:install' "$log"
+    assert_contains "Existing OpenCode at $bare_bin/opencode is unusable or incompatible; expected 2.6.7. Preserving it; back up or remove/migrate" "$output"
+    assert_not_contains 'curl:' "$log"
+}
+
 run_debian_family_uses_apt
 run_debian_id_like_uses_apt
 run_arch_family_uses_pacman
@@ -705,5 +980,7 @@ run_fish_arm64_alias_uses_aarch64_asset
 run_fish_managed_earlier_release_is_replaced
 run_fish_path_hook_is_validated
 run_flag_validation
+run_opencode_preflight_and_preservation
+run_opencode_dry_run_and_pure_shell_preflight
 
 printf 'install-linux tests passed\n'

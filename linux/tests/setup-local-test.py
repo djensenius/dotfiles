@@ -142,7 +142,7 @@ class LocalSetupTest(unittest.TestCase):
         self.mock("id", 'if [ "$1" = -u ]; then echo 1000; else exec /usr/bin/id "$@"; fi')
         self.mock("copilot", 'echo 999.0.0')
         self.mock("codex", 'echo codex 1.0')
-        self.mock("opencode", 'echo 1.19.6')
+        self.mock("opencode", 'echo "opencode v2.6.7"')
         self.mock("pi", 'echo 1.7.0')
         self.mock("claude", 'echo "2.1.335 (Claude Code)"')
         self.mock("kilo", 'echo "7.8.40"')
@@ -1447,14 +1447,25 @@ exit 99""")
         }
         names = ("vim", "vi", "cat", "cd", "du", "grep", "ls", "more",
                  "ping", "top", "tree", "lls", "preview", "weather")
-        query = "; ".join(f"abbr --show {name}" for name in names) + "; true"
+        def direct_abbr_name(line):
+            if not line.startswith("abbr -a -- "):
+                return None
+            parts = line[len("abbr -a -- "):].split(None, 1)
+            return parts[0] if len(parts) == 2 else None
+
+        self.assertEqual(direct_abbr_name("abbr -a -- vim nvim"), "vim")
+        self.assertEqual(direct_abbr_name(r"""abbr -a -- preview 'fzf --preview \'bat --color "always" {}\''"""), "preview")
+        self.assertIsNone(direct_abbr_name("abbr -a --regex '^vim$' -- vim nvim"))
+        self.assertIsNone(direct_abbr_name(
+            "abbr -a --regex '^(vi|vim|nvim)$' --position anywhere --function __sudoedit_editor --command sudo -- sudoedit-editor"
+        ))
 
         def startup():
-            result = subprocess.run([shutil.which("fish"), "-i", "-c", query],
+            result = subprocess.run([shutil.which("fish"), "-i", "-c", "abbr --show"],
                                     env=env, cwd=self.home, text=True, capture_output=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(result.stderr, "")
-            return result.stdout.splitlines()
+            return [line for line in result.stdout.splitlines() if direct_abbr_name(line) in names]
 
         self.assertEqual(startup(), [])
         for name in ("nvim", "bat", "dust", "rg", "eza", "most", "gping", "btm", "curl"):
@@ -2126,8 +2137,19 @@ printf '%s\\n' "$*" >> {shlex.quote(str(self.log))}""")
                "XDG_DATA_HOME": str(self.home / ".local/share"),
                "XDG_CACHE_HOME": str(self.home / ".cache")}
         (self.bin / "mise").unlink()
+        self.mock("uname", 'case "${1:-}" in\n'
+                           '    -m|-p) printf "x86_64\\n" ;;\n'
+                           '    -r) printf "6.8.0\\n" ;;\n'
+                           '    -n) printf "fixture\\n" ;;\n'
+                           '    *) printf "Linux\\n" ;;\n'
+                           'esac')
+        tools = ("starship", "zoxide", "fzf", "atuin", "pay-respects")
+        self.assertEqual(shutil.which("uname", path=env["PATH"]), str(self.bin / "uname"))
+        for tool in ("mise", *tools):
+            self.assertIsNone(shutil.which(tool, path=env["PATH"]))
         fish = shutil.which("fish")
-        command = f"source {shlex.quote(str(ROOT / 'fish/config.fish'))}; " \
+        command = f"set -p fish_function_path {shlex.quote(str(ROOT / 'fish/functions'))}; " \
+                  f"source {shlex.quote(str(ROOT / 'fish/config.fish'))}; " \
                   "printf 'initialized:%s\\n' $integration_initialized"
         def run_fish():
             return subprocess.run([fish, "--no-config", "-i", "-c", command],
@@ -2139,7 +2161,7 @@ printf '%s\\n' "$*" >> {shlex.quote(str(self.log))}""")
         self.assertEqual(missing.stdout, "initialized:\n")
 
         calls = self.case / "fish-integrations"
-        for tool in ("starship", "zoxide", "fzf", "atuin", "pay-respects"):
+        for tool in tools:
             self.mock(tool, f'printf "%s %s\\n" {shlex.quote(tool)} "$*" >> {shlex.quote(str(calls))}\n'
                             f'printf "set -ga integration_initialized %s\\n" {shlex.quote(tool)}')
         installed = run_fish()
