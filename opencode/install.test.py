@@ -596,7 +596,6 @@ class OpenCodeInstallerTests(unittest.TestCase):
         self.assertEqual(ro_dst.read_bytes(), CONFIG_PATH.read_bytes())
         self.assertEqual([p.name for p in ro_dir.iterdir()], ["opencode.json"])
 
-        # 2. Concurrent edit between backup and recheck preserves modified dest & backup, no temp junk
         # 2. Concurrent edit during temp-symlink creation preserves the edit via capture & restore
         ns = load_installer_module()
         h_race = self.tmp / "home-race"
@@ -960,6 +959,57 @@ class OpenCodeInstallerTests(unittest.TestCase):
             self.assertTrue((sticky_home / ".config" / "opencode" / "opencode.json").is_symlink())
         finally:
             shutil.rmtree(sticky_root, ignore_errors=True)
+
+    def test_capture_dest_interrupt_after_rename_preserves_sole_copy_and_oserror_cleans_slot(self) -> None:
+        ns = load_installer_module()
+        orig_bytes = CONFIG_PATH.read_bytes()
+
+        # Case A: KeyboardInterrupt arriving right after real os.rename preserves sole copy in backup,
+        # cleans up only the temp symlink, and propagates the interruption (no completion claimed).
+        h_int = self.tmp / "home-rename-interrupt"
+        int_dir = h_int / ".config" / "opencode"
+        int_dir.mkdir(parents=True, mode=0o700)
+        os.chmod(h_int, 0o700)
+        os.chmod(h_int / ".config", 0o700)
+        os.chmod(int_dir, 0o700)
+        int_dst = int_dir / "opencode.json"
+        int_dst.write_bytes(orig_bytes)
+
+        orig_rename = os.rename
+
+        def rename_then_interrupt(src, dst, *args, **kwargs):
+            orig_rename(src, dst, *args, **kwargs)
+            raise KeyboardInterrupt("simulated interrupt after rename")
+
+        with mock.patch.dict(os.environ, {"HOME": str(h_int)}):
+            with mock.patch.object(os, "rename", side_effect=rename_then_interrupt):
+                with self.assertRaises(KeyboardInterrupt):
+                    ns["run"](str(self.src_dir), "install.sh", ["--apply"])
+
+        self.assertFalse(int_dst.exists() or int_dst.is_symlink())
+        baks = [p for p in int_dir.iterdir() if p.name.startswith("opencode.json.bak.")]
+        self.assertEqual(len(baks), 1)
+        self.assertEqual(baks[0].read_bytes(), orig_bytes)
+        self.assertFalse(any(p.name.startswith(".opencode.json.tmp.") for p in int_dir.iterdir()))
+
+        # Case B: Failed os.rename (OSError) cleans empty reserved backup slot and preserves original dest.
+        h_err = self.tmp / "home-rename-oserror"
+        err_dir = h_err / ".config" / "opencode"
+        err_dir.mkdir(parents=True, mode=0o700)
+        os.chmod(h_err, 0o700)
+        os.chmod(h_err / ".config", 0o700)
+        os.chmod(err_dir, 0o700)
+        err_dst = err_dir / "opencode.json"
+        err_dst.write_bytes(orig_bytes)
+
+        with mock.patch.dict(os.environ, {"HOME": str(h_err)}):
+            with mock.patch.object(os, "rename", side_effect=OSError("simulated rename failure")):
+                with self.assertRaises(OSError):
+                    ns["run"](str(self.src_dir), "install.sh", ["--apply"])
+
+        self.assertTrue(err_dst.is_file() and not err_dst.is_symlink())
+        self.assertEqual(err_dst.read_bytes(), orig_bytes)
+        self.assertEqual([p.name for p in err_dir.iterdir()], ["opencode.json"])
 
 
 if __name__ == "__main__":

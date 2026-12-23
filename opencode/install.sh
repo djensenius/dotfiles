@@ -81,7 +81,7 @@ def capture_dest(dest_dir: Path, dest: Path) -> Path:
         except FileExistsError: continue
     else: fail("REFUSED: could not allocate unique backup filename")
     try: os.rename(dest, backup)
-    except BaseException: rm_quiet(backup); raise
+    except OSError: rm_quiet(backup); raise
     return backup
 
 def restore_captured(backup: Path, dest: Path) -> bool:
