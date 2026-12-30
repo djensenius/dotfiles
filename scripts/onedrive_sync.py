@@ -127,6 +127,7 @@ PAIRS: list[Pair] = [
          [Dest("onedrive", "OneDrive", kind="rclone", base="Books"),
           Dest("gdrive", "GoogleDrive", kind="rclone", base="Books")],
          mode="twoway"),
+    _onedrive_doc("Car"),
     _onedrive_doc("Comics"),
     # Conferences intentionally skipped: its files are cloud (OneDrive) placeholders
     # that stall on read/hydration. Re-enable by uncommenting if they're materialized.
